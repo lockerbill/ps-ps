@@ -5,9 +5,15 @@ namespace Psps.Server.Hosting;
 
 /// <summary>Serilog enricher that masks the VALUE of any log event property whose NAME matches <c>*secret*</c>,
 /// <c>*token*</c>, <c>*key*</c> or <c>authorization</c> (case-insensitive, DS §9.4) — belt-and-suspenders
-/// against a call site accidentally logging a secret/token/key as a structured property. The API key prefix
-/// that request logging deliberately surfaces (never the key itself, FS §12.1) is pushed under the property
-/// name <c>AuthPrefix</c>, which matches none of these patterns, so it is never masked.</summary>
+/// against a call site accidentally logging a secret/token/key as a structured property.
+///
+/// Naming rule for anything that intentionally surfaces part of a credential (FS §12.1: an API key's prefix
+/// is public information, the key itself never is): never call the property <c>*Key*</c> — spell it
+/// <c>...Prefix</c>/<c>...Id</c>/etc. instead. <see cref="Patterns"/> below does not contain "prefix", so a
+/// property merely *ending* in "Prefix" (e.g. request logging's <c>AuthPrefix</c>, set in
+/// <c>PspsServer.ConfigurePipeline</c>'s <c>UseSerilogRequestLogging</c> enrichment) is never masked — but a
+/// literally-named <c>KeyPrefix</c> WOULD be, because it still contains "key". This is deliberate: rename
+/// around the pattern rather than special-case the enricher.</summary>
 public sealed class LogRedactionEnricher : ILogEventEnricher
 {
     private static readonly string[] Patterns = ["secret", "token", "key", "authorization"];

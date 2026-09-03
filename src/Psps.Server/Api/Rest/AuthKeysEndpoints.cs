@@ -14,7 +14,7 @@ public static class AuthKeysEndpoints
         var group = app.MapGroup("/v1/auth/keys").WithTags("auth");
 
         group.MapGet("/", ListAsync).RequireAuthorization(ScopePolicies.Admin).WithName("ListApiKeys");
-        group.MapPost("/", CreateAsync).RequireAuthorization(ScopePolicies.Admin).WithJsonBodyLimit().WithName("CreateApiKey");
+        group.MapPost("/", CreateAsync).RequireAuthorization(ScopePolicies.Admin).WithJsonBodySizeLimit().WithName("CreateApiKey");
         group.MapDelete("/{id}", DeleteAsync).RequireAuthorization(ScopePolicies.Admin).WithName("RevokeApiKey");
 
         return app;

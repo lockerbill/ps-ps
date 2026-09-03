@@ -42,6 +42,12 @@ public sealed class InsecureTransportMiddleware(RequestDelegate next, IOptionsMo
             return false;
         }
 
+        // Ruling: a null RemoteIpAddress (in-memory TestServer — no real socket, so there is no peer IP —
+        // and any other transport without one) is deliberately NOT treated as loopback and fails CLOSED here,
+        // same as any other unrecognised peer. Tests that exercise the rest of the pipeline through
+        // TestServer must set server.allowInsecure=true (Psps.Server.Tests' PspsFactory does this) rather
+        // than have this middleware carve out an exception for "no address" that a real deployment could
+        // never legitimately hit.
         var remoteIp = context.Connection.RemoteIpAddress;
         if (remoteIp is not null && IPAddress.IsLoopback(remoteIp))
         {

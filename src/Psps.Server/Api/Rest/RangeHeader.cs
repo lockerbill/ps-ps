@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.Extensions.Primitives;
 
 namespace Psps.Server.Api.Rest;
@@ -37,7 +38,9 @@ internal static class RangeHeader
 
         if (startText.Length == 0)
         {
-            if (endText.Length == 0 || !long.TryParse(endText, out var suffix) || suffix < 0)
+            // NumberStyles.None: 1*DIGIT only (RFC 7233 §2.1) — no leading '+'/'-', whitespace, or
+            // thousands/decimal separators that the culture-aware default overload would otherwise accept.
+            if (endText.Length == 0 || !long.TryParse(endText, NumberStyles.None, CultureInfo.InvariantCulture, out var suffix))
             {
                 return false;
             }
@@ -46,7 +49,7 @@ internal static class RangeHeader
             return true;
         }
 
-        if (!long.TryParse(startText, out var s) || s < 0)
+        if (!long.TryParse(startText, NumberStyles.None, CultureInfo.InvariantCulture, out var s))
         {
             return false;
         }
@@ -55,7 +58,7 @@ internal static class RangeHeader
 
         if (endText.Length > 0)
         {
-            if (!long.TryParse(endText, out var e) || e < 0)
+            if (!long.TryParse(endText, NumberStyles.None, CultureInfo.InvariantCulture, out var e))
             {
                 return false;
             }

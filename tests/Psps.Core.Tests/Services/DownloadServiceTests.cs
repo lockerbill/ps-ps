@@ -85,6 +85,20 @@ public sealed class DownloadServiceTests
     }
 
     [Fact]
+    public async Task OpenAsync_RangeNotSatisfiable_carries_the_blob_size_in_Details()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/file.txt", "01234"u8.ToArray());
+
+        var act = () => harness.Download.OpenAsync(VirtualPath.Parse("/vol/file.txt"), new ByteRange(100, null), TestContext.Current.CancellationToken);
+
+        var exception = await act.Should().ThrowAsync<RangeNotSatisfiableException>();
+        exception.Which.Details.Should().NotBeNull();
+        exception.Which.Details.Should().ContainKey("size").WhoseValue.Should().Be(5L);
+    }
+
+    [Fact]
     public async Task OpenAsync_throws_Conflict_when_the_path_is_a_folder()
     {
         var harness = new ServiceTestHarness();

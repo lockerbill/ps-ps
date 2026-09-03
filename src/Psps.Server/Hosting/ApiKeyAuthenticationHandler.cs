@@ -29,7 +29,7 @@ public sealed class ApiKeyAuthenticationHandler(
         }
 
         var value = header[0];
-        if (value is null || !value.StartsWith(BearerPrefix, StringComparison.Ordinal))
+        if (value is null || !value.StartsWith(BearerPrefix, StringComparison.OrdinalIgnoreCase))
         {
             return AuthenticateResult.NoResult();
         }

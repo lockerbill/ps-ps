@@ -71,6 +71,11 @@ public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IE
         StorageUnavailableException e => (StatusCodes.Status503ServiceUnavailable, "ProviderError", e.Message, ProviderDetails(e, retryable: true)),
         StorageNotFoundException e => (StatusCodes.Status404NotFound, "NotFound", e.Message, null),
         StorageException e => (StatusCodes.Status502BadGateway, "ProviderError", e.Message, ProviderDetails(e, retryable: false)),
+        // Kestrel throws this at 413 when a request exceeds an endpoint's RequestSizeLimitAttribute (see
+        // EndpointFilterExtensions.WithJsonBodySizeLimit) and at other statuses for assorted malformed-request
+        // conditions (bad Content-Length, invalid headers, ...) — only the former gets its own FS §15 code.
+        BadHttpRequestException e when e.StatusCode == StatusCodes.Status413PayloadTooLarge =>
+            (StatusCodes.Status413PayloadTooLarge, "PayloadTooLarge", e.Message, null),
         BadHttpRequestException e => (e.StatusCode, "Validation", e.Message, null),
         _ => (StatusCodes.Status500InternalServerError, "Internal", "internal error", null),
     };

@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Mvc;
 using Psps.Core.Domain;
-using Psps.Server.Api.Json;
 
 namespace Psps.Server.Api.Rest;
 
@@ -85,7 +86,7 @@ public sealed record ApiKeyJson(
     DateTimeOffset CreatedAt,
     DateTimeOffset? LastUsedAt,
     DateTimeOffset? RevokedAt,
-    string? Token = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Token = null);
 
 public sealed record StatusTotalsJson(long CapacityBytes, long UsedBytes, long? FreeBytes, int Partitions);
 
@@ -109,31 +110,18 @@ public sealed record ErrorEnvelopeJson(ErrorBodyJson Error);
 
 // ---- Shared endpoint plumbing ----
 
-/// <summary>Rejects a request whose declared Content-Length exceeds the 1 MiB JSON-body cap (DS §9.4) with a
-/// 413 in the FS §15 envelope, before the body is ever bound/read.</summary>
-internal sealed class JsonBodySizeLimitFilter : IEndpointFilter
-{
-    private const long MaxBytes = 1_048_576;
-
-    public ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
-    {
-        ArgumentNullException.ThrowIfNull(context);
-        ArgumentNullException.ThrowIfNull(next);
-
-        var request = context.HttpContext.Request;
-        if (request.ContentLength is { } length && length > MaxBytes)
-        {
-            var body = new ErrorEnvelopeJson(new ErrorBodyJson("Validation", "request body exceeds 1 MiB", null, context.HttpContext.TraceIdentifier));
-            return ValueTask.FromResult<object?>(Results.Json(body, PspsJsonOptions.Web, statusCode: StatusCodes.Status413PayloadTooLarge));
-        }
-
-        return next(context);
-    }
-}
-
 internal static class EndpointFilterExtensions
 {
-    /// <summary>Applies <see cref="JsonBodySizeLimitFilter"/> to an endpoint that binds a JSON request body.</summary>
-    public static RouteHandlerBuilder WithJsonBodyLimit(this RouteHandlerBuilder builder) =>
-        builder.AddEndpointFilter<JsonBodySizeLimitFilter>();
+    private const int MaxJsonBodyBytes = 1_048_576;
+
+    /// <summary>Caps a JSON-body endpoint at 1 MiB (DS §9.4) via <see cref="IRequestSizeLimitMetadata"/>
+    /// endpoint metadata, which <c>RequestDelegateFactory</c> reads and applies to
+    /// <c>IHttpMaxRequestBodySizeFeature.MaxRequestBodySize</c> before the request body is read — so it is
+    /// enforced by Kestrel as bytes actually arrive, unlike a check against the declared <c>Content-Length</c>
+    /// header (which a chunked request need not send at all). Exceeding it makes Kestrel throw a
+    /// <see cref="Microsoft.AspNetCore.Http.BadHttpRequestException"/> with <c>StatusCode</c> 413, which
+    /// <see cref="Psps.Server.Hosting.PspsExceptionHandler"/> maps to the FS §15 envelope with code
+    /// <c>PayloadTooLarge</c>.</summary>
+    public static RouteHandlerBuilder WithJsonBodySizeLimit(this RouteHandlerBuilder builder) =>
+        builder.WithMetadata(new RequestSizeLimitAttribute(MaxJsonBodyBytes));
 }

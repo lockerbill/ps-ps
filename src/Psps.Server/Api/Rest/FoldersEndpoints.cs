@@ -14,7 +14,7 @@ public static class FoldersEndpoints
 
         app.MapPost("/v1/folders", CreateAsync)
             .RequireAuthorization(ScopePolicies.ReadWrite)
-            .WithJsonBodyLimit()
+            .WithJsonBodySizeLimit()
             .WithName("CreateFolder")
             .WithTags("folders");
 

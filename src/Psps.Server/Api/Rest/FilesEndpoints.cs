@@ -31,8 +31,8 @@ public static class FilesEndpoints
             .RequireAuthorization(ScopePolicies.ReadOnly)
             .WithName("GetFileContent");
         group.MapPut("/content", PutContentAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithName("PutFileContent");
-        group.MapPost("/move", MoveAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithJsonBodyLimit().WithName("MoveFile");
-        group.MapPost("/copy", CopyAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithJsonBodyLimit().WithName("CopyFile");
+        group.MapPost("/move", MoveAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithJsonBodySizeLimit().WithName("MoveFile");
+        group.MapPost("/copy", CopyAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithJsonBodySizeLimit().WithName("CopyFile");
         group.MapDelete("/", DeleteAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithName("DeleteFile");
 
         return app;
@@ -272,8 +272,11 @@ public static class FilesEndpoints
                     continue;
                 }
 
-                foreach (var token in candidate.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+                foreach (var rawToken in candidate.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
                 {
+                    // RFC 7232 §2.3: a weak validator is prefixed "W/"; If-None-Match comparison against our
+                    // (always strong) ETag is defined to ignore that prefix rather than treat it as a mismatch.
+                    var token = rawToken.StartsWith("W/", StringComparison.Ordinal) ? rawToken[2..] : rawToken;
                     if (token == "*" || string.Equals(token, etag, StringComparison.Ordinal))
                     {
                         return true;

@@ -98,6 +98,13 @@ public static class PspsServer
         var dataDir = preConfig["DataDir"] ?? "/data";
         Directory.CreateDirectory(dataDir);
 
+        // WebApplication.CreateBuilder(args) already added its own default sources — appsettings.json from
+        // the CONTENT ROOT (not the data dir), an unprefixed AddEnvironmentVariables() (every env var, not
+        // just PSPS_*), and AddCommandLine(args) without our switch mappings. None of those are the FS §18
+        // precedence this method builds instead, so they are discarded and replaced wholesale rather than
+        // layered on top of. This does not undo anything CreateBuilder already read directly off the raw
+        // environment at builder-creation time (environment name, content root, etc. — confirmed working via
+        // the manual smoke test's "Hosting environment: Production" log line).
         builder.Configuration.Sources.Clear();
         builder.Configuration
             .AddJsonFile(Path.Combine(dataDir, "appsettings.json"), optional: true, reloadOnChange: false)
@@ -178,6 +185,27 @@ public static class PspsServer
     private static void ConfigurePipeline(WebApplication app, IReadOnlyList<string> trustedProxies)
     {
         app.UseMiddleware<RequestIdMiddleware>();
+
+        // Right after request-id (not after the exception handler) so every request is logged exactly once,
+        // including ones the insecure-transport check rejects and ones an unhandled exception maps to 500 —
+        // UseSerilogRequestLogging wraps the rest of the pipeline and logs on the way out regardless of how
+        // it completed. Microsoft.AspNetCore is overridden to Warning above for framework noise, but this
+        // middleware logs under its own "Serilog.AspNetCore.RequestLoggingMiddleware" source context, which
+        // that override does not touch.
+        app.UseSerilogRequestLogging(options =>
+        {
+            options.EnrichDiagnosticContext = (diagnosticContext, httpContext) =>
+            {
+                diagnosticContext.Set("RequestId", httpContext.TraceIdentifier);
+                diagnosticContext.Set("AuthPrefix", httpContext.User.FindFirst(PspsClaimTypes.Prefix)?.Value);
+                diagnosticContext.Set("ResponseBytes", httpContext.Response.ContentLength);
+            };
+        });
+
+        // Must sit outside UseExceptionHandler (and everything else) — see the type's doc comment for why
+        // the 413 it fills in never reaches PspsExceptionHandler as an exception in the first place.
+        app.UseMiddleware<PayloadTooLargeEnvelopeMiddleware>();
+
         app.UseMiddleware<InsecureTransportMiddleware>();
         app.UseExceptionHandler();
 

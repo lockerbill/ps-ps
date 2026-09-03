@@ -48,7 +48,12 @@ public sealed class DownloadService(INodeRepository nodes, IBlobRepository blobs
 
             if (start < 0 || start >= size || end < start)
             {
-                throw new RangeNotSatisfiableException($"Range not satisfiable for '{path}' (size {size}).");
+                // Details["size"] lets the HTTP layer set Content-Range: bytes */<size> on the 416 response
+                // (RFC 7233 §4.4) without having to re-derive the blob's size itself.
+                throw new RangeNotSatisfiableException($"Range not satisfiable for '{path}' (size {size}).")
+                {
+                    Details = new Dictionary<string, object?> { ["size"] = size },
+                };
             }
 
             if (end > size - 1)
