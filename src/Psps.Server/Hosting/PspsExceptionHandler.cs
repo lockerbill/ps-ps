@@ -1,0 +1,85 @@
+using Microsoft.AspNetCore.Diagnostics;
+using Microsoft.AspNetCore.Http;
+using Psps.Core.Abstractions.Storage;
+using Psps.Core.Errors;
+using Psps.Server.Api.Json;
+using Psps.Server.Api.Rest;
+
+namespace Psps.Server.Hosting;
+
+/// <summary>Maps every exception the endpoints can throw to the FS §15 error envelope, per contracts.md
+/// "Errors". An <see cref="OperationCanceledException"/> tied to a client-aborted request writes nothing (the
+/// client is already gone); anything not recognised below is logged at Error and returned as
+/// <c>500 Internal</c> without leaking its message.</summary>
+public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IExceptionHandler
+{
+    public async ValueTask<bool> TryHandleAsync(HttpContext httpContext, Exception exception, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(httpContext);
+        ArgumentNullException.ThrowIfNull(exception);
+
+        if (exception is OperationCanceledException && httpContext.RequestAborted.IsCancellationRequested)
+        {
+            return true;
+        }
+
+        var (status, code, message, details) = Map(exception);
+
+        if (status == StatusCodes.Status500InternalServerError)
+        {
+            log.LogError(exception, "Unhandled exception for request {RequestId}", httpContext.TraceIdentifier);
+        }
+
+        httpContext.Response.StatusCode = status;
+        httpContext.Response.ContentType = "application/json; charset=utf-8";
+        httpContext.Response.Headers[RequestIdMiddleware.HeaderName] = httpContext.TraceIdentifier;
+
+        if (status == StatusCodes.Status416RangeNotSatisfiable &&
+            details is not null &&
+            details.TryGetValue("size", out var sizeValue) &&
+            sizeValue is not null)
+        {
+            httpContext.Response.Headers.ContentRange = $"bytes */{sizeValue}";
+        }
+
+        var body = new ErrorEnvelopeJson(new ErrorBodyJson(code, message, details, httpContext.TraceIdentifier));
+        await httpContext.Response.WriteAsJsonAsync(body, PspsJsonOptions.Web, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private static (int Status, string Code, string Message, IReadOnlyDictionary<string, object?>? Details) Map(Exception exception) => exception switch
+    {
+        LengthRequiredException e => (StatusCodes.Status411LengthRequired, e.Code, e.Message, e.Details),
+        NotFoundException e => (StatusCodes.Status404NotFound, e.Code, e.Message, e.Details),
+        BlobNotFoundException e => (StatusCodes.Status404NotFound, e.Code, e.Message, e.Details),
+        AlreadyExistsException e => (StatusCodes.Status409Conflict, e.Code, e.Message, e.Details),
+        ConflictException e => (StatusCodes.Status409Conflict, e.Code, e.Message, e.Details),
+        PartitionReadOnlyException e => (StatusCodes.Status409Conflict, e.Code, e.Message, e.Details),
+        JobConflictException e => (StatusCodes.Status409Conflict, e.Code, e.Message, e.Details),
+        PreconditionFailedException e => (StatusCodes.Status412PreconditionFailed, e.Code, e.Message, e.Details),
+        RangeNotSatisfiableException e => (StatusCodes.Status416RangeNotSatisfiable, e.Code, e.Message, e.Details),
+        ChecksumMismatchException e => (422, e.Code, e.Message, e.Details),
+        InsufficientStorageException e => (507, e.Code, e.Message, e.Details),
+        PartitionUnavailableException e => (StatusCodes.Status503ServiceUnavailable, e.Code, e.Message, e.Details),
+        UnauthorizedException e => (StatusCodes.Status401Unauthorized, e.Code, e.Message, e.Details),
+        ForbiddenException e => (StatusCodes.Status403Forbidden, e.Code, e.Message, e.Details),
+        // InvalidPath, Validation, RuleValidation and any future PspsException not called out above (FS §15
+        // codes are non-exhaustive) all default to 400 with their own code — a domain exception is never
+        // demoted to an opaque 500.
+        PspsException e => (StatusCodes.Status400BadRequest, e.Code, e.Message, e.Details),
+        StorageRateLimitedException e => (StatusCodes.Status503ServiceUnavailable, "ProviderError", e.Message, ProviderDetails(e, retryable: true)),
+        StorageUnavailableException e => (StatusCodes.Status503ServiceUnavailable, "ProviderError", e.Message, ProviderDetails(e, retryable: true)),
+        StorageNotFoundException e => (StatusCodes.Status404NotFound, "NotFound", e.Message, null),
+        StorageException e => (StatusCodes.Status502BadGateway, "ProviderError", e.Message, ProviderDetails(e, retryable: false)),
+        BadHttpRequestException e => (e.StatusCode, "Validation", e.Message, null),
+        _ => (StatusCodes.Status500InternalServerError, "Internal", "internal error", null),
+    };
+
+    private static IReadOnlyDictionary<string, object?> ProviderDetails(StorageException exception, bool retryable) =>
+        new Dictionary<string, object?>
+        {
+            ["provider"] = exception.Provider,
+            ["providerStatus"] = exception.ProviderStatus,
+            ["retryable"] = retryable,
+        };
+}

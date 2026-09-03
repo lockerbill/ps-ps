@@ -1,0 +1,84 @@
+using Microsoft.Extensions.DependencyInjection;
+using Psps.Core.Abstractions.Index;
+using Psps.Core.Domain;
+using Psps.Core.Ids;
+using Psps.Core.Security;
+using Psps.Core.Time;
+using Psps.Index;
+
+namespace Psps.Server.Hosting;
+
+/// <summary>Startup order restricted to what exists in M1 (DS §4.1): apply index migrations → verify/record
+/// the master-key fingerprint (a mismatch fails the host to start, so the process never talks to providers
+/// with the wrong key) → assign the instance id once → optionally bootstrap the first admin key from
+/// <c>PSPS_BOOTSTRAP_ADMIN_KEY</c> → mark the server ready.</summary>
+public sealed class StartupInitializer(
+    IServiceProvider services,
+    MasterKey masterKey,
+    ReadinessState readiness,
+    IClock clock,
+    ILogger<StartupInitializer> log) : IHostedService
+{
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        await IndexInitializer.MigrateAsync(services, cancellationToken).ConfigureAwait(false);
+
+        await using var scope = services.CreateAsyncScope();
+        var schemaMeta = scope.ServiceProvider.GetRequiredService<ISchemaMetaRepository>();
+
+        var existingFingerprint = await schemaMeta.GetAsync(SchemaMetaKeys.MasterKeyFingerprint, cancellationToken).ConfigureAwait(false);
+        if (existingFingerprint is null)
+        {
+            await schemaMeta.SetAsync(SchemaMetaKeys.MasterKeyFingerprint, masterKey.Fingerprint, cancellationToken).ConfigureAwait(false);
+        }
+        else if (!string.Equals(existingFingerprint, masterKey.Fingerprint, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("master key does not match the index");
+        }
+
+        if (await schemaMeta.GetAsync(SchemaMetaKeys.InstanceId, cancellationToken).ConfigureAwait(false) is null)
+        {
+            await schemaMeta.SetAsync(SchemaMetaKeys.InstanceId, Ulid.NewString(), cancellationToken).ConfigureAwait(false);
+        }
+
+        await BootstrapAdminKeyAsync(scope.ServiceProvider, cancellationToken).ConfigureAwait(false);
+
+        readiness.Ready = true;
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    private async Task BootstrapAdminKeyAsync(IServiceProvider scopedServices, CancellationToken ct)
+    {
+        var bootstrapToken = Environment.GetEnvironmentVariable("PSPS_BOOTSTRAP_ADMIN_KEY");
+        if (string.IsNullOrEmpty(bootstrapToken))
+        {
+            return;
+        }
+
+        var apiKeys = scopedServices.GetRequiredService<IApiKeyRepository>();
+        var existing = await apiKeys.GetAllAsync(ct).ConfigureAwait(false);
+        if (existing.Count > 0)
+        {
+            return;
+        }
+
+        if (!ApiKeyFormat.TryParse(bootstrapToken, out var prefix))
+        {
+            log.LogWarning("PSPS_BOOTSTRAP_ADMIN_KEY is set but is not a validly shaped psps API key; ignoring it.");
+            return;
+        }
+
+        var key = new ApiKey
+        {
+            Id = Id.New(Id.ApiKey),
+            Name = "bootstrap",
+            Prefix = prefix,
+            Hash = ApiKeyFormat.HashOf(bootstrapToken),
+            Scope = ApiScope.Admin,
+            CreatedAt = clock.UtcNow,
+        };
+
+        await apiKeys.AddAsync(key, ct).ConfigureAwait(false);
+    }
+}

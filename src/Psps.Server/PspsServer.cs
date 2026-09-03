@@ -1,14 +1,201 @@
+using System.Net;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Psps.Adapters.LocalFs;
+using Psps.Core.Abstractions.Security;
+using Psps.Core.Abstractions.Storage;
+using Psps.Core.Adapters;
+using Psps.Core.Options;
+using Psps.Core.Security;
+using Psps.Core.Services;
+using Psps.Core.Time;
+using Psps.Index;
+using Psps.Server.Api.Rest;
+using Psps.Server.Hosting;
+using Serilog;
+using Serilog.Events;
+using Serilog.Formatting.Compact;
+
 namespace Psps.Server;
 
-/// <summary>Entry point used by <c>psps serve</c>. M1 replaces the body with the full host.</summary>
+/// <summary>Host wiring for ps-ps (DS §4.1, §10, §12; FS §18). Builds the ASP.NET Core host — configuration,
+/// Kestrel, Serilog, DI, authentication/authorization, the middleware pipeline and the REST/OpenAPI endpoints
+/// — but never runs it directly; <see cref="RunAsync"/> is the one caller that does.</summary>
 public static class PspsServer
 {
+    /// <summary>Builds (but does not start) the host. <paramref name="configure"/>, when given, runs on the
+    /// still-mutable <see cref="WebApplicationBuilder"/> BEFORE <c>Build()</c> — this is how
+    /// <c>Psps.Server.Tests</c> installs <c>UseTestServer()</c>.</summary>
+    public static WebApplication BuildApp(string[] args, Action<WebApplicationBuilder>? configure = null)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+
+        var builder = WebApplication.CreateBuilder(args);
+        var dataDir = ConfigureConfiguration(builder, args);
+
+        builder.WebHost.ConfigureKestrel(kestrel =>
+        {
+            kestrel.AllowSynchronousIO = false;
+            kestrel.Limits.MaxRequestBodySize = null;
+            kestrel.Limits.MinRequestBodyDataRate = new MinDataRate(240, TimeSpan.FromSeconds(30));
+        });
+
+        builder.Host.UseSerilog((context, services, loggerConfig) => loggerConfig
+            .MinimumLevel.Information()
+            .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
+            .Enrich.FromLogContext()
+            .Enrich.With<LogRedactionEnricher>()
+            .WriteTo.Console(new CompactJsonFormatter()));
+
+        var trustedProxies = ConfigureServices(builder, dataDir);
+
+        configure?.Invoke(builder);
+
+        var app = builder.Build();
+        ConfigurePipeline(app, trustedProxies);
+        return app;
+    }
+
     public static async Task<int> RunAsync(string[] args, CancellationToken ct = default)
     {
-        var builder = WebApplication.CreateBuilder(args);
-        var app = builder.Build();
-        app.MapGet("/healthz", () => Results.Ok(new { status = "ok" }));
-        await app.RunAsync(ct).ConfigureAwait(false);
-        return 0;
+        try
+        {
+            var app = BuildApp(args);
+            await app.RunAsync(ct).ConfigureAwait(false);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            // Serilog may already be wired (UseSerilog sets Log.Logger globally as soon as the host builds),
+            // in which case this reaches the same JSON console sink as every other log line; if BuildApp
+            // itself failed before that point, the console write below still guarantees the failure is seen.
+            Log.Fatal(ex, "ps-ps server failed to start");
+            await Console.Error.WriteLineAsync($"ps-ps server failed to start: {ex.Message}").ConfigureAwait(false);
+            return 1;
+        }
+    }
+
+    /// <summary>Configuration precedence, low to high (FS §18): <see cref="PspsOptions"/>' own property
+    /// defaults → <c>appsettings.json</c> inside the resolved data directory (optional, never reload-watched)
+    /// → environment variables (<c>PSPS_</c> prefix, <c>__</c> for nesting) → command line (<c>--dataDir</c>,
+    /// <c>--urls</c>). The data directory itself has to be resolved from a first, cmd-line/env-only pass
+    /// before the <c>appsettings.json</c> source pointing at it can even be added.</summary>
+    private static string ConfigureConfiguration(WebApplicationBuilder builder, string[] args)
+    {
+        var switchMappings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["--dataDir"] = "DataDir",
+            ["--urls"] = "urls",
+        };
+
+        var preConfig = new ConfigurationBuilder()
+            .AddEnvironmentVariables(prefix: "PSPS_")
+            .AddCommandLine(args, switchMappings)
+            .Build();
+
+        var dataDir = preConfig["DataDir"] ?? "/data";
+        Directory.CreateDirectory(dataDir);
+
+        builder.Configuration.Sources.Clear();
+        builder.Configuration
+            .AddJsonFile(Path.Combine(dataDir, "appsettings.json"), optional: true, reloadOnChange: false)
+            .AddEnvironmentVariables(prefix: "PSPS_")
+            .AddCommandLine(args, switchMappings);
+        builder.Configuration["DataDir"] = dataDir;
+
+        return dataDir;
+    }
+
+    /// <summary>Registers everything except the pipeline itself. Returns the configured trusted-proxy list so
+    /// <see cref="ConfigurePipeline"/> knows whether to add <c>UseForwardedHeaders</c>.</summary>
+    private static IReadOnlyList<string> ConfigureServices(WebApplicationBuilder builder, string dataDir)
+    {
+        builder.Services.Configure<PspsOptions>(builder.Configuration);
+        builder.Services.ConfigureHttpJsonOptions(json =>
+        {
+            json.SerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase;
+            json.SerializerOptions.DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.Never;
+        });
+
+        var masterKey = MasterKey.LoadOrCreate(dataDir, Environment.GetEnvironmentVariable("PSPS_MASTER_KEY"));
+        builder.Services.AddSingleton(masterKey);
+        builder.Services.AddSingleton<ISecretProtector>(new AesGcmSecretProtector(masterKey));
+        builder.Services.AddSingleton<IClock, Psps.Core.Time.SystemClock>();
+        builder.Services.AddSingleton<IStorageAdapterFactory, LocalFsAdapterFactory>();
+        builder.Services.AddSingleton<IAdapterRegistry, AdapterRegistry>();
+        builder.Services.AddSingleton<ReadinessState>();
+
+        builder.Services.AddPspsIndex(dataDir);
+
+        builder.Services.AddScoped<NamespaceService>();
+        builder.Services.AddScoped<UploadService>();
+        builder.Services.AddScoped<DownloadService>();
+        builder.Services.AddScoped<PartitionService>();
+        builder.Services.AddScoped<ApiKeyService>();
+        builder.Services.AddScoped<SimplePlacement>();
+
+        builder.Services.AddHostedService<StartupInitializer>();
+
+        builder.Services
+            .AddAuthentication(ApiKeyAuthenticationHandler.SchemeName)
+            .AddScheme<AuthenticationSchemeOptions, ApiKeyAuthenticationHandler>(ApiKeyAuthenticationHandler.SchemeName, _ => { });
+
+        builder.Services.AddSingleton<IAuthorizationHandler, ScopeAuthorizationHandler>();
+        builder.Services.AddSingleton<IAuthorizationMiddlewareResultHandler, ForbiddenResultHandler>();
+        builder.Services.AddAuthorization(options => options.AddPspsScopePolicies());
+
+        // ExceptionHandlerMiddleware refuses to start unless it has an ExceptionHandlingPath, an
+        // ExceptionHandler delegate, or a registered IProblemDetailsService as a fallback — even though our
+        // own IExceptionHandler always handles every exception (see PspsExceptionHandler), so that fallback
+        // is registered but never actually reached.
+        builder.Services.AddExceptionHandler<PspsExceptionHandler>();
+        builder.Services.AddProblemDetails();
+
+        builder.Services.AddOpenApi("v1");
+
+        var trustedProxies = builder.Configuration.GetSection("Server:TrustedProxies").Get<string[]>() ?? [];
+        if (trustedProxies.Length > 0)
+        {
+            builder.Services.Configure<ForwardedHeadersOptions>(options =>
+            {
+                options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+                options.KnownProxies.Clear();
+                foreach (var proxy in trustedProxies)
+                {
+                    if (IPAddress.TryParse(proxy, out var ip))
+                    {
+                        options.KnownProxies.Add(ip);
+                    }
+                }
+            });
+        }
+
+        return trustedProxies;
+    }
+
+    private static void ConfigurePipeline(WebApplication app, IReadOnlyList<string> trustedProxies)
+    {
+        app.UseMiddleware<RequestIdMiddleware>();
+        app.UseMiddleware<InsecureTransportMiddleware>();
+        app.UseExceptionHandler();
+
+        if (trustedProxies.Count > 0)
+        {
+            app.UseForwardedHeaders();
+        }
+
+        app.UseAuthentication();
+        app.UseAuthorization();
+
+        app.MapHealthEndpoints();
+        app.MapStatusEndpoints();
+        app.MapFilesEndpoints();
+        app.MapFoldersEndpoints();
+        app.MapPartitionsEndpoints();
+        app.MapAuthKeysEndpoints();
+
+        app.MapOpenApi("/openapi/{documentName}.json").AllowAnonymous();
     }
 }
