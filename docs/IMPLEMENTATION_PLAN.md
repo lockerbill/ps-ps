@@ -1,0 +1,153 @@
+# ps-ps — Implementation Plan
+
+Version 1.0 · 2026-09-03
+
+Ordered milestones for an AI coding agent. Each milestone is independently mergeable, ends with green CI, and has acceptance criteria that are checked by automated tests wherever possible. **FS** = FUNCTIONAL_SPEC.md, **DS** = DESIGN_SPEC.md. Do not start a milestone before the previous one's acceptance criteria pass; do not implement features from later milestones early "while you're there".
+
+Working rules for every milestone:
+
+- Every public behaviour gets a test in the layer DS §14 names for it before the milestone is called done.
+- Keep the Core pure (DS §1 principle 1). If you need an HTTP or EF type in `Psps.Core`, you are in the wrong project.
+- Update `docs/` when the implementation forces a deviation, and add an ADR if the deviation is a decision. Never silently diverge.
+- Commit per milestone step with messages `M<n>.<step>: <what>`.
+
+---
+
+## M0 — Repository scaffold
+
+Steps: create the solution and projects per DS §2; `Directory.Build.props` (net10.0, `<Nullable>enable`, `<TreatWarningsAsErrors>true`, `<ImplicitUsings>enable`, `<InvariantGlobalization>true`); central package management; `.editorconfig` (file-scoped namespaces, 4 spaces); `ci.yml` running `dotnet build` + `dotnet test`; `deploy/Dockerfile` producing a runnable image that prints `psps --version`; `CLAUDE.md` already present at the root.
+
+Acceptance: `dotnet test` passes with one placeholder test per test project; `docker build` succeeds; CI green.
+
+## M1 — Namespace core, index, LocalFs adapter, basic REST + CLI
+
+Steps:
+1. `VirtualPath` / `ProviderPath` with full FS §3.1 validation and unit tests (unicode NFC, reserved names, volume/bucket-name rules, length limits).
+2. `Psps.Index`: entities and migrations for `partitions`, `nodes`, `blobs`, `api_keys`, `settings`, `schema_meta` (other tables come with their milestones); pragmas; repositories for these.
+3. Master key + `ISecretProtector` (DS §9.1). API key model, `psps auth key create` working against the data dir directly.
+4. `IStorageAdapter` contract (DS §5) and the **contract test suite** skeleton; `LocalFs` adapter passing put/stat/list/read/range/move/copy/delete/folder tests (resumable comes in M3).
+5. `NamespaceService`: mkdir -p, stat, list (paginated, cursor), move (file + folder without jobs yet: folder move does provider moves synchronously in M1, converted to a job in M6), copy, delete **permanent only** (trash arrives in M6).
+6. `UploadService.PutAsync` single-shot per DS §6.1 *without* steps 7–9 (same-content, trash, dedup) — but with temp-name-then-move, checksum check and hashing; `DownloadService` with range support.
+7. REST endpoints: `/healthz`, `/readyz`, `/v1/status` (basic), `/v1/files` list/stat/content GET/HEAD/PUT, `/v1/files/move`, `/v1/files/copy`, `/v1/folders`, `DELETE /v1/files` (permanent), `/v1/partitions` CRUD for `localfs` only, `/v1/auth/keys`. Auth middleware + scopes. Error envelope. OpenAPI.
+8. `Psps.Client` + CLI: `serve`, `profile`, `status`, `ls`, `stat`, `cat`, `mkdir`, `mv`, `rm`, `cp` (single-shot), `partition add localfs|list|show|remove`, `auth key *`.
+9. Integration tests: `WebApplicationFactory` fixture with a temp data dir and one LocalFs partition; round trips; auth failures; path validation via HTTP.
+
+Acceptance: upload 1 000 files in nested folders via CLI, `ls -R` matches, download bytes identical, provider directory mirrors the tree under `ps-ps/`; `dotnet test` includes ≥ 60 tests; a 1 GiB file uploads and downloads with peak working set < 300 MiB (perf smoke test).
+
+## M2 — Placement engine, rules, multiple partitions, quotas
+
+Steps:
+1. `PlacementEngine` (pure) with exhaustive table-driven unit tests for FS §5.4 (rules by prefix/glob/ext/size, tag expansion ordering, headroom, unknown size, override header, `fallback: fail`, exclusion).
+2. `placement_rules` table; `GET/PUT /v1/rules` with validation; `GET /v1/rules/evaluate`; CLI `rules list|edit|import|export|test`.
+3. `reservations` table and `ReservationService` (compare-and-update query, `owner_kind` request/upload/job), `used_bytes` accounting; startup reconciliation of reservations.
+4. Fallback during the **prepare** step on `StorageQuotaExceededException` / `StorageUnavailableException` using `FaultyAdapter` in tests; capacity shrink on quota errors; correct `507`/`503` when the failure happens after the body is being read (no fallback, partition bookkeeping still applied).
+5. Partition `state` handling (`active|readonly|disabled`), `priority`, `tags`, headroom settings, `PATCH /v1/partitions/{id}`; `X-Psps-Partition` response header on uploads; `/v1/status` totals; `GET/PATCH /v1/config` with the `settings` table and `IOptionsMonitor` refresh; CLI `config get|set`.
+6. Health-check service (interval, breaker → `unreachable`, auto-recovery) with the `jobs` table introduced now in minimal form (kind `health-check` only) — or as a plain hosted service if simpler, *but* the `jobs` table schema must be created here as designed in DS §3.2.
+
+Acceptance: FS §20 scenarios 1 and 2 pass as integration tests (three LocalFs partitions with capacity caps); `rules test` output matches the engine; killing the server mid-upload and restarting leaves `reserved_bytes` at 0.
+
+## M3 — Resumable uploads, hashing, dedup
+
+Steps:
+1. `uploads` / `upload_parts` tables; `UploadSessionService` (DS §6.2) for REST: begin, ordered parts, `GET` status, complete, abort, TTL cleanup job; session state re-hydration per request; `LocalFs` resumable session in the contract suite (begin → write → `Serialize` → new adapter instance → `Resume` → complete).
+2. `PartBufferService` with disk budget (DS §6.3) and out-of-order acceptance for REST (`409 PartOutOfOrder` when over budget); strict in-order forwarding.
+3. Serialisable incremental SHA-256/MD5 (`Psps.Core.Hashing`, `hash_state` persisted per forwarded part), hashing streams; composite ETag computation; `X-Psps-Sha256` verification; `blobs.md5/etag/provider_hash` populated; same-content metadata-only overwrite (DS §6.1 step 7).
+4. Dedup `reference` mode (DS §8.3): find-live-blob, reference nodes, holder rule and promotion on delete of the canonical node, `POST /v1/files/link`, `dedup.mode` setting; `stat` shows `canonical`/`refCount`. (Trash interactions are completed in M6.)
+5. CLI `cp` uses resumable above `singleShotMaxBytes`, persists resume state, resumes on re-run; progress display; `--sha256`; CLI `sync` (one-way, size+mtime then hash, uses `/v1/files/link`).
+
+Acceptance: FS §20 scenario 4 (kill at 40 %, resume) as an integration test using a cancellable client; scenario 6 (dedup, canonical promotion) as an integration test where the LocalFs directory is inspected to prove one physical file; part buffer never exceeds budget under a test that sends parts in reverse order.
+
+## M4 — S3-compatible adapter
+
+Steps:
+1. `Psps.Adapters.S3` per DS §7.2 (config schema with `capacityBytes` required, prefix root, `HeadObject` stat, `ListObjectsV2` listing with synthesised folders, multipart `IUploadSession`, copy+delete move with `UploadPartCopy` multipart copy above 5 GiB, ETag-based provider hash, checksum settings).
+2. Contract suite run against Testcontainers MinIO in CI.
+3. Error mapping tests (NoSuchKey → NotFound, 403 → Auth, 503/SlowDown → RateLimited, bucket missing → Unavailable).
+4. CLI `partition add s3 --endpoint --bucket --access-key --secret-key --capacity [--region --path-style]`.
+5. Document tested settings for Cloudflare R2, AWS S3, Backblaze B2, MinIO in `docs/providers/s3.md`.
+
+Acceptance: contract suite green on LocalFs and MinIO; an integration test mixes one MinIO partition and two LocalFs partitions and shows placement + fallback across them; a migrate-by-hand test (copy via CLI between partitions) is *not* required yet.
+
+## M5 — S3-compatible API surface
+
+Steps:
+1. `s3_credentials` table; `psps auth s3 create|list|revoke`.
+2. `SigV4Verifier` (header + presigned), AWS test vectors, recorded-request fixtures; `AwsChunkedDecoderStream` for `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` and `STREAMING-UNSIGNED-PAYLOAD-TRAILER`.
+3. `S3Router` + XML writers; bucket ops; `ListObjectsV2`/v1 with prefix/delimiter/continuation/start-after/encoding-type; `HeadObject`, `GetObject` (range, conditionals), `PutObject` (metadata, mtime, checksum headers, `x-amz-meta-psps-partition`), `CopyObject`, `DeleteObject`, `DeleteObjects`.
+4. Multipart: `CreateMultipartUpload`, `UploadPart` (out-of-order via the part buffer only, `SlowDown` when over budget), `ListParts`, `ListMultipartUploads`, `CompleteMultipartUpload` (composite ETag, part validation), `AbortMultipartUpload`.
+5. Tolerated no-ops and `NotImplemented` responses (FS §14.2); virtual-hosted-style addressing behind `s3.virtualHostBase`.
+6. `Psps.S3Conformance` tests: rclone `copy/sync/check/lsl`, aws-cli `cp/sync/ls/rm/head-object`, .NET `TransferUtility` 200 MiB with concurrency 4 — all against LocalFs partitions.
+
+Acceptance: FS §20 scenario 3 passes (rclone sync twice, second is a no-op; `rclone check` clean); aws-cli multipart upload of a 100 MiB file with default concurrency succeeds and its ETag matches what aws-cli computes; signature failures return `SignatureDoesNotMatch` with the canonical request in the error `StringToSign` fields as S3 does (helps users debug).
+
+## M6 — Trash, overwrite semantics, jobs framework
+
+Steps:
+1. `JobRunner` + `SchedulerService` (DS §8.9) with checkpointing, per-partition exclusivity, singletons, path locks (`locked_prefixes_json` enforced in the write path), cancel; `GET /v1/jobs`, `cancel`; CLI `jobs list|show|cancel|watch`. Convert folder move/copy/delete to jobs (`202` + job id when subtree has > 0 files) with old-folder cleanup; `upload-cleanup` job (expired sessions, part buffer, `.psps-upload-*` temporaries).
+2. `TrashService` (DS §8.4): delete → trash, overwrite → trash previous, `.psps-trash/<nodeId>/<name>` layout with `.psps-meta.json` sidecar, restore (with conflict handling), purge, `trash-purge` scheduled job, `trash.retention` setting, `permanent=true` requiring admin; S3 `DeleteObject` → trash.
+3. Dedup ↔ trash interaction tests covering every case in DS §8.3 (holder promotion, restore as reference, restore as new canonical, purge of a holder with remaining references, last-reference purge deletes the object).
+4. CLI `trash list|restore|purge|delete`.
+
+Acceptance: FS §20 scenario 5 (with retention set to seconds in test config); trashed bytes counted in `used_bytes`; a folder delete of 5 000 files runs as a job that resumes correctly after a server restart mid-way (integration test disposes and recreates the factory).
+
+## M7 — Google Drive adapter
+
+Steps:
+1. `Psps.Adapters.GoogleDrive` per DS §7.3: OAuth (`IOAuthFlow` abstraction + CLI loopback listener), config schema with secret marking, folder id cache with per-path locks, resumable upload session with 256 KiB alignment and resume probing, quota, move/copy/delete, list (paged, `fields` minimal), duplicate-name policy, md5/sha256 checksums.
+2. Global per-client-id rate limiter shared by all Drive partitions.
+3. `partition reauth` flow; `auth_failure` surfacing; `unreachable` on invalid_grant.
+4. Live contract tests gated by `PSPS_LIVE_GDRIVE_CONFIG`; recorded-HTTP unit tests for the resumable protocol edge cases (308 Resume Incomplete with `Range`, 5xx mid-upload, 404 session expiry → restart).
+5. `docs/providers/gdrive.md`: creating the OAuth client, scopes, publishing the app to avoid 7-day tokens.
+
+Acceptance: live contract suite green against two real Gmail accounts; a 2 GiB resumable upload survives a forced server restart after 30 % and completes with matching SHA-256; FS §20 scenario 11 (revoked grant) verified manually and documented.
+
+## M8 — Migration, drain, rebalance, integrity scrub, index snapshot/restore/rescan
+
+Steps:
+1. `MigrateBlob` (DS §8.6) as a job; `POST /v1/files/migrate`; CLI `migrate`.
+2. Drain state + job (including trashed holders, DS §8.6); `drained` flag; remove-after-drain; `--force` removal semantics.
+3. `RebalanceService` plans (`rules`, `even`), `rebalance_plans` table, apply job with checkpoints, `jobs.maxBytesPerSecond` governor; CLI `rebalance plan|apply`.
+4. `IntegrityService` scrub (metadata/full/sample), provider hash algorithms (QuickXor, Dropbox hash, composite ETag) with test vectors, `blobs.verify_*`, `integrity` in listings, `GET /v1/integrity/issues`; scheduled scrubs; CLI `scrub`, `integrity list`.
+5. Index snapshot job (`VACUUM INTO`, gzip, upload to tagged partitions, retention), `index_snapshots`; `psps index snapshot|list`; restore bootstrap (`psps index restore --from s3|localfs …`, `PSPS_RESTORE_FROM`), master-key fingerprint check; rescan job with import/missing/mismatch/conflict handling and `.psps-*` special folders; `psps index rescan|rebuild`.
+
+Acceptance: FS §20 scenarios 7, 8, 9 as integration tests (scenario 8 using a LocalFs "provider" as the snapshot target and a fresh data dir); rebalance `even` on three uneven LocalFs partitions brings fill ratios within 2 %; scrub detects a byte flipped directly on disk.
+
+## M9 — Share links
+
+Steps: `shares` table, `ShareService` (DS §8.5), `POST/GET/DELETE /v1/shares`, public `/s/{token}` with range/conditional/Content-Disposition, password (Argon2id), max downloads, expiry, revocation, rate limiting and lockout (DS §9.4), node-following behaviour with trash; CLI `share create|list|revoke`.
+
+Acceptance: FS §20 scenario 10; rate limiter returns 429 after the configured burst in an integration test; a share on a trashed file returns 404 and works again after restore.
+
+## M10 — OneDrive and Dropbox adapters
+
+Steps: implement DS §7.4 and §7.5 including OAuth flows, upload sessions with fragment alignment (OneDrive 320 KiB; Dropbox sequential ≤ 150 MiB), quota, async copy polling (OneDrive), case-insensitivity guard (Dropbox), hash capabilities; CLI `partition add onedrive|dropbox`; provider docs; live contract tests env-gated.
+
+Acceptance: live contract suite green on one account each; a mixed deployment (Drive + R2 + OneDrive + Dropbox + LocalFs) passes a manual run of FS §20 scenarios 1–3, 7 documented in `docs/providers/README.md` with the observed throughput numbers.
+
+## M11 — Deployment, hardening, release
+
+Steps:
+1. `docker-compose.yml` + `Caddyfile` (DS §12), `PSPS_SEED_PARTITIONS` dev seeding, `deploy/README.md` (VPS walkthrough: DNS, Caddy, volumes, backups of `master.key`).
+2. Prometheus metrics, `/metrics`, log redaction tests, security headers, `dotnet list package --vulnerable` and Semgrep in CI, dependency review.
+3. Multi-arch image build on tag; CLI native binaries (win-x64, osx-arm64, linux-x64) via `dotnet publish -p:PublishAot=true` where the dependency set allows, else self-contained single-file.
+4. Final pass on docs: OpenAPI published, `README.md` quick start, all FS §20 scenarios listed with the test that covers each or "manual".
+5. Stretch: Box adapter; folder shares; S3 `UploadPartCopy` on the API surface.
+
+Acceptance: a fresh VPS with Docker reaches a working HTTPS proxy in under 15 minutes following `deploy/README.md`; the release checklist (live tests, conformance, perf smoke) is green.
+
+---
+
+## Milestone dependency graph
+
+```
+M0 → M1 → M2 → M3 → M4 → M5 → M6 → M7 → M8 → M9 → M10 → M11
+                 └──────────────┐            ↑
+                                └── (M4 can start in parallel with M3 if two agents work; M5 needs both)
+```
+
+## Definition of done (whole project)
+
+- Every FS §20 scenario is covered by an automated test or an explicit manual procedure in docs.
+- Contract suite passes on all five adapters (LocalFs, S3/MinIO in CI; Drive, OneDrive, Dropbox live).
+- rclone and aws-cli conformance green.
+- No warnings; no `TODO` without an issue reference; ADR log complete for every deviation from the specs.

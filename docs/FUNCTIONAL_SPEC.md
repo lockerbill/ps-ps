@@ -1,0 +1,489 @@
+# ps-ps — Personal Storage Proxy Server: Functional Specification
+
+Version 1.0 · 2026-09-03 · Status: approved for implementation
+
+This document describes **what** ps-ps does from the point of view of its user and its clients. The companion [DESIGN_SPEC.md](DESIGN_SPEC.md) describes **how** it is built, and [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) orders the work. Decisions and their rejected alternatives are recorded in [adr/](adr/).
+
+Normative keywords (MUST, SHOULD, MAY) are used in the RFC 2119 sense.
+
+---
+
+## 1. Purpose and scope
+
+ps-ps ("Personal Storage Proxy Server", binary/CLI name `psps`) is a single-user service that presents **many cloud storage accounts as one storage**. Each configured account (a personal Google Drive, a Cloudflare R2 bucket, an AWS S3 bucket, a OneDrive, a Dropbox, a local directory, …) is a **partition**. The user sees a single folder tree; the proxy decides which partition physically holds each file and moves files between partitions when needed.
+
+### 1.1 Goals
+
+1. Pool the capacity of any number of accounts across any number of providers into one namespace, so that the total capacity available to the user is the sum of all partitions.
+2. Hide partitions from everyday use: the user never needs to know or care where a file lives, but can always find out and can override the choice.
+3. Store files **as-is** on providers, mirroring the virtual folder tree, so that every file remains readable and browsable in the provider's own UI and the system can be rebuilt by rescanning providers.
+4. Expose the storage through a first-party REST API (for the CLI and future first-party clients) and through an **S3-compatible API**, so that the existing ecosystem (rclone, Cyberduck, backup tools, any S3 SDK) works as a client with no custom code.
+5. Run as a single container on a cloud VPS behind a TLS-terminating reverse proxy, reachable from anywhere over HTTPS.
+6. Never lose data silently: deletes and overwrites are recoverable for a retention window, stored content is periodically verified against the index, and the index itself is snapshotted to the providers.
+
+### 1.2 Non-goals (v1)
+
+- Multi-user / multi-tenant operation. There is exactly one user; API keys distinguish clients, not people.
+- Encryption of content or names by the proxy (see ADR-0002).
+- Chunking a single file across several partitions, or replicating a file to several partitions (see ADR-0001).
+- Version history. An overwrite keeps only the previous content, in the trash, for the retention window (ADR-0011).
+- Desktop sync client, drive mounting, browser UI. v1 ships the server and the CLI only; the S3 surface is the "any other client" story.
+- Real-time collaboration, locking, or concurrent multi-writer semantics beyond last-write-wins.
+
+### 1.3 Terminology
+
+| Term | Meaning |
+|---|---|
+| **Namespace** | The single virtual folder tree, rooted at `/`, that the user sees. |
+| **Node** | An entry in the namespace: a folder or a file. |
+| **Volume** | A top-level folder of the namespace (`/photos`, `/backups`). Volumes are what the S3 surface exposes as buckets. |
+| **Partition** | One configured cloud storage account (provider + credentials + root location). Physically holds files. |
+| **Provider / adapter** | A provider is a kind of storage (Google Drive, S3-compatible, …); an adapter is the code that talks to it. One adapter serves many partitions of that kind. |
+| **Partition root** | The folder/prefix inside an account under which ps-ps stores everything. Default `ps-ps/`. |
+| **Blob** | A physical stored object on a partition, identified by its SHA-256 and size. A file node references exactly one blob. |
+| **Placement** | The act of choosing the partition for a new blob. |
+| **Placement rule** | A user-editable rule mapping file attributes (path, extension, size) to preferred partitions. |
+| **Job** | A tracked background operation (rebalance, drain, scrub, purge, snapshot, rescan). |
+| **Trash** | Where deleted and overwritten file content goes until purged. |
+| **Index** | The proxy's metadata database (SQLite) that holds the namespace, partitions, blobs, rules, keys, jobs. |
+
+---
+
+## 2. Actors and clients
+
+- **The user (owner)** — operates the CLI, edits rules, adds partitions, reads status. Has `admin` scope.
+- **First-party CLI (`psps`)** — talks to the REST API with an API key. Also the tool used to add partitions (it runs the OAuth flows).
+- **Third-party S3 clients** — rclone, AWS CLI/SDKs, Cyberduck, restic, Duplicati, etc. Talk to the S3 surface with an access key / secret key pair.
+- **Anonymous share recipients** — download a file through a time-limited share link with no credentials.
+- **Cloud providers** — upstream systems the adapters talk to. Their outages, quotas and rate limits are inputs to behaviour, not failures of ps-ps.
+
+---
+
+## 3. The namespace
+
+### 3.1 Structure
+
+- A single tree rooted at `/`. Path separator is `/`. Paths are case-sensitive, stored as NFC-normalised UTF-8.
+- Depth is unlimited by ps-ps, but each path MUST be ≤ 1024 bytes UTF-8 (S3 key limit) and each name ≤ 255 bytes.
+- Names MUST NOT be empty, `.` or `..`, and MUST NOT contain `/`, NUL, or control characters U+0000–U+001F. Leading/trailing whitespace in a name is rejected. Names beginning with `.psps` are reserved (used for `.psps-trash/`, `.psps-index/`, `.psps-upload-*` temporaries and `.psps-meta.json` sidecars on providers).
+- Volume names `v1`, `s`, `healthz`, `readyz`, `metrics`, `openapi` are reserved for HTTP routes and rejected.
+- **Top-level folders (volumes) additionally MUST be valid S3 bucket names**: 3–63 characters, lowercase letters, digits, `-` and `.`, starting and ending with a letter or digit, no `..`, not an IP address. This is enforced on creation regardless of which API creates the folder, so the S3 mapping is always valid (ADR-0010).
+- Files cannot exist at the root; the root contains only volumes. `PUT /v1/files/content?path=/x.txt` MUST fail with `400 InvalidPath`.
+
+### 3.2 Nodes
+
+Every node has: `path`, `name`, `kind` (`folder` | `file`), `createdAt`, `modifiedAt`, and for files: `size`, `sha256`, `md5`, `contentType`, `etag`, `partitionId`, `blobId`. Folders are explicit in the index (an empty folder exists and lists), not merely implied by file keys; the S3 surface synthesises the "common prefix" view from them. On providers, folders are created lazily when the first file lands under them on that partition (§5.2), so an empty folder is index-only and is not recoverable by rescan.
+
+### 3.3 Semantics
+
+- **Overwrite** — writing a file to an existing file path replaces it. The previous content goes to the trash (§7). Last write wins; there is no version list. A client that wants protection uses `If-None-Match: *` (REST) to fail with `412` if the path exists. Uploading content **identical** to what the path already holds (same SHA-256 and size) is a metadata-only update (mtime, content type, user metadata) in every dedup mode: nothing is trashed and the uploaded bytes are discarded.
+- **Move / rename** — changes a node's path; a folder move moves the subtree. The physical objects on the provider are moved too, so the mirror invariant (§5.2) holds. Moving a file never changes its partition; use *migrate* (§9) for that. A file move is synchronous. A folder move is a job (the API returns `202` and a job id): the index paths change immediately, and while the job runs **both the old and the new subtree are locked** — writes (upload, mkdir, move, delete) under either prefix fail with `409 JobConflict`; reads and listings work throughout.
+- **Copy** — creates a new file node with the same content. With dedup enabled (§8) no new physical object is created; the new node references the existing blob. A folder copy is a job with the destination subtree locked as above.
+- **Delete** — a file delete moves it to the trash. A folder delete requires `recursive=true` if the folder is non-empty; it is a job that trashes each file, locks the subtree while running, and removes the folder nodes as its last step.
+- **Missing parents** — uploads and folder creation create missing parent folders automatically (`mkdir -p`) on every API.
+- **Listing** — returns direct children of a folder, or the whole subtree with `recursive=true`, paginated with an opaque cursor, sorted by name (ordinal byte order, which matches S3 lexicographic key order).
+- **Timestamps** — `modifiedAt` of a file is set by the proxy on write unless the client supplies `X-Psps-Mtime` (RFC 3339) or the S3 `x-amz-meta-mtime` (rclone convention, seconds since epoch as decimal string), which are honoured and stored so that sync tools see stable mtimes.
+
+---
+
+## 4. Partitions
+
+### 4.1 Definition
+
+A partition is one account on one provider, with:
+
+| Field | Description |
+|---|---|
+| `id` | Stable identifier assigned by ps-ps: a type prefix plus a ULID (e.g. `p_01J9X4M2K7Q8R3T5V6W7Y8Z9AB`). |
+| `name` | User-chosen unique label (`gdrive-bill`, `r2-main`). |
+| `provider` | `gdrive` · `s3` · `onedrive` · `dropbox` · `localfs` (v1). `box` is post-v1. |
+| `root` | Folder/prefix inside the account, default `ps-ps/`. |
+| `state` | `active` · `readonly` · `draining` · `disabled` · `unreachable` (see 4.3). |
+| `capacityBytes` | Total capacity. Reported by the provider when it can (Drive, OneDrive, Dropbox); otherwise configured by the user (S3 buckets have no quota; local disks use free space unless capped). |
+| `usedBytes` | Bytes ps-ps believes are stored under `root`, from the index, reconciled by rescan. |
+| `providerUsedBytes` | Total used in the account as reported by the provider (includes files outside `root`), when available. |
+| `headroomBytes` / `headroomPercent` | Space the proxy MUST keep free on this partition (default 2 % or 512 MiB, whichever is larger). |
+| `tags` | Free-form labels usable in placement rules (`fast`, `cheap`, `free-tier`). |
+| `priority` | Integer used as a tie-breaker in placement (higher first). |
+| `health` | Last health-check time, result, and last error. |
+| `config` | Provider-specific settings (endpoint, bucket, OAuth tokens…). Secrets are never returned by the API. |
+
+### 4.2 Lifecycle
+
+- **Add** — `psps partition add <provider> --name <n> [provider options]`. For OAuth providers (Drive, OneDrive, Dropbox) the CLI runs the authorisation flow and hands the resulting refresh token to the server. On add, the server verifies access, creates the `root` folder if missing, reads quota, and runs an initial rescan of `root` (which is normally empty; if not, existing content is imported into the namespace — see 4.4).
+- **Set state** — `active` (normal), `readonly` (reads only; nothing new is placed here, existing files stay), `draining` (readonly plus a job that migrates every file off it), `disabled` (no I/O at all; files on it report `503 PartitionUnavailable`). `unreachable` is set automatically by health checks and cleared automatically when the partition responds again; it is never set by the user.
+- **Remove** — allowed only when the partition holds no live or trashed blobs (drain first) or with `--force`, which abandons the index entries for its blobs (the files then show as `missing`). Removing never deletes anything on the provider.
+
+### 4.3 Availability and health
+
+- Each partition is health-checked on a schedule (default every 5 minutes) and after any failure. A health check is a cheap authenticated call (Drive `about.get`, S3 `HeadBucket`, …) that also refreshes `capacityBytes`/`providerUsedBytes`.
+- Transient provider errors (HTTP 429, 5xx, network) are retried with exponential backoff. Repeated failures open a circuit breaker and mark the partition `unreachable`; while unreachable it is skipped for placement, and reads of its files fail fast with `503 PartitionUnavailable` (the error body names the partition).
+- Authentication failures (expired/revoked OAuth grant, bad keys) mark the partition `unreachable` with `authFailure: true` and surface prominently in `psps status`; the user re-authorises with `psps partition reauth <name>`.
+
+### 4.4 Importing existing content
+
+If a partition's `root` already contains files when it is added (or when a rescan finds objects the index does not know), they are **imported**: a node is created at the corresponding virtual path. If the virtual path is already occupied by a live node (on any partition), the found object is moved into that partition's trash (`.psps-trash/`, §7) as a trash entry with `reason: import-conflict` and `originalPath` set to the virtual path, and the conflict is reported in the rescan result; the user restores it elsewhere with `--to` if wanted. Import never overwrites existing nodes.
+
+---
+
+## 5. Placement
+
+### 5.1 When placement happens
+
+Placement chooses a partition for each **new blob**: on every upload that is not a dedup hit. Copy, move, rename and restore never trigger placement. Migration (§9) chooses a target partition with the same algorithm, excluding the source.
+
+### 5.2 Mirror invariant
+
+For every live file node whose blob is *canonical* for it (see §8), the provider holds an object at `<root>/<virtual path minus leading slash>` on the node's partition, with identical bytes. Folder nodes exist on the provider on every partition that holds at least one file under them (adapters create parents lazily). This invariant is what makes provider UIs browsable and rescans possible.
+
+### 5.3 Placement rules
+
+Rules are an **ordered list**. Each rule has:
+
+```yaml
+- name: photos-to-drive
+  enabled: true
+  match:
+    pathPrefix: /photos/          # optional; matched against the full virtual path
+    pathGlob: "/photos/**/*.raw"  # optional; glob over the full path (supports * ** ? [..])
+    extensions: [jpg, jpeg, heic] # optional; case-insensitive, without dot
+    minSize: 0                    # optional, bytes
+    maxSize: 5GiB                 # optional, bytes or IEC suffix
+  targets:                        # ordered preference list
+    - partition: gdrive-bill      # by name
+    - tag: free-tier              # any partition with tag, ordered by free space desc then priority
+  fallback: most-free             # most-free | fail   (default most-free)
+```
+
+A rule matches when **all** of its present `match` conditions hold. The first matching rule is used. If no rule matches, the built-in default applies: `targets: []`, `fallback: most-free`.
+
+### 5.4 Algorithm
+
+Given a new blob of size `S` (may be unknown, see 5.5):
+
+1. Determine the first matching rule (or the default).
+2. Build the **candidate list**: expand `targets` in order (a `partition` target contributes that partition; a `tag` target contributes all partitions with that tag sorted by free space descending, then `priority` descending, then name). Then, if `fallback: most-free`, append every remaining `active` partition sorted the same way. Deduplicate keeping first occurrence.
+3. Remove candidates that are not `active`.
+4. Remove candidates whose `free = capacityBytes − usedBytes − reservedBytes − headroom` is `< S` (skip this filter when `S` is unknown).
+5. If the list is empty → fail the upload with `507 InsufficientStorage`, body listing why each partition was rejected.
+6. Reserve `S` bytes on the first candidate and **prepare** the upload there (ensure the parent folder exists, open the provider's upload/resumable session, pre-flight quota where the provider reports it). If preparation fails with a *capacity* error (provider reports quota exceeded) or a *partition unavailable* error, release the reservation, record the outcome on the partition (capacity: shrink `capacityBytes` to `usedBytes` until the next health check; unavailable: open the breaker), and continue with the next candidate. Fallback is only possible **before the request body is consumed** — the proxy cannot rewind a client stream — so a capacity or availability failure raised while bytes are being transferred is returned to the client as `507 InsufficientStorage` / `503 ProviderError (retryable)` after the same partition bookkeeping, and the client simply retries: placement will then skip that partition. For resumable uploads the session stays resumable on the same partition after transient errors.
+7. On completion, release the reservation and add the actual size to `usedBytes`.
+
+An explicit override is available: a client MAY send `X-Psps-Partition: <name|id>` (REST) or `x-amz-meta-psps-partition` (S3). The override is treated as a rule whose `targets` is just that partition and `fallback: fail`; overriding to a `readonly` partition fails with `409 PartitionReadOnly`.
+
+### 5.5 Uploads of unknown size
+
+A REST resumable upload MAY omit `size`; single-shot uploads MUST send `Content-Length`. S3 `PutObject` always has a length; S3 multipart total size is unknown until completion. For unknown sizes step 4 is skipped, the first candidate is chosen, and no reservation is made; if the provider rejects a part for capacity the upload fails with `507` and the client must abort (parts already uploaded are discarded). Rules MAY reference size, so an unknown size does not match any rule that has `minSize`/`maxSize`.
+
+### 5.6 Testing rules
+
+`GET /v1/rules/evaluate?path=&size=` and `psps rules test <path> [--size]` return the matching rule and the ordered candidate list with each partition's free space and any exclusion reason, without uploading anything.
+
+---
+
+## 6. Data transfer
+
+### 6.1 Single-shot upload (REST)
+
+`PUT /v1/files/content?path=/vol/dir/file.ext` with the body as content. `Content-Length` is REQUIRED (`411` otherwise). Optional headers: `Content-Type`, `X-Psps-Sha256` (hex; on mismatch the upload is rejected with `422 ChecksumMismatch` and nothing is stored), `X-Psps-Mtime`, `X-Psps-Partition`, `If-None-Match: *`. Response `201 Created` (or `200 OK` on overwrite) with the node JSON and `ETag`. Bytes are streamed to the provider as they arrive; the proxy never stores the whole file locally. Recommended for files up to `upload.singleShotMaxBytes` (default 256 MiB); larger single-shot uploads are accepted but not resumable.
+
+### 6.2 Resumable upload (REST)
+
+1. `POST /v1/uploads` `{ "path": "...", "size": 123456789 | null, "sha256": "…"?, "contentType": "…"?, "mtime": "…"?, "partition": "…"?, "overwrite": true }` → `201` `{ "uploadId", "partSize", "nextPart": 1, "expiresAt" }`. `partSize` (default 32 MiB) is fixed for the session; every part except the last MUST be exactly `partSize` bytes.
+2. `PUT /v1/uploads/{uploadId}/parts/{n}` with the part body (`Content-Length` required). Parts SHOULD be sent in order. A part that is not the next expected part is accepted only if the proxy has buffer budget (see DESIGN §6.3) — otherwise `409 PartOutOfOrder` with `nextPart`. Re-sending an already-received part with the same size and MD5 is idempotent (`200`); different content for an already-received part number is rejected with `400 InvalidPart`.
+3. `GET /v1/uploads/{uploadId}` → `{ nextPart, bytesReceived, partSize, expiresAt }` — used to resume after a client crash or network loss.
+4. `POST /v1/uploads/{uploadId}/complete` `{ "sha256": "…"? }` → `201` with the node JSON. Verifies the full-content SHA-256 against the one supplied at start or here; on mismatch the object is deleted from the provider and `422 ChecksumMismatch` is returned.
+5. `DELETE /v1/uploads/{uploadId}` aborts and releases provider resources.
+
+Sessions expire after `upload.sessionTtl` (default 24 h) of inactivity and are cleaned up by a job. Uploads survive proxy restarts.
+
+### 6.3 Download
+
+`GET /v1/files/content?path=` streams the file with `Content-Length`, `Content-Type`, `ETag`, `Last-Modified`, `Accept-Ranges: bytes`, `X-Psps-Sha256`, `X-Psps-Partition`. `Range` requests (single range) are honoured with `206`. `If-None-Match` / `If-Modified-Since` return `304`. `HEAD` returns the headers only.
+
+### 6.4 Hashing and ETags
+
+The proxy computes SHA-256 and MD5 of every blob while streaming it in. `sha256` is the identity used for dedup and integrity. `etag` follows S3 conventions so that S3 clients validate transfers correctly: for single-shot uploads it is the MD5 hex; for multipart uploads it is `<md5-of-concatenated-part-md5s>-<partCount>` computed over the parts as the client sent them. The REST API exposes both `sha256` and `md5` on every file node.
+
+---
+
+## 7. Trash
+
+- Deleting a file, or overwriting it, moves the *previous* content to the trash rather than deleting it from the provider. Physically the object is moved to `<root>/.psps-trash/<nodeId>/<original name>` on the same partition, next to a small sidecar `<root>/.psps-trash/<nodeId>/.psps-meta.json` (`originalPath`, `reason`, `trashedAt`), so the provider UI shows it and a rescan can rebuild the trash entry with its original path.
+- A trash entry records `originalPath`, `trashedAt`, `reason` (`delete` | `overwrite` | `import-conflict`), size and partition. Trashed bytes still count against the partition's `usedBytes`.
+- With dedup (§8) a blob may be referenced by several trashed and live nodes; the physical object is deleted only when its **last** reference is purged. Until then, purging one trashed node just drops that reference (moving the object to another trashed node's slot if the purged one was holding it).
+- **Restore** — `POST /v1/trash/{id}/restore` `{ "toPath"?: "…" }` moves the content back to `originalPath` (or `toPath`). If the destination exists, restore fails with `409 Conflict` unless `overwrite: true` is sent, in which case the current content is trashed in turn.
+- **Purge** — `DELETE /v1/trash/{id}` deletes immediately; `POST /v1/trash/purge` `{ "olderThan": "P30D" }` bulk-purges. A scheduled job purges entries older than `trash.retention` (default 30 days).
+- **Permanent delete** — `DELETE /v1/files?path=&permanent=true` skips the trash. It requires `admin` scope.
+- **The complete list of code paths that delete an object from a provider** (everything else only moves or copies): trash purge and permanent delete of a last reference; discarding an upload temporary (`.psps-upload-*`) on abort, checksum mismatch, dedup hit, or expiry via the `upload-cleanup` job; deleting the source after a successful migration; deleting the source half of a copy+delete move on providers without native rename; and index snapshot retention. Rescan and scrub never delete anything (they may *enqueue* `upload-cleanup`).
+- Listing: `GET /v1/trash?cursor=&limit=&pathPrefix=`.
+
+---
+
+## 8. Deduplication and integrity
+
+### 8.1 Dedup (mode `reference`, default; `off` available)
+
+- When an upload completes and a live blob with the same `sha256` and `size` already exists on any *active or readonly* partition, the new node **references the existing blob** and the just-uploaded object is deleted from the provider. (The bytes still travel through the proxy once; dedup saves storage, not bandwidth.) Clients that know the hash up-front can avoid the transfer: `POST /v1/files/link` `{ "path", "sha256", "size" }` creates a node referencing an existing blob and returns `404 BlobNotFound` if there is none.
+- Each blob has exactly one **canonical node**: the node whose path is where the object physically lives on the provider. Additional nodes referencing the blob are *references*. `GET /v1/files/stat` reports `canonical: true|false` and `refCount`.
+- If the canonical node is deleted or trashed while other live references exist, ps-ps promotes another live reference to canonical by **moving the physical object to that reference's path** (a provider move, or copy+delete). Moving or renaming the canonical node moves the object with it and needs no promotion. If no live reference remains, the object goes to the trash normally and stays there until the last (trashed) reference is purged (§7).
+- Because references exist only in the index, a rescan-based rebuild recovers canonical files but not references. Index snapshots (§11) preserve them. This trade-off is recorded in ADR-0013; `dedup.mode: off` avoids it at the cost of duplicate storage.
+
+### 8.2 Integrity scrub
+
+- A **scrub** job walks blobs and verifies them against the provider. Level `metadata` (default weekly) compares existence, size and the provider's own hash where the provider exposes one usable (Drive md5Checksum, S3 ETag — MD5 for single-part objects, composite ETag for multipart ones — OneDrive quickXorHash — see DESIGN §7.6, Dropbox content_hash). Level `full` (on demand, or a configurable sample percentage weekly) downloads the blob and recomputes SHA-256.
+- Each blob records `lastVerifiedAt` and `verifyStatus` (`ok` · `missing` · `size-mismatch` · `hash-mismatch` · `unverifiable`). Nodes with a non-`ok` blob are flagged in listings (`integrity` field) and counted in `psps status`.
+- Scrub never modifies or deletes data. Remediation is manual (`psps integrity list`, re-upload) or via a future repair feature.
+
+---
+
+## 9. Rebalancing and migration
+
+- **Migrate one file** — `POST /v1/files/migrate` `{ "path", "toPartition" }` streams the blob from its current partition to the target through the proxy, verifies SHA-256 on arrival, updates the index, then deletes the source object. If the blob has references, all of them move with it (it is the blob that migrates). Runs as a job; the file remains readable from the source throughout.
+- **Drain** — setting a partition to `draining` enqueues a job that migrates every blob off it, choosing targets with the placement algorithm (source excluded). Trash entries are migrated too. When empty, the partition reports `drained: true` and may be removed.
+- **Rebalance** — `POST /v1/rebalance/plan` `{ "mode": "rules" | "even", "dryRun": true }` computes a plan: `rules` moves every blob whose canonical path, evaluated against the *current* rules, matches a rule that names a different partition in its **explicit** `targets` (fallback ordering never triggers a move), so editing rules and rebalancing re-homes existing content; `even` moves blobs so that every active partition ends at approximately the same fill percentage. The plan lists moves with sizes and estimated bytes transferred. `POST /v1/rebalance/apply` `{ "planId" }` enqueues it. Plans expire after 1 h.
+- All migration jobs respect a global bandwidth cap (`jobs.maxBytesPerSecond`, default unlimited) and per-partition concurrency of 1.
+
+---
+
+## 10. Share links
+
+- `POST /v1/shares` `{ "path", "expiresIn": "P7D" | "expiresAt": "…", "maxDownloads"?: 10, "password"?: "…" }` → `{ "id", "url", "expiresAt" }`. Only files can be shared in v1.
+- `GET /s/{token}` (and `HEAD`) is **unauthenticated**, streams the file with the same headers as §6.3 including `Range` support and `Content-Disposition: attachment; filename*=…`. If a password is set, the request MUST carry `?p=<password>` or `Authorization: Bearer <password>`; otherwise `401`. Expired, revoked, exhausted, or dangling (file trashed) links return `404` with no further detail.
+- A share follows the **node**, not the path: moving/renaming the file keeps the link valid; trashing it invalidates the link until restored.
+- `GET /v1/shares`, `DELETE /v1/shares/{id}` (revoke). Download count and last access are recorded.
+- Share endpoints are rate-limited per client IP and per token (DESIGN §9.4).
+
+---
+
+## 11. Index snapshots, restore and rescan
+
+- **Snapshot** — a job (scheduled, default daily at 03:00 server time, and on demand via `POST /v1/index/snapshot`) writes a consistent copy of the SQLite index, gzip-compressed, to `<root>/.psps-index/psps-index-<UTC timestamp>.db.gz` on every partition tagged `index-backup` (or, if none is tagged, on every active partition). The last `index.snapshotsToKeep` (default 14) per partition are retained. Secrets inside the snapshot (OAuth tokens, S3 secrets) are encrypted with the server's master key (DESIGN §9.1), so a snapshot is useless without that key.
+- **Restore** — on a fresh server, `psps index restore --from <provider config> [--snapshot <name>]` bootstraps: it uses temporary credentials supplied on the command line to list `.psps-index/` on one account, downloads the chosen (default latest) snapshot, installs it as the index, and then verifies each partition it references with a health check. After restore a `rescan` of every partition SHOULD be run to reconcile anything written after the snapshot.
+- **Rescan** — `POST /v1/partitions/{id}/rescan` `{ "adoptMissingAsDeleted": false }` (`psps partition rescan <name> [--adopt-missing-as-deleted]`; `psps index rescan` runs it for every partition) lists the provider tree under `root` and reconciles with the index: objects unknown to the index are imported (§4.4); index nodes whose object is missing are flagged `missing`; size/hash differences are flagged; `.psps-trash/` contents (with their `.psps-meta.json` sidecars) are reconciled as trash entries; stale `.psps-upload-*` temporaries (older than `upload.sessionTtl` and not referenced by any in-progress upload) are reported and an `upload-cleanup` job is enqueued. Rescan itself never deletes index entries or provider objects; `adoptMissingAsDeleted` moves index entries for missing objects to a `missing` state that hides them from listings. Rescan is refused with `409 JobConflict` while a folder move/copy/delete job holds a lock on that partition's paths.
+- **Rebuild from nothing** — if both the server and all snapshots are lost, `psps index rebuild` creates an empty index, re-adds partitions from user-supplied credentials, and rescans each. Canonical files, non-empty folders and trash entries (with original paths, from the sidecars) are recovered; empty folders, dedup references, share links, API keys and rules are not.
+
+---
+
+## 12. Authentication and authorisation
+
+### 12.1 API keys (REST)
+
+- Created only through the CLI on the server host (or via an existing `admin` key): `psps auth key create --name laptop --scope rw` prints the key **once**, in the form `psps_<8-char prefix>_<32-byte base64url secret>`. The server stores only a SHA-256 hash.
+- Sent as `Authorization: Bearer psps_…`.
+- Scopes: `ro` (read/list/download), `rw` (`ro` + write/move/delete-to-trash/uploads/shares), `admin` (everything: partitions, rules, keys, permanent delete, index, jobs). A key has exactly one scope.
+- Keys can be listed, renamed and revoked; revocation is immediate.
+
+### 12.2 S3 credentials
+
+- `psps auth s3 create --name rclone --scope rw` prints an access key id (`PSPS` + 16 uppercase alphanumerics) and a 40-character secret once. Secrets are stored encrypted (the server must be able to recover them to verify signatures).
+- The S3 surface verifies AWS Signature Version 4 (header and pre-signed query forms) exactly as S3 does; region is accepted as any string but `auto`/`us-east-1` are documented. Scopes map as for API keys; `admin` is not available to S3 credentials.
+
+### 12.3 Bootstrap
+
+The first `admin` key is created with `psps auth key create` run locally against the server's data directory (no server auth needed because it has filesystem access) or is read from `PSPS_BOOTSTRAP_ADMIN_KEY` on first start.
+
+### 12.4 Transport
+
+The server listens on plain HTTP on a private port and MUST be deployed behind a TLS-terminating reverse proxy (Caddy in the reference deployment). It trusts `X-Forwarded-*` headers only from configured proxy addresses. Requests over plain HTTP from non-loopback, non-proxy sources are rejected unless `server.allowInsecure=true`.
+
+---
+
+## 13. REST API reference (v1)
+
+Base path `/v1`. JSON request/response bodies, `application/json; charset=utf-8`. All errors use the envelope in §15. Paths are passed as the `path` query parameter (URL-encoded, absolute, e.g. `path=%2Fphotos%2F2025`).
+
+| Method & path | Scope | Purpose |
+|---|---|---|
+| `GET /v1/status` | ro | Totals (capacity/used/free across partitions), partition summaries, integrity counts, job counts, version. |
+| `GET /healthz`, `GET /readyz` | none | Liveness / readiness (readiness fails until the index is open and migrations applied). |
+| `GET /v1/files?path=&recursive=&cursor=&limit=` | ro | List children (default `limit` 1000, max 5000). |
+| `GET /v1/files/stat?path=` | ro | Node metadata incl. partition, blob, `canonical`, `refCount`, `integrity`. |
+| `HEAD/GET /v1/files/content?path=` | ro | Download (§6.3). |
+| `PUT /v1/files/content?path=` | rw | Single-shot upload (§6.1). |
+| `POST /v1/files/link` | rw | Create node from an existing blob by hash (§8.1). |
+| `POST /v1/files/move` `{from,to,overwrite?}` | rw | Move/rename file or folder. Returns node, or `202` + job for subtrees. |
+| `POST /v1/files/copy` `{from,to,overwrite?}` | rw | Copy file (dedup-aware) or folder subtree (`202` + job). |
+| `DELETE /v1/files?path=&recursive=&permanent=` | rw (`permanent` needs admin) | Delete to trash. |
+| `POST /v1/folders` `{path}` | rw | Create folder (and parents). Idempotent. |
+| `POST /v1/files/migrate` `{path,toPartition}` | admin | Migrate blob (§9). `202` + job. |
+| `POST /v1/uploads`, `PUT /v1/uploads/{id}/parts/{n}`, `GET /v1/uploads/{id}`, `POST /v1/uploads/{id}/complete`, `DELETE /v1/uploads/{id}` | rw | Resumable upload (§6.2). |
+| `GET /v1/uploads` | rw | List in-progress uploads for this key. |
+| `GET /v1/trash`, `POST /v1/trash/{id}/restore`, `DELETE /v1/trash/{id}`, `POST /v1/trash/purge` | rw | Trash (§7). |
+| `GET /v1/partitions`, `GET /v1/partitions/{id}` | ro | List/inspect (secrets redacted). |
+| `POST /v1/partitions`, `PATCH /v1/partitions/{id}`, `DELETE /v1/partitions/{id}?force=` | admin | Manage (§4). |
+| `POST /v1/partitions/{id}/health`, `POST /v1/partitions/{id}/rescan`, `POST /v1/partitions/{id}/reauth` | admin | Actions. `reauth` starts an OAuth flow and returns the URL/device code. |
+| `GET /v1/rules`, `PUT /v1/rules` | ro / admin | Read/replace the whole ordered rule list (validated atomically). |
+| `GET /v1/rules/evaluate?path=&size=` | ro | Dry-run placement (§5.6). |
+| `POST /v1/rebalance/plan`, `GET /v1/rebalance/plans/{id}`, `POST /v1/rebalance/apply` | admin | §9. |
+| `GET /v1/shares`, `POST /v1/shares`, `DELETE /v1/shares/{id}` | rw | §10. |
+| `GET /s/{token}` | none | Public share download. |
+| `GET /v1/jobs?status=&kind=`, `GET /v1/jobs/{id}`, `POST /v1/jobs/{id}/cancel` | ro / admin | Jobs (§14). |
+| `POST /v1/integrity/scrub` `{level, partition?, samplePercent?}` | admin | Start a scrub job. `GET /v1/integrity/issues` lists non-ok blobs. |
+| `POST /v1/index/snapshot`, `GET /v1/index/snapshots` | admin | §11. |
+| `GET /v1/auth/keys`, `POST`, `DELETE /{id}` ; `GET /v1/auth/s3`, `POST`, `DELETE /{id}` | admin | Credentials (§12). |
+| `GET /v1/config`, `PATCH /v1/config` | admin | Runtime-tunable settings (trash retention, headroom defaults, schedules, dedup mode). |
+
+Node JSON:
+
+```json
+{
+  "path": "/photos/2025/beach.jpg",
+  "name": "beach.jpg",
+  "kind": "file",
+  "size": 4194304,
+  "sha256": "9f86d0…",
+  "md5": "d41d8c…",
+  "etag": "\"d41d8c…\"",
+  "contentType": "image/jpeg",
+  "createdAt": "2026-09-03T04:12:00Z",
+  "modifiedAt": "2026-08-30T10:00:00Z",
+  "partition": { "id": "p_01J9X4M2K7Q8R3T5V6W7Y8Z9AB", "name": "gdrive-bill" },
+  "blobId": "b_01J9X4N0C2D4E6F8G0H1J3K5M7",
+  "canonical": true,
+  "refCount": 1,
+  "integrity": "ok",
+  "state": "live"
+}
+```
+
+---
+
+## 14. S3-compatible API
+
+### 14.1 Mapping
+
+- **Bucket ⇔ volume** (top-level folder). `ListBuckets` lists volumes; `CreateBucket` creates a volume; `DeleteBucket` deletes an *empty* volume (`BucketNotEmpty` otherwise); `HeadBucket` checks existence.
+- **Key ⇔ path below the volume**, without leading slash. `/photos/2025/a.jpg` ⇔ bucket `photos`, key `2025/a.jpg`.
+- Folders are exposed as common prefixes when `delimiter=/` is used; explicit folder nodes are additionally returned as zero-byte keys ending in `/` **only** when `list-type=2` is called without a delimiter (matches what rclone/Cyberduck expect for "directory markers"). A `PutObject` of a zero-length key ending in `/` creates a folder node.
+- Both **path-style** (`https://host/photos/2025/a.jpg`) and **virtual-hosted-style** (`https://photos.host/2025/a.jpg`, when `s3.virtualHostBase` is configured) addressing are supported.
+
+### 14.2 Supported operations
+
+`ListBuckets`, `CreateBucket`, `DeleteBucket`, `HeadBucket`, `GetBucketLocation`, `ListObjectsV2` (and legacy `ListObjects` v1), `HeadObject`, `GetObject` (with `Range`, conditional headers), `PutObject`, `CopyObject` (same or cross bucket; `x-amz-metadata-directive`), `DeleteObject`, `DeleteObjects` (multi), `CreateMultipartUpload`, `UploadPart`, `ListParts`, `ListMultipartUploads`, `CompleteMultipartUpload`, `AbortMultipartUpload`. Everything else (including `UploadPartCopy`, which is post-v1) returns `NotImplemented` (501) with the standard S3 XML error body.
+
+Unsupported-but-tolerated: `PutBucketVersioning`/`GetBucketVersioning` (report suspended), `GetBucketAcl`/`PutObjectAcl` (accept, no-op, because some tools call them), `PutObjectTagging` (stored as metadata), lifecycle/CORS/policy (501).
+
+### 14.3 Semantics
+
+- Object metadata: `Content-Type`, `x-amz-meta-*` (stored on the node, ≤ 2 KiB total), `x-amz-meta-mtime` honoured as modification time.
+- ETag rules as in §6.4. `x-amz-checksum-sha256` on `PutObject`/`CompleteMultipartUpload` is verified and reflected.
+- Multipart: parts 1–10000, min 5 MiB except last, MAY arrive out of order and concurrently (bounded buffering, DESIGN §6.3). `x-amz-meta-psps-partition` on `CreateMultipartUpload`/`PutObject` overrides placement.
+- `DeleteObject` trashes; there is no versioning so `x-amz-delete-marker` is never set.
+- Errors use S3 XML error bodies with the closest standard `Code` (`NoSuchKey`, `NoSuchBucket`, `BucketAlreadyExists`, `InvalidBucketName`, `EntityTooLarge`, `SlowDown`, `ServiceUnavailable`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`, …) and a `x-amz-request-id`.
+- `507`-class placement failures are reported as `ServiceUnavailable` with message `InsufficientStorage: …` because S3 has no dedicated code.
+
+### 14.4 Conformance target
+
+The acceptance bar is that these work end-to-end against the proxy with LocalFs partitions: `rclone` (`copy`, `sync`, `check`, `lsl`, `mount` read-only), `aws s3 cp/sync/ls/rm` with the AWS CLI v2, `s3cmd` basic operations, and the AWS SDK for .NET high-level `TransferUtility`. See IMPLEMENTATION_PLAN M5.
+
+---
+
+## 15. Errors
+
+REST errors return the appropriate HTTP status with:
+
+```json
+{ "error": { "code": "InsufficientStorage", "message": "No partition can accept 5.2 GiB", "details": { "rejected": [ { "partition": "gdrive-bill", "reason": "free 1.1 GiB < 5.2 GiB" } ] }, "requestId": "01J…" } }
+```
+
+Codes (non-exhaustive): `InvalidPath`, `NotFound`, `BlobNotFound`, `AlreadyExists`, `Conflict`, `PreconditionFailed`, `ChecksumMismatch`, `LengthRequired`, `PartOutOfOrder`, `InvalidPart`, `UploadExpired`, `InsufficientStorage`, `PartitionUnavailable`, `PartitionReadOnly`, `RuleValidation`, `Unauthorized`, `Forbidden`, `RateLimited`, `ProviderError` (with `provider`, `providerStatus`, `retryable`), `JobConflict` (e.g. draining a partition that is already draining), `Internal`.
+
+Every response carries `X-Request-Id`; every log line for that request carries the same id.
+
+---
+
+## 16. Background jobs
+
+Jobs are visible via the API and CLI with `id`, `kind`, `status` (`queued` · `running` · `succeeded` · `failed` · `cancelled`), `progress` (`{ done, total, bytesDone, bytesTotal, currentItem }`), timestamps and `error`. Kinds: `folder-move`, `folder-copy`, `folder-delete`, `migrate`, `drain`, `rebalance`, `scrub`, `trash-purge`, `index-snapshot`, `rescan`, `upload-cleanup`, `health-check`. Long jobs checkpoint progress so a restart resumes rather than restarts. At most one `drain`/`rebalance` runs at a time; at most one job performs I/O against a given partition at a time (except health checks).
+
+---
+
+## 17. Command-line interface
+
+`psps` is a single binary. `psps serve` runs the server; every other command is a REST client. Configuration for the client: `--server <url>` / `PSPS_SERVER`, `--key` / `PSPS_API_KEY`, or a profile in `~/.config/psps/profiles.toml` (`psps profile set-server`, `psps profile set-key`, `psps profile use <name>`). `psps config` is reserved for *server* runtime settings. Remote paths are written `ps:/photos/2025` (the `ps:` prefix distinguishes them from local paths in `cp`/`sync`). Output is human-readable by default; `--json` gives machine output; exit code is non-zero on any error.
+
+| Command | Notes |
+|---|---|
+| `psps serve [--data-dir] [--listen]` | Run server. |
+| `psps status [--integrity] [--jobs]` | Totals and partitions. |
+| `psps ls [-l] [-R] ps:/path` · `stat` · `cat` · `mkdir [-p]` · `mv` · `rm [-r] [--permanent]` | Namespace ops. |
+| `psps cp [-r] <src> <dst>` | Local⇄remote, remote⇄remote. Shows progress; uses resumable uploads above `singleShotMaxBytes`; `--partition` override; `--sha256` verify; resumes an interrupted upload if the same path/size is retried within the session TTL. |
+| `psps sync <src> <dst> [--delete] [--dry-run]` | One-way, hash+size+mtime based, local⇄remote. |
+| `psps partition add gdrive|s3|onedrive|dropbox|localfs --name <n> [...]` | OAuth providers: opens a browser (loopback redirect) or prints a device code. `s3`: `--endpoint --bucket --access-key --secret-key --capacity [--region --path-style]` (`--capacity` is required because buckets report no quota). `localfs`: `--path [--capacity]`. |
+| `psps partition list|show|set-state|drain|remove [--force]|rescan [--adopt-missing-as-deleted]|health|reauth|tag` | §4, §11. |
+| `psps rules list|edit|import <file>|export|test <path> [--size]` | `edit` opens `$EDITOR` on YAML and validates before saving. |
+| `psps trash list|restore <id> [--to]|purge [--older-than]|delete <id>` | §7. |
+| `psps share create ps:/path [--expires 7d] [--max-downloads] [--password]` · `list` · `revoke <id>` | §10. |
+| `psps migrate ps:/path --to <partition>` · `psps rebalance plan [--mode rules|even]` · `psps rebalance apply <planId>` | §9. |
+| `psps scrub [--level metadata|full] [--partition] [--sample 5]` · `psps integrity list` | §8.2. |
+| `psps jobs list|show|cancel|watch <id>` | §16. |
+| `psps index snapshot|list|restore --from … |rebuild|rescan` | §11. |
+| `psps auth key create|list|revoke` · `psps auth s3 create|list|revoke` | §12. |
+| `psps config get|set` | Server runtime settings (`GET/PATCH /v1/config`). |
+| `psps profile set-server|set-key|use|list` | Client-side connection profiles. |
+
+---
+
+## 18. Configuration (server)
+
+Sources in precedence order: environment variables (`PSPS_` prefix, `__` for nesting), `appsettings.json` in the data directory, defaults. Key settings:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `dataDir` | `/data` | Holds `psps.db`, `master.key`, part buffer, logs. |
+| `PSPS_MASTER_KEY` (env only) | unset | Overrides `master.key` (hex or base64, 32 bytes). |
+| `PSPS_BOOTSTRAP_ADMIN_KEY` (env only) | unset | Creates the first admin key on first start. |
+| `PSPS_RESTORE_FROM` (env only) | unset | Path of an index snapshot to install on start (§11). |
+| `PSPS_SEED_PARTITIONS` (env only) | unset | JSON list of partitions to create on first start (dev/compose). |
+| `server.listen` | `http://0.0.0.0:8080` | |
+| `server.allowInsecure` | `false` | Accept non-loopback plain HTTP without a trusted proxy. |
+| `server.publicUrl` | required | Used in share URLs and OAuth redirect URIs. |
+| `server.trustedProxies` | `[]` | Addresses allowed to set `X-Forwarded-*`. |
+| `s3.virtualHostBase` | unset | e.g. `s3.example.com` to enable `bucket.s3.example.com`. |
+| `upload.partSize` | 32 MiB | REST resumable part size. |
+| `upload.singleShotMaxBytes` | 256 MiB | CLI threshold. |
+| `upload.partBufferBytes` | 1 GiB | Disk budget for out-of-order parts. |
+| `upload.sessionTtl` | 24 h | |
+| `placement.defaultHeadroomPercent` / `defaultHeadroomBytes` | 2 / 512 MiB | |
+| `dedup.mode` | `reference` | `reference` · `off`. |
+| `trash.retention` | 30 d | |
+| `integrity.metadataScrubSchedule` | weekly | cron expression. |
+| `integrity.fullScrubSchedule` | weekly | cron expression for the sampled full scrub. |
+| `integrity.fullScrubSamplePercent` | 2 | |
+| `jobs.maxConcurrent` | 4 | Global running-job cap. |
+| `index.snapshotSchedule` | daily 03:00 | |
+| `index.snapshotsToKeep` | 14 | |
+| `health.interval` | 5 m | |
+| `jobs.maxBytesPerSecond` | 0 (unlimited) | |
+| `share.rateLimitPerMinute` | 60 | Per IP. |
+| `providers.gdrive.clientId/clientSecret` | required to add Drive partitions | Your own Google Cloud OAuth client. Likewise `providers.onedrive.*`, `providers.dropbox.*`. |
+
+---
+
+## 19. Non-functional requirements
+
+- **Memory** — steady-state under 300 MiB with ten partitions and 1 M nodes; per-transfer buffering bounded by `partSize` × concurrent transfers.
+- **Throughput** — a single upload or download MUST be able to saturate a 1 Gbit/s VPS link to an S3-compatible provider; overhead of the proxy MUST be < 10 % vs direct.
+- **Listing** — listing a folder of 10 000 children returns the first page within 200 ms from the index; recursive listing of 1 M nodes streams pages without loading them all in memory.
+- **Durability** — the index is written with SQLite WAL and synchronous=NORMAL at minimum; an unclean shutdown loses at most the last in-flight transaction. No operation acknowledges a write to the client before the provider has acknowledged the object and the index row is committed.
+- **Restart safety** — resumable uploads, jobs, and reservations survive restarts; on start the server reconciles reservations against upload sessions.
+- **Observability** — structured JSON logs with request ids; `/metrics` in Prometheus format (requests, bytes in/out per partition, provider errors, job states, free bytes per partition).
+- **Security** — no directory traversal (paths are normalised and validated before use), secrets never logged or returned, constant-time key comparison, share endpoint rate-limited, dependency vulnerability scan in CI.
+- **Portability** — one Docker image (`linux/amd64`, `linux/arm64`); the CLI also ships as native executables for Windows, macOS and Linux.
+
+---
+
+## 20. Acceptance scenarios
+
+1. Add three LocalFs partitions of 1 GiB, 2 GiB and 5 GiB. Upload 30 files of 200 MiB with no rules → files land such that no partition exceeds capacity − headroom and the fuller partitions are used last; `psps status` sums to the expected totals.
+2. Add rule `/photos/** → gdrive-bill`; upload to `/photos/a.jpg` → lands on `gdrive-bill`; `psps rules test /photos/a.jpg` shows that rule; fill `gdrive-bill` to headroom → next photo upload falls back to most-free and the response header `X-Psps-Partition` shows the fallback.
+3. `rclone sync ./dir ps:photos` then `rclone check` reports 0 differences; `rclone sync` again transfers nothing (ETag/mtime stable).
+4. Upload 3 GiB via `psps cp`; kill the CLI at 40 %; run the same command → upload resumes from `nextPart`; final SHA-256 matches.
+5. Overwrite a file, then `psps trash list` shows the previous content; `restore --to` recovers it; after 30 days the purge job removes it from the provider.
+6. Upload the same 100 MiB file to two paths → provider holds one object; `stat` shows `refCount: 2`; delete the canonical one → object moves to the other path on the provider; both `psps ls` and the provider UI agree.
+7. Set partition `r2-old` to `draining` → all its blobs migrate, shares and paths unchanged, `drained: true`; remove it.
+8. Stop the server, delete the data directory, `psps index restore --from s3 …` → full namespace, rules and keys are back; `rescan` reports no differences.
+9. Corrupt a file directly in a provider UI → next `metadata` scrub flags `hash-mismatch`; `psps integrity list` shows it.
+10. Create a share with `--max-downloads 1` → first anonymous download succeeds with correct bytes and `Content-Disposition`; second returns `404`.
+11. Revoke the Google OAuth grant in the Google account → partition goes `unreachable (authFailure)` within one health interval; reads of its files fail fast with `503 PartitionUnavailable`; other partitions unaffected; `reauth` restores it.

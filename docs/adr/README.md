@@ -1,0 +1,18 @@
+# Architecture Decision Records
+
+Decisions from the design interview of 2026-09-03. Add new ADRs with the next number; never edit an accepted ADR's decision — supersede it.
+
+- [ADR-0001: Single virtual namespace with proxy-decided placement](0001-single-virtual-namespace-with-proxy-placement.md)
+- [ADR-0002: No proxy-side encryption at rest](0002-no-encryption-at-rest.md)
+- [ADR-0003: First-party REST API plus an S3-compatible API](0003-rest-and-s3-api-surfaces.md)
+- [ADR-0004: Single-user deployment on a public-HTTPS VPS](0004-single-user-vps-deployment.md)
+- [ADR-0005: Implementation stack: .NET 10 / ASP.NET Core minimal APIs](0005-dotnet-10.md)
+- [ADR-0006: Rule-based placement with most-free-space fallback](0006-rule-based-placement-with-fallback.md)
+- [ADR-0007: SQLite index on the VPS, snapshotted to providers, rebuildable by rescan](0007-sqlite-index-with-provider-snapshots.md)
+- [ADR-0008: Stream-through data path with resumable multipart, no spooling](0008-stream-through-data-path.md)
+- [ADR-0009: Provider layout mirrors the virtual tree under a ps-ps/ root](0009-provider-layout-mirrors-virtual-tree.md)
+- [ADR-0010: Top-level virtual folders map to S3 buckets](0010-top-level-folders-are-s3-buckets.md)
+- [ADR-0011: Overwrite is last-write-wins; previous content goes to trash; no version history](0011-overwrite-to-trash-no-versions.md)
+- [ADR-0012: Static API keys for REST, SigV4 access-key pairs for S3, TLS at the reverse proxy](0012-api-keys-and-sigv4-auth.md)
+- [ADR-0013: Content-hash dedup by reference with a canonical physical copy](0013-reference-dedup-with-canonical-copy.md)
+- [ADR-0014: Bounded disk buffer for out-of-order multipart parts](0014-bounded-part-buffer-for-out-of-order-multipart.md)

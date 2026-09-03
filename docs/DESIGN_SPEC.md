@@ -1,0 +1,528 @@
+# ps-ps — Personal Storage Proxy Server: Design Specification
+
+Version 1.0 · 2026-09-03 · Status: approved for implementation
+
+This document describes **how** ps-ps is built. It assumes the reader has [FUNCTIONAL_SPEC.md](FUNCTIONAL_SPEC.md) (referred to as **FS §n**) open. Where the two disagree, the functional spec wins and this document must be corrected.
+
+Target: **.NET 10**, C# 14, ASP.NET Core minimal APIs, single container. Everything an implementing agent needs to make choices without asking is here; anything marked *(agent's choice)* may be decided freely within the stated constraints.
+
+---
+
+## 1. Architecture overview
+
+```
+                       ┌──────────────────────────── psps (one process) ─────────────────────────────┐
+  CLI / SDKs  ──REST──▶│  Psps.Server                                                                 │
+  rclone/aws  ──S3───▶ │   ├─ Api.Rest         (minimal API endpoints, /v1/*)                         │
+  browser     ──/s/──▶ │   ├─ Api.S3           (S3 XML protocol, SigV4 auth, bucket/key ⇄ path)       │
+                       │   ├─ Api.Share        (/s/{token})                                           │
+                       │   └─ Hosting          (auth middleware, request id, rate limit, metrics)     │
+                       │            │                                                                 │
+                       │            ▼                                                                 │
+                       │  Psps.Core  (application services — no HTTP, no EF, no provider SDKs)        │
+                       │   ├─ Namespace        (paths, nodes, folders, move/copy/delete)              │
+                       │   ├─ Transfer         (upload/download pipelines, hashing, part buffer)      │
+                       │   ├─ Placement        (rules, candidate selection, reservations)             │
+                       │   ├─ Blobs            (dedup, canonical promotion, integrity state)          │
+                       │   ├─ Trash · Shares · Rebalance · Index (snapshot/restore/rescan)            │
+                       │   ├─ Jobs             (queue, runner, checkpoints)                           │
+                       │   └─ Abstractions     (IStorageAdapter, IIndex*, IClock, ISecretProtector)   │
+                       │            │                          │                                      │
+                       │            ▼                          ▼                                      │
+                       │  Psps.Index (EF Core + SQLite)   Psps.Adapters.*  (GoogleDrive, S3, OneDrive,│
+                       │                                   Dropbox, LocalFs — one assembly each)      │
+                       └──────────────────────────────────────────────────────────────────────────────┘
+                                                                 │
+                                        Google Drive API · S3 endpoints · MS Graph · Dropbox API · disk
+```
+
+Principles:
+
+1. **Core is pure.** `Psps.Core` references no ASP.NET, EF, or provider SDK types; it depends on interfaces. This is what makes the placement engine, dedup logic and job runner unit-testable without I/O.
+2. **One adapter, many partitions.** An adapter is a factory: `IStorageAdapterFactory.CreateAsync(PartitionConfig, ct)` returns an `IStorageAdapter` bound to one account. Instances are cached per partition and disposed on config change.
+3. **Stream everything.** No API layer or service materialises a file in memory or on disk. The only disk buffering is the bounded multipart part buffer (§6.3).
+4. **Index is the truth for the namespace; the provider is the truth for bytes.** Every read of content goes to the provider; every listing goes to the index. Reconciliation (rescan/scrub) is explicit, never implicit.
+5. **Failures are typed.** Adapters translate provider errors into `StorageException` subtypes (§5.4) so Core can decide retry / fallback / fail without knowing the provider.
+
+---
+
+## 2. Solution layout
+
+```
+ps-ps/
+├── CLAUDE.md                       # agent conventions (repo root)
+├── docs/                           # this spec set
+├── Directory.Build.props           # net10.0, nullable, warnings-as-errors, InvariantGlobalization
+├── Directory.Packages.props        # central package versions
+├── psps.sln
+├── src/
+│   ├── Psps.Core/                  # domain + application services + abstractions
+│   ├── Psps.Index/                 # EF Core DbContext, entities, migrations, repositories
+│   ├── Psps.Adapters.LocalFs/
+│   ├── Psps.Adapters.S3/           # AWSSDK.S3
+│   ├── Psps.Adapters.GoogleDrive/  # Google.Apis.Drive.v3 + Google.Apis.Auth
+│   ├── Psps.Adapters.OneDrive/     # Microsoft.Graph (or raw HttpClient — agent's choice, see §7.4)
+│   ├── Psps.Adapters.Dropbox/      # Dropbox.Api or raw HttpClient
+│   ├── Psps.Server/                # ASP.NET Core host, REST + S3 + share endpoints, DI wiring
+│   ├── Psps.Cli/                   # System.CommandLine; also hosts `psps serve` by referencing Psps.Server
+│   └── Psps.Client/                # typed REST client used by the CLI and tests
+├── tests/
+│   ├── Psps.Core.Tests/            # pure unit tests (placement, paths, dedup state machine, SigV4 canonicalisation)
+│   ├── Psps.Index.Tests/           # repository tests on a temp SQLite file
+│   ├── Psps.Adapters.Contract/     # the adapter contract test suite (abstract class) + LocalFs + MinIO runs
+│   ├── Psps.Adapters.Live/         # opt-in tests against real accounts (env-gated, never in CI by default)
+│   ├── Psps.Server.Tests/          # WebApplicationFactory end-to-end over LocalFs partitions
+│   └── Psps.S3Conformance/         # runs rclone / aws-cli in a container against the server
+├── deploy/
+│   ├── Dockerfile                  # multi-stage, publishes Psps.Cli as `psps`
+│   ├── docker-compose.yml          # psps + caddy (+ minio for local dev)
+│   └── Caddyfile
+└── .github/workflows/ci.yml
+```
+
+Package baseline (pin exact versions in `Directory.Packages.props`; *(agent's choice)* of minor versions): `Microsoft.EntityFrameworkCore.Sqlite`, `AWSSDK.S3`, `Google.Apis.Drive.v3`, `Google.Apis.Auth`, `Polly` (v8, `Microsoft.Extensions.Http.Resilience`), `System.CommandLine`, `Serilog.AspNetCore`, `prometheus-net.AspNetCore`, `Testcontainers` + `Testcontainers.Minio`, `xunit`, `FluentAssertions`, `NSubstitute`. Avoid heavyweight frameworks (MediatR, AutoMapper) — plain services and records.
+
+---
+
+## 3. Core domain model
+
+### 3.1 Paths
+
+`readonly record struct VirtualPath` — always absolute, NFC-normalised, no trailing slash except root. Construction goes through `VirtualPath.Parse(string)` which applies FS §3.1 and throws `InvalidPathException`. Members: `Parent`, `Name`, `Segments`, `Volume` (first segment or null for root), `IsRoot`, `IsVolume`, `Append(name)`, `RelativeTo(ancestor)`, `ToProviderPath()` (drops leading slash → `ProviderPath`).
+
+`readonly record struct ProviderPath` — path relative to a partition root, `/`-separated, no leading slash. Adapters never see `VirtualPath`. Adapters are handed `ProviderPath` and internally prefix `root`.
+
+### 3.2 Entities (index)
+
+Names below are the EF entity names; table names are snake_case plural. Ids are a short type prefix plus a ULID, stored as text (`p_` partitions, `n_` nodes, `b_` blobs, `u_` uploads, `r_` rules, `k_` api keys, `sh_` shares, `j_` jobs, `rp_` rebalance plans, `is_` index snapshots, `rv_` reservations) — sortable, no coordination, and self-describing in logs. All timestamps are UTC `INTEGER` unix-ms.
+
+**partitions** — `id`, `name` (unique), `provider`, `root`, `state`, `capacity_bytes` (nullable → provider-reported), `capacity_override_bytes` (nullable), `used_bytes`, `reserved_bytes`, `provider_used_bytes` (nullable), `headroom_bytes`, `headroom_percent`, `priority`, `tags` (JSON array), `config_json` (provider config, secrets encrypted per §9.1), `health_ok`, `health_checked_at`, `health_error`, `auth_failure`, `created_at`, `updated_at`, `drained`.
+
+**nodes** — `id`, `parent_id` (nullable for volumes; FK nodes), `name`, `kind` (0 folder, 1 file), `path` (materialised absolute path; unique among `state = live`), `state` (0 live, 1 trashed, 2 missing), `size`, `content_type`, `mtime`, `created_at`, `updated_at`, `blob_id` (nullable FK blobs), `is_canonical`, `user_meta_json` (S3 `x-amz-meta-*`), `trashed_at`, `trash_original_path`, `trash_reason`, `trash_provider_ref`.
+Indexes: `(parent_id, name)` unique where live; `(path)` where live; `(state, trashed_at)`; `(blob_id)`.
+
+**blobs** — `id`, `sha256` (hex), `md5` (hex), `size`, `etag`, `provider_hash_kind` (nullable: `md5|sha256|quickxor|dropbox|composite-etag`), `provider_hash` (nullable), `partition_id` FK, `provider_ref` (JSON; adapter-specific: Drive file id, S3 key, path), `holder_node_id` FK nodes — the node, **live or trashed**, whose location the physical object currently occupies (never null while `ref_count > 0`; equals the canonical live node when one exists, otherwise a trashed node whose `.psps-trash/` slot holds the object), `ref_count` (live + trashed nodes referencing the blob), `created_at`, `last_verified_at`, `verify_status`, `verify_detail`.
+Indexes: `(sha256, size)`; `(partition_id)`; `(verify_status)`.
+
+**reservations** — `id`, `partition_id` FK, `bytes`, `owner_kind` (`request` | `upload` | `job`), `owner_id` (nullable for `request`), `created_at`. `partitions.reserved_bytes` is a cached sum of this table.
+
+**uploads** — `id`, `kind` (rest|s3), `path`, `partition_id`, `declared_size` (nullable), `expected_sha256`, `content_type`, `mtime`, `user_meta_json`, `part_size`, `next_part`, `bytes_received`, `hash_state` (BLOB: serialised incremental SHA-256 + MD5 state after the last **forwarded** part, ≤ 256 bytes), `provider_session_json` (adapter-serialised resumable state), `overwrite`, `api_key_id`, `s3_upload_id` (nullable, client-visible id for S3), `created_at`, `last_activity_at`, `expires_at`.
+
+**upload_parts** — `upload_id` FK, `part_number`, `size`, `md5` (of the part, for the S3 composite ETag), `status` (buffered|forwarded), `buffer_file` (nullable). PK `(upload_id, part_number)`.
+
+**placement_rules** — `id`, `ordinal`, `name`, `enabled`, `match_json`, `targets_json`, `fallback`.
+
+**api_keys** — `id`, `name`, `prefix` (8 chars, indexed), `hash` (SHA-256 of full key, hex), `scope`, `created_at`, `last_used_at`, `revoked_at`.
+
+**s3_credentials** — `id`, `name`, `access_key_id` (unique), `secret_encrypted`, `scope`, `created_at`, `last_used_at`, `revoked_at`.
+
+**shares** — `id`, `token_hash`, `node_id` FK, `expires_at`, `max_downloads` (nullable), `downloads`, `password_hash` (nullable, Argon2id), `created_at`, `revoked_at`, `last_access_at`.
+
+**jobs** — `id`, `kind`, `status`, `params_json`, `progress_json`, `checkpoint_json`, `error`, `partition_ids_json` (partitions the job performs I/O against; used for per-partition exclusivity), `locked_prefixes_json` (virtual path prefixes under which writes are refused with `JobConflict` while the job is queued or running; used by folder move/copy/delete), `created_at`, `started_at`, `finished_at`, `cancel_requested`.
+
+**rebalance_plans** — `id`, `mode`, `moves_json`, `created_at`, `expires_at`, `applied_job_id`.
+
+**index_snapshots** — `id`, `partition_id`, `provider_ref`, `size`, `created_at`.
+
+**settings** — `key` PK, `value_json`, `updated_at`. Runtime-tunable settings (FS §18) override file/env config when present.
+
+**schema_meta** — `key`, `value` (index format version, master-key fingerprint, instance id).
+
+### 3.3 Invariants (enforced in Core, asserted in tests)
+
+- A live file node has exactly one blob. A blob with `ref_count > 0` has exactly one **holder** (`holder_node_id`): if any live node references the blob, the holder is a live node and `is_canonical = true` on exactly that node; otherwise the holder is one of the trashed nodes and the object sits in that node's `.psps-trash/<nodeId>/` slot. `blobs.provider_ref` always locates the object at the holder's location.
+- `partitions.used_bytes == Σ blobs.size where partition_id = p` (including blobs whose nodes are all trashed). Recomputed by rescan; drift is logged.
+- `partitions.reserved_bytes == Σ reservations.bytes where partition_id = p`. Reservations of `owner_kind = request` (single-shot uploads, which have no `uploads` row) are dropped at startup; `upload` reservations are dropped when their `uploads` row is gone; `job` reservations are dropped when their job is not queued/running.
+- Writes under a path prefix listed in any queued/running job's `locked_prefixes_json` are refused (`JobConflict`); the check happens inside the same transaction that performs the write.
+- `nodes.path` equals the path derived from walking `parent_id`; both are stored because listing needs `parent_id` and lookups need `path`. Moves rewrite `path` for the subtree in one transaction (`UPDATE nodes SET path = new || substr(path, length(old)+1) WHERE path = old OR path LIKE old || '/%'`).
+
+---
+
+## 4. Index (Psps.Index)
+
+- SQLite via EF Core; connection string `Data Source=<dataDir>/psps.db;Cache=Shared;Pooling=true`. On open: `PRAGMA journal_mode=WAL; synchronous=NORMAL; foreign_keys=ON; busy_timeout=5000; mmap_size=268435456`.
+- **Single writer discipline**: SQLite serialises writers. Keep transactions short: never hold a transaction open across a provider call. Pattern for uploads: (a) tx1 create reservation (and, for resumable uploads, the upload row); (b) stream to provider with no tx; (c) tx2 create blob/node, release reservation, delete upload row. If the process dies between (b) and (c), startup reconciliation (§4.1) drops orphaned reservations and, for resumable uploads, leaves the session resumable until it expires; the temporary object is collected by `upload-cleanup`.
+- Migrations: EF Core migrations checked in; applied automatically at startup (`readyz` fails until done). Never edit an applied migration.
+- Repositories are thin: `INodeRepository`, `IBlobRepository`, `IPartitionRepository`, `IUploadRepository`, `IJobRepository`, … each exposing the queries Core needs. No generic repository. Core services take `IUnitOfWork` (`BeginTransactionAsync`) for the multi-table writes.
+- Listing pagination: cursor = base64url of `(name)` of the last item; query `WHERE parent_id = ? AND state = 0 AND name > ? ORDER BY name LIMIT ?`. Recursive listing uses `path > ? AND path < ?||'0'` on the materialised path with the same cursor idea on `path`. Ordering is `BINARY` collation (byte order) to match S3.
+- **Snapshot**: `VACUUM INTO '<tmp>'` (consistent, online), then gzip, then upload via the adapter. Restore: stop services, replace `psps.db`, re-open, verify `schema_meta.master_key_fingerprint` matches the loaded master key (otherwise fail loudly: secrets undecryptable).
+
+### 4.1 Startup reconciliation
+
+In order: apply migrations → load master key → verify fingerprint → drop orphaned `reservations` per §3.3 and recompute `reserved_bytes` → enqueue one `upload-cleanup` job (expired `uploads` rows, stale part-buffer files, and — per partition — `.psps-upload-*` temporaries older than `upload.sessionTtl` that no `uploads` row references) → mark any `running` job as `queued` (jobs resume from `checkpoint_json`) → schedule health checks → ready.
+
+---
+
+## 5. Storage adapter contract (Psps.Core.Abstractions)
+
+```csharp
+public interface IStorageAdapterFactory
+{
+    string ProviderKind { get; }                       // "gdrive" | "s3" | "onedrive" | "dropbox" | "localfs"
+    JsonSchema ConfigSchema { get; }                   // validates partition config_json
+    Task<IStorageAdapter> CreateAsync(PartitionConfig config, CancellationToken ct);
+    // Optional OAuth support:
+    IOAuthFlow? OAuth { get; }                         // null for s3/localfs
+}
+
+public interface IStorageAdapter : IAsyncDisposable
+{
+    AdapterCapabilities Capabilities { get; }
+
+    Task<HealthResult>  CheckHealthAsync(CancellationToken ct);           // cheap; also returns quota
+    Task<QuotaInfo>     GetQuotaAsync(CancellationToken ct);              // capacity/used or Unknown
+
+    Task<ObjectInfo?>   StatAsync(ProviderPath path, CancellationToken ct);
+    IAsyncEnumerable<ObjectInfo> ListAsync(ProviderPath prefix, bool recursive, CancellationToken ct);
+
+    Task<Stream>        OpenReadAsync(ProviderRef @ref, ByteRange? range, CancellationToken ct);
+
+    // Single request upload; `length` always known. Returns provider ref + provider hash if any.
+    Task<PutResult>     PutAsync(ProviderPath path, Stream content, long length, PutOptions options, CancellationToken ct);
+
+    // Resumable / multipart. Session state must be serialisable so it survives restarts.
+    Task<IUploadSession> BeginUploadAsync(ProviderPath path, long? totalLength, PutOptions options, CancellationToken ct);
+    Task<IUploadSession> ResumeUploadAsync(string serializedState, CancellationToken ct);
+
+    Task<ProviderRef>   MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct);   // rename/move within account
+    Task<ProviderRef>   CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct);   // server-side if supported, else throws NotSupported and Core streams
+    Task               DeleteAsync(ProviderRef @ref, CancellationToken ct);                  // idempotent (NotFound is success)
+    Task               EnsureFolderAsync(ProviderPath folder, CancellationToken ct);         // mkdir -p
+    Task               DeleteFolderIfEmptyAsync(ProviderPath folder, CancellationToken ct);
+}
+
+public interface IUploadSession : IAsyncDisposable
+{
+    long   BytesAccepted { get; }
+    int    NextPartNumber { get; }               // for ordered providers
+    bool   SupportsUnorderedParts { get; }        // mirrors capability
+    Task<PartResult> WritePartAsync(int partNumber, Stream content, long length, CancellationToken ct);
+    Task<PutResult>  CompleteAsync(CompleteOptions options, CancellationToken ct);   // options carry part list/etags for S3
+    Task             AbortAsync(CancellationToken ct);
+    string           Serialize();                 // JSON, stored in uploads.provider_session_json
+}
+
+[Flags] public enum AdapterCapabilities
+{
+    None = 0,
+    UnorderedParts      = 1 << 0,   // S3 multipart
+    ServerSideMove      = 1 << 1,   // rename without data copy (Drive, OneDrive, Dropbox, LocalFs; S3 = copy+delete internally but still "server side")
+    ServerSideCopy      = 1 << 2,
+    ReportsQuota        = 1 << 3,
+    RangeRead           = 1 << 4,
+    ProviderMd5         = 1 << 5,   // stat returns MD5 (Drive, S3 single-part)
+    ProviderSha256      = 1 << 6,
+    ProviderQuickXor    = 1 << 7,   // OneDrive
+    ProviderDropboxHash = 1 << 8,
+    PreservesMtime      = 1 << 9,   // can store modified time natively
+    CaseSensitive       = 1 << 10,
+}
+
+public sealed record ObjectInfo(ProviderPath Path, ProviderRef Ref, bool IsFolder, long Size, DateTimeOffset? Modified,
+                                string? Md5, string? Sha256, string? ProviderHash, string? ETag);
+public sealed record PutResult(ProviderRef Ref, long Size, string? Md5, string? Sha256, string? ProviderHash, string? ETag);
+public sealed record QuotaInfo(long? CapacityBytes, long? UsedBytes);                 // null = unknown
+public sealed record ProviderRef(string Json);                                       // opaque to Core
+```
+
+### 5.1 Capability-driven behaviour in Core
+
+| Need | If capability present | Otherwise |
+|---|---|---|
+| Move node | `MoveAsync` | `CopyAsync` (or stream copy) + `DeleteAsync` |
+| Copy without dedup | `CopyAsync` | stream `OpenRead` → `Put` |
+| Out-of-order multipart parts | buffer to disk and forward in order (§6.2–6.3); `UnorderedParts` is informational in v1 | same |
+| Quota | `GetQuotaAsync` (user may still set `capacityBytes` to cap it lower) | `capacityBytes` in the adapter config is required at partition add (`400` otherwise); Core copies it to `partitions.capacity_override_bytes` on add/patch and it wins over provider-reported values |
+| Metadata scrub | compare provider hash of matching kind | compare size only → `unverifiable` unless full scrub |
+| mtime | set on put | stored in index only |
+
+### 5.2 Folder handling
+
+Adapters MUST implement `EnsureFolderAsync` idempotently and thread-safely (concurrent uploads into the same new folder). S3 has no folders: `EnsureFolderAsync` is a no-op, `ListAsync(recursive:false)` synthesises folders from `CommonPrefixes`. Drive/OneDrive/Dropbox have real folders; adapters cache `ProviderPath → folder id` in memory with a bounded LRU (Drive's `files.list` by name+parent is slow and rate-limited) and invalidate on move/delete.
+
+### 5.3 Rate limiting and retries
+
+Each adapter wraps its SDK/HttpClient with a Polly pipeline: retry with decorrelated jitter backoff on `429`, `5xx`, timeouts, and provider-specific "rate limit exceeded" reasons (Drive `userRateLimitExceeded`, `rateLimitExceeded`; Dropbox `too_many_requests` honouring `Retry-After`); max 6 attempts, cap 60 s. A per-partition concurrency limiter (Drive: 4 concurrent requests; S3: 16; OneDrive: 4; Dropbox: 4; LocalFs: unlimited) sits outside the retry. A circuit breaker (5 consecutive failures → open 60 s) is observed by Core's health service to flip `state` to `unreachable`.
+
+### 5.4 Error mapping
+
+Adapters throw only `StorageException` subtypes:
+
+| Exception | Meaning | Core reaction |
+|---|---|---|
+| `StorageNotFoundException` | object/folder absent | `404` / mark missing |
+| `StorageConflictException` | name conflict on create | retry with lookup; `409` |
+| `StorageQuotaExceededException` | provider says full | placement fallback (FS §5.4 step 6), shrink capacity |
+| `StorageAuthException` | 401/403 credential problem | `unreachable` + `auth_failure` |
+| `StorageRateLimitedException` | after retries exhausted | `503 ProviderError retryable=true` |
+| `StorageUnavailableException` | network / 5xx after retries | as above, opens breaker |
+| `StorageNotSupportedException` | capability missing | Core takes fallback path |
+| `StorageException` (base) | anything else | `502 ProviderError retryable=false` |
+
+Each carries `Provider`, `ProviderStatus`, `ProviderMessage` and never includes credentials.
+
+---
+
+## 6. Transfer pipeline
+
+### 6.1 Upload (single-shot)
+
+```
+Kestrel body (PipeReader)
+   → LengthEnforcingStream (fails if bytes ≠ Content-Length)
+   → HashingStream (SHA-256 + MD5 incremental)
+   → adapter.PutAsync(path, stream, length)
+```
+
+Sequence in `UploadService.PutAsync`:
+1. Validate path (FS §3.1); check path locks (§3.3); resolve or create parent folder nodes (`mkdir -p` in the index; provider folders are created in step 4).
+2. Check overwrite policy (`If-None-Match: *`; `overwrite` flag) against the live node at `path`, if any.
+3. `PlacementEngine.Choose(size, path)` → ordered candidates.
+4. **Prepare** on each candidate in turn until one succeeds: create a `request` reservation; `EnsureFolderAsync(parent)`; for providers that expose a pre-flight (Drive resumable session creation with `X-Upload-Content-Length`, OneDrive `createUploadSession`) open the session now. On `StorageQuotaExceededException` / `StorageUnavailableException` here → release the reservation, apply the partition bookkeeping from FS §5.4 step 6, try the next candidate. **No fallback is attempted once step 5 has started reading the body.**
+5. Stream the body via `PutAsync` (or the session from step 4) to a **temporary name** `<parent>/.psps-upload-<ulid>-<name>` — reserved prefix, so a crash never leaves a half-written object at the real path and rescan recognises it. Capacity/availability failures during the transfer → partition bookkeeping as above, delete the temp object if it exists, return `507`/`503` to the client (which retries; placement now skips the partition).
+6. Verify `X-Psps-Sha256` if given; on mismatch delete the temp object, release, `422`.
+7. **Same-content check**: if the live node at `path` references a blob with the same `(sha256, size)` → delete the temp object, release, update node metadata only (mtime, content type, user meta), return `200`.
+8. **Overwrite**: if a different live node exists at `path` → trash it (§8.4). (Its object moves to `.psps-trash/`, or a reference promotion happens per §8.3.)
+9. **Dedup**: if `dedup.mode == reference` and a blob with `(sha256, size)` exists whose partition is `active|readonly` → delete the temp object, release, create the node as a reference (`is_canonical = false`, `ref_count++`), return `201` (`200` if step 8 trashed a previous node).
+10. `MoveAsync(temp → final path)`; tx: create blob (`holder_node_id` = new node) + node (`is_canonical = true`), `used_bytes += size`, release reservation. Return `201` (`200` if step 8 trashed a previous node).
+
+Steps 8–10 happen after the bytes are safely on the provider, so the only inconsistency window is: object at a temporary name with no index row. The `upload-cleanup` job (enqueued at startup, on schedule, and by rescan) deletes `.psps-upload-*` objects older than `upload.sessionTtl` that no `uploads` row references.
+
+Renames of the temporary object: native on LocalFs/Drive/OneDrive/Dropbox; on S3 the adapter's `MoveAsync` is `CopyObject` + `DeleteObject` up to 5 GiB and a multipart copy (`CreateMultipartUpload` + `UploadPartCopy` with 1 GiB ranges + `CompleteMultipartUpload`) above 5 GiB, so objects of any size can be renamed, trashed and promoted on S3 partitions.
+
+### 6.2 Resumable upload (REST) and multipart (S3)
+
+Both map to the same `UploadSessionService`:
+
+- `Begin` → placement with the **prepare** step of §6.1 (reservation of `owner_kind = upload` if size known; `adapter.BeginUploadAsync(tempPath, size)` is the pre-flight that may trigger fallback) → persist `uploads` row with `provider_session_json` and a fresh `hash_state`.
+- **Parts are always forwarded to the provider, and hashed, in strict order**, whatever the adapter's capabilities. This is what makes the full-content SHA-256/MD5 computable without an ordered copy of the object anywhere: `hash_state` (a serialisable incremental SHA-256 + MD5, own implementation in `Psps.Core.Hashing` because `IncrementalHash` cannot export state) is advanced only by forwarded parts and persisted with `next_part` in the same transaction. The `UnorderedParts` capability is kept on the interface for a later optimisation (forward immediately, hash from the buffer) but Core does not use it in v1.
+- `WritePart(n, stream, len)`:
+  - if `n == next_part` → `session.WritePartAsync` through a hashing stream (advances `hash_state`; per-part MD5 recorded in `upload_parts` for the S3 composite ETag), then `next_part++`, then **drain buffer**: while a buffered part `next_part` exists on disk, forward it the same way and delete the buffer file.
+  - else if `n > next_part` and buffer budget allows (`Σ buffered sizes + len ≤ upload.partBufferBytes`) → write to `<dataDir>/partbuf/<uploadId>/<n>` (computing the part MD5 while writing), record `buffered`.
+  - else → REST: `409 PartOutOfOrder` with `nextPart`; S3: `503 SlowDown` (clients back off and retry; rclone and the AWS SDKs do).
+  - Re-upload of an already-received part number: identical size+MD5 → `200` idempotent; different → `400 InvalidPart` (S3 allows replacing parts before completion; we do not, because the earlier part may already be forwarded and hashed).
+- `Complete` → verify parts 1..N are all forwarded (`409 PartOutOfOrder`/S3 `InvalidPart` otherwise) → `session.CompleteAsync` → finalise `hash_state` → verify SHA-256 if expected (`x-amz-checksum-sha256`, `X-Psps-Sha256`, or the `complete` body) → then exactly §6.1 steps 7–10 (same-content → overwrite/trash → dedup → move temp to final → commit).
+- Session state is re-hydrated from `uploads` on every request (no in-memory session affinity), guarded by a per-upload `SemaphoreSlim` in a `ConcurrentDictionary` so concurrent part requests for one upload are serialised at the forward/buffer decision.
+
+Part sizes: REST fixed `part_size` per session. S3 clients choose their own sizes (≥ 5 MiB). Drive resumable uploads require chunks in multiples of 256 KiB except the last: the Drive session buffers the tail remainder of each part in memory (< 256 KiB) and prepends it to the next part (the same applies to OneDrive's 320 KiB fragments).
+
+### 6.3 Part buffer
+
+Directory `<dataDir>/partbuf/`. A `PartBufferService` tracks total bytes (persisted in `upload_parts` so it is correct after restart). Cleanup: on upload complete/abort, and on startup for sessions that no longer exist. Config `upload.partBufferBytes` (default 1 GiB); if the VPS disk is tiny set to 0 → strict ordering only (S3 clients then need concurrency 1). Sizing guidance: rclone's default is 4 concurrent 5 MiB parts per transfer and 4 transfers (80 MiB); the AWS CLI uses 10 × 8 MiB (80 MiB); 1 GiB comfortably covers several tools running at once with larger chunk sizes.
+
+### 6.4 Download
+
+`DownloadService.OpenAsync(node, range)` → resolves blob → checks partition state (`disabled`/`unreachable` → `503`) → `adapter.OpenReadAsync(ref, range)` → the endpoint copies the stream to the response with `CopyToAsync` using an 80 KiB buffer, honouring cancellation. Content headers come from the index, not the provider (one round-trip fewer). `Content-Length` for ranges is computed from the index size. If the provider returns fewer bytes than expected, the response is aborted (not silently truncated) and the blob is flagged `size-mismatch`.
+
+### 6.5 Bandwidth and concurrency limits
+
+Per-partition semaphore (§5.3) applies to transfers as well. A global `TransferGovernor` enforces `jobs.maxBytesPerSecond` for job traffic only (token bucket), never for interactive requests.
+
+---
+
+## 7. Adapters
+
+### 7.1 LocalFs
+
+Config: `{ "path": "/mnt/vol1", "capacityBytes"?: n }`. Root = `path/ps-ps/`. Capabilities: `ServerSideMove | ServerSideCopy | ReportsQuota | RangeRead | PreservesMtime | CaseSensitive`. Quota: `capacityBytes` if set else `DriveInfo.AvailableFreeSpace + used`. `ProviderRef` = relative path. Uploads write to the temp name then `File.Move` (atomic on same filesystem). Resumable session = append to the temp file; `Serialize` = path + bytes written. Used for all integration tests.
+
+### 7.2 S3-compatible
+
+Config: `{ "endpoint": "https://<acct>.r2.cloudflarestorage.com", "region": "auto", "bucket": "…", "accessKeyId": "…", "secretAccessKey": "…", "forcePathStyle": true, "capacityBytes": n, "storageClass"?: "STANDARD" }`. `capacityBytes` REQUIRED (buckets report no quota). Root = key prefix `ps-ps/`. Capabilities: `UnorderedParts | ServerSideCopy | ServerSideMove(copy+delete) | RangeRead | ProviderMd5 (single-part ETag only)`. Uses `AWSSDK.S3` with `AmazonS3Config { ServiceURL, ForcePathStyle, AuthenticationRegion }`. Set `RequestChecksumCalculation = WHEN_REQUIRED` and `ResponseChecksumValidation = WHEN_REQUIRED` for every endpoint: recent SDK versions default to adding CRC-based checksums that some third-party endpoints (notably Backblaze B2 and older MinIO) reject. R2 and AWS accept either setting. `ProviderRef` = `{ "key": "…" }`. Multipart via `InitiateMultipartUpload`/`UploadPart`/`CompleteMultipartUpload`; session state = uploadId + key + part etags. `MoveAsync`/`CopyAsync` use `CopyObject` up to 5 GiB and `UploadPartCopy`-based multipart copy above (§6.1); `PutAsync` switches to multipart internally when `length` > 5 GiB (the `PutObject` limit). Stat uses `HeadObject`. Provider hash for scrub: the object's ETag — MD5 for single-request puts (`provider_hash_kind = md5`) or the composite ETag recorded at completion for multipart objects (`composite-etag`); both are stable as long as the object is not rewritten by another tool, and a copy made with `CopyObject` keeps the ETag of a single-part object but not of a multipart one, so after a multipart copy the adapter re-reads `HeadObject` and Core updates `provider_hash`. `ListAsync` uses `ListObjectsV2` with `Prefix`/`Delimiter`.
+
+Tested against MinIO (Testcontainers) in CI; documented and live-tested against R2, AWS, B2.
+
+### 7.3 Google Drive
+
+Config: `{ "clientId"?, "clientSecret"? (fall back to server-wide), "refreshToken": "…", "rootFolderId"?: "…", "accountEmail": "…" }`. Root = folder `ps-ps` under My Drive (id cached). Capabilities: `ServerSideMove | ServerSideCopy | ReportsQuota | RangeRead | ProviderMd5 | PreservesMtime` (Drive stores `modifiedTime` settable on create/update). Not case-sensitive-safe: Drive allows duplicate names in one folder; the adapter treats the *oldest* file with a given name as the object and reports others as import conflicts during rescan.
+
+- Auth: `GoogleAuthorizationCodeFlow` with scope `https://www.googleapis.com/auth/drive` (full Drive scope is needed to read/rescan content created outside ps-ps; `drive.file` would only see files the app created — document this in the CLI help). OAuth flow: the CLI starts a loopback listener on `127.0.0.1:<random>` and opens the browser; the server-side `reauth` variant returns the auth URL and the CLI relays the code. Refresh tokens are stored encrypted. Your own OAuth client in a Google Cloud project is required (`providers.gdrive.clientId/Secret`); "testing" mode apps have 7-day refresh tokens, so the docs tell the user to publish the app (internal/external) to get non-expiring tokens.
+- Folder resolution: `ProviderPath` → walk segments with cached `files.list q="'<parent>' in parents and name='<seg>' and mimeType='application/vnd.google-apps.folder' and trashed=false"`. Create on miss under a per-path lock.
+- Upload: single-shot ≤ 5 MiB via `multipart` upload; otherwise **resumable** (`files.create` with `uploadType=resumable`), chunks multiple of 256 KiB; the `IUploadSession` wraps the resumable session URI (`Serialize` = URI + bytes sent + tail buffer base64). Resume uses a `Content-Range: bytes */<total or *>` probe to learn the server's committed offset.
+- Quota: `about.get(fields=storageQuota)` → `limit`, `usage`. `ProviderRef` = `{ "id": "…" }`. Move = `files.update` with `addParents/removeParents` + `name`. Delete = `files.delete` (permanent; ps-ps' own trash is used, not Drive's, to keep semantics uniform).
+- Rate limits: ~12 000 queries/min/user shared across all partitions using the same OAuth client → global limiter per client id in addition to per-partition.
+- Hash: `md5Checksum` from `files.get(fields=md5Checksum)`; Drive also returns `sha256Checksum` (since 2023) → `ProviderSha256` capability set when present.
+
+### 7.4 OneDrive (Microsoft Graph)
+
+Config: `{ "clientId"?, "refreshToken", "driveId"?: "…", "accountEmail" }`. Scopes `Files.ReadWrite.All offline_access`. Root `/ps-ps` under drive root. Capabilities: `ServerSideMove | ServerSideCopy(async) | ReportsQuota | RangeRead | ProviderQuickXor | PreservesMtime (fileSystemInfo.lastModifiedDateTime)`. Upload: ≤ 4 MiB simple `PUT /content`; else `createUploadSession` with fragments in multiples of 320 KiB (same tail-buffer trick as Drive) — session URL is the serialised state. Quota: `GET /me/drive` → `quota.total/used`. Copy is asynchronous in Graph (monitor URL) — poll until complete. Graph throttling: honour `Retry-After`. *(agent's choice)*: `Microsoft.Graph` SDK or hand-written `HttpClient` calls; the latter is smaller and fully sufficient for ~10 endpoints.
+
+### 7.5 Dropbox
+
+Config: `{ "appKey"?, "refreshToken", "accountEmail" }`. Root `/ps-ps`. Capabilities: `ServerSideMove | ServerSideCopy | ReportsQuota | RangeRead | ProviderDropboxHash | PreservesMtime (client_modified)`. Upload: ≤ 150 MiB `files/upload`; else `files/upload_session/start|append_v2|finish` (chunks ≤ 150 MiB, must be sequential, offset in state). Quota: `users/get_space_usage`. Dropbox is case-insensitive: `CaseSensitive` not set; Core rejects creating a name that differs only by case from an existing sibling **on that partition's provider** (checked via `StatAsync` before put) and reports `409`.
+
+### 7.6 Provider hash algorithms for scrub
+
+`Psps.Core.Hashing` implements: MD5, SHA-256, **QuickXorHash** (OneDrive, spec published by Microsoft), **Dropbox content hash** (SHA-256 of concatenated SHA-256s of 4 MiB blocks), and **S3 composite ETag**. Uploads and full scrubs compute all of them in one pass so `blobs.provider_hash` / `provider_hash_kind` hold the value comparable with the blob's current partition (recomputed on migration). Metadata scrub compares the stored value with what `StatAsync` returns.
+
+### 7.7 Box (post-v1)
+
+Same shape as OneDrive; chunked upload API ≥ 20 MB; deferred to IMPLEMENTATION_PLAN M11.
+
+---
+
+## 8. Core services
+
+### 8.1 PlacementEngine (pure)
+
+```csharp
+public sealed class PlacementEngine(IClock clock)
+{
+    public PlacementResult Choose(PlacementRequest req, IReadOnlyList<PartitionSnapshot> partitions, IReadOnlyList<PlacementRule> rules);
+}
+public sealed record PlacementRequest(VirtualPath Path, long? Size, string? OverridePartition, string? ExcludePartitionId);
+public sealed record PlacementResult(PlacementRule? MatchedRule, IReadOnlyList<Candidate> Candidates, IReadOnlyList<Rejected> Rejected);
+```
+
+Implements FS §5.4 exactly. `PartitionSnapshot` is an immutable copy (id, name, state, tags, priority, capacity, used, reserved, headroom). Glob matching: convert to regex once per rule (cached) with `**` = any depth, `*` = within segment, `?`, `[...]`. Rules are validated on `PUT /v1/rules`: unknown partition names/tags → `400 RuleValidation`; `fallback: fail` with empty targets → error.
+
+`ReservationService` wraps the engine: `TryReserve(partitionId, bytes, ownerKind, ownerId)` in one short transaction inserts a `reservations` row and bumps the cached counter (`UPDATE partitions SET reserved_bytes = reserved_bytes + ? WHERE id = ? AND capacity − used − reserved − headroom ≥ ?` → 0 rows means lost the race → roll back, next candidate). `Release(reservationId)` deletes the row and decrements the counter.
+
+### 8.2 NamespaceService
+
+Create folder (mkdir -p in one tx), move (file: index tx + adapter move, compensating index rollback if the adapter fails; folder: see below), copy, delete, list, stat. Every operation is written so that it is safe to re-run (idempotent) because jobs may be retried.
+
+**Folder move detail**: in one transaction the job row is created with `locked_prefixes_json = [old, new]` and the subtree paths are rewritten. The `folder-move` job then, per file in path order with checkpointing: `adapter.MoveAsync(ref → new provider path)` and update `blobs.provider_ref` (for reference nodes there is nothing to move). Until a file's turn, its `provider_ref` still points at the old location, so reads keep working. Because both prefixes are locked, nothing can be written into the vacated old paths or the not-yet-populated new paths, so no clobbering or name conflicts are possible. The job finishes with `DeleteFolderIfEmptyAsync` on each old provider folder, deepest first, on every partition involved, then clears the locks. Folder copy and folder delete use the same lock mechanism (copy locks the destination; delete locks the source and removes folder rows as its final step). Rescan of a partition that has locked prefixes is refused (`JobConflict`).
+
+### 8.3 BlobService / dedup
+
+- `FindLiveBlob(sha256, size)` limited to partitions in `active|readonly`.
+- `AddReference(blob, node)`, `RemoveReference(blob, node)`. The **holder rule** (§3.3): the object always sits at the holder's location. When the holder changes, the object is physically moved (`adapter.MoveAsync`) in the same operation, and if that move fails the triggering operation fails — better a failed delete than a dangling reference. Holder selection, deterministic: the live node with the lexicographically smallest path; if there is no live node, the trashed node with the smallest `trashed_at` then id.
+- Cases: (a) trash/delete the canonical node while live references exist → move object to the new canonical's path, `is_canonical` flips, the trashed node has no `trash_provider_ref`. (b) Trash the last live reference → move object to `.psps-trash/<nodeId>/<name>` (+ sidecar), that node becomes holder. (c) Restore a trashed node while a live canonical exists → it becomes a reference (nothing moves). (d) Restore a trashed node while no live node exists → it becomes canonical: object moves from the holder's trash slot to the restored path; if the restored node was not the holder, the old holder stays trashed without an object. (e) Purge a trashed node that is the holder while `ref_count > 1` → move the object to the next holder's trash slot, then drop the reference; purge of the last reference deletes the object (§8.4).
+
+### 8.4 TrashService
+
+Trash = node with `state = trashed`, `trash_original_path`, `trash_reason`, and — when the node is the blob's holder — `trash_provider_ref` (= location under `.psps-trash/<nodeId>/<name>`). Trashing the holder also writes `.psps-trash/<nodeId>/.psps-meta.json` (`{ originalPath, reason, trashedAt, sha256, size }`) so rescan/rebuild can reconstruct the entry. Restore = §8.3 cases (c)/(d), set `state = live`, recompute `path`, create parent folders. Purge = `RemoveReference`: `ref_count--`; if the purged node was the holder and references remain → re-home per §8.3 (e); if `ref_count` reaches 0 → `adapter.DeleteAsync` (object and sidecar) → delete blob row → `used_bytes -= size`. Import conflicts found by rescan (FS §4.4) are created directly as trashed holder nodes by moving the object into a fresh `.psps-trash/<nodeId>/` slot. `trash-purge` job runs daily.
+
+### 8.5 ShareService
+
+Token = 32 random bytes base64url; store SHA-256. URL = `{publicUrl}/s/{token}`. Password: Argon2id (`Konscious.Security.Cryptography` or `Isopoh` *(agent's choice)*). Download increments `downloads` atomically with `UPDATE … WHERE downloads < max_downloads` semantics.
+
+### 8.6 RebalanceService
+
+`Plan(mode)` produces `moves: [{ blobId, from, to, size }]`. `rules`: for each live blob whose canonical node's path, evaluated by the engine with `ExcludePartitionId = current`, yields a *different* first candidate that is in the rule's explicit targets (not fallback) → move. `even`: greedy — compute target fill ratio, repeatedly move the largest blob from the fullest partition to the emptiest that has room, until every partition is within 2 % of target or no move improves the spread. Plans are stored; `Apply` enqueues a `rebalance` job that executes `migrate` steps sequentially with checkpoints (`moves_done`).
+
+`MigrateBlob(blob, target)`: create a `job` reservation on the target → `BeginUploadAsync` on the target to a temporary name (or `Put` if size ≤ part size) → stream from the source with hashing → verify SHA-256 → move temp to the **holder's location on the target** (the canonical live path, or `.psps-trash/<holderNodeId>/<name>` plus a copied sidecar when the holder is trashed) → commit `blob.partition_id`, `provider_ref`, the holder's `trash_provider_ref` if trashed, `used_bytes` on both partitions, release the reservation → delete the source object (and sidecar). Node paths unchanged. Reads during migration go to the old location until the commit. Migration takes the same path locks as a folder move for the single holder path.
+
+### 8.7 IntegrityService
+
+`Scrub(level, partition?, samplePercent)` job iterates blobs in id order with checkpoint = last blob id. Metadata: `StatAsync` → compare size, provider hash by capability. Full: `OpenReadAsync` → compute all hashes → compare SHA-256. Writes `last_verified_at`, `verify_status`, `verify_detail`. Never deletes/modifies.
+
+### 8.8 IndexService
+
+Snapshot: `VACUUM INTO`, gzip, `PutAsync` to `.psps-index/psps-index-<yyyyMMddTHHmmssZ>.db.gz` on each target partition, record in `index_snapshots`, delete oldest beyond `snapshotsToKeep`. Restore (CLI-side bootstrap, §11 FS): the CLI runs the adapter locally (it references adapter assemblies) to fetch the snapshot, then starts the server with `PSPS_RESTORE_FROM=<file>`.
+
+Rescan: refuse if the partition's paths are under a job lock; `ListAsync(root, recursive: true)` in a streaming fashion; reconcile in batches of 500 against the index by path; `.psps-trash/<nodeId>/` entries are matched by node id or rebuilt from the sidecar; `.psps-index/` is ignored; `.psps-upload-*` temporaries are counted and an `upload-cleanup` job is enqueued; unknown objects are imported or, on path conflict, moved into a trash slot with `reason = import-conflict` (FS §4.4). Produce a report `{ imported, missing, mismatched, conflicts, staleTemporaries }` in the job result. Rescan never deletes.
+
+### 8.9 JobRunner
+
+`BackgroundService` that polls `jobs` every second (or is signalled via a `Channel` when a job is enqueued in-process). Concurrency: global `jobs.maxConcurrent` (default 4); per-partition exclusivity via `partition_ids_json` (a job declares the partitions it performs I/O against; the runner won't start a job whose partitions overlap a running job's, except `health-check`); `drain` and `rebalance` are additionally singletons (at most one of either kind running); path locks (`locked_prefixes_json`) are enforced by the write path, not by the runner. Each job type implements `IJob { Task RunAsync(JobContext ctx, CancellationToken ct); }` with `ctx.Checkpoint(object state)` and `ctx.Progress(...)`. Cancellation = `cancel_requested` flag polled between items. Failures record `error` and stop; there is no automatic retry except for `index-snapshot`/`trash-purge`/`health-check`, which are re-scheduled.
+
+Scheduler: cron expressions (`Cronos` package) evaluated by a `SchedulerService` that enqueues `index-snapshot`, `trash-purge`, `scrub(metadata)`, `scrub(full, sample)`, `health-check`, `upload-cleanup`.
+
+---
+
+## 9. Security
+
+### 9.1 Secrets at rest
+
+`master.key` in `dataDir` (32 random bytes, `0600`, generated on first start unless `PSPS_MASTER_KEY` env is set — hex or base64). `ISecretProtector` = AES-256-GCM with random 96-bit nonce; ciphertext stored as `enc:v1:<base64 nonce||ct||tag>`. Applied to every `config_json` field the adapter's `ConfigSchema` marks `"x-secret": true`, and to `s3_credentials.secret_encrypted`. `schema_meta.master_key_fingerprint` = SHA-256(key)[:16] hex to detect a mismatched key on restore. Losing `master.key` loses the ability to talk to providers (re-add partitions) but not the namespace.
+
+### 9.2 API keys
+
+Bearer parsing → lookup by `prefix` → `CryptographicOperations.FixedTimeEquals(SHA256(token), hash)` → scope → `ClaimsPrincipal` with `scope` claim. Authorization policies `ro`, `rw`, `admin` (hierarchical). `last_used_at` updated at most once per minute per key.
+
+### 9.3 SigV4 (S3 surface)
+
+Implemented in `Psps.Server.Api.S3.Auth.SigV4Verifier`, no external dependency:
+
+- Parse `Authorization: AWS4-HMAC-SHA256 Credential=<akid>/<date>/<region>/s3/aws4_request, SignedHeaders=…, Signature=…` or query params `X-Amz-Algorithm…X-Amz-Signature` (presigned; check `X-Amz-Expires`).
+- Canonical request per AWS spec: method, canonical URI (URI-encode each path segment, S3 style: do **not** double-encode), canonical query (sorted, encoded), canonical headers (lowercase, trimmed, sorted), signed headers, payload hash (`x-amz-content-sha256`: literal hash, `UNSIGNED-PAYLOAD`, or `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`).
+- Accept any region string; require service `s3`; clock skew ≤ 15 min on `x-amz-date`/`Date`.
+- **aws-chunked** streaming payloads (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, and `STREAMING-UNSIGNED-PAYLOAD-TRAILER` used by newer SDKs) are decoded by an `AwsChunkedDecoderStream` that verifies each chunk signature (or trailer checksum) and exposes the decoded body; `x-amz-decoded-content-length` is the real length. This is required for AWS CLI/SDK `PutObject` compatibility and is part of M5, not optional.
+- Virtual-hosted-style detection: if `Host` ends with `.{s3.virtualHostBase}`, strip the bucket from the host and prepend to the path before canonicalisation (the canonical URI is the path as sent).
+- Unit tests use the AWS SigV4 test-suite vectors plus recorded requests from rclone, aws-cli and the .NET SDK.
+
+### 9.4 Hardening
+
+- Share endpoint: rate limit per IP (`share.rateLimitPerMinute`) and per token (10/min) via `Microsoft.AspNetCore.RateLimiting`; failed password attempts counted per token, lock 15 min after 10.
+- Request size limits: REST single-shot and part uploads unlimited body (streamed) but `Content-Length` required; JSON bodies ≤ 1 MiB; S3 `PutObject` ≤ 5 GiB single request (`EntityTooLarge`).
+- Path validation before any DB or adapter call; `VirtualPath.Parse` is the only constructor.
+- Forwarded headers processed only when `RemoteIpAddress ∈ server.trustedProxies`.
+- Logs: Serilog with a destructuring policy that redacts any property named like `*secret*`, `*token*`, `*key*`, `authorization`.
+- Security headers on share responses: `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox`, `Content-Disposition: attachment` always (never render in-browser).
+- CI: `dotnet list package --vulnerable`, CodeQL or Semgrep default rules.
+
+---
+
+## 10. HTTP layer
+
+### 10.1 REST (`/v1`)
+
+Minimal APIs grouped per feature (`MapFilesEndpoints`, `MapUploadsEndpoints`, …) with `TypedResults`. Request DTOs are records validated with `System.ComponentModel.DataAnnotations` + a tiny validator filter. Errors: an `IExceptionHandler` maps Core exceptions to the FS §15 envelope; unknown exceptions → `500 Internal` with request id and full log. `X-Request-Id` middleware first in pipeline. OpenAPI document generated (`Microsoft.AspNetCore.OpenApi`) and served at `/openapi/v1.json` for the client generator and for the user.
+
+### 10.2 S3 (`/` for path-style, host-based for virtual-hosted)
+
+A single `S3Router` endpoint catches `/{bucket?}/{**key}` after the REST and share routes (they take precedence; bucket names cannot be `v1`, `s`, `healthz`, `readyz`, `metrics`, `openapi` — reserved and rejected by `CreateBucket`). Dispatches on method + query keys (`?uploads`, `?uploadId=`, `?partNumber=`, `?delete`, `?location`, `?versioning`, `?acl`, `?tagging`, `?list-type=2`). Responses are XML written with `XmlWriter` (no serialiser reflection) using the exact element names/namespaces S3 uses (`http://s3.amazonaws.com/doc/2006-03-01/`). Response headers always: `x-amz-request-id`, `x-amz-id-2`, `Date`, `Server: psps`.
+
+ETag quoting, `Last-Modified` in RFC 1123, `Content-Type` default `binary/octet-stream`, `ListObjectsV2` `EncodingType=url` support, `MaxKeys` ≤ 1000, `ContinuationToken` = our cursor. `KeyCount`, `IsTruncated`, `Prefix`, `Delimiter`, `StartAfter` all honoured.
+
+### 10.3 Streaming correctness
+
+- Uploads: disable request body buffering (`IHttpMaxRequestBodySizeFeature.MaxRequestBodySize = null`, `MinRequestBodyDataRate` relaxed for slow clients).
+- Downloads: `Response.Headers.ContentLength` set before the first write; `Response.BodyWriter`/`CopyToAsync` with `HttpContext.RequestAborted`.
+- Kestrel `AllowSynchronousIO=false`; every adapter stream must be truly async.
+
+---
+
+## 11. CLI (Psps.Cli)
+
+System.CommandLine with a `RootCommand` mirroring FS §17. Shared `PspsClient` (generated or hand-written from the OpenAPI document — hand-written is fine; ~40 methods). Progress with `Spectre.Console` progress bars (*agent's choice*: keep it optional/dependency-light). `cp` chooses single-shot vs resumable by size; resumable state (uploadId, path, size, sha256) is persisted in `~/.cache/psps/uploads.json` so a re-run of the same `cp` resumes. `sync` computes local SHA-256 lazily (size+mtime first, hash only when needed) and uses `POST /v1/files/link` to skip transfers whose hash already exists remotely. `partition add` for OAuth providers hosts the loopback redirect listener; the CLI links the adapter assemblies to run OAuth flows and `index restore` locally. `serve` calls `Psps.Server.Program.RunAsync(args)`.
+
+Exit codes: 0 ok, 1 generic, 2 usage, 3 not found, 4 conflict, 5 insufficient storage, 6 auth, 7 provider error.
+
+---
+
+## 12. Configuration and deployment
+
+- `IConfiguration` from env (`PSPS_` prefix, `__` separator), `appsettings.json` in `dataDir`, then `settings` table overrides for runtime-tunables (`IOptionsMonitor` refreshed on `PATCH /v1/config`).
+- Docker image: `mcr.microsoft.com/dotnet/aspnet:10.0` runtime, non-root user, `/data` volume, `EXPOSE 8080`, healthcheck `curl -f localhost:8080/healthz`.
+- `docker-compose.yml`: `psps` + `caddy` (auto-TLS from `PSPS_PUBLIC_HOST`), plus a `dev` profile with `minio` and two `localfs` volumes pre-registered via `PSPS_SEED_PARTITIONS` JSON for zero-setup local development.
+- `Caddyfile` reverse-proxies `https://{host}` and `https://*.{host}` (wildcard for virtual-hosted S3 requires DNS challenge — documented as optional; path-style works without it) to `psps:8080`, with `request_body { max_size 0 }` and streaming (`flush_interval -1`).
+
+---
+
+## 13. Observability
+
+- Serilog JSON to stdout; request logging with method, route, status, bytes, duration, request id, api key prefix (never the key).
+- `prometheus-net`: `psps_requests_total{api,route,status}`, `psps_transfer_bytes_total{direction,partition}`, `psps_provider_requests_total{provider,partition,outcome}`, `psps_partition_free_bytes{partition}`, `psps_jobs{kind,status}`, `psps_upload_sessions_active`, `psps_part_buffer_bytes`.
+- `GET /v1/status` is the human view of the same numbers.
+- OpenTelemetry tracing *(optional, agent's choice)* with `ActivitySource` per service; no exporter configured by default.
+
+---
+
+## 14. Testing strategy
+
+| Layer | What | Tooling |
+|---|---|---|
+| Unit (`Psps.Core.Tests`) | `VirtualPath` parsing/normalisation edge cases; `PlacementEngine` against tabular scenarios (rules, tags, headroom, unknown size, override, exclude); dedup canonical-promotion state machine with a fake adapter; SigV4 canonicalisation vectors; aws-chunked decoder; QuickXor/Dropbox hash vectors; glob → regex. | xunit, FluentAssertions |
+| Adapter contract (`Psps.Adapters.Contract`) | Abstract `StorageAdapterContractTests` with ~40 tests: put/stat/list/read/range/move/copy/delete/folders/unicode names/concurrent mkdir/resumable begin-write-serialize-resume-complete/abort/quota/error mapping (404 → NotFound). Concrete runs: LocalFs (temp dir), S3 (Testcontainers MinIO). | xunit, Testcontainers |
+| Live (`Psps.Adapters.Live`) | Same contract suite against real Drive/R2/AWS/B2/OneDrive/Dropbox when `PSPS_LIVE_<PROVIDER>_CONFIG` env is set. Run manually before releases. | — |
+| Integration (`Psps.Server.Tests`) | `WebApplicationFactory` with a temp `dataDir` and 3 LocalFs partitions; every FS §20 acceptance scenario that doesn't need a real provider, executed via `Psps.Client`; restart-resume tests by disposing and recreating the factory over the same `dataDir`. | xunit |
+| S3 conformance (`Psps.S3Conformance`) | Starts the server, runs `rclone` (`copy`, `sync`, `check`, `lsl`, `cryptcheck`-free) and `aws s3` (`cp`, `sync`, `ls`, `rm`, `api head-object`) in a Docker container against it; asserts exit codes and `rclone check` output. Also the AWS .NET SDK `TransferUtility` upload of a 200 MiB file with concurrency 4 (exercises out-of-order parts). | Testcontainers, `rclone/rclone` image, `amazon/aws-cli` image |
+| Fault injection | `FaultyAdapter` decorator (used in unit + integration) that injects `StorageQuotaExceeded`, `StorageUnavailable`, latency, and truncated reads at configurable points to test fallback, breaker, and size-mismatch handling. | — |
+| Performance smoke | 1 GiB upload/download through the proxy to LocalFs with `Stopwatch`; assert peak working set < 300 MiB (`Process.PeakWorkingSet64`). | xunit (`[Trait("perf")]`) |
+
+CI (`ci.yml`): build (warnings as errors) → unit + index + contract(LocalFs, MinIO) + integration → conformance (needs Docker) → publish image on tag. Live tests are a separate manual workflow.
+
+---
+
+## 15. Open points deferred (with defaults chosen)
+
+| Topic | Default in v1 | Revisit when |
+|---|---|---|
+| Folder shares | files only | first request |
+| Web UI | none (S3 tools / CLI) | after v1 |
+| Multi-user | none | never in this codebase's v1 design; auth layer is scope-based so users could be added later |
+| Per-partition encryption | none (ADR-0002) | if a "sensitive" volume is wanted, add as an adapter decorator later |
+| Box adapter | post-v1 | M11 |
