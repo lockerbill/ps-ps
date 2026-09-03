@@ -1,0 +1,157 @@
+using System.Runtime.CompilerServices;
+using Microsoft.EntityFrameworkCore;
+using Psps.Core.Abstractions.Index;
+using Psps.Core.Domain;
+using Psps.Core.Paths;
+
+namespace Psps.Index.Repositories;
+
+internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
+{
+    private const int StreamBatchSize = 500;
+
+    public async Task<Node?> GetByIdAsync(string id, CancellationToken ct) =>
+        await db.Nodes.AsNoTracking().FirstOrDefaultAsync(n => n.Id == id, ct).ConfigureAwait(false);
+
+    public async Task<Node?> GetLiveByPathAsync(VirtualPath path, CancellationToken ct) =>
+        await db.Nodes.AsNoTracking()
+            .FirstOrDefaultAsync(n => n.State == NodeState.Live && n.Path == path.Value, ct)
+            .ConfigureAwait(false);
+
+    public async Task<IReadOnlyList<Node>> GetLiveByPathsAsync(IReadOnlyCollection<VirtualPath> paths, CancellationToken ct)
+    {
+        var values = paths.Select(p => p.Value).ToArray();
+        return await db.Nodes.AsNoTracking()
+            .Where(n => n.State == NodeState.Live && values.Contains(n.Path))
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<Page<Node>> ListChildrenAsync(string? parentId, string? cursor, int limit, CancellationToken ct)
+    {
+        var query = db.Nodes.AsNoTracking().Where(n => n.State == NodeState.Live && n.ParentId == parentId);
+
+        if (cursor is not null)
+        {
+            var lastName = Base64UrlCursor.Decode(cursor);
+            query = query.Where(n => n.Name.CompareTo(lastName) > 0);
+        }
+
+        var items = await query.OrderBy(n => n.Name).Take(limit).ToListAsync(ct).ConfigureAwait(false);
+        var nextCursor = items.Count == limit ? Base64UrlCursor.Encode(items[^1].Name) : null;
+        return new Page<Node>(items, nextCursor);
+    }
+
+    public async Task<Page<Node>> ListSubtreeAsync(VirtualPath root, string? cursor, int limit, CancellationToken ct)
+    {
+        var query = LiveSubtreeQuery(root);
+
+        if (cursor is not null)
+        {
+            var lastPath = Base64UrlCursor.Decode(cursor);
+            query = query.Where(n => n.Path.CompareTo(lastPath) > 0);
+        }
+
+        var items = await query.OrderBy(n => n.Path).Take(limit).ToListAsync(ct).ConfigureAwait(false);
+        var nextCursor = items.Count == limit ? Base64UrlCursor.Encode(items[^1].Path) : null;
+        return new Page<Node>(items, nextCursor);
+    }
+
+    public async Task<int> CountLiveFilesUnderAsync(VirtualPath root, CancellationToken ct) =>
+        await LiveSubtreeQuery(root).CountAsync(n => n.Kind == NodeKind.File, ct).ConfigureAwait(false);
+
+    public async Task<bool> HasLiveChildrenAsync(string nodeId, CancellationToken ct) =>
+        await db.Nodes.AsNoTracking()
+            .AnyAsync(n => n.State == NodeState.Live && n.ParentId == nodeId, ct)
+            .ConfigureAwait(false);
+
+    public async Task AddAsync(Node node, CancellationToken ct)
+    {
+        db.Nodes.Add(node);
+        await db.SaveChangesMappingUniqueViolationAsync(ct).ConfigureAwait(false);
+    }
+
+    public async Task UpdateAsync(Node node, CancellationToken ct)
+    {
+        db.Nodes.Update(node);
+        await db.SaveChangesMappingUniqueViolationAsync(ct).ConfigureAwait(false);
+    }
+
+    public async Task DeleteAsync(string id, CancellationToken ct)
+    {
+        var node = await db.Nodes.FirstOrDefaultAsync(n => n.Id == id, ct).ConfigureAwait(false);
+        if (node is null)
+        {
+            return;
+        }
+
+        db.Nodes.Remove(node);
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>DS §3.3: rewrites only the `path` column for <paramref name="oldRoot"/> and its descendants
+    /// to the <paramref name="newRoot"/> prefix, in one UPDATE. It does NOT touch the moved node's own
+    /// `Name`/`ParentId` — the caller updates those separately via <see cref="UpdateAsync"/>. `LIKE` is
+    /// case-insensitive in SQLite for ASCII, so descendants are matched with an exact `substr` prefix
+    /// comparison instead.</summary>
+    public async Task RewriteSubtreePathsAsync(VirtualPath oldRoot, VirtualPath newRoot, CancellationToken ct)
+    {
+        var oldValue = oldRoot.Value;
+        var newValue = newRoot.Value;
+        var oldPrefix = oldValue + "/";
+
+        await db.Database.ExecuteSqlInterpolatedAsync(
+                $"""
+                 UPDATE nodes
+                 SET path = {newValue} || substr(path, {oldValue.Length + 1})
+                 WHERE path = {oldValue} OR substr(path, 1, {oldPrefix.Length}) = {oldPrefix}
+                 """,
+                ct)
+            .ConfigureAwait(false);
+    }
+
+    public async IAsyncEnumerable<Node> StreamLiveFilesUnderAsync(VirtualPath root, [EnumeratorCancellation] CancellationToken ct)
+    {
+        string? lastPath = null;
+
+        while (true)
+        {
+            var query = LiveSubtreeQuery(root).Where(n => n.Kind == NodeKind.File);
+            if (lastPath is not null)
+            {
+                var boundary = lastPath;
+                query = query.Where(n => n.Path.CompareTo(boundary) > 0);
+            }
+
+            var batch = await query.OrderBy(n => n.Path).Take(StreamBatchSize).ToListAsync(ct).ConfigureAwait(false);
+            if (batch.Count == 0)
+            {
+                yield break;
+            }
+
+            foreach (var node in batch)
+            {
+                yield return node;
+            }
+
+            lastPath = batch[^1].Path;
+            if (batch.Count < StreamBatchSize)
+            {
+                yield break;
+            }
+        }
+    }
+
+    /// <summary>Live nodes whose path starts with <paramref name="root"/> + "/", excluding root itself.
+    /// Uses an exact `substr` prefix match rather than `LIKE`/`StartsWith` (case-insensitive for ASCII in
+    /// SQLite) or a client-evaluated prefix, so it composes as ordinary SQL for further filtering/ordering.</summary>
+    private IQueryable<Node> LiveSubtreeQuery(VirtualPath root)
+    {
+        var prefix = root.IsRoot ? "/" : root.Value + "/";
+        var prefixLength = prefix.Length;
+
+        return db.Nodes
+            .FromSqlInterpolated($"SELECT * FROM nodes WHERE state = 0 AND substr(path, 1, {prefixLength}) = {prefix}")
+            .AsNoTracking();
+    }
+}

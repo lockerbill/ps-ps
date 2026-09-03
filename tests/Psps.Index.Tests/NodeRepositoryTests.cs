@@ -1,0 +1,236 @@
+using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
+using Psps.Core.Abstractions.Index;
+using Psps.Core.Domain;
+using Psps.Core.Errors;
+using Psps.Core.Ids;
+using Psps.Core.Paths;
+
+namespace Psps.Index.Tests;
+
+public sealed class NodeRepositoryTests(SqliteFixture fixture) : IClassFixture<SqliteFixture>
+{
+    private static Node NewNode(string? parentId, string name, string path, NodeKind kind = NodeKind.Folder) =>
+        new()
+        {
+            Id = Id.New(Id.Node),
+            ParentId = parentId,
+            Name = name,
+            Kind = kind,
+            Path = path,
+            State = NodeState.Live,
+            Mtime = DateTimeOffset.UtcNow,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        };
+
+    [Fact]
+    public async Task AddAsync_then_GetByIdAsync_and_GetLiveByPathAsync_return_the_node()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<INodeRepository>();
+
+        var node = NewNode(null, "vol-basic", "/vol-basic");
+        await repo.AddAsync(node, CancellationToken.None);
+
+        var byId = await repo.GetByIdAsync(node.Id, CancellationToken.None);
+        var byPath = await repo.GetLiveByPathAsync(VirtualPath.Parse("/vol-basic"), CancellationToken.None);
+
+        byId.Should().NotBeNull();
+        byId!.Name.Should().Be("vol-basic");
+        byPath.Should().NotBeNull();
+        byPath!.Id.Should().Be(node.Id);
+    }
+
+    [Fact]
+    public async Task GetLiveByPathsAsync_returns_only_the_matching_live_nodes()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<INodeRepository>();
+
+        var a = NewNode(null, "batch-a", "/batch-a");
+        var b = NewNode(null, "batch-b", "/batch-b");
+        await repo.AddAsync(a, CancellationToken.None);
+        await repo.AddAsync(b, CancellationToken.None);
+
+        var result = await repo.GetLiveByPathsAsync(
+            [VirtualPath.Parse("/batch-a"), VirtualPath.Parse("/batch-b"), VirtualPath.Parse("/batch-missing")],
+            CancellationToken.None);
+
+        result.Select(n => n.Path).Should().BeEquivalentTo("/batch-a", "/batch-b");
+    }
+
+    [Fact]
+    public async Task ListChildrenAsync_orders_by_BINARY_collation_uppercase_before_lowercase()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<INodeRepository>();
+
+        var parent = NewNode(null, "order-parent", "/order-parent");
+        await repo.AddAsync(parent, CancellationToken.None);
+        await repo.AddAsync(NewNode(parent.Id, "a", "/order-parent/a"), CancellationToken.None);
+        await repo.AddAsync(NewNode(parent.Id, "B", "/order-parent/B"), CancellationToken.None);
+
+        var page = await repo.ListChildrenAsync(parent.Id, cursor: null, limit: 10, CancellationToken.None);
+
+        // Byte order (SQLite BINARY collation): 'B' (0x42) sorts before 'a' (0x61).
+        page.Items.Select(n => n.Name).Should().Equal("B", "a");
+    }
+
+    [Fact]
+    public async Task ListChildrenAsync_pages_with_a_cursor()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<INodeRepository>();
+
+        var parent = NewNode(null, "page-parent", "/page-parent");
+        await repo.AddAsync(parent, CancellationToken.None);
+        await repo.AddAsync(NewNode(parent.Id, "c1", "/page-parent/c1"), CancellationToken.None);
+        await repo.AddAsync(NewNode(parent.Id, "c2", "/page-parent/c2"), CancellationToken.None);
+        await repo.AddAsync(NewNode(parent.Id, "c3", "/page-parent/c3"), CancellationToken.None);
+
+        var firstPage = await repo.ListChildrenAsync(parent.Id, cursor: null, limit: 2, CancellationToken.None);
+        firstPage.Items.Select(n => n.Name).Should().Equal("c1", "c2");
+        firstPage.NextCursor.Should().NotBeNull();
+
+        var secondPage = await repo.ListChildrenAsync(parent.Id, firstPage.NextCursor, limit: 2, CancellationToken.None);
+        secondPage.Items.Select(n => n.Name).Should().Equal("c3");
+        secondPage.NextCursor.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task ListChildrenAsync_with_null_parentId_lists_volumes()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<INodeRepository>();
+
+        var volume = NewNode(null, "volumes-probe", "/volumes-probe");
+        await repo.AddAsync(volume, CancellationToken.None);
+
+        var page = await repo.ListChildrenAsync(parentId: null, cursor: null, limit: 1000, CancellationToken.None);
+
+        page.Items.Select(n => n.Id).Should().Contain(volume.Id);
+    }
+
+    [Fact]
+    public async Task ListSubtreeAsync_is_path_ordered_and_excludes_the_root_itself()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<INodeRepository>();
+
+        var root = NewNode(null, "subtree-root", "/subtree-root");
+        var child = NewNode(root.Id, "a", "/subtree-root/a");
+        var grandchild = NewNode(child.Id, "b", "/subtree-root/a/b", NodeKind.File);
+        // A sibling volume that merely shares a prefix must never be mistaken for a descendant.
+        var sibling = NewNode(null, "subtree-root2", "/subtree-root2");
+
+        await repo.AddAsync(root, CancellationToken.None);
+        await repo.AddAsync(child, CancellationToken.None);
+        await repo.AddAsync(grandchild, CancellationToken.None);
+        await repo.AddAsync(sibling, CancellationToken.None);
+
+        var page = await repo.ListSubtreeAsync(VirtualPath.Parse("/subtree-root"), cursor: null, limit: 100, CancellationToken.None);
+
+        page.Items.Select(n => n.Path).Should().Equal("/subtree-root/a", "/subtree-root/a/b");
+    }
+
+    [Fact]
+    public async Task CountLiveFilesUnderAsync_counts_only_files_recursively()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<INodeRepository>();
+
+        var root = NewNode(null, "count-root", "/count-root");
+        var folder = NewNode(root.Id, "sub", "/count-root/sub");
+        var file1 = NewNode(root.Id, "f1", "/count-root/f1", NodeKind.File);
+        var file2 = NewNode(folder.Id, "f2", "/count-root/sub/f2", NodeKind.File);
+
+        await repo.AddAsync(root, CancellationToken.None);
+        await repo.AddAsync(folder, CancellationToken.None);
+        await repo.AddAsync(file1, CancellationToken.None);
+        await repo.AddAsync(file2, CancellationToken.None);
+
+        var count = await repo.CountLiveFilesUnderAsync(VirtualPath.Parse("/count-root"), CancellationToken.None);
+
+        count.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task HasLiveChildrenAsync_reflects_live_children_only()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<INodeRepository>();
+
+        var empty = NewNode(null, "haschild-empty", "/haschild-empty");
+        var withChild = NewNode(null, "haschild-full", "/haschild-full");
+        var child = NewNode(withChild.Id, "c", "/haschild-full/c", NodeKind.File);
+
+        await repo.AddAsync(empty, CancellationToken.None);
+        await repo.AddAsync(withChild, CancellationToken.None);
+        await repo.AddAsync(child, CancellationToken.None);
+
+        (await repo.HasLiveChildrenAsync(empty.Id, CancellationToken.None)).Should().BeFalse();
+        (await repo.HasLiveChildrenAsync(withChild.Id, CancellationToken.None)).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task AddAsync_duplicate_live_path_throws_AlreadyExistsException()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<INodeRepository>();
+
+        await repo.AddAsync(NewNode(null, "dup", "/dup-path"), CancellationToken.None);
+
+        var act = () => repo.AddAsync(NewNode(null, "dup", "/dup-path"), CancellationToken.None);
+
+        await act.Should().ThrowAsync<AlreadyExistsException>();
+    }
+
+    [Fact]
+    public async Task RewriteSubtreePathsAsync_rewrites_root_and_descendant_paths_only()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<INodeRepository>();
+
+        var root = NewNode(null, "rwsrc", "/rwsrc");
+        var child = NewNode(root.Id, "child", "/rwsrc/child", NodeKind.File);
+        var sibling = NewNode(null, "rwsrc-other", "/rwsrc-other");
+
+        await repo.AddAsync(root, CancellationToken.None);
+        await repo.AddAsync(child, CancellationToken.None);
+        await repo.AddAsync(sibling, CancellationToken.None);
+
+        await repo.RewriteSubtreePathsAsync(VirtualPath.Parse("/rwsrc"), VirtualPath.Parse("/rwdst"), CancellationToken.None);
+
+        var updatedRoot = await repo.GetByIdAsync(root.Id, CancellationToken.None);
+        var updatedChild = await repo.GetByIdAsync(child.Id, CancellationToken.None);
+        var updatedSibling = await repo.GetByIdAsync(sibling.Id, CancellationToken.None);
+
+        updatedRoot!.Path.Should().Be("/rwdst");
+        // The method rewrites only the path column; the caller updates Name/ParentId separately.
+        updatedRoot.Name.Should().Be("rwsrc");
+        updatedChild!.Path.Should().Be("/rwdst/child");
+        updatedSibling!.Path.Should().Be("/rwsrc-other");
+    }
+
+    [Fact]
+    public async Task StreamLiveFilesUnderAsync_streams_files_in_path_order()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<INodeRepository>();
+
+        var root = NewNode(null, "stream-root", "/stream-root");
+        await repo.AddAsync(root, CancellationToken.None);
+        await repo.AddAsync(NewNode(root.Id, "z", "/stream-root/z", NodeKind.File), CancellationToken.None);
+        await repo.AddAsync(NewNode(root.Id, "a", "/stream-root/a", NodeKind.File), CancellationToken.None);
+        await repo.AddAsync(NewNode(root.Id, "m", "/stream-root/m", NodeKind.File), CancellationToken.None);
+
+        var paths = new List<string>();
+        await foreach (var node in repo.StreamLiveFilesUnderAsync(VirtualPath.Parse("/stream-root"), CancellationToken.None))
+        {
+            paths.Add(node.Path);
+        }
+
+        paths.Should().Equal("/stream-root/a", "/stream-root/m", "/stream-root/z");
+    }
+}
