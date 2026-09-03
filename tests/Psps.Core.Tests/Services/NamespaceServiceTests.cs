@@ -172,6 +172,38 @@ public sealed class NamespaceServiceTests
     }
 
     [Fact]
+    public async Task MoveAsync_overwrite_compensates_fully_when_the_adapter_move_throws()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        var source = await TestSupport.UploadAsync(harness, "/vol/a.txt", "source bytes"u8.ToArray());
+        var destination = await TestSupport.UploadAsync(harness, "/vol/b.txt", "old destination"u8.ToArray());
+        var usedBytesBefore = partition.UsedBytes;
+        adapter.ThrowOn = (op, path) => op == "move" ? new IOException("boom") : null;
+
+        var act = () => harness.Namespace.MoveAsync(
+            VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<IOException>();
+
+        // Source restored to its original path.
+        var restoredSource = await harness.Namespace.StatAsync(VirtualPath.Parse("/vol/a.txt"), TestContext.Current.CancellationToken);
+        restoredSource.Node.Id.Should().Be(source.Node.Node.Id);
+
+        // Destination fully restored: same node/blob rows, and used bytes back to what they were beforehand.
+        var restoredDestination = await harness.Namespace.StatAsync(VirtualPath.Parse("/vol/b.txt"), TestContext.Current.CancellationToken);
+        restoredDestination.Node.Id.Should().Be(destination.Node.Node.Id);
+        restoredDestination.Blob!.Id.Should().Be(destination.Node.Blob!.Id);
+        harness.Index.Blobs.Should().ContainKey(destination.Node.Blob.Id);
+        partition.UsedBytes.Should().Be(usedBytesBefore);
+
+        // Both objects are still physically present on the provider — the failed move never touched either.
+        adapter.Objects["vol/a.txt"].Should().Equal("source bytes"u8.ToArray());
+        adapter.Objects["vol/b.txt"].Should().Equal("old destination"u8.ToArray());
+    }
+
+    [Fact]
     public async Task MoveAsync_folder_rewrites_the_subtree_and_moves_every_file()
     {
         var harness = new ServiceTestHarness();
@@ -332,6 +364,11 @@ public sealed class NamespaceServiceTests
         var destination = await TestSupport.UploadAsync(harness, "/vol/b.txt", "old destination"u8.ToArray(), partitionOverride: "p2");
         var destinationRef = destination.Node.Blob!.ProviderRef;
 
+        // Isolate the move's own calls: both setup uploads above already recorded their own "move" (temp ->
+        // final) into the shared log, which would otherwise make any "some move happened before some delete"
+        // check trivially true regardless of whether THIS move's own move/delete are correctly ordered.
+        sharedLog.Clear();
+
         var moved = await harness.Namespace.MoveAsync(
             VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
 
@@ -342,10 +379,14 @@ public sealed class NamespaceServiceTests
         harness.Index.Blobs.Should().NotContainKey(destination.Node.Blob.Id);
         partition2.UsedBytes.Should().Be(0);
 
-        var moveIndex = sharedLog.FindIndex(c => c.StartsWith("move ", StringComparison.Ordinal));
-        var deleteIndex = sharedLog.FindIndex(c => c.StartsWith("delete ", StringComparison.Ordinal));
+        // The source's own move into its final path (on partition1) must precede the destination's delete
+        // (on partition2) — pinned to the exact move/delete this move makes, and the delete must be the very
+        // last adapter call of all.
+        var moveIndex = sharedLog.FindIndex(c => c == "move vol/a.txt -> vol/b.txt");
+        var deleteIndex = sharedLog.FindIndex(c => c == $"delete {destinationRef}");
         moveIndex.Should().BeGreaterThanOrEqualTo(0);
         deleteIndex.Should().BeGreaterThan(moveIndex, "the destination's own object must only be deleted after the move committed the new content");
+        deleteIndex.Should().Be(sharedLog.Count - 1, "the destination's delete must be the last adapter call this move makes");
     }
 
     [Fact]
@@ -494,5 +535,26 @@ public sealed class NamespaceServiceTests
         adapter.Objects["vol/b.txt"].Should().Equal("destination"u8.ToArray());
         harness.Index.Nodes.Should().ContainKey(destinationUpload.Node.Node.Id);
         harness.Index.Blobs.Should().ContainKey(destinationUpload.Node.Blob!.Id);
+    }
+
+    [Fact]
+    public async Task CopyAsync_overwrite_completes_even_when_the_destination_delete_throws()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        await TestSupport.UploadAsync(harness, "/vol/a.txt", "source"u8.ToArray());
+        var destination = await TestSupport.UploadAsync(harness, "/vol/b.txt", "old destination"u8.ToArray());
+        adapter.ThrowOn = (op, path) => op == "delete" ? new IOException("boom") : null;
+
+        var copy = await harness.Namespace.CopyAsync(
+            VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
+
+        copy.Node.Path.Should().Be("/vol/b.txt");
+        adapter.Objects["vol/b.txt"].Should().Equal("source"u8.ToArray());
+        adapter.Objects.Keys.Should().NotContain(k => k.Contains(".psps-upload-", StringComparison.Ordinal));
+        harness.Index.Nodes.Should().NotContainKey(destination.Node.Node.Id);
+        harness.Index.Blobs.Should().NotContainKey(destination.Node.Blob!.Id);
+        harness.Index.Nodes.Should().ContainKey(copy.Node.Id);
     }
 }

@@ -100,8 +100,11 @@ public sealed partial class NamespaceService
     }
 
     /// <summary>M1 runs this synchronously and without checkpointing; a mid-move failure can leave some
-    /// files already moved on their provider while the index has already committed the new paths (index and
-    /// provider are reconciled by rescan). M6 turns this into a resumable, lock-guarded job (DS §8.2).</summary>
+    /// files already moved on their provider while the index has already committed the new paths, and — if
+    /// this move overwrote a destination file — with no compensation for that purge either: unlike the
+    /// single-file <see cref="MoveFileAsync"/> path, restoring a potentially large already-rewritten subtree
+    /// on top of the failure isn't cheap enough to do inline here. M6 converts this whole synchronous path
+    /// into a checkpointed, resumable, lock-guarded job (DS §8.2) that can compensate correctly.</summary>
     private async Task<NodeInfo> MoveFolderAsync(Node source, VirtualPath from, VirtualPath to, Node? destination, CancellationToken ct)
     {
         Blob? destinationBlob = null;

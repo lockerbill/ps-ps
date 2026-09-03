@@ -123,6 +123,11 @@ public sealed class UploadServiceTests
         var first = await TestSupport.UploadAsync(harness, "/vol/file.txt", "one two three"u8.ToArray(), partitionOverride: "p1");
         var oldRef = first.Node.Blob!.ProviderRef;
 
+        // Isolate the overwrite upload's own calls: the setup upload above already recorded a "move" of its
+        // own into the shared log, which would otherwise make any "some move happened before some delete"
+        // check trivially true regardless of whether THIS upload's move/delete are correctly ordered.
+        sharedLog.Clear();
+
         var second = await TestSupport.UploadAsync(harness, "/vol/file.txt", "four"u8.ToArray(), partitionOverride: "p2");
 
         second.Node.Blob!.PartitionId.Should().Be(partition2.Id);
@@ -132,13 +137,15 @@ public sealed class UploadServiceTests
         partition1.UsedBytes.Should().Be(0);
         partition2.UsedBytes.Should().Be(4);
 
-        // The old object's delete (on partition1) must come after the new content's move (on partition2) —
-        // otherwise a failure between the two would leave the old content unrecoverable while the index
-        // still pointed at it.
-        var moveIndex = sharedLog.FindIndex(c => c.StartsWith("move ", StringComparison.Ordinal));
-        var deleteIndex = sharedLog.FindIndex(c => c.StartsWith("delete ", StringComparison.Ordinal));
+        // The new content's move into its final path (on partition2) must precede the old object's delete
+        // (on partition1) — otherwise a failure between the two would leave the old content unrecoverable
+        // while the index still pointed at it. Pinned to the exact move/delete this upload makes, not just
+        // "some move happened somewhere" — and the delete must be the very last adapter call of all.
+        var moveIndex = sharedLog.FindIndex(c => c.StartsWith("move ", StringComparison.Ordinal) && c.EndsWith("-> vol/file.txt", StringComparison.Ordinal));
+        var deleteIndex = sharedLog.FindIndex(c => c == $"delete {oldRef}");
         moveIndex.Should().BeGreaterThanOrEqualTo(0);
         deleteIndex.Should().BeGreaterThan(moveIndex);
+        deleteIndex.Should().Be(sharedLog.Count - 1, "the old object's delete must be the last adapter call this overwrite makes");
     }
 
     [Fact]

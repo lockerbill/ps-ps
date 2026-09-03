@@ -198,7 +198,9 @@ public sealed class UploadService(
             // The content already moved into place at `path`'s provider location before the index commit
             // failed. A brand-new file has no index row at all yet, so the object is a safe-to-delete orphan;
             // an overwrite's object now holds the NEW bytes at what the (rolled-back) index still thinks is
-            // the OLD blob's location — deleting it would be worse than leaving the mismatch for a rescan.
+            // the OLD blob's location — deleting it would destroy data with no compensating benefit, so it
+            // is left in place and logged loudly instead (M1 has no automated reconciliation for this; a
+            // later milestone's integrity scrub is the eventual fix, not anything running today).
             if (existing is null)
             {
                 try
@@ -212,7 +214,7 @@ public sealed class UploadService(
             }
             else
             {
-                log.LogError(ex, "Upload to {Path} moved new content into place but the index commit failed; object and index are inconsistent until the next rescan", path);
+                log.LogError(ex, "Upload to {Path} moved new content into place but the index commit failed; object and index are inconsistent and need manual reconciliation", path);
             }
 
             throw;
@@ -234,7 +236,8 @@ public sealed class UploadService(
             catch (Exception ex)
             {
                 // Best effort: the new content is already committed; a stray object on another partition is
-                // a job for rescan/scrub, not a reason to fail an otherwise-successful upload.
+                // a problem for a later milestone's integrity scrub to catch, not a reason to fail an
+                // otherwise-successful upload.
                 log.LogWarning(ex, "Failed to delete the old object on partition {Partition} during a cross-partition overwrite of {Path}", oldPartition.Name, path);
             }
         }
