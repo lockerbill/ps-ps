@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
+using Psps.Core.Domain;
 using Psps.Server.Tests.Support;
 
 namespace Psps.Server.Tests;
@@ -44,7 +45,7 @@ public sealed class AuthTests : IAsyncLifetime
     public async Task Ro_key_put_returns_403_forbidden()
     {
         var ct = TestContext.Current.CancellationToken;
-        var roToken = await _factory.CreateKeyAsync("ro");
+        var roToken = await _factory.CreateKeyAsync(ApiScope.Ro);
         using var client = _factory.CreateClient(roToken);
 
         using var response = await client.PutContentAsync("/vol/ro-blocked.bin", TestData.RandomBytes(8), ct: ct);
@@ -61,7 +62,7 @@ public sealed class AuthTests : IAsyncLifetime
         using var admin = _factory.CreateClient();
         using (await admin.PutContentAsync("/vol/ro-readable.bin", TestData.RandomBytes(8), ct: ct)) { }
 
-        var roToken = await _factory.CreateKeyAsync("ro");
+        var roToken = await _factory.CreateKeyAsync(ApiScope.Ro);
         using var roClient = _factory.CreateClient(roToken);
         using var response = await roClient.GetAsync(HttpExtensions.ContentUri("/vol/ro-readable.bin"), ct);
 
@@ -74,7 +75,7 @@ public sealed class AuthTests : IAsyncLifetime
         var ct = TestContext.Current.CancellationToken;
         using var admin = _factory.CreateClient();
         var keyName = "revoke-me-" + Guid.NewGuid().ToString("N");
-        var token = await _factory.CreateKeyAsync("ro", keyName);
+        var token = await _factory.CreateKeyAsync(ApiScope.Ro, keyName);
 
         using var listResponse = await admin.GetAsync("/v1/auth/keys", ct);
         var keys = await listResponse.JsonAsync(ct);
@@ -92,7 +93,7 @@ public sealed class AuthTests : IAsyncLifetime
     public async Task Post_auth_keys_with_rw_key_returns_403()
     {
         var ct = TestContext.Current.CancellationToken;
-        var rwToken = await _factory.CreateKeyAsync("rw");
+        var rwToken = await _factory.CreateKeyAsync(ApiScope.Rw);
         using var rwClient = _factory.CreateClient(rwToken);
 
         using var response = await rwClient
@@ -106,7 +107,7 @@ public sealed class AuthTests : IAsyncLifetime
     {
         var ct = TestContext.Current.CancellationToken;
         using var admin = _factory.CreateClient();
-        var token = await _factory.CreateKeyAsync("ro", "prefix-test");
+        var token = await _factory.CreateKeyAsync(ApiScope.Ro, "prefix-test");
 
         using var response = await admin.GetAsync("/v1/auth/keys", ct);
         response.StatusCode.Should().Be(HttpStatusCode.OK);

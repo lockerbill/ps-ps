@@ -130,4 +130,25 @@ public sealed class PartitionsApiTests : IAsyncLifetime
         envelope.Details.Should().NotBeNull();
         envelope.Details!.Value.GetProperty("rejected")[0].GetProperty("partition").GetString().Should().Be("local-2");
     }
+
+    [Fact]
+    public async Task Put_with_partition_override_header_places_file_on_named_partition()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var client = _factory.CreateClient();
+        await _factory.AddLocalFsPartitionAsync("local-2");
+        var payload = TestData.RandomBytes(256);
+
+        using var response = await client.PutContentAsync(
+            "/vol/on-local-2.bin",
+            payload,
+            req => req.Headers.Add("X-Psps-Partition", "local-2"),
+            ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.Created);
+        response.Headers.GetValues("X-Psps-Partition").Should().ContainSingle().Which.Should().Be("local-2");
+
+        var osPath = Path.Combine(_factory.PartitionDir("local-2"), "ps-ps", "vol", "on-local-2.bin");
+        File.ReadAllBytes(osPath).Should().Equal(payload);
+    }
 }

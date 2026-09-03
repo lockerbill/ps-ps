@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using FluentAssertions;
+using Psps.Core.Domain;
 using Psps.Server.Tests.Support;
 
 namespace Psps.Server.Tests;
@@ -153,7 +154,7 @@ public sealed class MoveCopyDeleteTests : IAsyncLifetime
         var ct = TestContext.Current.CancellationToken;
         using var admin = _factory.CreateClient();
         using (await admin.PutContentAsync("/vol/perm-rw.bin", TestData.RandomBytes(8), ct: ct)) { }
-        var rwToken = await _factory.CreateKeyAsync("rw");
+        var rwToken = await _factory.CreateKeyAsync(ApiScope.Rw);
         using var rwClient = _factory.CreateClient(rwToken);
 
         using var response = await rwClient.DeleteAsync(HttpExtensions.DeleteUri("/vol/perm-rw.bin", permanent: true), ct);

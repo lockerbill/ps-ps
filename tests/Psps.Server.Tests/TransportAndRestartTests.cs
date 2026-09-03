@@ -5,16 +5,11 @@ using Psps.Server.Tests.Support;
 namespace Psps.Server.Tests;
 
 /// <summary>Transport security (FS §12.4) and server-restart durability (task-6-brief.md "Transport"/"Restart").
-/// The insecure-transport and Kestrel tests build their own one-off <see cref="PspsFactory"/> instead of the
-/// class's shared one, since they need non-default <see cref="PspsFactoryOptions"/>.</summary>
-public sealed class TransportAndRestartTests : IAsyncLifetime
+/// Every test here needs non-default <see cref="PspsFactoryOptions"/> (or exercises restart, which mutates
+/// the factory in place), so each builds its own one-off <see cref="PspsFactory"/> rather than sharing one via
+/// <c>IAsyncLifetime</c>.</summary>
+public sealed class TransportAndRestartTests
 {
-    private PspsFactory _factory = null!;
-
-    public async ValueTask InitializeAsync() => _factory = await PspsFactory.CreateAsync();
-
-    public async ValueTask DisposeAsync() => await _factory.DisposeAsync();
-
     [Fact]
     public async Task Insecure_http_without_allow_insecure_returns_403_forbidden()
     {
@@ -37,13 +32,15 @@ public sealed class TransportAndRestartTests : IAsyncLifetime
     public async Task Restart_preserves_uploaded_file_and_bootstrap_key()
     {
         var ct = TestContext.Current.CancellationToken;
-        using var client = _factory.CreateClient();
+        await using var factory = await PspsFactory.CreateAsync();
+
+        using var client = factory.CreateClient();
         var payload = TestData.RandomBytes(128);
         using (await client.PutContentAsync("/vol/restart-me.bin", payload, ct: ct)) { }
 
-        await _factory.RestartAsync();
+        await factory.RestartAsync();
 
-        using var afterRestartClient = _factory.CreateClient();
+        using var afterRestartClient = factory.CreateClient();
         var bytes = await afterRestartClient.GetBytesAsync("/vol/restart-me.bin", ct);
         bytes.Should().Equal(payload);
 

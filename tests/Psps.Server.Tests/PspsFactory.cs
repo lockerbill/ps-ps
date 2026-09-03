@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Psps.Core.Domain;
 using Psps.Core.Ids;
 using Psps.Core.Security;
 using Psps.Server.Api.Json;
@@ -144,19 +145,23 @@ public sealed class PspsFactory : IAsyncDisposable
         return json;
     }
 
-    /// <summary>Creates an API key of the given scope (<c>ro</c>|<c>rw</c>|<c>admin</c>) via
-    /// <c>POST /v1/auth/keys</c> as admin and returns the one-time token.</summary>
-    public async Task<string> CreateKeyAsync(string scope, string? name = null)
+    /// <summary>Creates an API key of the given <see cref="ApiScope"/> via <c>POST /v1/auth/keys</c> as admin
+    /// and returns the one-time token. <paramref name="scope"/> is mapped to its FS §12.1 wire text
+    /// (<c>ro</c>|<c>rw</c>|<c>admin</c>) via <see cref="ScopeText.ToText"/> — the same mapping the server
+    /// itself uses — before it goes on the wire.</summary>
+    public async Task<string> CreateKeyAsync(ApiScope scope, string? name = null)
     {
+        var scopeText = ScopeText.ToText(scope);
+
         using var client = CreateClient();
         using var response = await client
-            .PostAsJsonAsync("/v1/auth/keys", new { name = name ?? $"test-{scope}-{Ulid.NewString()}", scope }, PspsJsonOptions.Web)
+            .PostAsJsonAsync("/v1/auth/keys", new { name = name ?? $"test-{scopeText}-{Ulid.NewString()}", scope = scopeText }, PspsJsonOptions.Web)
             .ConfigureAwait(false);
 
         if (!response.IsSuccessStatusCode)
         {
             var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-            throw new InvalidOperationException($"Failed to create a '{scope}' key: {response.StatusCode} {body}");
+            throw new InvalidOperationException($"Failed to create a '{scopeText}' key: {response.StatusCode} {body}");
         }
 
         var json = await response.Content.ReadFromJsonAsync<JsonElement>().ConfigureAwait(false);

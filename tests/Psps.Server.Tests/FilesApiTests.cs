@@ -110,11 +110,8 @@ public sealed class FilesApiTests : IAsyncLifetime
         envelope.Code.Should().Be("ChecksumMismatch");
 
         var providerRoot = Path.Combine(_factory.PartitionDir("local-1"), "ps-ps");
-        if (Directory.Exists(providerRoot))
-        {
-            Directory.EnumerateFiles(providerRoot, "*", SearchOption.AllDirectories)
-                .Should().NotContain(f => Path.GetFileName(f).StartsWith(".psps-upload-", StringComparison.Ordinal));
-        }
+        Directory.EnumerateFiles(providerRoot, "*", SearchOption.AllDirectories)
+            .Should().NotContain(f => Path.GetFileName(f).StartsWith(".psps-upload-", StringComparison.Ordinal));
 
         using var statResponse = await client.GetAsync(HttpExtensions.StatUri("/vol/bad-checksum.bin"), ct);
         statResponse.StatusCode.Should().Be(HttpStatusCode.NotFound);
