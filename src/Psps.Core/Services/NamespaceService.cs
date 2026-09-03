@@ -442,28 +442,45 @@ public sealed partial class NamespaceService(
             // node/blob rows and used-bytes, since its object is still physically there too (same-partition:
             // untouched, because the move that would have overwritten it never happened; cross-partition:
             // was never touched in the first place).
-            await uow.RunInTransactionAsync(
-                async innerCt =>
-                {
-                    source.ParentId = oldParentId;
-                    source.Name = oldName;
-                    source.Path = oldPath;
-                    source.UpdatedAt = clock.UtcNow;
-                    await nodes.UpdateAsync(source, innerCt).ConfigureAwait(false);
-
-                    if (destination is not null && destinationBlob is not null && destinationPartition is not null)
+            //
+            // The compensation is itself guarded: if it fails, the index is genuinely inconsistent and that
+            // must be logged, but the caller still needs the ORIGINAL adapter failure (the reason the move
+            // did not happen), not a secondary bookkeeping error that would hide it.
+            try
+            {
+                await uow.RunInTransactionAsync(
+                    async innerCt =>
                     {
-                        // FK-safe re-creation, the reverse of PurgeDestinationIndexAsync: node (BlobId = null)
-                        // → blob → node.BlobId, then the used-bytes this partition lost back.
-                        destination.BlobId = null;
-                        await nodes.AddAsync(destination, innerCt).ConfigureAwait(false);
-                        await blobs.AddAsync(destinationBlob, innerCt).ConfigureAwait(false);
-                        destination.BlobId = destinationBlob.Id;
-                        await nodes.UpdateAsync(destination, innerCt).ConfigureAwait(false);
-                        await partitions.AdjustUsedBytesAsync(destinationPartition.Id, destinationBlob.Size, innerCt).ConfigureAwait(false);
-                    }
-                },
-                ct).ConfigureAwait(false);
+                        source.ParentId = oldParentId;
+                        source.Name = oldName;
+                        source.Path = oldPath;
+                        source.UpdatedAt = clock.UtcNow;
+                        await nodes.UpdateAsync(source, innerCt).ConfigureAwait(false);
+
+                        if (destination is not null && destinationBlob is not null && destinationPartition is not null)
+                        {
+                            // FK-safe re-creation, the reverse of PurgeDestinationIndexAsync: node (BlobId = null)
+                            // → blob → node.BlobId, then the used-bytes this partition lost back.
+                            destination.BlobId = null;
+                            await nodes.AddAsync(destination, innerCt).ConfigureAwait(false);
+                            await blobs.AddAsync(destinationBlob, innerCt).ConfigureAwait(false);
+                            destination.BlobId = destinationBlob.Id;
+                            await nodes.UpdateAsync(destination, innerCt).ConfigureAwait(false);
+                            await partitions.AdjustUsedBytesAsync(destinationPartition.Id, destinationBlob.Size, innerCt).ConfigureAwait(false);
+                        }
+                    },
+                    ct).ConfigureAwait(false);
+            }
+            catch (Exception compensationEx)
+            {
+                log.LogError(
+                    compensationEx,
+                    "Failed to compensate the index after the provider move of {From} to {To} failed; the source's path and any overwritten destination's rows may be inconsistent with the provider and need manual reconciliation",
+                    oldPath,
+                    to);
+            }
+
+            // Rethrows the original adapter failure, stack trace intact — never the compensation's.
             throw;
         }
 

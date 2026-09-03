@@ -204,6 +204,40 @@ public sealed class NamespaceServiceTests
     }
 
     [Fact]
+    public async Task MoveAsync_surfaces_the_original_adapter_failure_when_the_compensation_itself_fails()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        await TestSupport.UploadAsync(harness, "/vol/a.txt", "source bytes"u8.ToArray());
+        await TestSupport.UploadAsync(harness, "/vol/b.txt", "old destination"u8.ToArray());
+
+        // Arm the index to fail the very next transaction at the exact moment the adapter move throws — that
+        // next transaction is the compensation, so both the move AND its compensation fail.
+        adapter.ThrowOn = (op, _) =>
+        {
+            if (op != "move")
+            {
+                return null;
+            }
+
+            harness.Index.ThrowOnNextTransaction = new InvalidOperationException("compensation blew up");
+            return new IOException("boom");
+        };
+
+        var act = () => harness.Namespace.MoveAsync(
+            VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
+
+        // The caller sees why the move actually failed, not the secondary bookkeeping error that replaced it
+        // before this guard existed.
+        var thrown = await act.Should().ThrowAsync<IOException>();
+        thrown.Which.Message.Should().Be("boom");
+
+        // The hook fired exactly once (the compensation), so it is not still armed for a later transaction.
+        harness.Index.ThrowOnNextTransaction.Should().BeNull();
+    }
+
+    [Fact]
     public async Task MoveAsync_folder_rewrites_the_subtree_and_moves_every_file()
     {
         var harness = new ServiceTestHarness();

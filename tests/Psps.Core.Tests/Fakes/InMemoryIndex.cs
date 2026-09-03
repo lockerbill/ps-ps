@@ -319,9 +319,29 @@ public sealed class InMemoryIndex :
 
     // ---------------------------------------------------------------- IUnitOfWork
 
-    public Task<T> RunInTransactionAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken ct) => work(ct);
+    public Task<T> RunInTransactionAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken ct)
+    {
+        var injected = TakeInjectedTransactionFailure();
+        return injected is not null ? Task.FromException<T>(injected) : work(ct);
+    }
 
-    public Task RunInTransactionAsync(Func<CancellationToken, Task> work, CancellationToken ct) => work(ct);
+    public Task RunInTransactionAsync(Func<CancellationToken, Task> work, CancellationToken ct)
+    {
+        var injected = TakeInjectedTransactionFailure();
+        return injected is not null ? Task.FromException(injected) : work(ct);
+    }
+
+    /// <summary>Set to make the very next <c>RunInTransactionAsync</c> call fail with this exception instead
+    /// of running its work (the hook clears itself, so only one transaction fails). Lets a test drive a
+    /// service's compensation/rollback path into failing.</summary>
+    public Exception? ThrowOnNextTransaction { get; set; }
+
+    private Exception? TakeInjectedTransactionFailure()
+    {
+        var injected = ThrowOnNextTransaction;
+        ThrowOnNextTransaction = null;
+        return injected;
+    }
 
     // ---------------------------------------------------------------- helpers
 
