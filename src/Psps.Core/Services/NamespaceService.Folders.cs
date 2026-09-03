@@ -134,6 +134,12 @@ public sealed partial class NamespaceService
 
         var partitionsInvolved = new HashSet<string>(StringComparer.Ordinal);
 
+        // Old provider folder paths emptied by the move, grouped by partition, so each partition's now-empty
+        // folders can be cleaned up deepest-first below — every ancestor between the old source root
+        // (inclusive) and each moved file's old parent (inclusive), derived from the file's new path since the
+        // index rewrite above already replaced `from` with `to` on every row.
+        var emptiedFoldersByPartition = new Dictionary<string, HashSet<VirtualPath>>(StringComparer.Ordinal);
+
         try
         {
             await foreach (var file in nodes.StreamLiveFilesUnderAsync(to, ct).ConfigureAwait(false))
@@ -158,6 +164,16 @@ public sealed partial class NamespaceService
                 partitionsInvolved.Add(partition.Id);
 
                 var filePath = VirtualPath.Parse(file.Path);
+                var oldFilePath = RemapUnderOldRoot(filePath, to, from);
+
+                if (!emptiedFoldersByPartition.TryGetValue(partition.Id, out var folderSet))
+                {
+                    folderSet = new HashSet<VirtualPath>();
+                    emptiedFoldersByPartition[partition.Id] = folderSet;
+                }
+
+                CollectAncestorFolders(oldFilePath, from, folderSet);
+
                 var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
                 var newRef = await adapter.MoveAsync(new ProviderRef(blob.ProviderRef), filePath.ToProviderPath(), ct).ConfigureAwait(false);
                 blob.ProviderRef = newRef.Json;
@@ -173,9 +189,17 @@ public sealed partial class NamespaceService
         foreach (var partitionId in partitionsInvolved)
         {
             var partition = await partitions.GetByIdAsync(partitionId, ct).ConfigureAwait(false);
-            if (partition is not null)
+            if (partition is null || !emptiedFoldersByPartition.TryGetValue(partitionId, out var folders))
             {
-                await DeleteFolderIfEmptyBestEffortAsync(from, partition, ct).ConfigureAwait(false);
+                continue;
+            }
+
+            // Deepest-first, then ordinal, mirroring DeleteAsync's cleanup order (DS §5.2).
+            foreach (var folderPath in folders
+                .OrderByDescending(f => f.Segments.Length)
+                .ThenBy(f => f.Value, StringComparer.Ordinal))
+            {
+                await DeleteFolderIfEmptyBestEffortAsync(folderPath, partition, ct).ConfigureAwait(false);
             }
         }
 
@@ -195,5 +219,36 @@ public sealed partial class NamespaceService
         }
 
         return await ToNodeInfoAsync(source, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Maps a path already rewritten under the destination subtree back to what it was under the
+    /// source subtree before <see cref="INodeRepository.RewriteSubtreePathsAsync"/> ran — same relative suffix,
+    /// old root instead of new root.</summary>
+    private static VirtualPath RemapUnderOldRoot(VirtualPath pathUnderNewRoot, VirtualPath newRoot, VirtualPath oldRoot)
+    {
+        var result = oldRoot;
+        for (var i = newRoot.Segments.Length; i < pathUnderNewRoot.Segments.Length; i++)
+        {
+            result = result.Append(pathUnderNewRoot.Segments[i]);
+        }
+
+        return result;
+    }
+
+    /// <summary>Adds every folder path from <paramref name="root"/> (inclusive) down to
+    /// <paramref name="filePath"/>'s parent (inclusive) to <paramref name="folders"/>.</summary>
+    private static void CollectAncestorFolders(VirtualPath filePath, VirtualPath root, HashSet<VirtualPath> folders)
+    {
+        var ancestor = filePath.Parent;
+        while (true)
+        {
+            folders.Add(ancestor);
+            if (ancestor.Equals(root) || ancestor.IsRoot)
+            {
+                break;
+            }
+
+            ancestor = ancestor.Parent;
+        }
     }
 }

@@ -259,6 +259,25 @@ public sealed class NamespaceServiceTests
     }
 
     [Fact]
+    public async Task MoveAsync_folder_cleans_up_every_emptied_nested_source_folder_deepest_first()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        await TestSupport.UploadAsync(harness, "/vol/a/x/y/f1", "1"u8.ToArray());
+        await TestSupport.UploadAsync(harness, "/vol/a/x/f2", "2"u8.ToArray());
+
+        await harness.Namespace.MoveAsync(
+            VirtualPath.Parse("/vol/a"), VirtualPath.Parse("/vol/b"), overwrite: false, TestContext.Current.CancellationToken);
+
+        var deletes = adapter.Calls.Where(c => c.StartsWith("delete-folder-if-empty ", StringComparison.Ordinal)).ToList();
+        deletes.Should().Equal(
+            "delete-folder-if-empty vol/a/x/y",
+            "delete-folder-if-empty vol/a/x",
+            "delete-folder-if-empty vol/a");
+    }
+
+    [Fact]
     public async Task MoveAsync_folder_overwrite_purges_the_destination_file_and_deletes_its_object()
     {
         var harness = new ServiceTestHarness();

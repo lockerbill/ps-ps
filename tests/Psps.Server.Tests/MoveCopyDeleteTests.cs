@@ -63,16 +63,12 @@ public sealed class MoveCopyDeleteTests : IAsyncLifetime
         File.ReadAllBytes(Path.Combine(providerRoot, "vol", "movefolder2", "sub", "c.txt")).Should().Equal(c);
     }
 
-    /// <summary>Server defect (reported in task-6-report.md): <c>NamespaceService.Folders.cs</c>'s
-    /// <c>MoveFolderAsync</c> only best-effort-deletes the top <c>from</c> folder after a folder move, unlike
-    /// its sibling <c>DeleteAsync</c> (recursive delete), which walks every nested folder bottom-up. A moved
-    /// folder that had subfolders therefore leaves stray now-empty directories behind under the old path —
-    /// this test moves <c>/vol/movefolder-nested</c> (with one level of nesting) and asserts the old provider
-    /// directory is either gone or genuinely empty (brief's task-6-brief.md wording), which currently fails
-    /// because <c>.../vol/movefolder-nested/sub</c> survives, empty, inside it.</summary>
-    [Fact(Skip = "server bug: NamespaceService.Folders.cs MoveFolderAsync only best-effort-deletes the top " +
-        "source folder, not nested subfolders left empty by the move, so the old directory tree is neither " +
-        "gone nor empty when the moved folder had subfolders")]
+    /// <summary>Fixed in M1.6.1: <c>NamespaceService.Folders.cs</c>'s <c>MoveFolderAsync</c> now
+    /// best-effort-deletes every nested folder emptied by the move (deepest-first), not just the top
+    /// <c>from</c> folder, mirroring its sibling <c>DeleteAsync</c> (recursive delete). This test moves
+    /// <c>/vol/movefolder-nested</c> (with one level of nesting) and asserts the old provider directory is
+    /// either gone or genuinely empty.</summary>
+    [Fact]
     public async Task Move_folder_removes_now_empty_source_directory_tree()
     {
         var ct = TestContext.Current.CancellationToken;
