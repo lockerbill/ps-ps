@@ -157,15 +157,11 @@ public sealed partial class NamespaceService(
             await EnsureFolderAsync(to.Parent, ct).ConfigureAwait(false);
         }
 
-        // Every check passed: only now is it safe to remove whatever previously sat at the destination.
-        if (destination is not null)
-        {
-            await DeleteFileAsync(destination, ct).ConfigureAwait(false);
-        }
-
+        // The destination (if any) is purged from the index as part of each move's own transaction, and its
+        // provider object is only ever touched after that commits — see MoveFileAsync/MoveFolderAsync.
         return source.Kind == NodeKind.File
-            ? await MoveFileAsync(source, to, ct).ConfigureAwait(false)
-            : await MoveFolderAsync(source, from, to, ct).ConfigureAwait(false);
+            ? await MoveFileAsync(source, to, destination, ct).ConfigureAwait(false)
+            : await MoveFolderAsync(source, from, to, destination, ct).ConfigureAwait(false);
     }
 
     public async Task<NodeInfo> CopyAsync(VirtualPath from, VirtualPath to, bool overwrite, CancellationToken ct)
@@ -228,38 +224,30 @@ public sealed partial class NamespaceService(
             await EnsureFolderAsync(to.Parent, ct).ConfigureAwait(false);
         }
 
-        // Every check passed (including the partition being usable): only now is it safe to remove whatever
-        // previously sat at the destination.
-        if (destination is not null)
-        {
-            await DeleteFileAsync(destination, ct).ConfigureAwait(false);
-        }
-
         var adapter = await adapters.GetAsync(sourcePartition, ct).ConfigureAwait(false);
         var toProviderPath = to.ToProviderPath();
         var tempPath = to.Parent.ToProviderPath().Combine($".psps-upload-{Ulid.NewString()}-{to.Name}");
 
-        PutResult putResult;
+        // Write the copy to a temp object FIRST — before touching the destination at all — so a failed copy
+        // never disturbs whatever currently occupies `to`.
+        ProviderRef tempRef;
+        PutResult? streamedTempResult = null;
         try
         {
             if (adapter.Capabilities.HasFlag(AdapterCapabilities.ServerSideCopy))
             {
-                var tempRef = await adapter.CopyAsync(new ProviderRef(sourceBlob.ProviderRef), tempPath, ct).ConfigureAwait(false);
-                var finalRef = await adapter.MoveAsync(tempRef, toProviderPath, ct).ConfigureAwait(false);
-                putResult = new PutResult(finalRef, sourceBlob.Size, sourceBlob.Md5, sourceBlob.Sha256, sourceBlob.ProviderHash, sourceBlob.ETag);
+                tempRef = await adapter.CopyAsync(new ProviderRef(sourceBlob.ProviderRef), tempPath, ct).ConfigureAwait(false);
             }
             else
             {
                 var readStream = await adapter.OpenReadAsync(new ProviderRef(sourceBlob.ProviderRef), null, ct).ConfigureAwait(false);
-                PutResult tempResult;
                 await using (readStream.ConfigureAwait(false))
                 {
                     var options = new PutOptions(source.ContentType, source.Mtime);
-                    tempResult = await adapter.PutAsync(tempPath, readStream, sourceBlob.Size, options, ct).ConfigureAwait(false);
+                    streamedTempResult = await adapter.PutAsync(tempPath, readStream, sourceBlob.Size, options, ct).ConfigureAwait(false);
                 }
 
-                var finalRef = await adapter.MoveAsync(tempResult.Ref, toProviderPath, ct).ConfigureAwait(false);
-                putResult = tempResult with { Ref = finalRef };
+                tempRef = streamedTempResult.Ref;
             }
         }
         catch
@@ -267,6 +255,34 @@ public sealed partial class NamespaceService(
             await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
             throw;
         }
+
+        // The temp copy exists: only now is it safe to remove whatever previously sat at the destination.
+        if (destination is not null)
+        {
+            await DeleteFileAsync(destination, ct).ConfigureAwait(false);
+        }
+
+        ProviderRef finalRef;
+        try
+        {
+            finalRef = await adapter.MoveAsync(tempRef, toProviderPath, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            if (destination is not null)
+            {
+                // The destination is already gone and the copy still isn't in place — there is nothing to
+                // compensate with here (M1 has no trash to restore from), so this needs to be loud.
+                log.LogError(ex, "Copy from {From} to {To} deleted the destination but failed to move the copy into place; the destination has no content until this is retried", from, to);
+            }
+
+            await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
+            throw;
+        }
+
+        var putResult = streamedTempResult is null
+            ? new PutResult(finalRef, sourceBlob.Size, sourceBlob.Md5, sourceBlob.Sha256, sourceBlob.ProviderHash, sourceBlob.ETag)
+            : streamedTempResult with { Ref = finalRef };
 
         var now = clock.UtcNow;
         var newNodeId = Id.New(Id.Node);
@@ -325,15 +341,47 @@ public sealed partial class NamespaceService(
         return new NodeInfo(newNode!, newBlob, sourcePartition);
     }
 
-    private async Task<NodeInfo> MoveFileAsync(Node source, VirtualPath to, CancellationToken ct)
+    private async Task<NodeInfo> MoveFileAsync(Node source, VirtualPath to, Node? destination, CancellationToken ct)
     {
         var oldParentId = source.ParentId;
         var oldName = source.Name;
         var oldPath = source.Path;
 
+        // Resolved up front, before the transaction: needed both to decide whether the destination sits on
+        // the same partition as the source (in which case the adapter's move below overwrites the
+        // destination's object atomically and no explicit delete is needed) and for the move call itself.
+        Blob? sourceBlob = null;
+        Partition? sourcePartition = null;
+        if (source.BlobId is not null)
+        {
+            sourceBlob = await blobs.GetByIdAsync(source.BlobId, ct).ConfigureAwait(false)
+                ?? throw new BlobNotFoundException($"Blob '{source.BlobId}' not found.");
+            sourcePartition = await partitions.GetByIdAsync(sourceBlob.PartitionId, ct).ConfigureAwait(false)
+                ?? throw new NotFoundException($"Partition '{sourceBlob.PartitionId}' not found.");
+        }
+
+        Blob? destinationBlob = null;
+        Partition? destinationPartition = null;
+        if (destination?.BlobId is not null)
+        {
+            destinationBlob = await blobs.GetByIdAsync(destination.BlobId, ct).ConfigureAwait(false);
+            if (destinationBlob is not null)
+            {
+                destinationPartition = await partitions.GetByIdAsync(destinationBlob.PartitionId, ct).ConfigureAwait(false);
+            }
+        }
+
+        var samePartitionOverwrite = sourcePartition is not null && destinationPartition is not null &&
+            string.Equals(sourcePartition.Id, destinationPartition.Id, StringComparison.Ordinal);
+
         await uow.RunInTransactionAsync(
             async innerCt =>
             {
+                if (destination is not null)
+                {
+                    await PurgeDestinationIndexAsync(destination, innerCt).ConfigureAwait(false);
+                }
+
                 var parent = to.Parent.IsRoot ? null : await nodes.GetLiveByPathAsync(to.Parent, innerCt).ConfigureAwait(false);
                 source.ParentId = parent?.Id;
                 source.Name = to.Name;
@@ -343,26 +391,23 @@ public sealed partial class NamespaceService(
             },
             ct).ConfigureAwait(false);
 
-        if (source.BlobId is null)
+        if (sourceBlob is null || sourcePartition is null)
         {
             return await ToNodeInfoAsync(source, ct).ConfigureAwait(false);
         }
 
-        var blob = await blobs.GetByIdAsync(source.BlobId, ct).ConfigureAwait(false)
-            ?? throw new BlobNotFoundException($"Blob '{source.BlobId}' not found.");
-        var partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false)
-            ?? throw new NotFoundException($"Partition '{blob.PartitionId}' not found.");
-
         try
         {
-            var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
-            var newRef = await adapter.MoveAsync(new ProviderRef(blob.ProviderRef), to.ToProviderPath(), ct).ConfigureAwait(false);
-            blob.ProviderRef = newRef.Json;
-            await blobs.UpdateAsync(blob, ct).ConfigureAwait(false);
+            var adapter = await adapters.GetAsync(sourcePartition, ct).ConfigureAwait(false);
+            var newRef = await adapter.MoveAsync(new ProviderRef(sourceBlob.ProviderRef), to.ToProviderPath(), ct).ConfigureAwait(false);
+            sourceBlob.ProviderRef = newRef.Json;
+            await blobs.UpdateAsync(sourceBlob, ct).ConfigureAwait(false);
         }
         catch
         {
             // Compensate: the object never moved on the provider, so restore the index to match reality.
+            // (If a destination was purged above, that purge is not rolled back here — same as every other
+            // M1 interim compensation path, a rescan reconciles the index against the provider afterward.)
             source.ParentId = oldParentId;
             source.Name = oldName;
             source.Path = oldPath;
@@ -371,7 +416,58 @@ public sealed partial class NamespaceService(
             throw;
         }
 
-        return new NodeInfo(source, blob, partition);
+        // Cross-partition overwrite: the destination's object still exists on its own partition (the move
+        // above only ever touched the source's partition) — clean it up now that the index has committed and
+        // the new content is safely in place. Same-partition overwrites never get here: the move above
+        // already replaced the object atomically (IStorageAdapter.MoveAsync doc comment).
+        if (!samePartitionOverwrite && destinationBlob is not null && destinationPartition is not null)
+        {
+            try
+            {
+                var destinationAdapter = await adapters.GetAsync(destinationPartition, ct).ConfigureAwait(false);
+                await destinationAdapter.DeleteAsync(new ProviderRef(destinationBlob.ProviderRef), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                log.LogWarning(ex, "Failed to delete the destination object on partition {Partition} after moving {From} to {To}", destinationPartition.Name, oldPath, to);
+            }
+        }
+
+        return new NodeInfo(source, sourceBlob, sourcePartition);
+    }
+
+    /// <summary>Removes a destination node's INDEX rows only (blob row, then node row, then the used-bytes
+    /// adjustment) — never touches the provider. The caller decides separately whether/when the underlying
+    /// provider object needs an explicit delete: a same-partition move's own <c>MoveAsync</c> call already
+    /// overwrites it atomically; a cross-partition move/copy must delete it itself, after its own work
+    /// commits.</summary>
+    private async Task<(Blob? Blob, Partition? Partition)> PurgeDestinationIndexAsync(Node destinationNode, CancellationToken innerCt)
+    {
+        Blob? blob = null;
+        Partition? partition = null;
+
+        if (destinationNode.BlobId is not null)
+        {
+            blob = await blobs.GetByIdAsync(destinationNode.BlobId, innerCt).ConfigureAwait(false);
+            if (blob is not null)
+            {
+                partition = await partitions.GetByIdAsync(blob.PartitionId, innerCt).ConfigureAwait(false);
+
+                // FK-safe order: null the node's reference before deleting the blob row.
+                destinationNode.BlobId = null;
+                await nodes.UpdateAsync(destinationNode, innerCt).ConfigureAwait(false);
+                await blobs.DeleteAsync(blob.Id, innerCt).ConfigureAwait(false);
+            }
+        }
+
+        await nodes.DeleteAsync(destinationNode.Id, innerCt).ConfigureAwait(false);
+
+        if (blob is not null && partition is not null)
+        {
+            await partitions.AdjustUsedBytesAsync(partition.Id, -blob.Size, innerCt).ConfigureAwait(false);
+        }
+
+        return (blob, partition);
     }
 
     /// <summary>Permanently removes a single file: provider object, blob row, node row, partition bookkeeping,

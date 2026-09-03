@@ -17,6 +17,11 @@ public sealed class InMemoryAdapter : IStorageAdapter
 
     public List<string> Calls { get; } = [];
 
+    /// <summary>Optional list shared by two or more <see cref="InMemoryAdapter"/> instances (e.g. one per
+    /// partition) so a test can assert relative call ORDER across adapters — <see cref="Calls"/> alone can't,
+    /// since each adapter only sees its own calls.</summary>
+    public List<string>? SharedCallLog { get; set; }
+
     public IReadOnlyDictionary<string, byte[]> Objects => _objects;
 
     public AdapterCapabilities Capabilities { get; set; } =
@@ -37,19 +42,19 @@ public sealed class InMemoryAdapter : IStorageAdapter
 
     public Task<HealthResult> CheckHealthAsync(CancellationToken ct)
     {
-        Calls.Add("health");
+        Record("health");
         return Task.FromResult(new HealthResult(HealthOk, HealthError, new QuotaInfo(CapacityBytes, TotalBytes())));
     }
 
     public Task<QuotaInfo> GetQuotaAsync(CancellationToken ct)
     {
-        Calls.Add("quota");
+        Record("quota");
         return Task.FromResult(new QuotaInfo(CapacityBytes, TotalBytes()));
     }
 
     public Task<ObjectInfo?> StatAsync(ProviderPath path, CancellationToken ct)
     {
-        Calls.Add($"stat {path}");
+        Record($"stat {path}");
         CheckThrow("stat", path);
 
         if (!_objects.TryGetValue(path.Value, out var data))
@@ -62,7 +67,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
 
     public async IAsyncEnumerable<ObjectInfo> ListAsync(ProviderPath prefix, bool recursive, [EnumeratorCancellation] CancellationToken ct)
     {
-        Calls.Add($"list {prefix}");
+        Record($"list {prefix}");
         var prefixString = prefix.IsRoot ? "" : prefix.Value + "/";
 
         foreach (var (key, data) in _objects
@@ -89,7 +94,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
     public Task<Stream> OpenReadAsync(ProviderRef @ref, ByteRange? range, CancellationToken ct)
     {
         var path = PathFromRef(@ref);
-        Calls.Add($"read {path}");
+        Record($"read {path}");
         CheckThrow("read", path);
 
         if (!_objects.TryGetValue(path.Value, out var data))
@@ -110,7 +115,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
 
     public async Task<PutResult> PutAsync(ProviderPath path, Stream content, long length, PutOptions options, CancellationToken ct)
     {
-        Calls.Add($"put {path}");
+        Record($"put {path}");
         CheckThrow("put", path);
 
         using var buffer = new MemoryStream();
@@ -135,7 +140,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
     public Task<ProviderRef> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
     {
         var from = PathFromRef(@ref);
-        Calls.Add($"move {from} -> {to}");
+        Record($"move {from} -> {to}");
         CheckThrow("move", from);
 
         if (!_objects.Remove(from.Value, out var data))
@@ -152,7 +157,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
     public Task<ProviderRef> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
     {
         var from = PathFromRef(@ref);
-        Calls.Add($"copy {from} -> {to}");
+        Record($"copy {from} -> {to}");
         CheckThrow("copy", from);
 
         if (!_objects.TryGetValue(from.Value, out var data))
@@ -171,7 +176,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
     public Task DeleteAsync(ProviderRef @ref, CancellationToken ct)
     {
         var path = PathFromRef(@ref);
-        Calls.Add($"delete {path}");
+        Record($"delete {path}");
         CheckThrow("delete", path);
 
         _objects.Remove(path.Value);
@@ -184,14 +189,14 @@ public sealed class InMemoryAdapter : IStorageAdapter
 
     public Task EnsureFolderAsync(ProviderPath folder, CancellationToken ct)
     {
-        Calls.Add($"ensure-folder {folder}");
+        Record($"ensure-folder {folder}");
         CheckThrow("ensure-folder", folder);
         return Task.CompletedTask;
     }
 
     public Task DeleteFolderIfEmptyAsync(ProviderPath folder, CancellationToken ct)
     {
-        Calls.Add($"delete-folder-if-empty {folder}");
+        Record($"delete-folder-if-empty {folder}");
         CheckThrow("delete-folder-if-empty", folder);
         return Task.CompletedTask;
     }
@@ -199,7 +204,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
     public ValueTask DisposeAsync()
     {
         Disposed = true;
-        Calls.Add("dispose");
+        Record("dispose");
         return ValueTask.CompletedTask;
     }
 
@@ -210,6 +215,12 @@ public sealed class InMemoryAdapter : IStorageAdapter
         {
             throw ex;
         }
+    }
+
+    private void Record(string entry)
+    {
+        Calls.Add(entry);
+        SharedCallLog?.Add(entry);
     }
 
     private long TotalBytes() => _objects.Values.Sum(v => (long)v.Length);

@@ -100,25 +100,6 @@ public sealed class UploadService(
             }
         }
 
-        // IStorageAdapter.MoveAsync overwrites an existing destination, so when the old content sits on the
-        // SAME partition the move below replaces it atomically — no separate delete needed. Only a
-        // cross-partition overwrite (PartitionOverride pointing somewhere new) needs an explicit delete of
-        // the old object here, since the move only ever touches the destination partition's adapter.
-        if (oldBlob is not null && oldPartition is not null && !string.Equals(oldPartition.Id, partition.Id, StringComparison.Ordinal))
-        {
-            try
-            {
-                var oldAdapter = await adapters.GetAsync(oldPartition, ct).ConfigureAwait(false);
-                await oldAdapter.DeleteAsync(new ProviderRef(oldBlob.ProviderRef), ct).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                // Best effort: the new content is already what matters; a stray object on another partition
-                // is a job for rescan/scrub, not a reason to fail an otherwise-successful upload.
-                log.LogWarning(ex, "Failed to delete the old object on partition {Partition} during a cross-partition overwrite of {Path}", oldPartition.Name, path);
-            }
-        }
-
         ProviderRef movedRef;
         try
         {
@@ -235,6 +216,27 @@ public sealed class UploadService(
             }
 
             throw;
+        }
+
+        // Only now that the index commit succeeded do we touch the old object's provider. Same-partition
+        // overwrites never get here (IStorageAdapter.MoveAsync above already replaced it atomically) — this
+        // only fires for a cross-partition overwrite (PartitionOverride pointing somewhere new), where the
+        // move only ever touched the destination partition and nothing else would ever clean up the old
+        // object. Doing this before the commit would risk losing the old content if the move or the commit
+        // then failed, while the rolled-back index still pointed at it.
+        if (oldBlob is not null && oldPartition is not null && !string.Equals(oldPartition.Id, partition.Id, StringComparison.Ordinal))
+        {
+            try
+            {
+                var oldAdapter = await adapters.GetAsync(oldPartition, ct).ConfigureAwait(false);
+                await oldAdapter.DeleteAsync(new ProviderRef(oldBlob.ProviderRef), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // Best effort: the new content is already committed; a stray object on another partition is
+                // a job for rescan/scrub, not a reason to fail an otherwise-successful upload.
+                log.LogWarning(ex, "Failed to delete the old object on partition {Partition} during a cross-partition overwrite of {Path}", oldPartition.Name, path);
+            }
         }
 
         var finalNode = existing ?? createdNode!;

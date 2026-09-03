@@ -46,8 +46,9 @@ public sealed class AdapterRegistry : IAdapterRegistry
         }
         catch
         {
-            // Don't poison the cache forever: evict the failed build so the next caller retries.
-            _cache.TryRemove(key, out _);
+            // Don't poison the cache forever, but only remove the FAULTED entry: an unconditional
+            // TryRemove(key) could evict a good Lazy a concurrently retrying caller already installed.
+            _cache.TryRemove(new KeyValuePair<string, Lazy<Task<IStorageAdapter>>>(key, lazy));
             throw;
         }
 

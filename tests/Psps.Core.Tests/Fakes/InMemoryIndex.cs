@@ -87,6 +87,7 @@ public sealed class InMemoryIndex :
         }
 
         CheckNodeBlobFk(node);
+        CheckNodeParentFk(node);
         _nodes[node.Id] = node;
         return Task.CompletedTask;
     }
@@ -94,6 +95,7 @@ public sealed class InMemoryIndex :
     Task INodeRepository.UpdateAsync(Node node, CancellationToken ct)
     {
         CheckNodeBlobFk(node);
+        CheckNodeParentFk(node);
         _nodes[node.Id] = node;
         return Task.CompletedTask;
     }
@@ -103,6 +105,11 @@ public sealed class InMemoryIndex :
         if (_blobs.Values.Any(b => string.Equals(b.HolderNodeId, id, StringComparison.Ordinal)))
         {
             throw new InvalidOperationException($"FK violation: node '{id}' is still a blob holder (blobs.holder_node_id -> nodes.id).");
+        }
+
+        if (_nodes.Values.Any(n => string.Equals(n.ParentId, id, StringComparison.Ordinal)))
+        {
+            throw new InvalidOperationException($"FK violation: node '{id}' still has children (nodes.parent_id -> nodes.id).");
         }
 
         _nodes.Remove(id);
@@ -148,6 +155,7 @@ public sealed class InMemoryIndex :
     Task IBlobRepository.AddAsync(Blob blob, CancellationToken ct)
     {
         CheckBlobHolderFk(blob);
+        CheckBlobPartitionFk(blob);
         _blobs[blob.Id] = blob;
         return Task.CompletedTask;
     }
@@ -322,6 +330,22 @@ public sealed class InMemoryIndex :
         if (node.BlobId is not null && !_blobs.ContainsKey(node.BlobId))
         {
             throw new InvalidOperationException($"FK violation: node '{node.Id}' references missing blob '{node.BlobId}' (nodes.blob_id -> blobs.id).");
+        }
+    }
+
+    private void CheckNodeParentFk(Node node)
+    {
+        if (node.ParentId is not null && !_nodes.ContainsKey(node.ParentId))
+        {
+            throw new InvalidOperationException($"FK violation: node '{node.Id}' references missing parent '{node.ParentId}' (nodes.parent_id -> nodes.id).");
+        }
+    }
+
+    private void CheckBlobPartitionFk(Blob blob)
+    {
+        if (!_partitions.ContainsKey(blob.PartitionId))
+        {
+            throw new InvalidOperationException($"FK violation: blob '{blob.Id}' references missing partition '{blob.PartitionId}' (blobs.partition_id -> partitions.id).");
         }
     }
 

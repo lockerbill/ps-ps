@@ -122,6 +122,8 @@ public sealed class AdapterRegistryTests
 
         first.Should().BeSameAs(second);
         factory.CreateCalls.Should().ContainSingle();
+        factory.CreateCallTokens.Should().ContainSingle();
+        factory.CreateCallTokens[0].CanBeCanceled.Should().BeFalse("the shared build must use CancellationToken.None, never the first caller's own (already-cancelled) token");
     }
 
     private static Partition MakePartition() => new()

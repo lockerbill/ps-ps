@@ -102,11 +102,22 @@ public sealed partial class NamespaceService
     /// <summary>M1 runs this synchronously and without checkpointing; a mid-move failure can leave some
     /// files already moved on their provider while the index has already committed the new paths (index and
     /// provider are reconciled by rescan). M6 turns this into a resumable, lock-guarded job (DS §8.2).</summary>
-    private async Task<NodeInfo> MoveFolderAsync(Node source, VirtualPath from, VirtualPath to, CancellationToken ct)
+    private async Task<NodeInfo> MoveFolderAsync(Node source, VirtualPath from, VirtualPath to, Node? destination, CancellationToken ct)
     {
+        Blob? destinationBlob = null;
+        Partition? destinationPartition = null;
+
         await uow.RunInTransactionAsync(
             async innerCt =>
             {
+                // A folder move has no single "source partition" to compare the destination against (it
+                // spans however many partitions its files live on), so an overwritten destination file's
+                // object is always deleted explicitly below, never relied on to be overwritten atomically.
+                if (destination is not null)
+                {
+                    (destinationBlob, destinationPartition) = await PurgeDestinationIndexAsync(destination, innerCt).ConfigureAwait(false);
+                }
+
                 await nodes.RewriteSubtreePathsAsync(from, to, innerCt).ConfigureAwait(false);
 
                 var parent = to.Parent.IsRoot ? null : await nodes.GetLiveByPathAsync(to.Parent, innerCt).ConfigureAwait(false);
@@ -162,6 +173,21 @@ public sealed partial class NamespaceService
             if (partition is not null)
             {
                 await DeleteFolderIfEmptyBestEffortAsync(from, partition, ct).ConfigureAwait(false);
+            }
+        }
+
+        // Only now that the whole move has committed and completed do we touch a purged destination's own
+        // object — deleting it any earlier would risk losing it if the move then failed partway through.
+        if (destinationBlob is not null && destinationPartition is not null)
+        {
+            try
+            {
+                var destinationAdapter = await adapters.GetAsync(destinationPartition, ct).ConfigureAwait(false);
+                await destinationAdapter.DeleteAsync(new ProviderRef(destinationBlob.ProviderRef), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                log.LogWarning(ex, "Failed to delete the destination object on partition {Partition} after folder move from {From} to {To}", destinationPartition.Name, from, to);
             }
         }
 

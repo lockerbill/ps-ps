@@ -111,12 +111,14 @@ public sealed class UploadServiceTests
     }
 
     [Fact]
-    public async Task PutAsync_overwrite_across_partitions_explicitly_deletes_the_old_object()
+    public async Task PutAsync_overwrite_across_partitions_deletes_the_old_object_only_after_the_commit()
     {
-        var harness = new ServiceTestHarness(new FakeAdapterFactory("fake1"), new FakeAdapterFactory("fake2"));
+        var sharedLog = new List<string>();
+        var adapter1 = new InMemoryAdapter { SharedCallLog = sharedLog };
+        var adapter2 = new InMemoryAdapter { SharedCallLog = sharedLog };
+        var harness = new ServiceTestHarness(new FakeAdapterFactory("fake1", adapter1), new FakeAdapterFactory("fake2", adapter2));
         var partition1 = harness.AddPartition("p1", provider: "fake1");
         var partition2 = harness.AddPartition("p2", provider: "fake2");
-        var adapter1 = harness.AdapterFor(partition1);
 
         var first = await TestSupport.UploadAsync(harness, "/vol/file.txt", "one two three"u8.ToArray(), partitionOverride: "p1");
         var oldRef = first.Node.Blob!.ProviderRef;
@@ -129,6 +131,37 @@ public sealed class UploadServiceTests
         harness.Index.Blobs.Should().NotContainKey(first.Node.Blob.Id);
         partition1.UsedBytes.Should().Be(0);
         partition2.UsedBytes.Should().Be(4);
+
+        // The old object's delete (on partition1) must come after the new content's move (on partition2) —
+        // otherwise a failure between the two would leave the old content unrecoverable while the index
+        // still pointed at it.
+        var moveIndex = sharedLog.FindIndex(c => c.StartsWith("move ", StringComparison.Ordinal));
+        var deleteIndex = sharedLog.FindIndex(c => c.StartsWith("delete ", StringComparison.Ordinal));
+        moveIndex.Should().BeGreaterThanOrEqualTo(0);
+        deleteIndex.Should().BeGreaterThan(moveIndex);
+    }
+
+    [Fact]
+    public async Task PutAsync_overwrite_across_partitions_when_the_move_throws_leaves_the_old_object_and_index_untouched()
+    {
+        var adapter1 = new InMemoryAdapter();
+        var adapter2 = new InMemoryAdapter();
+        adapter2.ThrowOn = (op, path) => op == "move" ? new IOException("boom") : null;
+        var harness = new ServiceTestHarness(new FakeAdapterFactory("fake1", adapter1), new FakeAdapterFactory("fake2", adapter2));
+        harness.AddPartition("p1", provider: "fake1");
+        harness.AddPartition("p2", provider: "fake2");
+
+        var first = await TestSupport.UploadAsync(harness, "/vol/file.txt", "one two three"u8.ToArray(), partitionOverride: "p1");
+        var oldRef = first.Node.Blob!.ProviderRef;
+
+        var act = () => TestSupport.UploadAsync(harness, "/vol/file.txt", "four"u8.ToArray(), partitionOverride: "p2");
+
+        await act.Should().ThrowAsync<IOException>();
+        adapter1.Calls.Should().NotContain(c => c.StartsWith("delete ", StringComparison.Ordinal));
+        adapter1.Objects.Should().ContainKey(oldRef);
+        harness.Index.Blobs.Should().ContainKey(first.Node.Blob!.Id);
+        var node = harness.Index.Nodes[first.Node.Node.Id];
+        node.BlobId.Should().Be(first.Node.Blob.Id);
     }
 
     [Fact]

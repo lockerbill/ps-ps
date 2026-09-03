@@ -26,9 +26,15 @@ public sealed class FakeAdapterFactory(string providerKind = "fake", IStorageAda
     /// recovery (e.g. <c>AdapterRegistry</c> retrying after an evicted failed build).</summary>
     public Queue<Exception> ThrowQueue { get; } = new();
 
+    /// <summary>Every <see cref="CancellationToken"/> received by <see cref="CreateAsync"/>, in call order —
+    /// lets a test prove a caller's own token never reached the build (e.g. <c>AdapterRegistry</c> must
+    /// always build with <see cref="CancellationToken.None"/>, regardless of what a racing caller passed in).</summary>
+    public List<CancellationToken> CreateCallTokens { get; } = [];
+
     public Task<IStorageAdapter> CreateAsync(PartitionConfig config, CancellationToken ct)
     {
         CreateCalls.Add(config);
+        CreateCallTokens.Add(ct);
 
         if (ThrowQueue.Count > 0)
         {
