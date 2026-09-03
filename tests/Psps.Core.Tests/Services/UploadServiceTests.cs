@@ -84,14 +84,13 @@ public sealed class UploadServiceTests
     }
 
     [Fact]
-    public async Task PutAsync_overwrite_deletes_the_old_object_and_adjusts_UsedBytes_and_reports_not_created()
+    public async Task PutAsync_overwrite_on_the_same_partition_lets_the_move_replace_the_old_object_and_adjusts_UsedBytes()
     {
         var harness = new ServiceTestHarness();
         var partition = harness.AddPartition("p1");
         var adapter = harness.AdapterFor(partition);
 
         var first = await TestSupport.UploadAsync(harness, "/vol/file.txt", "one two three"u8.ToArray());
-        var oldRef = first.Node.Blob!.ProviderRef;
 
         var second = await TestSupport.UploadAsync(harness, "/vol/file.txt", "four"u8.ToArray());
 
@@ -99,10 +98,37 @@ public sealed class UploadServiceTests
         second.Node.Node.Id.Should().Be(first.Node.Node.Id);
         second.Node.Node.Size.Should().Be(4);
         partition.UsedBytes.Should().Be(4);
-        adapter.Calls.Should().Contain($"delete {oldRef}");
         adapter.Objects["vol/file.txt"].Should().Equal("four"u8.ToArray());
-        harness.Index.Blobs.Should().NotContainKey(first.Node.Blob.Id);
+        harness.Index.Blobs.Should().NotContainKey(first.Node.Blob!.Id);
         harness.Index.Blobs.Should().ContainKey(second.Node.Blob!.Id);
+
+        // IStorageAdapter.MoveAsync overwrites its destination atomically (IAdapterRegistry doc, IStorageAdapter
+        // doc): a same-partition overwrite must never explicitly delete the old object first — the move
+        // (which appears after the two "put"/"ensure-folder" calls for the second upload) replaces it.
+        adapter.Calls.Should().NotContain(c => c.StartsWith("delete ", StringComparison.Ordinal));
+        var lastMoveIndex = adapter.Calls.FindLastIndex(c => c.StartsWith("move ", StringComparison.Ordinal));
+        lastMoveIndex.Should().Be(adapter.Calls.Count - 1, "the move is the last thing the second upload does to the adapter");
+    }
+
+    [Fact]
+    public async Task PutAsync_overwrite_across_partitions_explicitly_deletes_the_old_object()
+    {
+        var harness = new ServiceTestHarness(new FakeAdapterFactory("fake1"), new FakeAdapterFactory("fake2"));
+        var partition1 = harness.AddPartition("p1", provider: "fake1");
+        var partition2 = harness.AddPartition("p2", provider: "fake2");
+        var adapter1 = harness.AdapterFor(partition1);
+
+        var first = await TestSupport.UploadAsync(harness, "/vol/file.txt", "one two three"u8.ToArray(), partitionOverride: "p1");
+        var oldRef = first.Node.Blob!.ProviderRef;
+
+        var second = await TestSupport.UploadAsync(harness, "/vol/file.txt", "four"u8.ToArray(), partitionOverride: "p2");
+
+        second.Node.Blob!.PartitionId.Should().Be(partition2.Id);
+        adapter1.Calls.Should().Contain($"delete {oldRef}");
+        adapter1.Objects.Should().NotContainKey(oldRef);
+        harness.Index.Blobs.Should().NotContainKey(first.Node.Blob.Id);
+        partition1.UsedBytes.Should().Be(0);
+        partition2.UsedBytes.Should().Be(4);
     }
 
     [Fact]
@@ -175,5 +201,22 @@ public sealed class UploadServiceTests
 
         await act.Should().ThrowAsync<IOException>();
         adapter.Calls.Should().Contain(c => c.StartsWith("stat vol/.psps-upload-", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task PutAsync_deletes_the_temp_object_when_the_adapter_move_throws()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        adapter.ThrowOn = (op, path) => op == "move" ? new IOException("boom") : null;
+
+        var act = () => TestSupport.UploadAsync(harness, "/vol/file.txt", "x"u8.ToArray());
+
+        await act.Should().ThrowAsync<IOException>();
+        adapter.Objects.Should().BeEmpty();
+        harness.Index.Nodes.Values.Should().NotContain(n => n.Kind == NodeKind.File);
+        harness.Index.Blobs.Should().BeEmpty();
+        partition.UsedBytes.Should().Be(0);
     }
 }

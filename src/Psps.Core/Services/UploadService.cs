@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Adapters;
@@ -20,7 +21,8 @@ public sealed class UploadService(
     IUnitOfWork uow,
     IClock clock,
     NamespaceService namespaceService,
-    SimplePlacement placement)
+    SimplePlacement placement,
+    ILogger<UploadService> log)
 {
     public async Task<PutOutcome> PutAsync(PutRequest request, CancellationToken ct)
     {
@@ -70,19 +72,19 @@ public sealed class UploadService(
         }
         catch (LengthMismatchException)
         {
-            await DeleteTempBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
+            await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
             throw new ValidationException("Request body length does not match Content-Length.");
         }
         catch
         {
-            await DeleteTempBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
+            await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
             throw;
         }
 
         if (request.ExpectedSha256 is not null &&
             !string.Equals(request.ExpectedSha256, hashing.Sha256Hex, StringComparison.OrdinalIgnoreCase))
         {
-            await DeleteTempBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
+            await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
             throw new ChecksumMismatchException(
                 $"Expected SHA-256 '{request.ExpectedSha256}' but the uploaded content hashed to '{hashing.Sha256Hex}'.");
         }
@@ -95,17 +97,39 @@ public sealed class UploadService(
             if (oldBlob is not null)
             {
                 oldPartition = await partitions.GetByIdAsync(oldBlob.PartitionId, ct).ConfigureAwait(false);
-                if (oldPartition is not null)
-                {
-                    var oldAdapter = await adapters.GetAsync(oldPartition, ct).ConfigureAwait(false);
-
-                    // M1 interim (no trash until M6): overwrite deletes the old object permanently.
-                    await oldAdapter.DeleteAsync(new ProviderRef(oldBlob.ProviderRef), ct).ConfigureAwait(false);
-                }
             }
         }
 
-        var movedRef = await adapter.MoveAsync(putResult.Ref, path.ToProviderPath(), ct).ConfigureAwait(false);
+        // IStorageAdapter.MoveAsync overwrites an existing destination, so when the old content sits on the
+        // SAME partition the move below replaces it atomically — no separate delete needed. Only a
+        // cross-partition overwrite (PartitionOverride pointing somewhere new) needs an explicit delete of
+        // the old object here, since the move only ever touches the destination partition's adapter.
+        if (oldBlob is not null && oldPartition is not null && !string.Equals(oldPartition.Id, partition.Id, StringComparison.Ordinal))
+        {
+            try
+            {
+                var oldAdapter = await adapters.GetAsync(oldPartition, ct).ConfigureAwait(false);
+                await oldAdapter.DeleteAsync(new ProviderRef(oldBlob.ProviderRef), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // Best effort: the new content is already what matters; a stray object on another partition
+                // is a job for rescan/scrub, not a reason to fail an otherwise-successful upload.
+                log.LogWarning(ex, "Failed to delete the old object on partition {Partition} during a cross-partition overwrite of {Path}", oldPartition.Name, path);
+            }
+        }
+
+        ProviderRef movedRef;
+        try
+        {
+            movedRef = await adapter.MoveAsync(putResult.Ref, path.ToProviderPath(), ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            // The move never completed, so the content is still (or never was) at the temp path.
+            await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
+            throw;
+        }
 
         var now = clock.UtcNow;
         var nodeId = existing?.Id ?? Id.New(Id.Node);
@@ -127,75 +151,94 @@ public sealed class UploadService(
 
         Node? createdNode = null;
 
-        await uow.RunInTransactionAsync(
-            async innerCt =>
-            {
-                await blobs.AddAsync(newBlob, innerCt).ConfigureAwait(false);
-
-                if (existing is not null)
+        try
+        {
+            await uow.RunInTransactionAsync(
+                async innerCt =>
                 {
-                    existing.Size = putResult.Size;
-                    existing.ContentType = request.ContentType ?? "application/octet-stream";
-                    existing.Mtime = request.Mtime ?? now;
-                    existing.BlobId = newBlob.Id;
-                    existing.IsCanonical = true;
-                    existing.UpdatedAt = now;
-                    await nodes.UpdateAsync(existing, innerCt).ConfigureAwait(false);
-                }
-                else
-                {
-                    createdNode = new Node
+                    // FK-safe write order (nodes.blob_id -> blobs.id and blobs.holder_node_id -> nodes.id are
+                    // both non-deferrable RESTRICT FKs): the node must exist with BlobId = null before the new
+                    // blob can name it as holder, and only then can the node's BlobId be pointed at the blob.
+                    if (existing is not null)
                     {
-                        Id = nodeId,
-                        ParentId = parentNode.Id,
-                        Name = path.Name,
-                        Kind = NodeKind.File,
-                        Path = path.Value,
-                        State = NodeState.Live,
-                        Size = putResult.Size,
-                        ContentType = request.ContentType ?? "application/octet-stream",
-                        Mtime = request.Mtime ?? now,
-                        CreatedAt = now,
-                        UpdatedAt = now,
-                        BlobId = newBlob.Id,
-                        IsCanonical = true,
-                    };
-                    await nodes.AddAsync(createdNode, innerCt).ConfigureAwait(false);
-                }
-
-                if (oldBlob is not null)
-                {
-                    await blobs.DeleteAsync(oldBlob.Id, innerCt).ConfigureAwait(false);
-                    if (oldPartition is not null)
-                    {
-                        await partitions.AdjustUsedBytesAsync(oldPartition.Id, -oldBlob.Size, innerCt).ConfigureAwait(false);
+                        if (existing.BlobId is not null)
+                        {
+                            existing.BlobId = null;
+                            await nodes.UpdateAsync(existing, innerCt).ConfigureAwait(false);
+                        }
                     }
-                }
+                    else
+                    {
+                        createdNode = new Node
+                        {
+                            Id = nodeId,
+                            ParentId = parentNode.Id,
+                            Name = path.Name,
+                            Kind = NodeKind.File,
+                            Path = path.Value,
+                            State = NodeState.Live,
+                            Size = putResult.Size,
+                            ContentType = request.ContentType ?? "application/octet-stream",
+                            Mtime = request.Mtime ?? now,
+                            CreatedAt = now,
+                            UpdatedAt = now,
+                            BlobId = null,
+                            IsCanonical = true,
+                        };
+                        await nodes.AddAsync(createdNode, innerCt).ConfigureAwait(false);
+                    }
 
-                await partitions.AdjustUsedBytesAsync(partition.Id, putResult.Size, innerCt).ConfigureAwait(false);
-            },
-            ct).ConfigureAwait(false);
+                    await blobs.AddAsync(newBlob, innerCt).ConfigureAwait(false);
+
+                    if (oldBlob is not null)
+                    {
+                        await blobs.DeleteAsync(oldBlob.Id, innerCt).ConfigureAwait(false);
+                        if (oldPartition is not null)
+                        {
+                            await partitions.AdjustUsedBytesAsync(oldPartition.Id, -oldBlob.Size, innerCt).ConfigureAwait(false);
+                        }
+                    }
+
+                    var holderNode = existing ?? createdNode!;
+                    holderNode.Size = putResult.Size;
+                    holderNode.ContentType = request.ContentType ?? "application/octet-stream";
+                    holderNode.Mtime = request.Mtime ?? now;
+                    holderNode.BlobId = newBlob.Id;
+                    holderNode.IsCanonical = true;
+                    holderNode.UpdatedAt = now;
+                    await nodes.UpdateAsync(holderNode, innerCt).ConfigureAwait(false);
+
+                    await partitions.AdjustUsedBytesAsync(partition.Id, putResult.Size, innerCt).ConfigureAwait(false);
+                },
+                ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // The content already moved into place at `path`'s provider location before the index commit
+            // failed. A brand-new file has no index row at all yet, so the object is a safe-to-delete orphan;
+            // an overwrite's object now holds the NEW bytes at what the (rolled-back) index still thinks is
+            // the OLD blob's location — deleting it would be worse than leaving the mismatch for a rescan.
+            if (existing is null)
+            {
+                try
+                {
+                    await adapter.DeleteAsync(movedRef, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception cleanupEx)
+                {
+                    log.LogWarning(cleanupEx, "Failed to clean up the orphaned object at {Path} after a failed upload commit", path);
+                }
+            }
+            else
+            {
+                log.LogError(ex, "Upload to {Path} moved new content into place but the index commit failed; object and index are inconsistent until the next rescan", path);
+            }
+
+            throw;
+        }
 
         var finalNode = existing ?? createdNode!;
         var nodeInfo = new NodeInfo(finalNode, newBlob, partition);
         return new PutOutcome(nodeInfo, Created: existing is null);
-    }
-
-    /// <summary>Best-effort cleanup of the temp object after a failed upload; never throws. The temp path
-    /// might not have an object yet (failure before the provider created anything), so this stats first.</summary>
-    private static async Task DeleteTempBestEffortAsync(IStorageAdapter adapter, ProviderPath tempPath)
-    {
-        try
-        {
-            var info = await adapter.StatAsync(tempPath, CancellationToken.None).ConfigureAwait(false);
-            if (info is not null)
-            {
-                await adapter.DeleteAsync(info.Ref, CancellationToken.None).ConfigureAwait(false);
-            }
-        }
-        catch
-        {
-            // Best effort: upload-cleanup (M3) sweeps anything left behind.
-        }
     }
 }

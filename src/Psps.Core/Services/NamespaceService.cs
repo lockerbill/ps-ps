@@ -52,13 +52,7 @@ public sealed partial class NamespaceService(
             ? await nodes.ListSubtreeAsync(path, options.Cursor, limit, ct).ConfigureAwait(false)
             : await nodes.ListChildrenAsync(parentId, options.Cursor, limit, ct).ConfigureAwait(false);
 
-        var items = new List<NodeInfo>(page.Items.Count);
-        foreach (var node in page.Items)
-        {
-            items.Add(await ToNodeInfoAsync(node, ct).ConfigureAwait(false));
-        }
-
-        return new Page<NodeInfo>(items, page.NextCursor);
+        return new Page<NodeInfo>(await ToNodeInfosAsync(page.Items, ct).ConfigureAwait(false), page.NextCursor);
     }
 
     /// <summary>mkdir -p in the index, in one transaction; idempotent; a live file blocking the chain is a
@@ -131,6 +125,19 @@ public sealed partial class NamespaceService(
             throw new InvalidPathException("FileAtRoot", "Files need a parent folder (depth >= 2).");
         }
 
+        // Validate everything — including "is this even a different path" and "would this bury the source
+        // inside itself" — before touching anything at the destination. Checking these only after already
+        // deleting whatever sat at `to` meant moving a file onto itself with overwrite:true destroyed it.
+        if (from.Equals(to))
+        {
+            throw new ConflictException($"'{from}' and '{to}' are the same path.");
+        }
+
+        if (source.Kind == NodeKind.Folder && from.IsAncestorOf(to))
+        {
+            throw new ConflictException($"Cannot move '{from}' into its own subtree.");
+        }
+
         var destination = await nodes.GetLiveByPathAsync(to, ct).ConfigureAwait(false);
         if (destination is not null)
         {
@@ -143,18 +150,17 @@ public sealed partial class NamespaceService(
             {
                 throw new AlreadyExistsException($"'{to}' already exists.");
             }
-
-            await DeleteFileAsync(destination, ct).ConfigureAwait(false);
-        }
-
-        if (source.Kind == NodeKind.Folder && (from.Equals(to) || from.IsAncestorOf(to)))
-        {
-            throw new ConflictException($"Cannot move '{from}' into its own subtree.");
         }
 
         if (!to.Parent.IsRoot)
         {
             await EnsureFolderAsync(to.Parent, ct).ConfigureAwait(false);
+        }
+
+        // Every check passed: only now is it safe to remove whatever previously sat at the destination.
+        if (destination is not null)
+        {
+            await DeleteFileAsync(destination, ct).ConfigureAwait(false);
         }
 
         return source.Kind == NodeKind.File
@@ -178,6 +184,11 @@ public sealed partial class NamespaceService(
             throw new InvalidPathException(to.IsRoot ? "Root" : "FileAtRoot", "Files need a parent folder (depth >= 2).");
         }
 
+        if (from.Equals(to))
+        {
+            throw new ConflictException($"'{from}' and '{to}' are the same path.");
+        }
+
         var destination = await nodes.GetLiveByPathAsync(to, ct).ConfigureAwait(false);
         if (destination is not null)
         {
@@ -190,13 +201,6 @@ public sealed partial class NamespaceService(
             {
                 throw new AlreadyExistsException($"'{to}' already exists.");
             }
-
-            await DeleteFileAsync(destination, ct).ConfigureAwait(false);
-        }
-
-        if (!to.Parent.IsRoot)
-        {
-            await EnsureFolderAsync(to.Parent, ct).ConfigureAwait(false);
         }
 
         if (source.BlobId is null)
@@ -209,23 +213,59 @@ public sealed partial class NamespaceService(
         var sourcePartition = await partitions.GetByIdAsync(sourceBlob.PartitionId, ct).ConfigureAwait(false)
             ?? throw new NotFoundException($"Partition '{sourceBlob.PartitionId}' not found.");
 
+        if (sourcePartition.State == PartitionState.ReadOnly)
+        {
+            throw new PartitionReadOnlyException($"Partition '{sourcePartition.Name}' is read-only.");
+        }
+
+        if (sourcePartition.State != PartitionState.Active)
+        {
+            throw new PartitionUnavailableException(sourcePartition.Name, $"Partition '{sourcePartition.Name}' is {sourcePartition.State}.");
+        }
+
+        if (!to.Parent.IsRoot)
+        {
+            await EnsureFolderAsync(to.Parent, ct).ConfigureAwait(false);
+        }
+
+        // Every check passed (including the partition being usable): only now is it safe to remove whatever
+        // previously sat at the destination.
+        if (destination is not null)
+        {
+            await DeleteFileAsync(destination, ct).ConfigureAwait(false);
+        }
+
         var adapter = await adapters.GetAsync(sourcePartition, ct).ConfigureAwait(false);
         var toProviderPath = to.ToProviderPath();
+        var tempPath = to.Parent.ToProviderPath().Combine($".psps-upload-{Ulid.NewString()}-{to.Name}");
 
         PutResult putResult;
-        if (adapter.Capabilities.HasFlag(AdapterCapabilities.ServerSideCopy))
+        try
         {
-            var newRef = await adapter.CopyAsync(new ProviderRef(sourceBlob.ProviderRef), toProviderPath, ct).ConfigureAwait(false);
-            putResult = new PutResult(newRef, sourceBlob.Size, sourceBlob.Md5, sourceBlob.Sha256, sourceBlob.ProviderHash, sourceBlob.ETag);
-        }
-        else
-        {
-            var readStream = await adapter.OpenReadAsync(new ProviderRef(sourceBlob.ProviderRef), null, ct).ConfigureAwait(false);
-            await using (readStream.ConfigureAwait(false))
+            if (adapter.Capabilities.HasFlag(AdapterCapabilities.ServerSideCopy))
             {
-                var options = new PutOptions(source.ContentType, source.Mtime);
-                putResult = await adapter.PutAsync(toProviderPath, readStream, sourceBlob.Size, options, ct).ConfigureAwait(false);
+                var tempRef = await adapter.CopyAsync(new ProviderRef(sourceBlob.ProviderRef), tempPath, ct).ConfigureAwait(false);
+                var finalRef = await adapter.MoveAsync(tempRef, toProviderPath, ct).ConfigureAwait(false);
+                putResult = new PutResult(finalRef, sourceBlob.Size, sourceBlob.Md5, sourceBlob.Sha256, sourceBlob.ProviderHash, sourceBlob.ETag);
             }
+            else
+            {
+                var readStream = await adapter.OpenReadAsync(new ProviderRef(sourceBlob.ProviderRef), null, ct).ConfigureAwait(false);
+                PutResult tempResult;
+                await using (readStream.ConfigureAwait(false))
+                {
+                    var options = new PutOptions(source.ContentType, source.Mtime);
+                    tempResult = await adapter.PutAsync(tempPath, readStream, sourceBlob.Size, options, ct).ConfigureAwait(false);
+                }
+
+                var finalRef = await adapter.MoveAsync(tempResult.Ref, toProviderPath, ct).ConfigureAwait(false);
+                putResult = tempResult with { Ref = finalRef };
+            }
+        }
+        catch
+        {
+            await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
+            throw;
         }
 
         var now = clock.UtcNow;
@@ -247,33 +287,42 @@ public sealed partial class NamespaceService(
         };
 
         var parentNode = to.Parent.IsRoot ? null : await nodes.GetLiveByPathAsync(to.Parent, ct).ConfigureAwait(false);
-        var newNode = new Node
-        {
-            Id = newNodeId,
-            ParentId = parentNode?.Id,
-            Name = to.Name,
-            Kind = NodeKind.File,
-            Path = to.Value,
-            State = NodeState.Live,
-            Size = sourceBlob.Size,
-            ContentType = source.ContentType,
-            Mtime = source.Mtime,
-            CreatedAt = now,
-            UpdatedAt = now,
-            BlobId = newBlob.Id,
-            IsCanonical = true,
-        };
+
+        Node? newNode = null;
 
         await uow.RunInTransactionAsync(
             async innerCt =>
             {
-                await blobs.AddAsync(newBlob, innerCt).ConfigureAwait(false);
+                // FK-safe order: the node must exist (with BlobId = null) before the blob can name it as
+                // holder; only then can the node's BlobId be pointed at the new blob.
+                newNode = new Node
+                {
+                    Id = newNodeId,
+                    ParentId = parentNode?.Id,
+                    Name = to.Name,
+                    Kind = NodeKind.File,
+                    Path = to.Value,
+                    State = NodeState.Live,
+                    Size = sourceBlob.Size,
+                    ContentType = source.ContentType,
+                    Mtime = source.Mtime,
+                    CreatedAt = now,
+                    UpdatedAt = now,
+                    BlobId = null,
+                    IsCanonical = true,
+                };
                 await nodes.AddAsync(newNode, innerCt).ConfigureAwait(false);
+
+                await blobs.AddAsync(newBlob, innerCt).ConfigureAwait(false);
+
+                newNode.BlobId = newBlob.Id;
+                await nodes.UpdateAsync(newNode, innerCt).ConfigureAwait(false);
+
                 await partitions.AdjustUsedBytesAsync(sourcePartition.Id, sourceBlob.Size, innerCt).ConfigureAwait(false);
             },
             ct).ConfigureAwait(false);
 
-        return new NodeInfo(newNode, newBlob, sourcePartition);
+        return new NodeInfo(newNode!, newBlob, sourcePartition);
     }
 
     private async Task<NodeInfo> MoveFileAsync(Node source, VirtualPath to, CancellationToken ct)
@@ -350,8 +399,13 @@ public sealed partial class NamespaceService(
         await uow.RunInTransactionAsync(
             async innerCt =>
             {
+                // FK-safe order (blobs.holder_node_id -> nodes.id is a non-deferrable RESTRICT FK): break the
+                // node's reference to the blob before deleting the blob row, and delete the blob row before
+                // deleting the node row it used to hold.
                 if (blob is not null)
                 {
+                    fileNode.BlobId = null;
+                    await nodes.UpdateAsync(fileNode, innerCt).ConfigureAwait(false);
                     await blobs.DeleteAsync(blob.Id, innerCt).ConfigureAwait(false);
                 }
 
@@ -395,5 +449,39 @@ public sealed partial class NamespaceService(
         var partition = blob is null ? null : await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
 
         return new NodeInfo(node, blob, partition);
+    }
+
+    /// <summary>Batched version of <see cref="ToNodeInfoAsync"/> for listings: one <c>GetByIdsAsync</c> call
+    /// for every file's blob and one <c>GetAllAsync</c> call for partitions, instead of two round trips per
+    /// file.</summary>
+    private async Task<IReadOnlyList<NodeInfo>> ToNodeInfosAsync(IReadOnlyList<Node> pageNodes, CancellationToken ct)
+    {
+        var blobIds = pageNodes
+            .Where(n => n.Kind == NodeKind.File && n.BlobId is not null)
+            .Select(n => n.BlobId!)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        var blobById = blobIds.Count == 0
+            ? new Dictionary<string, Blob>(StringComparer.Ordinal)
+            : (await blobs.GetByIdsAsync(blobIds, ct).ConfigureAwait(false)).ToDictionary(b => b.Id, StringComparer.Ordinal);
+
+        var allPartitions = await partitions.GetAllAsync(ct).ConfigureAwait(false);
+        var partitionById = allPartitions.ToDictionary(p => p.Id, StringComparer.Ordinal);
+
+        var items = new List<NodeInfo>(pageNodes.Count);
+        foreach (var node in pageNodes)
+        {
+            if (node.Kind != NodeKind.File || node.BlobId is null || !blobById.TryGetValue(node.BlobId, out var blob))
+            {
+                items.Add(new NodeInfo(node, null, null));
+                continue;
+            }
+
+            partitionById.TryGetValue(blob.PartitionId, out var partition);
+            items.Add(new NodeInfo(node, blob, partition));
+        }
+
+        return items;
     }
 }

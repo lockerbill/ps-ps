@@ -28,7 +28,9 @@ public interface IStorageAdapter : IAsyncDisposable
 
     Task<IUploadSession> ResumeUploadAsync(string serializedState, CancellationToken ct);
 
-    /// <summary>Rename/move within the account.</summary>
+    /// <summary>Rename/move within the account. Overwrites an existing object at <paramref name="to"/>
+    /// atomically (e.g. LocalFs uses <c>File.Move(overwrite: true)</c>) — callers never need to delete the
+    /// destination first.</summary>
     Task<ProviderRef> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct);
 
     /// <summary>Server-side if supported, else throws <see cref="StorageNotSupportedException"/> and Core streams.</summary>

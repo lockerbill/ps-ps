@@ -21,9 +21,20 @@ public sealed class FakeAdapterFactory(string providerKind = "fake", IStorageAda
 
     public List<PartitionConfig> CreateCalls { get; } = [];
 
+    /// <summary>When non-empty, each <see cref="CreateAsync"/> call dequeues and throws one exception before
+    /// falling back to returning <see cref="Adapter"/> once the queue is empty — for testing build-failure
+    /// recovery (e.g. <c>AdapterRegistry</c> retrying after an evicted failed build).</summary>
+    public Queue<Exception> ThrowQueue { get; } = new();
+
     public Task<IStorageAdapter> CreateAsync(PartitionConfig config, CancellationToken ct)
     {
         CreateCalls.Add(config);
+
+        if (ThrowQueue.Count > 0)
+        {
+            throw ThrowQueue.Dequeue();
+        }
+
         return Task.FromResult(Adapter);
     }
 }

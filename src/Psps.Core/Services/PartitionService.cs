@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Security;
@@ -78,6 +77,9 @@ public sealed class PartitionService(
                 throw new PartitionUnavailableException(partition.Name, health.Error ?? $"Partition '{partition.Name}' failed its health check.");
             }
 
+            partition.HealthOk = true;
+            partition.HealthCheckedAt = clock.UtcNow;
+
             await adapter.EnsureFolderAsync(ProviderPath.Root, ct).ConfigureAwait(false);
             var quota = await adapter.GetQuotaAsync(ct).ConfigureAwait(false);
             partition.CapacityBytes = quota.CapacityBytes;
@@ -113,20 +115,26 @@ public sealed class PartitionService(
 
         if (blobCount > 0)
         {
-            await foreach (var node in EnumerateLiveFilesOnPartitionAsync(partition.Id, ct).ConfigureAwait(false))
+            // Stream every blob on the partition directly (not "every live file that happens to reference
+            // one") — a holder node that is trashed or already Missing must still be abandoned cleanly, or
+            // its blob row would dangle past the partition's own deletion.
+            await foreach (var blob in blobs.StreamByPartitionAsync(partition.Id, ct).ConfigureAwait(false))
             {
-                var capturedNode = node;
+                var holderNode = await nodes.GetByIdAsync(blob.HolderNodeId, ct).ConfigureAwait(false);
+                var capturedBlob = blob;
+
                 await uow.RunInTransactionAsync(
                     async innerCt =>
                     {
-                        if (capturedNode.BlobId is not null)
+                        // FK-safe order: null the holder's reference before deleting the blob row.
+                        if (holderNode is not null)
                         {
-                            await blobs.DeleteAsync(capturedNode.BlobId, innerCt).ConfigureAwait(false);
+                            holderNode.BlobId = null;
+                            holderNode.State = NodeState.Missing;
+                            await nodes.UpdateAsync(holderNode, innerCt).ConfigureAwait(false);
                         }
 
-                        capturedNode.BlobId = null;
-                        capturedNode.State = NodeState.Missing;
-                        await nodes.UpdateAsync(capturedNode, innerCt).ConfigureAwait(false);
+                        await blobs.DeleteAsync(capturedBlob.Id, innerCt).ConfigureAwait(false);
                     },
                     ct).ConfigureAwait(false);
             }
@@ -200,25 +208,5 @@ public sealed class PartitionService(
         }
 
         return clone;
-    }
-
-    /// <summary>Every live file's blob is fetched to check its partition. M1 has no dedup, so a blob has at
-    /// most one referencing node; a dedicated "blobs by partition" repository query would avoid this
-    /// whole-namespace scan (a candidate for a later milestone).</summary>
-    private async IAsyncEnumerable<Node> EnumerateLiveFilesOnPartitionAsync(string partitionId, [EnumeratorCancellation] CancellationToken ct)
-    {
-        await foreach (var node in nodes.StreamLiveFilesUnderAsync(VirtualPath.Root, ct).ConfigureAwait(false))
-        {
-            if (node.BlobId is null)
-            {
-                continue;
-            }
-
-            var blob = await blobs.GetByIdAsync(node.BlobId, ct).ConfigureAwait(false);
-            if (blob is not null && string.Equals(blob.PartitionId, partitionId, StringComparison.Ordinal))
-            {
-                yield return node;
-            }
-        }
     }
 }

@@ -89,6 +89,41 @@ public sealed class AdapterRegistryTests
         passedConfig["path"]!.GetValue<string>().Should().Be("/mnt/x");
     }
 
+    [Fact]
+    public async Task GetAsync_evicts_a_failed_build_so_the_next_call_retries()
+    {
+        var factory = new FakeAdapterFactory();
+        factory.ThrowQueue.Enqueue(new IOException("boom"));
+        var registry = new AdapterRegistry([factory], new FakeSecretProtector(), NullLogger<AdapterRegistry>.Instance);
+        var partition = MakePartition();
+
+        var act = () => registry.GetAsync(partition, TestContext.Current.CancellationToken);
+        await act.Should().ThrowAsync<IOException>();
+
+        var second = await registry.GetAsync(partition, TestContext.Current.CancellationToken);
+
+        second.Should().NotBeNull();
+        factory.CreateCalls.Should().HaveCount(2, "the failed first build must not be cached forever");
+    }
+
+    [Fact]
+    public async Task GetAsync_does_not_poison_the_cache_when_the_first_callers_token_is_already_cancelled()
+    {
+        var factory = new FakeAdapterFactory();
+        var registry = new AdapterRegistry([factory], new FakeSecretProtector(), NullLogger<AdapterRegistry>.Instance);
+        var partition = MakePartition();
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        // The shared build is registry-owned (runs with CancellationToken.None internally), so a cancelled
+        // caller's own token must never propagate into — or fault — the cached build for everyone else.
+        var first = await registry.GetAsync(partition, cts.Token);
+        var second = await registry.GetAsync(partition, TestContext.Current.CancellationToken);
+
+        first.Should().BeSameAs(second);
+        factory.CreateCalls.Should().ContainSingle();
+    }
+
     private static Partition MakePartition() => new()
     {
         Id = "p_test",

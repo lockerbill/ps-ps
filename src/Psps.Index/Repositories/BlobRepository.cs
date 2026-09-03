@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Domain;
@@ -6,6 +7,8 @@ namespace Psps.Index.Repositories;
 
 internal sealed class BlobRepository(PspsDbContext db) : IBlobRepository
 {
+    private const int StreamBatchSize = 500;
+
     public async Task<Blob?> GetByIdAsync(string id, CancellationToken ct) =>
         await db.Blobs.AsNoTracking().FirstOrDefaultAsync(b => b.Id == id, ct).ConfigureAwait(false);
 
@@ -46,4 +49,50 @@ internal sealed class BlobRepository(PspsDbContext db) : IBlobRepository
                   && (partition.State == PartitionState.Active || partition.State == PartitionState.ReadOnly)
             select blob
         ).FirstOrDefaultAsync(ct).ConfigureAwait(false);
+
+    public async Task<IReadOnlyList<Blob>> GetByIdsAsync(IReadOnlyCollection<string> ids, CancellationToken ct)
+    {
+        if (ids.Count == 0)
+        {
+            return [];
+        }
+
+        var values = ids.ToArray();
+        return await db.Blobs.AsNoTracking()
+            .Where(b => values.Contains(b.Id))
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+    }
+
+    public async IAsyncEnumerable<Blob> StreamByPartitionAsync(string partitionId, [EnumeratorCancellation] CancellationToken ct)
+    {
+        string? lastId = null;
+
+        while (true)
+        {
+            var query = db.Blobs.AsNoTracking().Where(b => b.PartitionId == partitionId);
+            if (lastId is not null)
+            {
+                var boundary = lastId;
+                query = query.Where(b => b.Id.CompareTo(boundary) > 0);
+            }
+
+            var batch = await query.OrderBy(b => b.Id).Take(StreamBatchSize).ToListAsync(ct).ConfigureAwait(false);
+            if (batch.Count == 0)
+            {
+                yield break;
+            }
+
+            foreach (var blob in batch)
+            {
+                yield return blob;
+            }
+
+            lastId = batch[^1].Id;
+            if (batch.Count < StreamBatchSize)
+            {
+                yield break;
+            }
+        }
+    }
 }

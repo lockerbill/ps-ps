@@ -22,6 +22,20 @@ public sealed class ApiKeyServiceTests
     }
 
     [Fact]
+    public async Task AuthenticateAsync_returns_null_instead_of_throwing_for_a_corrupt_stored_hash()
+    {
+        var harness = new ServiceTestHarness();
+        var apiKeys = new ApiKeyService(harness.Index, harness.Clock);
+        var created = await apiKeys.CreateAsync("ci", ApiScope.Ro, TestContext.Current.CancellationToken);
+        var stored = (await apiKeys.ListAsync(TestContext.Current.CancellationToken)).Single();
+        stored.Hash = "not-valid-hex";
+
+        var act = () => apiKeys.AuthenticateAsync(created.Token, TestContext.Current.CancellationToken);
+
+        (await act.Should().NotThrowAsync()).Which.Should().BeNull();
+    }
+
+    [Fact]
     public async Task AuthenticateAsync_rejects_a_bad_token()
     {
         var harness = new ServiceTestHarness();

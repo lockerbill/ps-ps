@@ -8,10 +8,17 @@ using Psps.Core.Paths;
 namespace Psps.Core.Tests.Fakes;
 
 /// <summary>In-memory fake of all six repository interfaces plus <see cref="IUnitOfWork"/>, for Core service
-/// unit tests. No real transactions: <c>RunInTransactionAsync</c> just runs the work. Several interfaces
-/// share method signatures (e.g. every <c>*Repository.GetByIdAsync(string, CancellationToken)</c> differs
-/// only by return type, and <c>ISettingsRepository</c>/<c>ISchemaMetaRepository</c> are identical shapes over
-/// different tables), so every member is implemented explicitly to keep each interface's storage separate.</summary>
+/// unit tests. No real transactions: <c>RunInTransactionAsync</c> just runs the work (so, unlike real SQLite,
+/// writes already applied before a mid-transaction throw are NOT rolled back — callers must still get their
+/// write ORDER right). Several interfaces share method signatures (e.g. every
+/// <c>*Repository.GetByIdAsync(string, CancellationToken)</c> differs only by return type, and
+/// <c>ISettingsRepository</c>/<c>ISchemaMetaRepository</c> are identical shapes over different tables), so
+/// every member is implemented explicitly to keep each interface's storage separate.
+///
+/// Enforces the two real, non-deferrable RESTRICT foreign keys (<c>nodes.blob_id -&gt; blobs.id</c> and
+/// <c>blobs.holder_node_id -&gt; nodes.id</c>) plus <c>blobs.partition_id -&gt; partitions.id</c>, throwing
+/// <see cref="InvalidOperationException"/> on violation, so a caller that gets the write order wrong fails
+/// the same way it would against real SQLite with <c>PRAGMA foreign_keys=ON</c>.</summary>
 public sealed class InMemoryIndex :
     INodeRepository, IBlobRepository, IPartitionRepository, IApiKeyRepository, ISettingsRepository, ISchemaMetaRepository, IUnitOfWork
 {
@@ -27,6 +34,14 @@ public sealed class InMemoryIndex :
     public IReadOnlyDictionary<string, Blob> Blobs => _blobs;
 
     public IReadOnlyDictionary<string, Partition> Partitions => _partitions;
+
+    /// <summary>Number of <see cref="IBlobRepository.GetByIdsAsync"/> calls, for tests asserting batched
+    /// (not per-item) blob resolution.</summary>
+    public int BlobGetByIdsCallCount { get; private set; }
+
+    /// <summary>Number of <see cref="IPartitionRepository.GetAllAsync"/> calls, for tests asserting batched
+    /// (not per-item) partition resolution.</summary>
+    public int PartitionGetAllCallCount { get; private set; }
 
     // ---------------------------------------------------------------- INodeRepository
 
@@ -71,18 +86,25 @@ public sealed class InMemoryIndex :
             throw new AlreadyExistsException($"'{node.Path}' already exists.");
         }
 
+        CheckNodeBlobFk(node);
         _nodes[node.Id] = node;
         return Task.CompletedTask;
     }
 
     Task INodeRepository.UpdateAsync(Node node, CancellationToken ct)
     {
+        CheckNodeBlobFk(node);
         _nodes[node.Id] = node;
         return Task.CompletedTask;
     }
 
     Task INodeRepository.DeleteAsync(string id, CancellationToken ct)
     {
+        if (_blobs.Values.Any(b => string.Equals(b.HolderNodeId, id, StringComparison.Ordinal)))
+        {
+            throw new InvalidOperationException($"FK violation: node '{id}' is still a blob holder (blobs.holder_node_id -> nodes.id).");
+        }
+
         _nodes.Remove(id);
         return Task.CompletedTask;
     }
@@ -125,18 +147,25 @@ public sealed class InMemoryIndex :
 
     Task IBlobRepository.AddAsync(Blob blob, CancellationToken ct)
     {
+        CheckBlobHolderFk(blob);
         _blobs[blob.Id] = blob;
         return Task.CompletedTask;
     }
 
     Task IBlobRepository.UpdateAsync(Blob blob, CancellationToken ct)
     {
+        CheckBlobHolderFk(blob);
         _blobs[blob.Id] = blob;
         return Task.CompletedTask;
     }
 
     Task IBlobRepository.DeleteAsync(string id, CancellationToken ct)
     {
+        if (_nodes.Values.Any(n => string.Equals(n.BlobId, id, StringComparison.Ordinal)))
+        {
+            throw new InvalidOperationException($"FK violation: blob '{id}' is still referenced by a node (nodes.blob_id -> blobs.id).");
+        }
+
         _blobs.Remove(id);
         return Task.CompletedTask;
     }
@@ -155,10 +184,36 @@ public sealed class InMemoryIndex :
         return Task.FromResult(match);
     }
 
+    Task<IReadOnlyList<Blob>> IBlobRepository.GetByIdsAsync(IReadOnlyCollection<string> ids, CancellationToken ct)
+    {
+        BlobGetByIdsCallCount++;
+        var wanted = ids.ToHashSet(StringComparer.Ordinal);
+        IReadOnlyList<Blob> result = [.. _blobs.Values.Where(b => wanted.Contains(b.Id))];
+        return Task.FromResult(result);
+    }
+
+    async IAsyncEnumerable<Blob> IBlobRepository.StreamByPartitionAsync(string partitionId, [EnumeratorCancellation] CancellationToken ct)
+    {
+        var items = _blobs.Values
+            .Where(b => string.Equals(b.PartitionId, partitionId, StringComparison.Ordinal))
+            .OrderBy(b => b.Id, StringComparer.Ordinal)
+            .ToList();
+
+        foreach (var item in items)
+        {
+            ct.ThrowIfCancellationRequested();
+            await Task.Yield();
+            yield return item;
+        }
+    }
+
     // ---------------------------------------------------------------- IPartitionRepository
 
-    Task<IReadOnlyList<Partition>> IPartitionRepository.GetAllAsync(CancellationToken ct) =>
-        Task.FromResult<IReadOnlyList<Partition>>([.. _partitions.Values]);
+    Task<IReadOnlyList<Partition>> IPartitionRepository.GetAllAsync(CancellationToken ct)
+    {
+        PartitionGetAllCallCount++;
+        return Task.FromResult<IReadOnlyList<Partition>>([.. _partitions.Values]);
+    }
 
     Task<Partition?> IPartitionRepository.GetByIdAsync(string id, CancellationToken ct) =>
         Task.FromResult(_partitions.GetValueOrDefault(id));
@@ -184,6 +239,11 @@ public sealed class InMemoryIndex :
 
     Task IPartitionRepository.DeleteAsync(string id, CancellationToken ct)
     {
+        if (_blobs.Values.Any(b => string.Equals(b.PartitionId, id, StringComparison.Ordinal)))
+        {
+            throw new InvalidOperationException($"FK violation: partition '{id}' still has blobs referencing it (blobs.partition_id -> partitions.id).");
+        }
+
         _partitions.Remove(id);
         return Task.CompletedTask;
     }
@@ -256,6 +316,22 @@ public sealed class InMemoryIndex :
     public Task RunInTransactionAsync(Func<CancellationToken, Task> work, CancellationToken ct) => work(ct);
 
     // ---------------------------------------------------------------- helpers
+
+    private void CheckNodeBlobFk(Node node)
+    {
+        if (node.BlobId is not null && !_blobs.ContainsKey(node.BlobId))
+        {
+            throw new InvalidOperationException($"FK violation: node '{node.Id}' references missing blob '{node.BlobId}' (nodes.blob_id -> blobs.id).");
+        }
+    }
+
+    private void CheckBlobHolderFk(Blob blob)
+    {
+        if (!_nodes.ContainsKey(blob.HolderNodeId))
+        {
+            throw new InvalidOperationException($"FK violation: blob '{blob.Id}' references missing holder node '{blob.HolderNodeId}' (blobs.holder_node_id -> nodes.id).");
+        }
+    }
 
     private Node? LiveNodeAt(string path) =>
         _nodes.Values.FirstOrDefault(n => n.State == NodeState.Live && string.Equals(n.Path, path, StringComparison.Ordinal));

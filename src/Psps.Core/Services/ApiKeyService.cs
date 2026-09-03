@@ -61,9 +61,20 @@ public sealed class ApiKeyService(IApiKeyRepository repository, IClock clock)
             return null;
         }
 
-        var expectedHash = Convert.FromHexString(key.Hash);
+        // key.Hash is always server-generated (SHA-256 hex), but never let a corrupt row turn into an
+        // unhandled FormatException on an auth path.
+        byte[] expectedHash;
+        try
+        {
+            expectedHash = Convert.FromHexString(key.Hash);
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+
         var actualHash = SHA256.HashData(Encoding.UTF8.GetBytes(token));
-        if (!CryptographicOperations.FixedTimeEquals(expectedHash, actualHash))
+        if (expectedHash.Length != actualHash.Length || !CryptographicOperations.FixedTimeEquals(expectedHash, actualHash))
         {
             return null;
         }

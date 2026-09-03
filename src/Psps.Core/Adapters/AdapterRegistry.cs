@@ -10,7 +10,11 @@ namespace Psps.Core.Adapters;
 
 /// <summary>Caches one <see cref="IStorageAdapter"/> per partition, rebuilding it whenever the partition's
 /// <c>UpdatedAt</c> changes (a config edit). Secret config fields are decrypted here so adapters never see
-/// ciphertext (DS §9.1).</summary>
+/// ciphertext (DS §9.1). The cache is registry-owned: builds run with <see cref="CancellationToken.None"/>
+/// (one caller cancelling never poisons the shared instance for everyone else), and a failed build is
+/// evicted so the next caller retries rather than replaying the same failure forever. Callers must not cache
+/// the returned <see cref="IStorageAdapter"/> across requests — a config edit or <see cref="InvalidateAsync"/>
+/// can dispose it out from under a stale reference; always call <see cref="GetAsync"/> again.</summary>
 public sealed class AdapterRegistry : IAdapterRegistry
 {
     private readonly ISecretProtector _protector;
@@ -33,7 +37,23 @@ public sealed class AdapterRegistry : IAdapterRegistry
         ArgumentNullException.ThrowIfNull(partition);
 
         var key = CacheKey(partition);
+        var lazy = _cache.GetOrAdd(key, _ => new Lazy<Task<IStorageAdapter>>(() => BuildAsync(partition)));
 
+        IStorageAdapter adapter;
+        try
+        {
+            adapter = await lazy.Value.ConfigureAwait(false);
+        }
+        catch
+        {
+            // Don't poison the cache forever: evict the failed build so the next caller retries.
+            _cache.TryRemove(key, out _);
+            throw;
+        }
+
+        // Only now that the new instance is confirmed live do we retire a superseded one for the same
+        // partition id — never before, so a concurrent caller still using the old instance is never left
+        // holding a disposed adapter mid-request.
         if (_currentKeyByPartitionId.TryGetValue(partition.Id, out var previousKey) &&
             !string.Equals(previousKey, key, StringComparison.Ordinal) &&
             _cache.TryRemove(previousKey, out var stale))
@@ -43,8 +63,7 @@ public sealed class AdapterRegistry : IAdapterRegistry
 
         _currentKeyByPartitionId[partition.Id] = key;
 
-        var lazy = _cache.GetOrAdd(key, _ => new Lazy<Task<IStorageAdapter>>(() => BuildAsync(partition, ct)));
-        return await lazy.Value.ConfigureAwait(false);
+        return adapter;
     }
 
     public async Task InvalidateAsync(string partitionId)
@@ -57,7 +76,9 @@ public sealed class AdapterRegistry : IAdapterRegistry
         }
     }
 
-    private async Task<IStorageAdapter> BuildAsync(Partition partition, CancellationToken ct)
+    /// <summary>Always builds with <see cref="CancellationToken.None"/>: this Task is shared by every caller
+    /// racing for the same partition key, so it must not be tied to any one of their cancellation tokens.</summary>
+    private async Task<IStorageAdapter> BuildAsync(Partition partition)
     {
         if (!Factories.TryGetValue(partition.Provider, out var factory))
         {
@@ -66,7 +87,7 @@ public sealed class AdapterRegistry : IAdapterRegistry
 
         var config = DecryptConfig(partition.ConfigJson, factory.ConfigSchema);
         var partitionConfig = new PartitionConfig(partition.Id, partition.Name, partition.Root, config);
-        return await factory.CreateAsync(partitionConfig, ct).ConfigureAwait(false);
+        return await factory.CreateAsync(partitionConfig, CancellationToken.None).ConfigureAwait(false);
     }
 
     private JsonObject DecryptConfig(string configJson, ConfigSchema schema)

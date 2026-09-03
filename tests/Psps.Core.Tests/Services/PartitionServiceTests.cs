@@ -57,6 +57,8 @@ public sealed class PartitionServiceTests
         adapter.Calls.Should().Contain("ensure-folder ");
         adapter.Calls.Should().Contain("quota");
         partition.CapacityBytes.Should().Be(5000);
+        partition.HealthOk.Should().BeTrue();
+        partition.HealthCheckedAt.Should().Be(harness.Clock.UtcNow);
         partition.Root.Should().Be("ps-ps");
 
         var stored = JsonNode.Parse(partition.ConfigJson)!.AsObject();
@@ -119,6 +121,27 @@ public sealed class PartitionServiceTests
         node.State.Should().Be(NodeState.Missing);
         node.BlobId.Should().BeNull();
         adapter.Disposed.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task RemoveAsync_with_force_cleans_up_a_blob_whose_holder_node_is_already_missing()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var uploaded = await TestSupport.UploadAsync(harness, "/vol/file.txt", "x"u8.ToArray());
+
+        // Simulate a holder that is already Missing (e.g. left over from some earlier reconciliation) while
+        // it still carries the BlobId — StreamByPartitionAsync must still find and clear this blob, unlike
+        // the old live-files-only enumeration which would silently skip it and leave partitions.DeleteAsync
+        // to fail against the FK.
+        var node = harness.Index.Nodes[uploaded.Node.Node.Id];
+        node.State = NodeState.Missing;
+
+        await harness.Partitions.RemoveAsync(partition.Id, force: true, TestContext.Current.CancellationToken);
+
+        harness.Index.Partitions.Should().NotContainKey(partition.Id);
+        harness.Index.Blobs.Should().NotContainKey(uploaded.Node.Blob!.Id);
+        node.BlobId.Should().BeNull();
     }
 
     [Fact]
