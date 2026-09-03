@@ -1,0 +1,120 @@
+using FluentAssertions;
+using Psps.Core.Abstractions.Storage;
+using Psps.Core.Domain;
+using Psps.Core.Errors;
+using Psps.Core.Paths;
+
+namespace Psps.Core.Tests.Services;
+
+public sealed class DownloadServiceTests
+{
+    [Fact]
+    public async Task OpenAsync_full_download_returns_the_whole_content()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        var content = "0123456789"u8.ToArray();
+        await TestSupport.UploadAsync(harness, "/vol/file.txt", content);
+
+        await using var result = await harness.Download.OpenAsync(VirtualPath.Parse("/vol/file.txt"), null, TestContext.Current.CancellationToken);
+
+        result.IsPartial.Should().BeFalse();
+        result.Start.Should().Be(0);
+        result.Length.Should().Be(content.Length);
+        result.TotalSize.Should().Be(content.Length);
+        using var reader = new StreamReader(result.Content);
+        (await reader.ReadToEndAsync(TestContext.Current.CancellationToken)).Should().Be("0123456789");
+    }
+
+    [Fact]
+    public async Task OpenAsync_range_returns_only_the_requested_bytes()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        var content = "0123456789"u8.ToArray();
+        await TestSupport.UploadAsync(harness, "/vol/file.txt", content);
+
+        await using var result = await harness.Download.OpenAsync(VirtualPath.Parse("/vol/file.txt"), new ByteRange(2, 5), TestContext.Current.CancellationToken);
+
+        result.IsPartial.Should().BeTrue();
+        result.Start.Should().Be(2);
+        result.Length.Should().Be(4);
+        result.TotalSize.Should().Be(content.Length);
+        using var reader = new StreamReader(result.Content);
+        (await reader.ReadToEndAsync(TestContext.Current.CancellationToken)).Should().Be("2345");
+    }
+
+    [Fact]
+    public async Task OpenAsync_range_with_no_end_reads_to_the_end_and_clamps()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        var content = "0123456789"u8.ToArray();
+        await TestSupport.UploadAsync(harness, "/vol/file.txt", content);
+
+        await using var result = await harness.Download.OpenAsync(VirtualPath.Parse("/vol/file.txt"), new ByteRange(8, 999), TestContext.Current.CancellationToken);
+
+        result.Start.Should().Be(8);
+        result.Length.Should().Be(2);
+        using var reader = new StreamReader(result.Content);
+        (await reader.ReadToEndAsync(TestContext.Current.CancellationToken)).Should().Be("89");
+    }
+
+    [Fact]
+    public async Task OpenAsync_throws_RangeNotSatisfiable_when_start_is_beyond_the_size()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/file.txt", "01234"u8.ToArray());
+
+        var act = () => harness.Download.OpenAsync(VirtualPath.Parse("/vol/file.txt"), new ByteRange(100, null), TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<RangeNotSatisfiableException>();
+    }
+
+    [Fact]
+    public async Task OpenAsync_throws_RangeNotSatisfiable_when_end_is_before_start()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/file.txt", "01234"u8.ToArray());
+
+        var act = () => harness.Download.OpenAsync(VirtualPath.Parse("/vol/file.txt"), new ByteRange(3, 1), TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<RangeNotSatisfiableException>();
+    }
+
+    [Fact]
+    public async Task OpenAsync_throws_Conflict_when_the_path_is_a_folder()
+    {
+        var harness = new ServiceTestHarness();
+        await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/dir"), TestContext.Current.CancellationToken);
+
+        var act = () => harness.Download.OpenAsync(VirtualPath.Parse("/vol/dir"), null, TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<ConflictException>();
+    }
+
+    [Fact]
+    public async Task OpenAsync_throws_NotFound_when_missing()
+    {
+        var harness = new ServiceTestHarness();
+
+        var act = () => harness.Download.OpenAsync(VirtualPath.Parse("/vol/missing.txt"), null, TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<NotFoundException>();
+    }
+
+    [Fact]
+    public async Task OpenAsync_throws_PartitionUnavailable_when_the_partition_is_disabled()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/file.txt", "x"u8.ToArray());
+        partition.State = PartitionState.Disabled;
+
+        var act = () => harness.Download.OpenAsync(VirtualPath.Parse("/vol/file.txt"), null, TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<PartitionUnavailableException>();
+    }
+}

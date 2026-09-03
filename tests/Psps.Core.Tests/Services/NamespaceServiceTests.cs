@@ -1,0 +1,301 @@
+using FluentAssertions;
+using Psps.Core.Domain;
+using Psps.Core.Errors;
+using Psps.Core.Paths;
+using Psps.Core.Services;
+
+namespace Psps.Core.Tests.Services;
+
+public sealed class NamespaceServiceTests
+{
+    [Fact]
+    public async Task EnsureFolderAsync_creates_the_chain_and_is_idempotent()
+    {
+        var harness = new ServiceTestHarness();
+
+        var leaf = await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/a/b"), TestContext.Current.CancellationToken);
+
+        leaf.Path.Should().Be("/vol/a/b");
+        harness.Index.Nodes.Values.Should().Contain(n => n.Path == "/vol" && n.ParentId == null);
+        var a = harness.Index.Nodes.Values.Single(n => n.Path == "/vol/a");
+        harness.Index.Nodes.Values.Single(n => n.Path == "/vol/a/b").ParentId.Should().Be(a.Id);
+
+        var again = await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/a/b"), TestContext.Current.CancellationToken);
+
+        again.Id.Should().Be(leaf.Id);
+        harness.Index.Nodes.Should().HaveCount(3);
+    }
+
+    [Fact]
+    public async Task EnsureFolderAsync_refuses_the_root()
+    {
+        var harness = new ServiceTestHarness();
+
+        var act = () => harness.Namespace.EnsureFolderAsync(VirtualPath.Root, TestContext.Current.CancellationToken);
+
+        (await act.Should().ThrowAsync<InvalidPathException>()).Which.Reason.Should().Be("Root");
+    }
+
+    [Fact]
+    public async Task EnsureFolderAsync_conflicts_with_a_live_file_in_the_chain()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/a", "x"u8.ToArray());
+
+        var act = () => harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/a/b"), TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<ConflictException>();
+    }
+
+    [Fact]
+    public async Task ListAsync_pages_through_children_and_resolves_blob_and_partition_for_files()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/a.txt", "a"u8.ToArray());
+        await TestSupport.UploadAsync(harness, "/vol/b.txt", "b"u8.ToArray());
+        await TestSupport.UploadAsync(harness, "/vol/c.txt", "c"u8.ToArray());
+
+        var page1 = await harness.Namespace.ListAsync(VirtualPath.Parse("/vol"), new ListOptions(Limit: 2), TestContext.Current.CancellationToken);
+
+        page1.Items.Should().HaveCount(2);
+        page1.NextCursor.Should().NotBeNull();
+        page1.Items.Select(i => i.Node.Name).Should().Equal("a.txt", "b.txt");
+        page1.Items[0].Partition.Should().NotBeNull();
+        page1.Items[0].Partition!.Id.Should().Be(partition.Id);
+        page1.Items[0].Blob.Should().NotBeNull();
+
+        var page2 = await harness.Namespace.ListAsync(VirtualPath.Parse("/vol"), new ListOptions(Limit: 2, Cursor: page1.NextCursor), TestContext.Current.CancellationToken);
+
+        page2.Items.Should().ContainSingle();
+        page2.Items[0].Node.Name.Should().Be("c.txt");
+        page2.NextCursor.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task ListAsync_recursive_lists_the_whole_subtree()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/a/x.txt", "x"u8.ToArray());
+        await TestSupport.UploadAsync(harness, "/vol/b/y.txt", "y"u8.ToArray());
+
+        var page = await harness.Namespace.ListAsync(VirtualPath.Parse("/vol"), new ListOptions(Recursive: true), TestContext.Current.CancellationToken);
+
+        page.Items.Select(i => i.Node.Path).Should().Contain(["/vol/a", "/vol/a/x.txt", "/vol/b", "/vol/b/y.txt"]);
+    }
+
+    [Fact]
+    public async Task ListAsync_throws_Conflict_when_the_path_is_a_file()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/file.txt", "x"u8.ToArray());
+
+        var act = () => harness.Namespace.ListAsync(VirtualPath.Parse("/vol/file.txt"), new ListOptions(), TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<ConflictException>();
+    }
+
+    [Fact]
+    public async Task ListAsync_throws_NotFound_when_the_path_does_not_exist()
+    {
+        var harness = new ServiceTestHarness();
+
+        var act = () => harness.Namespace.ListAsync(VirtualPath.Parse("/vol/missing"), new ListOptions(), TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<NotFoundException>();
+    }
+
+    [Fact]
+    public async Task MoveAsync_file_rewrites_the_path_and_calls_adapter_move()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        var uploaded = await TestSupport.UploadAsync(harness, "/vol/a/file.txt", "x"u8.ToArray());
+
+        var moved = await harness.Namespace.MoveAsync(
+            VirtualPath.Parse("/vol/a/file.txt"), VirtualPath.Parse("/vol/b/renamed.txt"), overwrite: false, TestContext.Current.CancellationToken);
+
+        moved.Node.Path.Should().Be("/vol/b/renamed.txt");
+        moved.Node.Name.Should().Be("renamed.txt");
+        moved.Node.Id.Should().Be(uploaded.Node.Node.Id);
+        adapter.Calls.Should().Contain("move vol/a/file.txt -> vol/b/renamed.txt");
+        adapter.Objects.Should().ContainKey("vol/b/renamed.txt");
+        harness.Index.Blobs[uploaded.Node.Blob!.Id].ProviderRef.Should().Be("vol/b/renamed.txt");
+
+        var statAtOld = () => harness.Namespace.StatAsync(VirtualPath.Parse("/vol/a/file.txt"), TestContext.Current.CancellationToken);
+        await statAtOld.Should().ThrowAsync<NotFoundException>();
+    }
+
+    [Fact]
+    public async Task MoveAsync_file_compensates_the_index_when_the_adapter_throws()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        await TestSupport.UploadAsync(harness, "/vol/file.txt", "x"u8.ToArray());
+        adapter.ThrowOn = (op, path) => op == "move" ? new IOException("boom") : null;
+
+        var act = () => harness.Namespace.MoveAsync(
+            VirtualPath.Parse("/vol/file.txt"), VirtualPath.Parse("/vol/renamed.txt"), overwrite: false, TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<IOException>();
+
+        var restored = await harness.Namespace.StatAsync(VirtualPath.Parse("/vol/file.txt"), TestContext.Current.CancellationToken);
+        restored.Node.Path.Should().Be("/vol/file.txt");
+        var statAtNew = () => harness.Namespace.StatAsync(VirtualPath.Parse("/vol/renamed.txt"), TestContext.Current.CancellationToken);
+        await statAtNew.Should().ThrowAsync<NotFoundException>();
+    }
+
+    [Fact]
+    public async Task MoveAsync_folder_rewrites_the_subtree_and_moves_every_file()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        await TestSupport.UploadAsync(harness, "/vol/src/a.txt", "a"u8.ToArray());
+        await TestSupport.UploadAsync(harness, "/vol/src/sub/b.txt", "b"u8.ToArray());
+
+        var moved = await harness.Namespace.MoveAsync(
+            VirtualPath.Parse("/vol/src"), VirtualPath.Parse("/vol/dst"), overwrite: false, TestContext.Current.CancellationToken);
+
+        moved.Node.Path.Should().Be("/vol/dst");
+        harness.Index.Nodes.Values.Select(n => n.Path).Should().Contain(["/vol/dst", "/vol/dst/a.txt", "/vol/dst/sub", "/vol/dst/sub/b.txt"]);
+        harness.Index.Nodes.Values.Select(n => n.Path).Should().NotContain(["/vol/src", "/vol/src/a.txt", "/vol/src/sub", "/vol/src/sub/b.txt"]);
+        adapter.Objects.Should().ContainKey("vol/dst/a.txt");
+        adapter.Objects.Should().ContainKey("vol/dst/sub/b.txt");
+        adapter.Calls.Should().Contain("move vol/src/a.txt -> vol/dst/a.txt");
+        adapter.Calls.Should().Contain("move vol/src/sub/b.txt -> vol/dst/sub/b.txt");
+    }
+
+    [Fact]
+    public async Task MoveAsync_refuses_moving_a_folder_into_its_own_subtree()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/a"), TestContext.Current.CancellationToken);
+
+        var act = () => harness.Namespace.MoveAsync(
+            VirtualPath.Parse("/vol/a"), VirtualPath.Parse("/vol/a/nested"), overwrite: false, TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<ConflictException>();
+    }
+
+    [Fact]
+    public async Task MoveAsync_to_an_existing_file_without_overwrite_throws_AlreadyExists()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/a.txt", "a"u8.ToArray());
+        await TestSupport.UploadAsync(harness, "/vol/b.txt", "b"u8.ToArray());
+
+        var act = () => harness.Namespace.MoveAsync(
+            VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: false, TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<AlreadyExistsException>();
+    }
+
+    [Fact]
+    public async Task MoveAsync_to_an_existing_folder_throws_Conflict()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/a.txt", "a"u8.ToArray());
+        await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/dir"), TestContext.Current.CancellationToken);
+
+        var act = () => harness.Namespace.MoveAsync(
+            VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/dir"), overwrite: true, TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<ConflictException>();
+    }
+
+    [Fact]
+    public async Task DeleteAsync_file_removes_the_object_blob_and_node_and_adjusts_UsedBytes()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        var uploaded = await TestSupport.UploadAsync(harness, "/vol/file.txt", "hello"u8.ToArray());
+
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/file.txt"), recursive: false, TestContext.Current.CancellationToken);
+
+        harness.Index.Nodes.Should().NotContainKey(uploaded.Node.Node.Id);
+        harness.Index.Blobs.Should().NotContainKey(uploaded.Node.Blob!.Id);
+        adapter.Objects.Should().NotContainKey("vol/file.txt");
+        partition.UsedBytes.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task DeleteAsync_folder_without_recursive_throws_Conflict_when_not_empty()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/dir/file.txt", "x"u8.ToArray());
+
+        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/dir"), recursive: false, TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<ConflictException>();
+    }
+
+    [Fact]
+    public async Task DeleteAsync_folder_recursive_deletes_everything_underneath()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        await TestSupport.UploadAsync(harness, "/vol/dir/a.txt", "a"u8.ToArray());
+        await TestSupport.UploadAsync(harness, "/vol/dir/sub/b.txt", "bb"u8.ToArray());
+
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/dir"), recursive: true, TestContext.Current.CancellationToken);
+
+        harness.Index.Nodes.Values.Select(n => n.Path).Should().NotContain(["/vol/dir", "/vol/dir/a.txt", "/vol/dir/sub", "/vol/dir/sub/b.txt"]);
+        adapter.Objects.Should().NotContainKey("vol/dir/a.txt");
+        adapter.Objects.Should().NotContainKey("vol/dir/sub/b.txt");
+        partition.UsedBytes.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task DeleteAsync_refuses_the_root()
+    {
+        var harness = new ServiceTestHarness();
+
+        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Root, recursive: true, TestContext.Current.CancellationToken);
+
+        (await act.Should().ThrowAsync<InvalidPathException>()).Which.Reason.Should().Be("Root");
+    }
+
+    [Fact]
+    public async Task CopyAsync_file_creates_a_new_blob_and_node_and_adds_to_UsedBytes()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var content = "copy me"u8.ToArray();
+        var original = await TestSupport.UploadAsync(harness, "/vol/a.txt", content);
+
+        var copy = await harness.Namespace.CopyAsync(VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: false, TestContext.Current.CancellationToken);
+
+        copy.Node.Id.Should().NotBe(original.Node.Node.Id);
+        copy.Blob!.Id.Should().NotBe(original.Node.Blob!.Id);
+        copy.Blob.Sha256.Should().Be(original.Node.Blob.Sha256);
+        copy.Blob.Size.Should().Be(content.Length);
+        partition.UsedBytes.Should().Be(content.Length * 2);
+
+        var stillThere = await harness.Namespace.StatAsync(VirtualPath.Parse("/vol/a.txt"), TestContext.Current.CancellationToken);
+        stillThere.Node.Id.Should().Be(original.Node.Node.Id);
+    }
+
+    [Fact]
+    public async Task CopyAsync_folder_throws_Validation()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/dir"), TestContext.Current.CancellationToken);
+
+        var act = () => harness.Namespace.CopyAsync(VirtualPath.Parse("/vol/dir"), VirtualPath.Parse("/vol/dir2"), overwrite: false, TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<ValidationException>();
+    }
+}

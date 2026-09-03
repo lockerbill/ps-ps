@@ -1,0 +1,35 @@
+using System.Text.Json.Nodes;
+using Psps.Core.Domain;
+using Psps.Core.Paths;
+
+namespace Psps.Core.Services;
+
+/// <summary>Limit is clamped to 1..5000 by <see cref="NamespaceService"/>.</summary>
+public sealed record ListOptions(bool Recursive = false, string? Cursor = null, int Limit = 1000);
+
+/// <summary>What the REST API renders for one node (FS §13). <see cref="Blob"/>/<see cref="Partition"/> are
+/// non-null only for file nodes.</summary>
+public sealed record NodeInfo(Node Node, Blob? Blob, Partition? Partition);
+
+public sealed record PutRequest(
+    VirtualPath Path,
+    Stream Content,
+    long Length,
+    string? ContentType,
+    DateTimeOffset? Mtime,
+    string? ExpectedSha256,
+    string? PartitionOverride,
+    bool FailIfExists);
+
+/// <summary><see cref="Created"/> is false when the request overwrote an existing live node (HTTP 200 vs 201).</summary>
+public sealed record PutOutcome(NodeInfo Node, bool Created);
+
+/// <summary><see cref="DisposeAsync"/> disposes <see cref="Content"/>.</summary>
+public sealed record DownloadResult(NodeInfo Node, Stream Content, long Start, long Length, long TotalSize, bool IsPartial) : IAsyncDisposable
+{
+    public ValueTask DisposeAsync() => Content.DisposeAsync();
+}
+
+public sealed record PartitionCreate(string Name, string Provider, string? Root, JsonObject Config, IReadOnlyList<string>? Tags, int? Priority);
+
+public sealed record CreatedApiKey(ApiKey Key, string Token);

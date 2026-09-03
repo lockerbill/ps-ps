@@ -1,0 +1,114 @@
+using System.Collections.Concurrent;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Logging;
+using Psps.Core.Abstractions.Security;
+using Psps.Core.Abstractions.Storage;
+using Psps.Core.Domain;
+using Psps.Core.Errors;
+
+namespace Psps.Core.Adapters;
+
+/// <summary>Caches one <see cref="IStorageAdapter"/> per partition, rebuilding it whenever the partition's
+/// <c>UpdatedAt</c> changes (a config edit). Secret config fields are decrypted here so adapters never see
+/// ciphertext (DS §9.1).</summary>
+public sealed class AdapterRegistry : IAdapterRegistry
+{
+    private readonly ISecretProtector _protector;
+    private readonly ILogger<AdapterRegistry> _log;
+    private readonly ConcurrentDictionary<string, Lazy<Task<IStorageAdapter>>> _cache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _currentKeyByPartitionId = new(StringComparer.Ordinal);
+
+    public AdapterRegistry(IEnumerable<IStorageAdapterFactory> factories, ISecretProtector protector, ILogger<AdapterRegistry> log)
+    {
+        ArgumentNullException.ThrowIfNull(factories);
+        _protector = protector ?? throw new ArgumentNullException(nameof(protector));
+        _log = log ?? throw new ArgumentNullException(nameof(log));
+        Factories = factories.ToDictionary(f => f.ProviderKind, StringComparer.Ordinal);
+    }
+
+    public IReadOnlyDictionary<string, IStorageAdapterFactory> Factories { get; }
+
+    public async Task<IStorageAdapter> GetAsync(Partition partition, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(partition);
+
+        var key = CacheKey(partition);
+
+        if (_currentKeyByPartitionId.TryGetValue(partition.Id, out var previousKey) &&
+            !string.Equals(previousKey, key, StringComparison.Ordinal) &&
+            _cache.TryRemove(previousKey, out var stale))
+        {
+            await DisposeQuietlyAsync(stale).ConfigureAwait(false);
+        }
+
+        _currentKeyByPartitionId[partition.Id] = key;
+
+        var lazy = _cache.GetOrAdd(key, _ => new Lazy<Task<IStorageAdapter>>(() => BuildAsync(partition, ct)));
+        return await lazy.Value.ConfigureAwait(false);
+    }
+
+    public async Task InvalidateAsync(string partitionId)
+    {
+        ArgumentNullException.ThrowIfNull(partitionId);
+
+        if (_currentKeyByPartitionId.TryRemove(partitionId, out var key) && _cache.TryRemove(key, out var lazy))
+        {
+            await DisposeQuietlyAsync(lazy).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<IStorageAdapter> BuildAsync(Partition partition, CancellationToken ct)
+    {
+        if (!Factories.TryGetValue(partition.Provider, out var factory))
+        {
+            throw new ValidationException($"Unknown provider kind '{partition.Provider}'.");
+        }
+
+        var config = DecryptConfig(partition.ConfigJson, factory.ConfigSchema);
+        var partitionConfig = new PartitionConfig(partition.Id, partition.Name, partition.Root, config);
+        return await factory.CreateAsync(partitionConfig, ct).ConfigureAwait(false);
+    }
+
+    private JsonObject DecryptConfig(string configJson, ConfigSchema schema)
+    {
+        var config = JsonNode.Parse(configJson) as JsonObject ?? [];
+
+        foreach (var name in schema.SecretFieldNames)
+        {
+            if (!config.TryGetPropertyValue(name, out var node) || node is null)
+            {
+                continue;
+            }
+
+            if (node.GetValueKind() != System.Text.Json.JsonValueKind.String)
+            {
+                continue;
+            }
+
+            var value = node.GetValue<string>();
+            if (_protector.IsProtected(value))
+            {
+                config[name] = _protector.Unprotect(value);
+            }
+        }
+
+        return config;
+    }
+
+    private async Task DisposeQuietlyAsync(Lazy<Task<IStorageAdapter>> lazy)
+    {
+        try
+        {
+            var adapter = await lazy.Value.ConfigureAwait(false);
+            await adapter.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // Best effort: the instance being replaced never built successfully or failed to dispose;
+            // either way it is no longer reachable from the cache.
+            _log.LogWarning(ex, "Failed to dispose a superseded storage adapter instance.");
+        }
+    }
+
+    private static string CacheKey(Partition partition) => $"{partition.Id}:{partition.UpdatedAt.UtcTicks}";
+}

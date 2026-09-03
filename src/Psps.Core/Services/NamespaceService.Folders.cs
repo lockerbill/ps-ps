@@ -1,0 +1,170 @@
+using Microsoft.Extensions.Logging;
+using Psps.Core.Abstractions.Storage;
+using Psps.Core.Domain;
+using Psps.Core.Errors;
+using Psps.Core.Paths;
+
+namespace Psps.Core.Services;
+
+/// <summary>Folder move and (recursive) folder delete: the operations that touch more than one node.</summary>
+public sealed partial class NamespaceService
+{
+    public async Task DeleteAsync(VirtualPath path, bool recursive, CancellationToken ct)
+    {
+        if (path.IsRoot)
+        {
+            throw new InvalidPathException("Root", "Cannot delete the root.");
+        }
+
+        var node = await nodes.GetLiveByPathAsync(path, ct).ConfigureAwait(false)
+            ?? throw new NotFoundException($"'{path}' does not exist.");
+
+        if (node.Kind == NodeKind.File)
+        {
+            await DeleteFileAsync(node, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var hasChildren = await nodes.HasLiveChildrenAsync(node.Id, ct).ConfigureAwait(false);
+        if (hasChildren && !recursive)
+        {
+            throw new ConflictException($"'{path}' is not empty.");
+        }
+
+        var partitionsInvolved = new HashSet<string>(StringComparer.Ordinal);
+
+        await foreach (var file in nodes.StreamLiveFilesUnderAsync(path, ct).ConfigureAwait(false))
+        {
+            if (file.BlobId is not null)
+            {
+                var blob = await blobs.GetByIdAsync(file.BlobId, ct).ConfigureAwait(false);
+                if (blob is not null)
+                {
+                    partitionsInvolved.Add(blob.PartitionId);
+                }
+            }
+
+            await DeleteFileAsync(file, ct).ConfigureAwait(false);
+        }
+
+        // Folder rows deepest-first: ListSubtreeAsync is path-ordered shallow-to-deep, so reversing the
+        // collected pages gives deepest-first; the subtree root itself is deleted last of all.
+        var folderIds = new List<string>();
+        var folderPaths = new List<VirtualPath>();
+        string? cursor = null;
+        do
+        {
+            var page = await nodes.ListSubtreeAsync(path, cursor, 5000, ct).ConfigureAwait(false);
+            foreach (var descendant in page.Items)
+            {
+                if (descendant.Kind == NodeKind.Folder)
+                {
+                    folderIds.Add(descendant.Id);
+                    folderPaths.Add(VirtualPath.Parse(descendant.Path));
+                }
+            }
+
+            cursor = page.NextCursor;
+        }
+        while (cursor is not null);
+
+        folderIds.Reverse();
+        folderPaths.Reverse();
+        folderPaths.Add(path);
+
+        await uow.RunInTransactionAsync(
+            async innerCt =>
+            {
+                foreach (var folderId in folderIds)
+                {
+                    await nodes.DeleteAsync(folderId, innerCt).ConfigureAwait(false);
+                }
+
+                await nodes.DeleteAsync(node.Id, innerCt).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+
+        foreach (var partitionId in partitionsInvolved)
+        {
+            var partition = await partitions.GetByIdAsync(partitionId, ct).ConfigureAwait(false);
+            if (partition is null)
+            {
+                continue;
+            }
+
+            foreach (var folderPath in folderPaths)
+            {
+                await DeleteFolderIfEmptyBestEffortAsync(folderPath, partition, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>M1 runs this synchronously and without checkpointing; a mid-move failure can leave some
+    /// files already moved on their provider while the index has already committed the new paths (index and
+    /// provider are reconciled by rescan). M6 turns this into a resumable, lock-guarded job (DS §8.2).</summary>
+    private async Task<NodeInfo> MoveFolderAsync(Node source, VirtualPath from, VirtualPath to, CancellationToken ct)
+    {
+        await uow.RunInTransactionAsync(
+            async innerCt =>
+            {
+                await nodes.RewriteSubtreePathsAsync(from, to, innerCt).ConfigureAwait(false);
+
+                var parent = to.Parent.IsRoot ? null : await nodes.GetLiveByPathAsync(to.Parent, innerCt).ConfigureAwait(false);
+                source.ParentId = parent?.Id;
+                source.Name = to.Name;
+                source.Path = to.Value;
+                source.UpdatedAt = clock.UtcNow;
+                await nodes.UpdateAsync(source, innerCt).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+
+        var partitionsInvolved = new HashSet<string>(StringComparer.Ordinal);
+
+        try
+        {
+            await foreach (var file in nodes.StreamLiveFilesUnderAsync(to, ct).ConfigureAwait(false))
+            {
+                if (file.BlobId is null)
+                {
+                    continue;
+                }
+
+                var blob = await blobs.GetByIdAsync(file.BlobId, ct).ConfigureAwait(false);
+                if (blob is null)
+                {
+                    continue;
+                }
+
+                var partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
+                if (partition is null)
+                {
+                    continue;
+                }
+
+                partitionsInvolved.Add(partition.Id);
+
+                var filePath = VirtualPath.Parse(file.Path);
+                var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
+                var newRef = await adapter.MoveAsync(new ProviderRef(blob.ProviderRef), filePath.ToProviderPath(), ct).ConfigureAwait(false);
+                blob.ProviderRef = newRef.Json;
+                await blobs.UpdateAsync(blob, ct).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            log.LogError(ex, "Folder move from {From} to {To} failed partway through", from, to);
+            throw;
+        }
+
+        foreach (var partitionId in partitionsInvolved)
+        {
+            var partition = await partitions.GetByIdAsync(partitionId, ct).ConfigureAwait(false);
+            if (partition is not null)
+            {
+                await DeleteFolderIfEmptyBestEffortAsync(from, partition, ct).ConfigureAwait(false);
+            }
+        }
+
+        return await ToNodeInfoAsync(source, ct).ConfigureAwait(false);
+    }
+}

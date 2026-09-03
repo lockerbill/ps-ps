@@ -1,0 +1,295 @@
+using System.Runtime.CompilerServices;
+using System.Text;
+using Psps.Core.Abstractions.Index;
+using Psps.Core.Domain;
+using Psps.Core.Errors;
+using Psps.Core.Paths;
+
+namespace Psps.Core.Tests.Fakes;
+
+/// <summary>In-memory fake of all six repository interfaces plus <see cref="IUnitOfWork"/>, for Core service
+/// unit tests. No real transactions: <c>RunInTransactionAsync</c> just runs the work. Several interfaces
+/// share method signatures (e.g. every <c>*Repository.GetByIdAsync(string, CancellationToken)</c> differs
+/// only by return type, and <c>ISettingsRepository</c>/<c>ISchemaMetaRepository</c> are identical shapes over
+/// different tables), so every member is implemented explicitly to keep each interface's storage separate.</summary>
+public sealed class InMemoryIndex :
+    INodeRepository, IBlobRepository, IPartitionRepository, IApiKeyRepository, ISettingsRepository, ISchemaMetaRepository, IUnitOfWork
+{
+    private readonly Dictionary<string, Node> _nodes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Blob> _blobs = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Partition> _partitions = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ApiKey> _apiKeys = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _settings = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _schemaMeta = new(StringComparer.Ordinal);
+
+    public IReadOnlyDictionary<string, Node> Nodes => _nodes;
+
+    public IReadOnlyDictionary<string, Blob> Blobs => _blobs;
+
+    public IReadOnlyDictionary<string, Partition> Partitions => _partitions;
+
+    // ---------------------------------------------------------------- INodeRepository
+
+    Task<Node?> INodeRepository.GetByIdAsync(string id, CancellationToken ct) =>
+        Task.FromResult(_nodes.GetValueOrDefault(id));
+
+    Task<Node?> INodeRepository.GetLiveByPathAsync(VirtualPath path, CancellationToken ct) =>
+        Task.FromResult(LiveNodeAt(path.Value));
+
+    Task<IReadOnlyList<Node>> INodeRepository.GetLiveByPathsAsync(IReadOnlyCollection<VirtualPath> paths, CancellationToken ct)
+    {
+        var wanted = paths.Select(p => p.Value).ToHashSet(StringComparer.Ordinal);
+        IReadOnlyList<Node> result = [.. _nodes.Values.Where(n => n.State == NodeState.Live && wanted.Contains(n.Path))];
+        return Task.FromResult(result);
+    }
+
+    Task<Page<Node>> INodeRepository.ListChildrenAsync(string? parentId, string? cursor, int limit, CancellationToken ct)
+    {
+        var ordered = _nodes.Values
+            .Where(n => n.State == NodeState.Live && n.ParentId == parentId)
+            .OrderBy(n => n.Name, StringComparer.Ordinal)
+            .ToList();
+        return Task.FromResult(Paginate(ordered, n => n.Name, cursor, limit));
+    }
+
+    Task<Page<Node>> INodeRepository.ListSubtreeAsync(VirtualPath root, string? cursor, int limit, CancellationToken ct)
+    {
+        var ordered = LiveDescendantsOf(root).OrderBy(n => n.Path, StringComparer.Ordinal).ToList();
+        return Task.FromResult(Paginate(ordered, n => n.Path, cursor, limit));
+    }
+
+    Task<int> INodeRepository.CountLiveFilesUnderAsync(VirtualPath root, CancellationToken ct) =>
+        Task.FromResult(LiveDescendantsOf(root).Count(n => n.Kind == NodeKind.File));
+
+    Task<bool> INodeRepository.HasLiveChildrenAsync(string nodeId, CancellationToken ct) =>
+        Task.FromResult(_nodes.Values.Any(n => n.State == NodeState.Live && n.ParentId == nodeId));
+
+    Task INodeRepository.AddAsync(Node node, CancellationToken ct)
+    {
+        if (LiveNodeAt(node.Path) is not null)
+        {
+            throw new AlreadyExistsException($"'{node.Path}' already exists.");
+        }
+
+        _nodes[node.Id] = node;
+        return Task.CompletedTask;
+    }
+
+    Task INodeRepository.UpdateAsync(Node node, CancellationToken ct)
+    {
+        _nodes[node.Id] = node;
+        return Task.CompletedTask;
+    }
+
+    Task INodeRepository.DeleteAsync(string id, CancellationToken ct)
+    {
+        _nodes.Remove(id);
+        return Task.CompletedTask;
+    }
+
+    Task INodeRepository.RewriteSubtreePathsAsync(VirtualPath oldRoot, VirtualPath newRoot, CancellationToken ct)
+    {
+        var oldPrefix = oldRoot.Value;
+        var newPrefix = newRoot.Value;
+
+        foreach (var node in _nodes.Values.Where(n => n.State == NodeState.Live))
+        {
+            if (string.Equals(node.Path, oldPrefix, StringComparison.Ordinal))
+            {
+                node.Path = newPrefix;
+            }
+            else if (node.Path.StartsWith(oldPrefix + "/", StringComparison.Ordinal))
+            {
+                node.Path = newPrefix + node.Path[oldPrefix.Length..];
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    async IAsyncEnumerable<Node> INodeRepository.StreamLiveFilesUnderAsync(VirtualPath root, [EnumeratorCancellation] CancellationToken ct)
+    {
+        var items = LiveDescendantsOf(root).Where(n => n.Kind == NodeKind.File).OrderBy(n => n.Path, StringComparer.Ordinal).ToList();
+        foreach (var item in items)
+        {
+            ct.ThrowIfCancellationRequested();
+            await Task.Yield();
+            yield return item;
+        }
+    }
+
+    // ---------------------------------------------------------------- IBlobRepository
+
+    Task<Blob?> IBlobRepository.GetByIdAsync(string id, CancellationToken ct) =>
+        Task.FromResult(_blobs.GetValueOrDefault(id));
+
+    Task IBlobRepository.AddAsync(Blob blob, CancellationToken ct)
+    {
+        _blobs[blob.Id] = blob;
+        return Task.CompletedTask;
+    }
+
+    Task IBlobRepository.UpdateAsync(Blob blob, CancellationToken ct)
+    {
+        _blobs[blob.Id] = blob;
+        return Task.CompletedTask;
+    }
+
+    Task IBlobRepository.DeleteAsync(string id, CancellationToken ct)
+    {
+        _blobs.Remove(id);
+        return Task.CompletedTask;
+    }
+
+    Task<Blob?> IBlobRepository.FindLiveAsync(string sha256, long size, CancellationToken ct)
+    {
+        var match = _blobs.Values.FirstOrDefault(b =>
+            string.Equals(b.Sha256, sha256, StringComparison.OrdinalIgnoreCase) &&
+            b.Size == size &&
+            _nodes.TryGetValue(b.HolderNodeId, out var holder) &&
+            holder.State == NodeState.Live &&
+            holder.IsCanonical &&
+            _partitions.TryGetValue(b.PartitionId, out var p) &&
+            p.State is PartitionState.Active or PartitionState.ReadOnly);
+
+        return Task.FromResult(match);
+    }
+
+    // ---------------------------------------------------------------- IPartitionRepository
+
+    Task<IReadOnlyList<Partition>> IPartitionRepository.GetAllAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<Partition>>([.. _partitions.Values]);
+
+    Task<Partition?> IPartitionRepository.GetByIdAsync(string id, CancellationToken ct) =>
+        Task.FromResult(_partitions.GetValueOrDefault(id));
+
+    Task<Partition?> IPartitionRepository.GetByNameAsync(string name, CancellationToken ct) =>
+        Task.FromResult(_partitions.Values.FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.Ordinal)));
+
+    Task<Partition?> IPartitionRepository.GetByIdOrNameAsync(string idOrName, CancellationToken ct) =>
+        Task.FromResult(_partitions.GetValueOrDefault(idOrName)
+            ?? _partitions.Values.FirstOrDefault(p => string.Equals(p.Name, idOrName, StringComparison.Ordinal)));
+
+    Task IPartitionRepository.AddAsync(Partition p, CancellationToken ct)
+    {
+        _partitions[p.Id] = p;
+        return Task.CompletedTask;
+    }
+
+    Task IPartitionRepository.UpdateAsync(Partition p, CancellationToken ct)
+    {
+        _partitions[p.Id] = p;
+        return Task.CompletedTask;
+    }
+
+    Task IPartitionRepository.DeleteAsync(string id, CancellationToken ct)
+    {
+        _partitions.Remove(id);
+        return Task.CompletedTask;
+    }
+
+    Task IPartitionRepository.AdjustUsedBytesAsync(string id, long delta, CancellationToken ct)
+    {
+        if (_partitions.TryGetValue(id, out var partition))
+        {
+            partition.UsedBytes += delta;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    Task<int> IPartitionRepository.CountBlobsAsync(string partitionId, CancellationToken ct) =>
+        Task.FromResult(_blobs.Values.Count(b => string.Equals(b.PartitionId, partitionId, StringComparison.Ordinal)));
+
+    // ---------------------------------------------------------------- IApiKeyRepository
+
+    Task<ApiKey?> IApiKeyRepository.GetByPrefixAsync(string prefix, CancellationToken ct) =>
+        Task.FromResult(_apiKeys.Values.FirstOrDefault(k => string.Equals(k.Prefix, prefix, StringComparison.Ordinal)));
+
+    Task<ApiKey?> IApiKeyRepository.GetByIdAsync(string id, CancellationToken ct) =>
+        Task.FromResult(_apiKeys.GetValueOrDefault(id));
+
+    Task<IReadOnlyList<ApiKey>> IApiKeyRepository.GetAllAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<ApiKey>>([.. _apiKeys.Values]);
+
+    Task IApiKeyRepository.AddAsync(ApiKey key, CancellationToken ct)
+    {
+        _apiKeys[key.Id] = key;
+        return Task.CompletedTask;
+    }
+
+    Task IApiKeyRepository.UpdateAsync(ApiKey key, CancellationToken ct)
+    {
+        _apiKeys[key.Id] = key;
+        return Task.CompletedTask;
+    }
+
+    // ---------------------------------------------------------------- ISettingsRepository
+
+    Task<string?> ISettingsRepository.GetAsync(string key, CancellationToken ct) =>
+        Task.FromResult(_settings.GetValueOrDefault(key));
+
+    Task ISettingsRepository.SetAsync(string key, string valueJson, CancellationToken ct)
+    {
+        _settings[key] = valueJson;
+        return Task.CompletedTask;
+    }
+
+    Task<IReadOnlyDictionary<string, string>> ISettingsRepository.GetAllAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>(_settings, StringComparer.Ordinal));
+
+    // ---------------------------------------------------------------- ISchemaMetaRepository
+
+    Task<string?> ISchemaMetaRepository.GetAsync(string key, CancellationToken ct) =>
+        Task.FromResult(_schemaMeta.GetValueOrDefault(key));
+
+    Task ISchemaMetaRepository.SetAsync(string key, string value, CancellationToken ct)
+    {
+        _schemaMeta[key] = value;
+        return Task.CompletedTask;
+    }
+
+    // ---------------------------------------------------------------- IUnitOfWork
+
+    public Task<T> RunInTransactionAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken ct) => work(ct);
+
+    public Task RunInTransactionAsync(Func<CancellationToken, Task> work, CancellationToken ct) => work(ct);
+
+    // ---------------------------------------------------------------- helpers
+
+    private Node? LiveNodeAt(string path) =>
+        _nodes.Values.FirstOrDefault(n => n.State == NodeState.Live && string.Equals(n.Path, path, StringComparison.Ordinal));
+
+    private IEnumerable<Node> LiveDescendantsOf(VirtualPath root)
+    {
+        if (root.IsRoot)
+        {
+            return _nodes.Values.Where(n => n.State == NodeState.Live);
+        }
+
+        var prefix = root.Value + "/";
+        return _nodes.Values.Where(n => n.State == NodeState.Live && n.Path.StartsWith(prefix, StringComparison.Ordinal));
+    }
+
+    private static Page<T> Paginate<T>(List<T> ordered, Func<T, string> keySelector, string? cursor, int limit)
+    {
+        var startIndex = 0;
+        if (!string.IsNullOrEmpty(cursor))
+        {
+            var after = DecodeCursor(cursor);
+            startIndex = ordered.FindIndex(item => string.CompareOrdinal(keySelector(item), after) > 0);
+            if (startIndex < 0)
+            {
+                return new Page<T>([], null);
+            }
+        }
+
+        var page = ordered.Skip(startIndex).Take(limit).ToList();
+        var nextCursor = startIndex + page.Count < ordered.Count ? EncodeCursor(keySelector(page[^1])) : null;
+        return new Page<T>(page, nextCursor);
+    }
+
+    private static string EncodeCursor(string key) => Convert.ToBase64String(Encoding.UTF8.GetBytes(key));
+
+    private static string DecodeCursor(string cursor) => Encoding.UTF8.GetString(Convert.FromBase64String(cursor));
+}
