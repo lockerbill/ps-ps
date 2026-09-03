@@ -136,20 +136,35 @@ internal sealed class LocalFsAdapter : IStorageAdapter
         using var md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
         long written = 0;
 
-        await LocalFsErrors.WrapAsync(async () =>
+        try
         {
-            await using var fileStream = new FileStream(osPath, FileMode.Create, FileAccess.Write, FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            var buffer = new byte[BufferSize];
-            int read;
-            while ((read = await content.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+            await using (var fileStream = LocalFsErrors.Wrap(() =>
+                new FileStream(osPath, FileMode.Create, FileAccess.Write, FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan)))
             {
-                md5.AppendData(buffer.AsSpan(0, read));
-                await fileStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                written += read;
-            }
+                var buffer = new byte[BufferSize];
+                int read;
 
-            return true;
-        }).ConfigureAwait(false);
+                // content.ReadAsync is the caller's stream (e.g. the HTTP request body, per Core's
+                // pipeline); its faults (client disconnect, upstream timeout) are not localfs
+                // filesystem errors and must propagate unchanged rather than being relabelled as a
+                // StorageException. Only the FileStream write below is a filesystem operation.
+                while ((read = await content.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                {
+                    md5.AppendData(buffer.AsSpan(0, read));
+                    await LocalFsErrors.WrapAsync(async () =>
+                    {
+                        await fileStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                        return true;
+                    }).ConfigureAwait(false);
+                    written += read;
+                }
+            }
+        }
+        catch
+        {
+            TryDelete(osPath);
+            throw;
+        }
 
         if (written != length)
         {

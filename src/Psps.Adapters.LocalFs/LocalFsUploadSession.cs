@@ -52,8 +52,22 @@ internal sealed class LocalFsUploadSession : IUploadSession
 
     public static SessionState ParseState(string serialized)
     {
-        var state = JsonSerializer.Deserialize<SessionState>(serialized);
-        return state ?? throw new StorageException("localfs", "invalid upload session state.");
+        SessionState? state;
+        try
+        {
+            state = JsonSerializer.Deserialize<SessionState>(serialized);
+        }
+        catch (JsonException ex)
+        {
+            throw new StorageException("localfs", "invalid upload session state.", inner: ex);
+        }
+
+        if (state is null || string.IsNullOrEmpty(state.Path))
+        {
+            throw new StorageException("localfs", "invalid upload session state.");
+        }
+
+        return state;
     }
 
     public async Task<PartResult> WritePartAsync(int partNumber, Stream content, long length, CancellationToken ct)
@@ -66,10 +80,20 @@ internal sealed class LocalFsUploadSession : IUploadSession
             throw new StorageException("localfs", $"expected part {NextPartNumber} but got {partNumber}.");
         }
 
-        var written = await LocalFsErrors.WrapAsync(() => CopyPartAsync(content, length, ct)).ConfigureAwait(false);
+        long written;
+        try
+        {
+            written = await CopyPartAsync(content, length, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            await AbortInternalAsync().ConfigureAwait(false);
+            throw;
+        }
 
         if (written != length)
         {
+            await AbortInternalAsync().ConfigureAwait(false);
             throw new StorageException("localfs", $"short write: expected {length} got {written}.");
         }
 
@@ -94,15 +118,7 @@ internal sealed class LocalFsUploadSession : IUploadSession
     public async Task AbortAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-
-        if (_fileStream is not null)
-        {
-            await _fileStream.DisposeAsync().ConfigureAwait(false);
-            _fileStream = null;
-        }
-
-        TryDelete(_osPath);
-        _finished = true;
+        await AbortInternalAsync().ConfigureAwait(false);
     }
 
     public string Serialize() =>
@@ -125,17 +141,41 @@ internal sealed class LocalFsUploadSession : IUploadSession
         while (written < length)
         {
             var toRead = (int)Math.Min(buffer.Length, length - written);
+
+            // content.ReadAsync is the caller's stream; its faults must propagate unchanged, not be
+            // relabelled as a localfs StorageException — only the FileStream write below is a
+            // filesystem operation and is the only thing wrapped.
             var read = await content.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
             if (read == 0)
             {
                 break;
             }
 
-            await _fileStream!.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+            await LocalFsErrors.WrapAsync(async () =>
+            {
+                await _fileStream!.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                return true;
+            }).ConfigureAwait(false);
             written += read;
         }
 
         return written;
+    }
+
+    /// <summary>Closes the file handle (if open), deletes whatever was written so far, and marks the
+    /// session finished. Shared by <see cref="AbortAsync"/> and the failure paths of
+    /// <see cref="WritePartAsync"/> (content-stream fault or short write) so a broken part never
+    /// leaves a corrupt temp file behind.</summary>
+    private async Task AbortInternalAsync()
+    {
+        if (_fileStream is not null)
+        {
+            await _fileStream.DisposeAsync().ConfigureAwait(false);
+            _fileStream = null;
+        }
+
+        TryDelete(_osPath);
+        _finished = true;
     }
 
     private async Task<(long Length, string Md5Hex)> ReadBackAsync(CancellationToken ct)

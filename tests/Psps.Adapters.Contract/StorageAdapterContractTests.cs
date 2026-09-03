@@ -349,6 +349,32 @@ public abstract class StorageAdapterContractTests
         Encoding.UTF8.GetString(raw!).Should().Be("layout");
     }
 
+    [Theory]
+    [InlineData("not json")]
+    [InlineData("{}")]
+    public async Task ResumeUploadAsync_with_corrupt_state_throws_StorageException(string corruptState)
+    {
+        await using var adapter = await CreateAdapterAsync();
+
+        var act = async () => await adapter.ResumeUploadAsync(corruptState, CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageException>();
+    }
+
+    [Fact]
+    public async Task PutAsync_propagates_content_stream_faults_and_leaves_no_file_behind()
+    {
+        await using var adapter = await CreateAdapterAsync();
+        var path = UniquePath("throwing-source.txt");
+
+        var act = async () => await adapter.PutAsync(path, new ThrowingStream(), 10, new PutOptions(), CancellationToken.None);
+
+        // The adapter must let the caller's own exception type through unchanged, not relabel it as
+        // a localfs StorageException (or worse, StorageQuotaExceededException on an HResult collision).
+        await act.Should().ThrowAsync<ThrowingStreamException>();
+        (await ReadRawAsync(path)).Should().BeNull();
+    }
+
     [Fact]
     public async Task BeginUploadAsync_starts_at_part_one_and_AbortAsync_removes_temp_file()
     {
