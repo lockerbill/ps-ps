@@ -1,0 +1,27 @@
+namespace Psps.Server.Tests;
+
+/// <summary>Options for <see cref="PspsFactory.CreateAsync"/>.</summary>
+public sealed class PspsFactoryOptions
+{
+    /// <summary>False (default): run the server in-process on <see cref="Microsoft.AspNetCore.TestHost.TestServer"/>.
+    /// True: bind a real Kestrel listener on <c>http://127.0.0.1:0</c> — used by tests that need a real socket
+    /// (e.g. the M1 perf test).</summary>
+    public bool UseKestrel { get; set; }
+
+    /// <summary>Caps the default partition's reported capacity (localfs config field <c>capacityBytes</c>).
+    /// Only applies when <see cref="CreateDefaultPartition"/> is true.</summary>
+    public long? PartitionCapacityBytes { get; set; }
+
+    /// <summary>Creates a LocalFs partition named <c>local-1</c>, backed by a fresh temp directory, during
+    /// <see cref="PspsFactory.CreateAsync"/>.</summary>
+    public bool CreateDefaultPartition { get; set; } = true;
+
+    /// <summary><c>Server:AllowInsecure</c> (FS §12.4). Defaults to true because a TestServer request carries
+    /// no remote IP and <c>InsecureTransportMiddleware</c> otherwise fails closed on every request; set to
+    /// false only to exercise that guard itself.</summary>
+    public bool AllowInsecure { get; set; } = true;
+
+    /// <summary>Extra configuration entries layered on top of the above via an in-memory source (same
+    /// mechanism <c>PspsServer.BuildApp</c>'s <c>configure</c> callback uses) — highest precedence.</summary>
+    public Dictionary<string, string?> ExtraConfig { get; set; } = [];
+}

@@ -1,0 +1,294 @@
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Psps.Core.Ids;
+using Psps.Core.Security;
+using Psps.Server.Api.Json;
+using Psps.Server.Hosting;
+
+namespace Psps.Server.Tests;
+
+/// <summary>Reusable test harness for the real ps-ps server (task-6-brief.md): builds a fresh temp data
+/// directory, boots <see cref="PspsServer.BuildApp"/> either on <see cref="TestServer"/> (default) or a real
+/// Kestrel listener, bootstraps an admin API key, and optionally creates a <c>local-1</c> LocalFs partition.
+/// One instance per test class (see each test class's <c>IAsyncLifetime</c> implementation) — never shared
+/// across classes, so tests never see each other's state.</summary>
+public sealed class PspsFactory : IAsyncDisposable
+{
+    // PSPS_BOOTSTRAP_ADMIN_KEY is unavoidably a real *process* environment variable: StartupInitializer reads
+    // it via Environment.GetEnvironmentVariable, not IConfiguration, so it cannot be supplied through the
+    // in-memory configuration source used for every other setting here (Server:AllowInsecure, etc.). This
+    // gate serialises every PspsFactory start/restart across the whole test run (xUnit can run test classes
+    // in parallel) so two factories starting concurrently never stomp each other's bootstrap token, and the
+    // variable is restored (cleared, since nothing in this suite ever sets one beforehand) as soon as the
+    // value has been read by the one StartupInitializer run that needed it.
+    private static readonly SemaphoreSlim EnvGate = new(1, 1);
+
+    private readonly PspsFactoryOptions _options;
+    private readonly Dictionary<string, string> _partitionDirs = new(StringComparer.Ordinal);
+    private WebApplication? _app;
+
+    private PspsFactory(PspsFactoryOptions options, string dataDir, string adminToken)
+    {
+        _options = options;
+        DataDir = dataDir;
+        AdminToken = adminToken;
+    }
+
+    /// <summary>The admin-scope bootstrap API key token (<c>psps_...</c>), used by <see cref="CreateClient"/>
+    /// when no token is supplied.</summary>
+    public string AdminToken { get; }
+
+    /// <summary>The server's temp data directory (index db, master key, appsettings.json if any).</summary>
+    public string DataDir { get; }
+
+    /// <summary>The base URL requests are sent to: <c>http://localhost/</c> for TestServer, or the real bound
+    /// <c>http://127.0.0.1:&lt;port&gt;/</c> for Kestrel.</summary>
+    public string BaseAddress { get; private set; } = "";
+
+    public static async Task<PspsFactory> CreateAsync(Action<PspsFactoryOptions>? configure = null)
+    {
+        var options = new PspsFactoryOptions();
+        configure?.Invoke(options);
+
+        var dataDir = Path.Combine(Path.GetTempPath(), "psps-tests", Ulid.NewString());
+        Directory.CreateDirectory(dataDir);
+
+        var (adminToken, _, _) = ApiKeyFormat.Create();
+
+        var factory = new PspsFactory(options, dataDir, adminToken);
+        await factory.StartAsync().ConfigureAwait(false);
+
+        if (options.CreateDefaultPartition)
+        {
+            await factory.AddLocalFsPartitionAsync("local-1", options.PartitionCapacityBytes).ConfigureAwait(false);
+        }
+
+        return factory;
+    }
+
+    /// <summary>Stops and disposes the current app, then rebuilds and restarts it over the same
+    /// <see cref="DataDir"/> (same options) — the index (partitions, API keys, blobs) survives because it
+    /// lives in <c>&lt;DataDir&gt;/psps.db</c>, untouched by this. Used to verify state persists across a
+    /// server restart.</summary>
+    public async Task RestartAsync()
+    {
+        await StopAppAsync().ConfigureAwait(false);
+        await StartAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>A new <see cref="HttpClient"/> pointed at this server. <paramref name="token"/> null (default)
+    /// authenticates as <see cref="AdminToken"/>; an empty string sends no <c>Authorization</c> header at all
+    /// (for anonymous/no-auth-header tests); any other value is sent verbatim as the bearer token.</summary>
+    public HttpClient CreateClient(string? token = null)
+    {
+        if (_app is null)
+        {
+            throw new InvalidOperationException("The factory has not been started.");
+        }
+
+        var client = _options.UseKestrel
+            ? new HttpClient { BaseAddress = new Uri(BaseAddress) }
+            : _app.GetTestServer().CreateClient();
+
+        var effectiveToken = token ?? AdminToken;
+        if (!string.IsNullOrEmpty(effectiveToken))
+        {
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", effectiveToken);
+        }
+
+        return client;
+    }
+
+    /// <summary>The LocalFs partition's <c>config.path</c> directory (i.e. <c>&lt;PartitionDir&gt;/ps-ps/...</c>
+    /// is the provider-side mirror of the virtual tree — FS §5.2, CLAUDE.md "files are stored as-is").</summary>
+    public string PartitionDir(string name) =>
+        _partitionDirs.TryGetValue(name, out var dir)
+            ? dir
+            : throw new InvalidOperationException($"'{name}' is not a partition this factory created.");
+
+    /// <summary>Creates a LocalFs partition backed by a fresh temp directory under <see cref="DataDir"/>, via
+    /// <c>POST /v1/partitions</c> as admin. Returns the created <c>PartitionJson</c> as a raw
+    /// <see cref="JsonElement"/> (contracts.md "REST shapes").</summary>
+    public async Task<JsonElement> AddLocalFsPartitionAsync(string name, long? capacityBytes = null)
+    {
+        var partitionPath = Path.Combine(DataDir, "partitions", name);
+        Directory.CreateDirectory(partitionPath);
+
+        var config = new Dictionary<string, object?> { ["path"] = partitionPath };
+        if (capacityBytes is not null)
+        {
+            config["capacityBytes"] = capacityBytes.Value;
+        }
+
+        using var client = CreateClient();
+        using var response = await client
+            .PostAsJsonAsync("/v1/partitions", new { name, provider = "localfs", config }, PspsJsonOptions.Web)
+            .ConfigureAwait(false);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            throw new InvalidOperationException($"Failed to create partition '{name}': {response.StatusCode} {body}");
+        }
+
+        var json = await response.Content.ReadFromJsonAsync<JsonElement>().ConfigureAwait(false);
+        _partitionDirs[name] = partitionPath;
+        return json;
+    }
+
+    /// <summary>Creates an API key of the given scope (<c>ro</c>|<c>rw</c>|<c>admin</c>) via
+    /// <c>POST /v1/auth/keys</c> as admin and returns the one-time token.</summary>
+    public async Task<string> CreateKeyAsync(string scope, string? name = null)
+    {
+        using var client = CreateClient();
+        using var response = await client
+            .PostAsJsonAsync("/v1/auth/keys", new { name = name ?? $"test-{scope}-{Ulid.NewString()}", scope }, PspsJsonOptions.Web)
+            .ConfigureAwait(false);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            throw new InvalidOperationException($"Failed to create a '{scope}' key: {response.StatusCode} {body}");
+        }
+
+        var json = await response.Content.ReadFromJsonAsync<JsonElement>().ConfigureAwait(false);
+        return json.GetProperty("token").GetString()!;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await StopAppAsync().ConfigureAwait(false);
+        await DeleteDataDirWithRetriesAsync().ConfigureAwait(false);
+    }
+
+    private async Task StartAsync()
+    {
+        await EnvGate.WaitAsync().ConfigureAwait(false);
+        var previousBootstrapKey = Environment.GetEnvironmentVariable("PSPS_BOOTSTRAP_ADMIN_KEY");
+        try
+        {
+            Environment.SetEnvironmentVariable("PSPS_BOOTSTRAP_ADMIN_KEY", AdminToken);
+
+            var args = _options.UseKestrel
+                ? new[] { "--dataDir", DataDir, "--urls", "http://127.0.0.1:0" }
+                : ["--dataDir", DataDir];
+
+            _app = PspsServer.BuildApp(args, builder =>
+            {
+                if (!_options.UseKestrel)
+                {
+                    builder.WebHost.UseTestServer();
+                }
+
+                var config = new Dictionary<string, string?>
+                {
+                    ["Server:AllowInsecure"] = _options.AllowInsecure ? "true" : "false",
+                };
+
+                foreach (var (key, value) in _options.ExtraConfig)
+                {
+                    config[key] = value;
+                }
+
+                builder.Configuration.AddInMemoryCollection(config);
+            });
+
+            await _app.StartAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PSPS_BOOTSTRAP_ADMIN_KEY", previousBootstrapKey);
+            EnvGate.Release();
+        }
+
+        BaseAddress = ResolveBaseAddress();
+        await WaitUntilReadyAsync().ConfigureAwait(false);
+    }
+
+    private string ResolveBaseAddress()
+    {
+        if (!_options.UseKestrel)
+        {
+            return _app!.GetTestServer().BaseAddress.ToString();
+        }
+
+        var addresses = _app!.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()?.Addresses;
+        var address = addresses?.FirstOrDefault()
+            ?? throw new InvalidOperationException("Kestrel did not report a listen address.");
+        return address.EndsWith('/') ? address : address + "/";
+    }
+
+    /// <summary>Polls <see cref="ReadinessState"/> straight off the DI container rather than making an HTTP
+    /// request to <c>/readyz</c>: a factory built with <c>AllowInsecure = false</c> would have every request —
+    /// including one to an anonymous endpoint like <c>/readyz</c> — rejected by
+    /// <see cref="InsecureTransportMiddleware"/>, which runs before routing ever sees the request, so an HTTP
+    /// poll could never observe readiness in that configuration. In practice this resolves on the very first
+    /// check: <c>WebApplication.StartAsync</c> already awaits every non-background <c>IHostedService</c>,
+    /// including <c>StartupInitializer</c>, before returning.</summary>
+    private async Task WaitUntilReadyAsync()
+    {
+        var readiness = _app!.Services.GetRequiredService<ReadinessState>();
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+
+        while (!readiness.Ready && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(20).ConfigureAwait(false);
+        }
+
+        if (!readiness.Ready)
+        {
+            throw new TimeoutException("The server did not become ready within 10 seconds.");
+        }
+    }
+
+    private async Task StopAppAsync()
+    {
+        if (_app is null)
+        {
+            return;
+        }
+
+        await _app.StopAsync().ConfigureAwait(false);
+        await _app.DisposeAsync().ConfigureAwait(false);
+        _app = null;
+    }
+
+    /// <summary>SQLite (via the pooled connection Psps.Index opens) can hold the data directory's files open
+    /// for a moment after the host stops; retry the delete instead of failing the whole test class's
+    /// teardown.</summary>
+    private async Task DeleteDataDirWithRetriesAsync()
+    {
+        const int maxAttempts = 10;
+
+        // Microsoft.Data.Sqlite pools native connections process-wide by connection string; returning a
+        // connection to the pool (what EF Core's DbContext disposal does) does not by itself release the OS
+        // file lock on psps.db, which would otherwise make the delete below fail every time on Windows
+        // rather than just occasionally.
+        SqliteConnection.ClearAllPools();
+
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            try
+            {
+                if (Directory.Exists(DataDir))
+                {
+                    Directory.Delete(DataDir, recursive: true);
+                }
+
+                return;
+            }
+            catch (Exception ex) when (attempt < maxAttempts && ex is IOException or UnauthorizedAccessException)
+            {
+                await Task.Delay(200).ConfigureAwait(false);
+            }
+        }
+    }
+}
