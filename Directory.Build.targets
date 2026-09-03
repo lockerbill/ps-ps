@@ -1,0 +1,7 @@
+<Project>
+  <!-- Test projects: run through the dotnet host rather than the apphost exe (blocked by policy on some Windows dev machines). -->
+  <PropertyGroup Condition="'$(IsTestProject)' == 'true' And '$(TargetFramework)' != ''">
+    <RunCommand>dotnet</RunCommand>
+    <RunArguments>"$(TargetPath)" $(RunArguments)</RunArguments>
+  </PropertyGroup>
+</Project>

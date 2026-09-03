@@ -52,7 +52,7 @@ Principles:
 ps-ps/
 ├── CLAUDE.md                       # agent conventions (repo root)
 ├── docs/                           # this spec set
-├── Directory.Build.props           # net10.0, nullable, warnings-as-errors, InvariantGlobalization
+├── Directory.Build.props           # net10.0, nullable, warnings-as-errors, ICU globalization (ADR-0015)
 ├── Directory.Packages.props        # central package versions
 ├── psps.sln
 ├── src/

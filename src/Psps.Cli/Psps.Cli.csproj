@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>psps</AssemblyName>
+    <RootNamespace>Psps.Cli</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Psps.Core/Psps.Core.csproj" />
+    <ProjectReference Include="../Psps.Client/Psps.Client.csproj" />
+    <ProjectReference Include="../Psps.Server/Psps.Server.csproj" />
+    <ProjectReference Include="../Psps.Adapters.LocalFs/Psps.Adapters.LocalFs.csproj" />
+    <ProjectReference Include="../Psps.Adapters.S3/Psps.Adapters.S3.csproj" />
+    <ProjectReference Include="../Psps.Adapters.GoogleDrive/Psps.Adapters.GoogleDrive.csproj" />
+    <ProjectReference Include="../Psps.Adapters.OneDrive/Psps.Adapters.OneDrive.csproj" />
+    <ProjectReference Include="../Psps.Adapters.Dropbox/Psps.Adapters.Dropbox.csproj" />
+    <PackageReference Include="System.CommandLine" />
+  </ItemGroup>
+</Project>

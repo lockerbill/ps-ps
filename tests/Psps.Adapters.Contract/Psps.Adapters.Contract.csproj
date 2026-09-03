@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit.v3" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <PackageReference Include="FluentAssertions" />
+    <PackageReference Include="NSubstitute" />
+    <ProjectReference Include="../../src/Psps.Core/Psps.Core.csproj" />
+    <ProjectReference Include="../../src/Psps.Adapters.LocalFs/Psps.Adapters.LocalFs.csproj" />
+    <ProjectReference Include="../../src/Psps.Adapters.S3/Psps.Adapters.S3.csproj" />
+    <PackageReference Include="Testcontainers" />
+    <PackageReference Include="Testcontainers.Minio" />
+  </ItemGroup>
+</Project>

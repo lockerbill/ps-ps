@@ -52,3 +52,9 @@ $RECYCLE.BIN/
 
 # NFS temporary files
 .nfs*
+# ps-ps
+.data/
+TestResults/
+*.db
+*.db-wal
+*.db-shm

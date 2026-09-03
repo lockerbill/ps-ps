@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <GenerateProgramFile>false</GenerateProgramFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Psps.Core/Psps.Core.csproj" />
+    <ProjectReference Include="../Psps.Index/Psps.Index.csproj" />
+    <ProjectReference Include="../Psps.Adapters.LocalFs/Psps.Adapters.LocalFs.csproj" />
+    <ProjectReference Include="../Psps.Adapters.S3/Psps.Adapters.S3.csproj" />
+    <ProjectReference Include="../Psps.Adapters.GoogleDrive/Psps.Adapters.GoogleDrive.csproj" />
+    <ProjectReference Include="../Psps.Adapters.OneDrive/Psps.Adapters.OneDrive.csproj" />
+    <ProjectReference Include="../Psps.Adapters.Dropbox/Psps.Adapters.Dropbox.csproj" />
+    <PackageReference Include="Serilog.AspNetCore" />
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Psps.Server.Tests" />
+  </ItemGroup>
+</Project>

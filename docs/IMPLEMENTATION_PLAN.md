@@ -15,7 +15,7 @@ Working rules for every milestone:
 
 ## M0 — Repository scaffold
 
-Steps: create the solution and projects per DS §2; `Directory.Build.props` (net10.0, `<Nullable>enable`, `<TreatWarningsAsErrors>true`, `<ImplicitUsings>enable`, `<InvariantGlobalization>true`); central package management; `.editorconfig` (file-scoped namespaces, 4 spaces); `ci.yml` running `dotnet build` + `dotnet test`; `deploy/Dockerfile` producing a runnable image that prints `psps --version`; `CLAUDE.md` already present at the root.
+Steps: create the solution and projects per DS §2; `Directory.Build.props` (net10.0, `<Nullable>enable`, `<TreatWarningsAsErrors>true`, `<ImplicitUsings>enable`, `<InvariantGlobalization>false` — ICU is required for NFC normalisation, ADR-0015); central package management; `.editorconfig` (file-scoped namespaces, 4 spaces); `ci.yml` running `dotnet build` + `dotnet test`; `deploy/Dockerfile` producing a runnable image that prints `psps --version`; `CLAUDE.md` already present at the root.
 
 Acceptance: `dotnet test` passes with one placeholder test per test project; `docker build` succeeds; CI green.
 
