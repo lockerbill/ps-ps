@@ -8,6 +8,7 @@ using Psps.Core.Abstractions.Security;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Adapters;
 using Psps.Core.Options;
+using Psps.Core.Placement;
 using Psps.Core.Security;
 using Psps.Core.Services;
 using Psps.Core.Time;
@@ -155,6 +156,12 @@ public static class PspsServer
         builder.Services.AddSingleton<IStorageAdapterFactory, LocalFsAdapterFactory>();
         builder.Services.AddSingleton<IAdapterRegistry, AdapterRegistry>();
         builder.Services.AddSingleton<ReadinessState>();
+        builder.Services.AddSingleton<IPspsSettings, OptionsPspsSettings>();
+
+        // The engine is stateless (bar the process-wide glob regex cache) and the rule cache must outlive a
+        // request; everything that reads a repository to feed them stays scoped.
+        builder.Services.AddSingleton<PlacementEngine>();
+        builder.Services.AddSingleton<RuleCache>();
 
         builder.Services.AddPspsIndex(dataDir);
 
@@ -163,7 +170,9 @@ public static class PspsServer
         builder.Services.AddScoped<DownloadService>();
         builder.Services.AddScoped<PartitionService>();
         builder.Services.AddScoped<ApiKeyService>();
-        builder.Services.AddScoped<SimplePlacement>();
+        builder.Services.AddScoped<IRuleStore, RuleStore>();
+        builder.Services.AddScoped<PlacementService>();
+        builder.Services.AddScoped<ReservationService>();
 
         builder.Services.AddHostedService<StartupInitializer>();
 

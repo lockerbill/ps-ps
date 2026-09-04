@@ -3,6 +3,7 @@ using Psps.Core.Abstractions.Index;
 using Psps.Core.Adapters;
 using Psps.Core.Domain;
 using Psps.Core.Ids;
+using Psps.Core.Placement;
 using Psps.Core.Services;
 using Psps.Core.Tests.Fakes;
 
@@ -32,15 +33,23 @@ internal sealed class ServiceTestHarness
 
     public ApiKeyService ApiKeys { get; }
 
-    public SimplePlacement Placement { get; }
+    public PlacementService Placement { get; }
+
+    public ReservationService Reservations { get; }
+
+    public RuleStore Rules { get; }
+
+    public FakePspsSettings Settings { get; } = new();
 
     public ServiceTestHarness(params FakeAdapterFactory[] factories)
     {
         Factories = [.. (factories.Length > 0 ? factories : [new FakeAdapterFactory()])];
         Registry = new AdapterRegistry(Factories, Protector, NullLogger<AdapterRegistry>.Instance);
         Namespace = new NamespaceService(Index, Index, Index, Registry, Index, Clock, NullLogger<NamespaceService>.Instance);
-        Placement = new SimplePlacement(Index);
-        Upload = new UploadService(Index, Index, Index, Registry, Index, Clock, Namespace, Placement, NullLogger<UploadService>.Instance);
+        Rules = new RuleStore(Index, Index, new RuleCache());
+        Placement = new PlacementService(Index, Rules, new PlacementEngine());
+        Reservations = new ReservationService(Index, Index, Settings, Clock, NullLogger<ReservationService>.Instance);
+        Upload = new UploadService(Index, Index, Index, Registry, Index, Clock, Namespace, Placement, Reservations, NullLogger<UploadService>.Instance);
         Download = new DownloadService(Index, Index, Index, Registry, Clock, NullLogger<DownloadService>.Instance);
         Partitions = new PartitionService(Index, Index, Index, Registry, Protector, Index, Clock);
         ApiKeys = new ApiKeyService(Index, Clock);

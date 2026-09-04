@@ -8,6 +8,8 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Psps.Adapters.Contract.Fakes;
+using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Core.Ids;
 using Psps.Core.Security;
@@ -118,7 +120,14 @@ public sealed class PspsFactory : IAsyncDisposable
     /// <summary>Creates a LocalFs partition backed by a fresh temp directory under <see cref="DataDir"/>, via
     /// <c>POST /v1/partitions</c> as admin. Returns the created <c>PartitionJson</c> as a raw
     /// <see cref="JsonElement"/> (contracts.md "REST shapes").</summary>
-    public async Task<JsonElement> AddLocalFsPartitionAsync(string name, long? capacityBytes = null)
+    public Task<JsonElement> AddLocalFsPartitionAsync(string name, long? capacityBytes = null) =>
+        AddPartitionAsync(name, "localfs", capacityBytes);
+
+    /// <summary>Creates a partition of any registered provider kind whose config is just a directory —
+    /// <c>localfs</c> and the test-only <c>localfs-faulty</c> (see
+    /// <see cref="PspsFactoryOptions.RegisterFaultyLocalFs"/>) — backed by a fresh temp directory under
+    /// <see cref="DataDir"/>, via <c>POST /v1/partitions</c> as admin.</summary>
+    public async Task<JsonElement> AddPartitionAsync(string name, string provider, long? capacityBytes = null)
     {
         var partitionPath = Path.Combine(DataDir, "partitions", name);
         Directory.CreateDirectory(partitionPath);
@@ -131,7 +140,7 @@ public sealed class PspsFactory : IAsyncDisposable
 
         using var client = CreateClient();
         using var response = await client
-            .PostAsJsonAsync("/v1/partitions", new { name, provider = "localfs", config }, PspsJsonOptions.Web)
+            .PostAsJsonAsync("/v1/partitions", new { name, provider, config }, PspsJsonOptions.Web)
             .ConfigureAwait(false);
 
         if (!response.IsSuccessStatusCode)
@@ -191,6 +200,11 @@ public sealed class PspsFactory : IAsyncDisposable
                 if (!_options.UseKestrel)
                 {
                     builder.WebHost.UseTestServer();
+                }
+
+                if (_options.RegisterFaultyLocalFs)
+                {
+                    builder.Services.AddSingleton<IStorageAdapterFactory, FaultyLocalFsAdapterFactory>();
                 }
 
                 var config = new Dictionary<string, string?>

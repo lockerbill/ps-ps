@@ -3,15 +3,18 @@ using Psps.Core.Abstractions.Index;
 using Psps.Core.Domain;
 using Psps.Core.Ids;
 using Psps.Core.Security;
+using Psps.Core.Services;
 using Psps.Core.Time;
 using Psps.Index;
 
 namespace Psps.Server.Hosting;
 
-/// <summary>Startup order restricted to what exists in M1 (DS §4.1): apply index migrations → verify/record
+/// <summary>Startup order restricted to what exists so far (DS §4.1): apply index migrations → verify/record
 /// the master-key fingerprint (a mismatch fails the host to start, so the process never talks to providers
-/// with the wrong key) → assign the instance id once → optionally bootstrap the first admin key from
-/// <c>PSPS_BOOTSTRAP_ADMIN_KEY</c> → mark the server ready.</summary>
+/// with the wrong key) → assign the instance id once → drop orphaned reservations and recompute
+/// <c>reserved_bytes</c> → optionally bootstrap the first admin key from <c>PSPS_BOOTSTRAP_ADMIN_KEY</c> →
+/// mark the server ready. The remaining DS §4.1 steps (upload cleanup, requeuing running jobs, scheduling
+/// health checks) arrive with the milestones that introduce them.</summary>
 public sealed class StartupInitializer(
     IServiceProvider services,
     MasterKey masterKey,
@@ -40,6 +43,13 @@ public sealed class StartupInitializer(
         {
             await schemaMeta.SetAsync(SchemaMetaKeys.InstanceId, Ulid.NewString(), cancellationToken).ConfigureAwait(false);
         }
+
+        // DS §4.1: drop the reservations no live owner can release any more and rebuild reserved_bytes, before
+        // anything can place an upload — a crashed process otherwise leaves partitions looking permanently
+        // fuller than they are.
+        await scope.ServiceProvider.GetRequiredService<ReservationService>()
+            .ReconcileAtStartupAsync(cancellationToken)
+            .ConfigureAwait(false);
 
         await BootstrapAdminKeyAsync(scope.ServiceProvider, cancellationToken).ConfigureAwait(false);
 

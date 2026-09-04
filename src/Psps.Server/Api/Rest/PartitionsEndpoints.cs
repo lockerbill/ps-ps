@@ -1,3 +1,4 @@
+using Psps.Core.Adapters;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Services;
@@ -33,17 +34,21 @@ public static class PartitionsEndpoints
         return Results.Ok(ToJson(partitionService, partition));
     }
 
-    private static async Task<IResult> CreateAsync(PartitionCreateRequest? body, PartitionService partitionService, CancellationToken ct)
+    private static async Task<IResult> CreateAsync(
+        PartitionCreateRequest? body,
+        PartitionService partitionService,
+        IAdapterRegistry adapters,
+        CancellationToken ct)
     {
         if (body is null || string.IsNullOrEmpty(body.Name) || string.IsNullOrEmpty(body.Provider))
         {
             throw new ValidationException("'name' and 'provider' are required.");
         }
 
-        // M1 ships only the LocalFs adapter (CLAUDE.md hard constraints, IMPLEMENTATION_PLAN M1). Reject
-        // anything else here with a clear message; AdapterRegistry would refuse it too (no factory
-        // registered) but with a less specific error.
-        if (!string.Equals(body.Provider, "localfs", StringComparison.Ordinal))
+        // A partition can only name a provider this build actually registered a factory for (today: localfs;
+        // s3/gdrive/onedrive/dropbox as their milestones land). PartitionService would refuse an unknown one
+        // too, but this says so before any config validation noise.
+        if (!adapters.Factories.ContainsKey(body.Provider))
         {
             throw new ValidationException($"provider '{body.Provider}' is not available in this build");
         }

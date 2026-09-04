@@ -19,11 +19,18 @@ public sealed partial class InMemoryIndex
 
     public IReadOnlyDictionary<string, Reservation> Reservations => _reservations;
 
+    /// <summary>Runs at the start of every <see cref="IReservationRepository.TryReserveAsync"/>, before the
+    /// capacity check — the only way for a test to simulate losing the race for a partition's last free
+    /// bytes, since placement and the reservation check otherwise read the very same objects.</summary>
+    public Action<Reservation>? BeforeTryReserve { get; set; }
+
     // ---------------------------------------------------------------- IReservationRepository
 
     Task<bool> IReservationRepository.TryReserveAsync(Reservation r, long headroomBytes, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(r);
+
+        BeforeTryReserve?.Invoke(r);
 
         if (!_partitions.TryGetValue(r.PartitionId, out var partition))
         {

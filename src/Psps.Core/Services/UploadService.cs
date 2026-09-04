@@ -12,7 +12,7 @@ using Psps.Core.Time;
 namespace Psps.Core.Services;
 
 /// <summary>Single-shot upload pipeline (DS §6.1). Resumable/multipart uploads and same-content dedup
-/// arrive in M3; this M1 implementation always writes to a temp object then moves it into place.</summary>
+/// arrive in M3; this implementation always writes to a temp object then moves it into place.</summary>
 public sealed class UploadService(
     INodeRepository nodes,
     IBlobRepository blobs,
@@ -21,7 +21,8 @@ public sealed class UploadService(
     IUnitOfWork uow,
     IClock clock,
     NamespaceService namespaceService,
-    SimplePlacement placement,
+    PlacementService placement,
+    ReservationService reservations,
     ILogger<UploadService> log)
 {
     public async Task<PutOutcome> PutAsync(PutRequest request, CancellationToken ct)
@@ -51,11 +52,31 @@ public sealed class UploadService(
             }
         }
 
-        // DS §6.1 steps 3-4: candidates, then PREPARE each in turn until one succeeds. Nothing of the body
-        // is read until a prepare has succeeded, and there is no fallback afterwards.
-        var candidates = await placement.ChooseAsync(request.Length, request.PartitionOverride, ct).ConfigureAwait(false);
-        var prepared = await PrepareFirstUsableAsync(candidates, parentPath, path.Name, ct).ConfigureAwait(false);
+        // DS §6.1 steps 3-4 / FS §5.4: candidates from the placement engine, then RESERVE and PREPARE each in
+        // turn until one succeeds. Nothing of the body is read until a prepare has succeeded, and there is no
+        // fallback afterwards. A single-shot upload always knows its length (FS §5.5), so it always reserves.
+        var decision = await placement.ChooseAsync(path, request.Length, request.PartitionOverride, null, ct).ConfigureAwait(false);
+        var prepared = await PrepareFirstUsableAsync(decision, parentPath, path.Name, request.Length, ct).ConfigureAwait(false);
 
+        try
+        {
+            return await StreamAndCommitAsync(request, parentNode, existing, prepared, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Belt and braces for every failure path below: the success path already released the
+            // reservation inside the commit transaction, and releasing twice is a no-op.
+            await ReleaseBestEffortAsync(prepared.Reservation).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>DS §6.1 steps 5-8 on the partition <see cref="PrepareFirstUsableAsync"/> settled on: stream
+    /// the body to the temp object (hashing on the way), move it into place, then commit the index in one
+    /// transaction that also releases the reservation and adds the size to <c>used_bytes</c>.</summary>
+    private async Task<PutOutcome> StreamAndCommitAsync(PutRequest request, Node parentNode, Node? existing, Prepared prepared, CancellationToken ct)
+    {
+        var path = request.Path;
         var partition = prepared.Partition;
         var adapter = prepared.Adapter;
         var tempPath = prepared.TempPath;
@@ -75,6 +96,33 @@ public sealed class UploadService(
         {
             await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
             throw new ValidationException("Request body length does not match Content-Length.");
+        }
+        catch (StorageQuotaExceededException ex)
+        {
+            // FS §5.4 step 6: fallback is only possible before the body is consumed — a client stream cannot
+            // be rewound — so the partition gets exactly the bookkeeping a failed prepare would have given it
+            // (capacity shrunk to used, marked unhealthy) and the client gets a 507 and retries, by which
+            // time placement will skip this partition.
+            await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
+            await ReleaseBestEffortAsync(prepared.Reservation).ConfigureAwait(false);
+            await RecordPartitionFailureAsync(partition, ex, ct).ConfigureAwait(false);
+
+            throw new InsufficientStorageException($"Partition '{partition.Name}' rejected the upload: {ex.Message}")
+            {
+                Details = new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["rejected"] = new List<object?> { PlacementService.Rejection(partition.Name, ex.Message) },
+                },
+            };
+        }
+        catch (StorageException ex) when (ex is StorageUnavailableException or StorageRateLimitedException)
+        {
+            // Same bookkeeping, but the provider is unavailable rather than full: the HTTP layer maps this to
+            // 503 ProviderError (retryable).
+            await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
+            await ReleaseBestEffortAsync(prepared.Reservation).ConfigureAwait(false);
+            await RecordPartitionFailureAsync(partition, ex, ct).ConfigureAwait(false);
+            throw;
         }
         catch
         {
@@ -192,6 +240,11 @@ public sealed class UploadService(
                     await nodes.UpdateAsync(holderNode, innerCt).ConfigureAwait(false);
 
                     await partitions.AdjustUsedBytesAsync(partition.Id, putResult.Size, innerCt).ConfigureAwait(false);
+
+                    // FS §5.4 step 7: the reservation goes away in the same transaction that turns the space
+                    // it was holding into used_bytes, so the partition's free space never dips or jumps
+                    // between the two writes.
+                    await reservations.ReleaseAsync(prepared.Reservation, innerCt).ConfigureAwait(false);
                 },
                 ct).ConfigureAwait(false);
         }
@@ -201,8 +254,8 @@ public sealed class UploadService(
             // failed. A brand-new file has no index row at all yet, so the object is a safe-to-delete orphan;
             // an overwrite's object now holds the NEW bytes at what the (rolled-back) index still thinks is
             // the OLD blob's location — deleting it would destroy data with no compensating benefit, so it
-            // is left in place and logged loudly instead (M1 has no automated reconciliation for this; a
-            // later milestone's integrity scrub is the eventual fix, not anything running today).
+            // is left in place and logged loudly instead (there is no automated reconciliation for this yet;
+            // a later milestone's integrity scrub is the eventual fix, not anything running today).
             if (existing is null)
             {
                 try
@@ -249,60 +302,79 @@ public sealed class UploadService(
         return new PutOutcome(nodeInfo, Created: existing is null);
     }
 
-    /// <summary>Tries each candidate's prepare step in order and returns the first that succeeds. A
-    /// candidate that fails with a quota / availability / rate-limit error is recorded (health, and a
+    /// <summary>FS §5.4 step 6: reserve on each candidate in order and run its prepare step, returning the
+    /// first that succeeds. A candidate that cannot take the reservation (it filled up since the decision) or
+    /// whose prepare fails with a quota / availability / rate-limit error is released, recorded (health, and a
     /// capacity shrink on quota) and skipped; when every candidate fails the caller gets an
-    /// <see cref="InsufficientStorageException"/> listing each partition's reason. Because prepare happens
-    /// before any of the body is read, falling back here costs nothing — DS §6.1 forbids falling back once
-    /// streaming has started.</summary>
+    /// <see cref="InsufficientStorageException"/> whose <c>rejected</c> list merges the engine's reasons with
+    /// these. Because prepare happens before any of the body is read, falling back here costs nothing — DS
+    /// §6.1 forbids falling back once streaming has started.</summary>
     private async Task<Prepared> PrepareFirstUsableAsync(
-        IReadOnlyList<Partition> candidates,
+        PlacementDecision decision,
         VirtualPath parentPath,
         string name,
+        long size,
         CancellationToken ct)
     {
-        var rejected = new List<object?>();
+        var rejected = PlacementService.RejectionDetails(decision.Result.Rejected);
 
-        foreach (var candidate in candidates)
+        foreach (var candidate in decision.Candidates)
         {
+            var reservation = await reservations
+                .TryReserveAsync(candidate, size, ReservationService.OwnerKindRequest, null, ct)
+                .ConfigureAwait(false);
+
+            if (reservation is null)
+            {
+                rejected.Add(PlacementService.Rejection(candidate.Name, "reservation lost race"));
+                continue;
+            }
+
             try
             {
-                return await PrepareAsync(candidate, parentPath, name, ct).ConfigureAwait(false);
+                return await PrepareAsync(candidate, reservation, parentPath, name, ct).ConfigureAwait(false);
             }
             catch (StorageException ex) when (ex is StorageQuotaExceededException or StorageUnavailableException or StorageRateLimitedException)
             {
-                await RecordPrepareFailureAsync(candidate, ex, ct).ConfigureAwait(false);
-                rejected.Add(new Dictionary<string, object?>
-                {
-                    ["partition"] = candidate.Name,
-                    ["reason"] = $"prepare failed: {ex.Message}",
-                });
+                await ReleaseBestEffortAsync(reservation).ConfigureAwait(false);
+                await RecordPartitionFailureAsync(candidate, ex, ct).ConfigureAwait(false);
+                rejected.Add(PlacementService.Rejection(candidate.Name, $"prepare failed: {ex.Message}"));
+            }
+            catch
+            {
+                await ReleaseBestEffortAsync(reservation).ConfigureAwait(false);
+                throw;
             }
         }
 
         throw new InsufficientStorageException("No partition accepted the upload.")
         {
-            Details = new Dictionary<string, object?> { ["rejected"] = rejected },
+            Details = new Dictionary<string, object?>(StringComparer.Ordinal) { ["rejected"] = rejected },
         };
     }
 
     /// <summary>The prepare step for one candidate (DS §6.1 step 4): build its adapter and create the
     /// destination folder. Providers with a real pre-flight (Drive/OneDrive upload sessions) open it here
     /// too, from M3. Returns everything the streaming step needs, including the reserved temp name the body
-    /// is written to.</summary>
-    private async Task<Prepared> PrepareAsync(Partition candidate, VirtualPath parent, string name, CancellationToken ct)
+    /// is written to and the space reservation it must eventually give back.</summary>
+    private async Task<Prepared> PrepareAsync(Partition candidate, Reservation reservation, VirtualPath parent, string name, CancellationToken ct)
     {
         var adapter = await adapters.GetAsync(candidate, ct).ConfigureAwait(false);
         var parentProviderPath = parent.ToProviderPath();
         await adapter.EnsureFolderAsync(parentProviderPath, ct).ConfigureAwait(false);
 
-        return new Prepared(candidate, adapter, parentProviderPath.Combine($".psps-upload-{Ulid.NewString()}-{name}"));
+        return new Prepared(candidate, adapter, parentProviderPath.Combine($".psps-upload-{Ulid.NewString()}-{name}"), reservation);
     }
 
-    /// <summary>Partition bookkeeping for a failed prepare (FS §5.4 step 6): the partition is marked
-    /// unhealthy so health/placement stop favouring it, and a quota failure additionally shrinks its
-    /// recorded capacity to what is already used, so placement stops offering space the provider denies.</summary>
-    private async Task RecordPrepareFailureAsync(Partition candidate, StorageException ex, CancellationToken ct)
+    /// <summary>Partition bookkeeping for a provider failure on the upload path (FS §5.4 step 6): the
+    /// partition is marked unhealthy so health/placement stop favouring it, and a quota failure additionally
+    /// shrinks its recorded capacity to what is already used, so placement stops offering space the provider
+    /// denies (the next health check restores the real figure).
+    ///
+    /// <para>Callers must release the reservation FIRST: this writes the whole partition row from an entity
+    /// that was read before the reservation existed, so a release afterwards would decrement a
+    /// <c>reserved_bytes</c> that this write had already reset.</para></summary>
+    private async Task RecordPartitionFailureAsync(Partition candidate, StorageException ex, CancellationToken ct)
     {
         try
         {
@@ -322,10 +394,26 @@ public sealed class UploadService(
         {
             // Never let bookkeeping mask the placement outcome: the next candidate (or the final
             // InsufficientStorage) is what the caller needs.
-            log.LogWarning(bookkeepingEx, "Failed to record the prepare failure for partition {Partition}", candidate.Name);
+            log.LogWarning(bookkeepingEx, "Failed to record the provider failure for partition {Partition}", candidate.Name);
         }
     }
 
-    /// <summary>One candidate's successful prepare: where the body will be streamed, and through what.</summary>
-    private sealed record Prepared(Partition Partition, IStorageAdapter Adapter, ProviderPath TempPath);
+    /// <summary>Gives reserved space back on a path that is already failing. Uses
+    /// <see cref="CancellationToken.None"/> — a client that disconnected mid-upload is exactly when the
+    /// reservation most needs releasing — and never throws: startup reconciliation is the backstop.</summary>
+    private async Task ReleaseBestEffortAsync(Reservation reservation)
+    {
+        try
+        {
+            await reservations.ReleaseAsync(reservation, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            log.LogWarning(ex, "Failed to release the space reservation on partition {Partition}", reservation.PartitionId);
+        }
+    }
+
+    /// <summary>One candidate's successful prepare: where the body will be streamed, through what, and the
+    /// reservation held for it.</summary>
+    private sealed record Prepared(Partition Partition, IStorageAdapter Adapter, ProviderPath TempPath, Reservation Reservation);
 }

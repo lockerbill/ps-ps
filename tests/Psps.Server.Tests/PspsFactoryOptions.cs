@@ -21,6 +21,11 @@ public sealed class PspsFactoryOptions
     /// false only to exercise that guard itself.</summary>
     public bool AllowInsecure { get; set; } = true;
 
+    /// <summary>Registers <c>Psps.Adapters.Contract.Fakes.FaultyLocalFsAdapterFactory</c> (provider kind
+    /// <c>localfs-faulty</c>) alongside the real one, so a test can create a partition whose provider calls
+    /// fail on demand via <c>FaultyAdapterControl.For(name)</c>.</summary>
+    public bool RegisterFaultyLocalFs { get; set; }
+
     /// <summary>Extra configuration entries layered on top of the above via an in-memory source (same
     /// mechanism <c>PspsServer.BuildApp</c>'s <c>configure</c> callback uses) — highest precedence.</summary>
     public Dictionary<string, string?> ExtraConfig { get; set; } = [];
