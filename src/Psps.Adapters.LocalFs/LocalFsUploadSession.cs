@@ -1,30 +1,33 @@
-using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Psps.Core.Abstractions.Storage;
+using Psps.Core.Hashing;
 using Psps.Core.Paths;
 
 namespace Psps.Adapters.LocalFs;
 
-/// <summary>M1 upload session: writes are appended directly to the final path (no separate temp
-/// file — Core already chose a temp name via <c>.psps-upload-*</c>, per DS §6). Interim for M1: parts
-/// are forwarded strictly in order and <see cref="CompleteAsync"/> computes the MD5 by re-reading the
-/// finished file once; M3 replaces this with incremental hash state carried across
-/// <see cref="WritePartAsync"/> calls so the file is never read twice.</summary>
+/// <summary>Upload session that writes are appended directly to the final path (no separate temp
+/// file — Core already chose a temp name via <c>.psps-upload-*</c>, per DS §6). Parts are forwarded
+/// strictly in order and fed into a running <see cref="IncrementalMd5"/> as they arrive, so
+/// <see cref="CompleteAsync"/> never re-reads the file: the serialised session state (DS §6.2, §7.1)
+/// carries the exported MD5 state across process restarts.</summary>
 internal sealed class LocalFsUploadSession : IUploadSession
 {
     private const int BufferSize = 81920;
+    private const int StateVersion = 1;
 
     private readonly string _osPath;
     private readonly ProviderPath _path;
     private FileStream? _fileStream;
+    private IncrementalMd5 _md5;
     private bool _finished;
 
-    private LocalFsUploadSession(string osPath, ProviderPath path, FileStream fileStream, long bytesAccepted, int nextPartNumber)
+    private LocalFsUploadSession(string osPath, ProviderPath path, FileStream fileStream, long bytesAccepted, int nextPartNumber, IncrementalMd5 md5)
     {
         _osPath = osPath;
         _path = path;
         _fileStream = fileStream;
+        _md5 = md5;
         BytesAccepted = bytesAccepted;
         NextPartNumber = nextPartNumber;
     }
@@ -39,15 +42,38 @@ internal sealed class LocalFsUploadSession : IUploadSession
     {
         Directory.CreateDirectory(Path.GetDirectoryName(osPath) ?? Path.GetPathRoot(osPath) ?? osPath);
         var fileStream = new FileStream(osPath, FileMode.Create, FileAccess.Write, FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        return new LocalFsUploadSession(osPath, path, fileStream, 0, 1);
+        return new LocalFsUploadSession(osPath, path, fileStream, 0, 1, new IncrementalMd5());
     }
 
-    public static LocalFsUploadSession Resume(string osPath, ProviderPath path, long bytesAccepted, int nextPartNumber)
+    /// <summary>Re-opens the file for append and validates the resumed state against it:
+    /// <paramref name="bytesAccepted"/> must equal the file's actual length (a mismatch means the
+    /// on-disk object and the persisted session state disagree — e.g. a partial write that never
+    /// completed — and resuming would corrupt the hash), and the exported MD5 state must import
+    /// cleanly.</summary>
+    public static LocalFsUploadSession Resume(string osPath, ProviderPath path, long bytesAccepted, int nextPartNumber, string md5Base64)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(osPath) ?? Path.GetPathRoot(osPath) ?? osPath);
         var fileStream = new FileStream(osPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+        if (fileStream.Length != bytesAccepted)
+        {
+            fileStream.Dispose();
+            throw new StorageException("localfs", "upload state does not match the file");
+        }
+
+        IncrementalMd5 md5;
+        try
+        {
+            md5 = IncrementalMd5.Import(Convert.FromBase64String(md5Base64));
+        }
+        catch (Exception ex) when (ex is FormatException or ArgumentException)
+        {
+            fileStream.Dispose();
+            throw new StorageException("localfs", "invalid upload session state.", inner: ex);
+        }
+
         fileStream.Seek(0, SeekOrigin.End);
-        return new LocalFsUploadSession(osPath, path, fileStream, bytesAccepted, nextPartNumber);
+        return new LocalFsUploadSession(osPath, path, fileStream, bytesAccepted, nextPartNumber, md5);
     }
 
     public static SessionState ParseState(string serialized)
@@ -62,7 +88,7 @@ internal sealed class LocalFsUploadSession : IUploadSession
             throw new StorageException("localfs", "invalid upload session state.", inner: ex);
         }
 
-        if (state is null || string.IsNullOrEmpty(state.Path))
+        if (state is null || string.IsNullOrEmpty(state.Path) || string.IsNullOrEmpty(state.Md5))
         {
             throw new StorageException("localfs", "invalid upload session state.");
         }
@@ -70,6 +96,13 @@ internal sealed class LocalFsUploadSession : IUploadSession
         return state;
     }
 
+    /// <summary>Reads <paramref name="content"/> to a genuine zero-length (EOF) read rather than
+    /// stopping once <paramref name="length"/> bytes have been seen — per the <see cref="IUploadSession"/>
+    /// contract (M1.9), a content stream shorter or longer than <paramref name="length"/> must be
+    /// detected, not silently truncated or left unread. A failed part (a content-stream fault, a
+    /// filesystem error, or a length mismatch) never aborts the whole upload: the file and the MD5
+    /// state are rolled back to where they were before this part started, so the same part number can
+    /// be retried.</summary>
     public async Task<PartResult> WritePartAsync(int partNumber, Stream content, long length, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(content);
@@ -80,39 +113,62 @@ internal sealed class LocalFsUploadSession : IUploadSession
             throw new StorageException("localfs", $"expected part {NextPartNumber} but got {partNumber}.");
         }
 
-        long written;
+        var preLength = _fileStream!.Length;
+        var workingMd5 = _md5.Clone();
+        long written = 0;
+
         try
         {
-            written = await CopyPartAsync(content, length, ct).ConfigureAwait(false);
+            var buffer = new byte[BufferSize];
+            int read;
+
+            // content.ReadAsync is the caller's stream; its faults must propagate unchanged, not be
+            // relabelled as a localfs StorageException — only the FileStream write below is a
+            // filesystem operation and is the only thing wrapped.
+            while ((read = await content.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+            {
+                workingMd5.Append(buffer.AsSpan(0, read));
+                await LocalFsErrors.WrapAsync(async () =>
+                {
+                    await _fileStream!.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    return true;
+                }).ConfigureAwait(false);
+                written += read;
+            }
         }
         catch
         {
-            await AbortInternalAsync().ConfigureAwait(false);
+            TruncateBack(preLength);
             throw;
         }
 
         if (written != length)
         {
-            await AbortInternalAsync().ConfigureAwait(false);
-            throw new StorageException("localfs", $"short write: expected {length} got {written}.");
+            TruncateBack(preLength);
+            throw new StorageException("localfs", $"part length mismatch: expected {length} got {written}.");
         }
 
+        _md5 = workingMd5;
         BytesAccepted += written;
         NextPartNumber++;
         return new PartResult(partNumber, written, null);
     }
 
-    public async Task<PutResult> CompleteAsync(CompleteOptions options, CancellationToken ct)
+    public Task<PutResult> CompleteAsync(CompleteOptions options, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(options);
         EnsureOpen();
+        ct.ThrowIfCancellationRequested();
 
-        await _fileStream!.DisposeAsync().ConfigureAwait(false);
-        _fileStream = null;
-        _finished = true;
+        return LocalFsErrors.WrapAsync(async () =>
+        {
+            await _fileStream!.DisposeAsync().ConfigureAwait(false);
+            _fileStream = null;
+            _finished = true;
 
-        var (length, md5Hex) = await LocalFsErrors.WrapAsync(() => ReadBackAsync(ct)).ConfigureAwait(false);
-        return new PutResult(LocalFsProviderRef.ToRef(_path), length, md5Hex, null, md5Hex, $"\"{md5Hex}\"", ProviderHashKind: "md5");
+            var md5Hex = Convert.ToHexStringLower(_md5.Finish());
+            return new PutResult(LocalFsProviderRef.ToRef(_path), BytesAccepted, md5Hex, null, md5Hex, $"\"{md5Hex}\"", ProviderHashKind: "md5");
+        });
     }
 
     public async Task AbortAsync(CancellationToken ct)
@@ -122,7 +178,7 @@ internal sealed class LocalFsUploadSession : IUploadSession
     }
 
     public string Serialize() =>
-        JsonSerializer.Serialize(new SessionState(_path.Value, BytesAccepted, NextPartNumber));
+        JsonSerializer.Serialize(new SessionState(StateVersion, _path.Value, BytesAccepted, NextPartNumber, Convert.ToBase64String(_md5.Export())));
 
     public async ValueTask DisposeAsync()
     {
@@ -133,39 +189,18 @@ internal sealed class LocalFsUploadSession : IUploadSession
         }
     }
 
-    private async Task<long> CopyPartAsync(Stream content, long length, CancellationToken ct)
+    /// <summary>Rolls the file (and, by discarding <paramref name="preLength"/>'s caller-side MD5 clone,
+    /// the hash) back to the state before the part that just failed, so the session stays usable for a
+    /// retry of the same part number.</summary>
+    private void TruncateBack(long preLength)
     {
-        var buffer = new byte[BufferSize];
-        long written = 0;
-
-        while (written < length)
-        {
-            var toRead = (int)Math.Min(buffer.Length, length - written);
-
-            // content.ReadAsync is the caller's stream; its faults must propagate unchanged, not be
-            // relabelled as a localfs StorageException — only the FileStream write below is a
-            // filesystem operation and is the only thing wrapped.
-            var read = await content.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
-            if (read == 0)
-            {
-                break;
-            }
-
-            await LocalFsErrors.WrapAsync(async () =>
-            {
-                await _fileStream!.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                return true;
-            }).ConfigureAwait(false);
-            written += read;
-        }
-
-        return written;
+        _fileStream!.SetLength(preLength);
+        _fileStream.Position = preLength;
     }
 
     /// <summary>Closes the file handle (if open), deletes whatever was written so far, and marks the
-    /// session finished. Shared by <see cref="AbortAsync"/> and the failure paths of
-    /// <see cref="WritePartAsync"/> (content-stream fault or short write) so a broken part never
-    /// leaves a corrupt temp file behind.</summary>
+    /// session finished. Used by <see cref="AbortAsync"/> — a part-level failure no longer goes through
+    /// here (see <see cref="TruncateBack"/>): only an explicit abort discards the object.</summary>
     private async Task AbortInternalAsync()
     {
         if (_fileStream is not null)
@@ -176,13 +211,6 @@ internal sealed class LocalFsUploadSession : IUploadSession
 
         TryDelete(_osPath);
         _finished = true;
-    }
-
-    private async Task<(long Length, string Md5Hex)> ReadBackAsync(CancellationToken ct)
-    {
-        await using var stream = new FileStream(_osPath, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        var hash = await MD5.HashDataAsync(stream, ct).ConfigureAwait(false);
-        return (stream.Length, Convert.ToHexStringLower(hash));
     }
 
     private void EnsureOpen()
@@ -208,7 +236,9 @@ internal sealed class LocalFsUploadSession : IUploadSession
     }
 
     internal sealed record SessionState(
+        [property: JsonPropertyName("v")] int V,
         [property: JsonPropertyName("path")] string Path,
         [property: JsonPropertyName("bytes")] long Bytes,
-        [property: JsonPropertyName("nextPart")] int NextPart);
+        [property: JsonPropertyName("nextPart")] int NextPart,
+        [property: JsonPropertyName("md5")] string? Md5);
 }

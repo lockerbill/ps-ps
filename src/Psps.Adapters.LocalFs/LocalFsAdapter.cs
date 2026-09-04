@@ -209,7 +209,7 @@ internal sealed class LocalFsAdapter : IStorageAdapter
         var path = ProviderPath.Parse(state.Path);
         var osPath = ToOsPath(path);
 
-        IUploadSession session = LocalFsErrors.Wrap(() => LocalFsUploadSession.Resume(osPath, path, state.Bytes, state.NextPart));
+        IUploadSession session = LocalFsErrors.Wrap(() => LocalFsUploadSession.Resume(osPath, path, state.Bytes, state.NextPart, state.Md5!));
         return Task.FromResult(session);
     }
 

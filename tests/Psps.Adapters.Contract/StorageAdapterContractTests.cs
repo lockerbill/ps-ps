@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using FluentAssertions;
 using Psps.Core.Abstractions.Storage;
@@ -421,5 +422,161 @@ public abstract class StorageAdapterContractTests
 
         var raw = await ReadRawAsync(path);
         raw.Should().BeNull();
+    }
+
+    /// <summary>Odd sizes (not multiples of the MD5 block size) so a real block-boundary split lands
+    /// mid-block across the resume, not conveniently at a boundary.</summary>
+    private static readonly byte[][] ResumableParts =
+    [
+        Encoding.UTF8.GetBytes("part-one, an odd length"),
+        Encoding.UTF8.GetBytes("the second part is a little longer than the first one"),
+        Encoding.UTF8.GetBytes("3rd!"),
+        Encoding.UTF8.GetBytes("the fourth and final part, written after resume"),
+    ];
+
+    [Fact]
+    public async Task Resumable_upload_round_trips_through_serialize_and_resume_with_correct_md5_and_size()
+    {
+        var path = UniquePath("resumable.bin");
+        var totalLength = ResumableParts.Sum(p => p.Length);
+        string serialized;
+
+        await using (var adapter = await CreateAdapterAsync())
+        {
+            var session = await adapter.BeginUploadAsync(path, totalLength, new PutOptions(), CancellationToken.None);
+            for (var i = 0; i < 3; i++)
+            {
+                using var content = new MemoryStream(ResumableParts[i]);
+                await session.WritePartAsync(i + 1, content, ResumableParts[i].Length, CancellationToken.None);
+            }
+
+            serialized = session.Serialize();
+            await session.DisposeAsync();
+        }
+
+        await using var resumedAdapter = await CreateAdapterAsync();
+        await using var resumedSession = await resumedAdapter.ResumeUploadAsync(serialized, CancellationToken.None);
+        resumedSession.NextPartNumber.Should().Be(4);
+
+        using (var content = new MemoryStream(ResumableParts[3]))
+        {
+            await resumedSession.WritePartAsync(4, content, ResumableParts[3].Length, CancellationToken.None);
+        }
+
+        var result = await resumedSession.CompleteAsync(new CompleteOptions(), CancellationToken.None);
+
+        var expectedMd5 = Convert.ToHexStringLower(MD5.HashData(ResumableParts.SelectMany(p => p).ToArray()));
+        result.Md5.Should().Be(expectedMd5);
+        result.Size.Should().Be(totalLength);
+
+        var stat = await resumedAdapter.StatAsync(path, CancellationToken.None);
+        stat.Should().NotBeNull();
+        stat!.Size.Should().Be(totalLength);
+    }
+
+    [Fact]
+    public async Task AbortAsync_after_writing_parts_removes_the_object()
+    {
+        await using var adapter = await CreateAdapterAsync();
+        var path = UniquePath("resumable-abort.bin");
+
+        var session = await adapter.BeginUploadAsync(path, ResumableParts[0].Length + ResumableParts[1].Length, new PutOptions(), CancellationToken.None);
+        using (var content = new MemoryStream(ResumableParts[0]))
+        {
+            await session.WritePartAsync(1, content, ResumableParts[0].Length, CancellationToken.None);
+        }
+
+        await session.AbortAsync(CancellationToken.None);
+
+        (await ReadRawAsync(path)).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task ResumeUploadAsync_with_tampered_bytes_value_throws_StorageException()
+    {
+        await using var adapter = await CreateAdapterAsync();
+        var path = UniquePath("resumable-tampered.bin");
+
+        var session = await adapter.BeginUploadAsync(path, ResumableParts[0].Length, new PutOptions(), CancellationToken.None);
+        using (var content = new MemoryStream(ResumableParts[0]))
+        {
+            await session.WritePartAsync(1, content, ResumableParts[0].Length, CancellationToken.None);
+        }
+
+        var serialized = session.Serialize();
+        await session.DisposeAsync();
+
+        var tampered = serialized.Replace(
+            $"\"bytes\":{ResumableParts[0].Length}",
+            $"\"bytes\":{ResumableParts[0].Length + 1}",
+            StringComparison.Ordinal);
+        tampered.Should().NotBe(serialized, "the test fixture must actually change the bytes field");
+
+        await using var resumedAdapter = await CreateAdapterAsync();
+        var act = async () => await resumedAdapter.ResumeUploadAsync(tampered, CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageException>();
+    }
+
+    [Fact]
+    public async Task WritePartAsync_out_of_order_throws_StorageException()
+    {
+        await using var adapter = await CreateAdapterAsync();
+        var path = UniquePath("resumable-out-of-order.bin");
+
+        await using var session = await adapter.BeginUploadAsync(path, ResumableParts[0].Length + ResumableParts[1].Length, new PutOptions(), CancellationToken.None);
+        using var content = new MemoryStream(ResumableParts[1]);
+
+        var act = async () => await session.WritePartAsync(2, content, ResumableParts[1].Length, CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageException>();
+    }
+
+    [Fact]
+    public async Task WritePartAsync_with_a_short_content_stream_throws_and_the_session_is_retryable()
+    {
+        await using var adapter = await CreateAdapterAsync();
+        var path = UniquePath("resumable-short-part.bin");
+        var declaredLength = ResumableParts[0].Length + 5; // longer than what the stream actually holds
+
+        await using var session = await adapter.BeginUploadAsync(path, declaredLength, new PutOptions(), CancellationToken.None);
+
+        using (var shortContent = new MemoryStream(ResumableParts[0]))
+        {
+            var act = async () => await session.WritePartAsync(1, shortContent, declaredLength, CancellationToken.None);
+            await act.Should().ThrowAsync<StorageException>();
+        }
+
+        // Retry the same part number with the correct length: the session must still be usable, and
+        // the rolled-back MD5 state must yield the correct digest.
+        using (var retryContent = new MemoryStream(ResumableParts[0]))
+        {
+            await session.WritePartAsync(1, retryContent, ResumableParts[0].Length, CancellationToken.None);
+        }
+
+        var result = await session.CompleteAsync(new CompleteOptions(), CancellationToken.None);
+
+        result.Md5.Should().Be(Convert.ToHexStringLower(MD5.HashData(ResumableParts[0])));
+        result.Size.Should().Be(ResumableParts[0].Length);
+    }
+
+    [Fact]
+    public async Task WritePartAsync_content_stream_fault_propagates_unchanged_and_the_session_is_retryable()
+    {
+        await using var adapter = await CreateAdapterAsync();
+        var path = UniquePath("resumable-throwing-part.bin");
+
+        await using var session = await adapter.BeginUploadAsync(path, ResumableParts[0].Length, new PutOptions(), CancellationToken.None);
+
+        var act = async () => await session.WritePartAsync(1, new ThrowingStream(), ResumableParts[0].Length, CancellationToken.None);
+        await act.Should().ThrowAsync<ThrowingStreamException>();
+
+        using var retryContent = new MemoryStream(ResumableParts[0]);
+        await session.WritePartAsync(1, retryContent, ResumableParts[0].Length, CancellationToken.None);
+
+        var result = await session.CompleteAsync(new CompleteOptions(), CancellationToken.None);
+
+        result.Md5.Should().Be(Convert.ToHexStringLower(MD5.HashData(ResumableParts[0])));
+        result.Size.Should().Be(ResumableParts[0].Length);
     }
 }

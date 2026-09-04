@@ -41,6 +41,25 @@ public sealed class LocalFsContractTests(AdapterFixture fixture) : StorageAdapte
         putResult.ProviderHashKind.Should().Be("md5");
     }
 
+    [Fact]
+    public async Task Resumable_complete_reports_the_provider_hash_kind_md5()
+    {
+        await using var adapter = await CreateAdapterAsync();
+        var path = UniquePath("resumable-kind.bin");
+        var bytes = "hash kind, resumed"u8.ToArray();
+
+        await using var session = await adapter.BeginUploadAsync(path, bytes.Length, new PutOptions(), CancellationToken.None);
+        using (var content = new MemoryStream(bytes))
+        {
+            await session.WritePartAsync(1, content, bytes.Length, CancellationToken.None);
+        }
+
+        var putResult = await session.CompleteAsync(new CompleteOptions(), CancellationToken.None);
+
+        putResult.ProviderHash.Should().Be(putResult.Md5);
+        putResult.ProviderHashKind.Should().Be("md5");
+    }
+
     protected override Task<byte[]?> ReadRawAsync(ProviderPath path)
     {
         var osPath = Path.Combine(fixture.RootPath, "ps-ps", path.Value.Replace('/', Path.DirectorySeparatorChar));

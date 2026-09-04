@@ -1,5 +1,7 @@
+using System.Text.Json.Nodes;
 using FluentAssertions;
 using NSubstitute;
+using Psps.Adapters.LocalFs;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Paths;
 
@@ -129,5 +131,42 @@ public sealed class FaultyAdapterSessionTests
         started.Stop();
 
         started.Elapsed.Should().BeGreaterThanOrEqualTo(TimeSpan.FromMilliseconds(40), "a slow provider is slow inside its session too");
+    }
+}
+
+/// <summary>Same session-wrapping behaviour as <see cref="FaultyAdapterSessionTests"/>, but over a real
+/// <see cref="LocalFsAdapter"/> instead of a mocked <see cref="IStorageAdapter"/> — proves the fault
+/// surfaces through the actual resumable session (<c>LocalFsUploadSession</c>), not just through a test
+/// double shaped like one.</summary>
+public sealed class FaultyAdapterOverLocalFsSessionTests(AdapterFixture fixture) : IClassFixture<AdapterFixture>
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private async Task<FaultyAdapter> CreateAdapterAsync()
+    {
+        var inner = new LocalFsAdapterFactory();
+        var config = new PartitionConfig(
+            "p_faulty_localfs_session",
+            "test",
+            "ps-ps",
+            new JsonObject { ["path"] = fixture.RootPath });
+
+        return new FaultyAdapter(await inner.CreateAsync(config, Ct).ConfigureAwait(false));
+    }
+
+    [Fact]
+    public async Task An_injected_fault_on_writePart_surfaces_from_WritePartAsync()
+    {
+        await using var adapter = await CreateAdapterAsync();
+        var path = ProviderPath.Parse("faulty-session/write-part.bin");
+
+        await using var session = await adapter.BeginUploadAsync(path, 3, new PutOptions(), Ct);
+        adapter.FaultInjector = (op, _) => op == FaultyAdapter.OpWritePart
+            ? new StorageUnavailableException("localfs", "provider is down")
+            : null;
+
+        var act = async () => await session.WritePartAsync(1, new MemoryStream([1, 2, 3]), 3, Ct);
+
+        await act.Should().ThrowAsync<StorageUnavailableException>();
     }
 }
