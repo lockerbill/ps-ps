@@ -42,6 +42,41 @@ public sealed class GlobMatcherTests
         GlobMatcher.IsMatch(glob, path).Should().Be(expected);
     }
 
+    [Theory]
+    [InlineData("[!a]", "b", true)]
+    [InlineData("[!a]", "a", false)]
+    [InlineData("[^a]", "b", true)]
+    [InlineData("[^a]", "a", false)]
+    public void Bracket_negation_supports_shell_bang_and_regex_caret(string glob, string path, bool expected)
+    {
+        GlobMatcher.IsMatch(glob, path).Should().Be(expected);
+    }
+
+    [Fact]
+    public void ToRegex_throws_on_unterminated_bracket()
+    {
+        var act = () => GlobMatcher.ToRegex("[abc");
+
+        act.Should().Throw<ArgumentException>()
+            .Which.Message.Should().Contain("[abc").And.Contain("unterminated '['");
+    }
+
+    [Fact]
+    public void ToRegex_throws_on_empty_negation()
+    {
+        var act = () => GlobMatcher.ToRegex("[!]");
+
+        act.Should().Throw<ArgumentException>()
+            .Which.Message.Should().Contain("unterminated '['");
+    }
+
+    [Fact]
+    public void Terminated_bracket_class_still_matches()
+    {
+        GlobMatcher.IsMatch("[abc]", "a").Should().BeTrue();
+        GlobMatcher.IsMatch("[abc]", "d").Should().BeFalse();
+    }
+
     [Fact]
     public void Literal_dot_is_escaped_not_treated_as_wildcard()
     {

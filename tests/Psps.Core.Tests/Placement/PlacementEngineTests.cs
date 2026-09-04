@@ -108,6 +108,36 @@ public sealed class PlacementEngineTests
         (result.MatchedRule == rule).Should().Be(expectMatch);
     }
 
+    [Theory]
+    [InlineData("/photos/a.raw", 150L, true)] // prefix, extension and size all satisfied
+    [InlineData("/video/a.raw", 150L, false)] // prefix fails
+    [InlineData("/photos/a.jpg", 150L, false)] // extension fails
+    [InlineData("/photos/a.raw", 500L, false)] // size fails
+    public void Rule_requires_all_present_conditions_to_hold(string path, long size, bool expectMatch)
+    {
+        var p1 = P("p1", "drive");
+        var rule = R(
+            "stacked",
+            0,
+            [new RuleTarget("p1", null)],
+            match: NoMatch with { PathPrefix = "/photos/", Extensions = ["raw"], MinSize = 100, MaxSize = 200 });
+
+        var result = Engine.Choose(Req(path, size), [p1], [rule]);
+
+        (result.MatchedRule == rule).Should().Be(expectMatch);
+    }
+
+    [Fact]
+    public void Empty_extensions_list_imposes_no_restriction()
+    {
+        var p1 = P("p1", "drive");
+        var rule = R("any-ext", 0, [new RuleTarget("p1", null)], match: NoMatch with { Extensions = [] });
+
+        var result = Engine.Choose(Req("/vol/file.anything"), [p1], [rule]);
+
+        result.MatchedRule.Should().Be(rule);
+    }
+
     [Fact]
     public void Unknown_size_skips_size_bounded_rules_and_the_free_filter()
     {

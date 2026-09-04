@@ -99,6 +99,25 @@ public sealed class RuleValidationTests
     }
 
     [Fact]
+    public void Unterminated_bracket_glob_is_a_single_problem_naming_the_rule_and_glob()
+    {
+        var rules = new[] { Rule("raws", match: NoMatch with { PathGlob = "/photos/[abc" }) };
+
+        var problems = PlacementEngine.Validate(rules, OnePartition);
+
+        problems.Should().ContainSingle(p =>
+            p.Contains("raws") && p.Contains("/photos/[abc") && p.Contains("invalid glob") && p.Contains("unterminated"));
+    }
+
+    [Fact]
+    public void Terminated_bracket_glob_is_valid()
+    {
+        var rules = new[] { Rule("raws", match: NoMatch with { PathGlob = "/photos/[abc]/*.raw" }) };
+
+        PlacementEngine.Validate(rules, OnePartition).Should().BeEmpty();
+    }
+
+    [Fact]
     public void MinSize_greater_than_MaxSize_is_a_problem()
     {
         var rules = new[] { Rule("small", match: NoMatch with { MinSize = 100, MaxSize = 50 }) };

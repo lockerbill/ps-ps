@@ -48,9 +48,9 @@ public static class RuleValidation
         {
             GlobMatcher.ToRegex(glob);
         }
-        catch (ArgumentException)
+        catch (ArgumentException ex)
         {
-            problems.Add($"rule '{label}': invalid glob '{glob}'");
+            problems.Add($"rule '{label}': invalid glob '{glob}': {ex.Message}");
         }
     }
 
