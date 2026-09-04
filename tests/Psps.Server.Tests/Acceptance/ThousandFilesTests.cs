@@ -154,7 +154,8 @@ public sealed class ThousandFilesTests : IAsyncLifetime
             _profilesPath,
             new Dictionary<string, string?>(StringComparer.Ordinal),
             IsInteractive: false,
-            () => stdout);
+            () => stdout,
+            TextReader.Null);
 
         var fullArgs = new[] { "--server", "http://test" }.Concat(args).ToArray();
         var exit = await Program.RunAsync(fullArgs, env).ConfigureAwait(false);

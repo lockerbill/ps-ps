@@ -2,7 +2,11 @@ namespace Psps.Cli;
 
 /// <summary>Everything the CLI needs from its host, injected so <see cref="Program.RunAsync"/> is testable
 /// in-process (contracts.md "CLI shapes"). <see cref="Program.Main"/> builds the default instance; tests build
-/// one wired to a <see cref="PspsFactory"/>-backed <see cref="HttpClient"/> and <see cref="StringWriter"/>s.</summary>
+/// one wired to a <see cref="PspsFactory"/>-backed <see cref="HttpClient"/> and <see cref="StringWriter"/>s.
+/// <see cref="In"/> and <see cref="EditorLauncher"/> back <c>psps rules edit</c> (M2 task 4): <see cref="In"/>
+/// is read for the interactive "edit again?" prompt, and <see cref="EditorLauncher"/> — given the temp file
+/// path, returning the child process's exit code — is null in production (the command falls back to launching
+/// <c>$EDITOR</c>/<c>%EDITOR%</c> itself) but a fake in tests that rewrites the file without spawning anything.</summary>
 public sealed record CliEnvironment(
     TextWriter Out,
     TextWriter Err,
@@ -10,4 +14,6 @@ public sealed record CliEnvironment(
     string ProfilesPath,
     IReadOnlyDictionary<string, string?> EnvironmentVariables,
     bool IsInteractive,
-    Func<Stream> OpenStdout);
+    Func<Stream> OpenStdout,
+    TextReader In,
+    Func<string, Task<int>>? EditorLauncher = null);

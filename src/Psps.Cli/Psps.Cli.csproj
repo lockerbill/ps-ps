@@ -14,5 +14,6 @@
     <ProjectReference Include="../Psps.Adapters.OneDrive/Psps.Adapters.OneDrive.csproj" />
     <ProjectReference Include="../Psps.Adapters.Dropbox/Psps.Adapters.Dropbox.csproj" />
     <PackageReference Include="System.CommandLine" />
+    <PackageReference Include="YamlDotNet" />
   </ItemGroup>
 </Project>

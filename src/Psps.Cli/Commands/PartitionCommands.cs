@@ -2,6 +2,7 @@ using System.CommandLine;
 using System.Globalization;
 using System.Text.Json.Nodes;
 using Psps.Client;
+using Psps.Core.Placement;
 
 namespace Psps.Cli.Commands;
 
@@ -151,36 +152,13 @@ public static class PartitionCommands
         return cmd;
     }
 
-    /// <summary>Bytes, or an IEC size like <c>10GiB</c>/<c>512MiB</c> (case-insensitive).</summary>
+    /// <summary>Bytes, or an IEC size like <c>10GiB</c>/<c>512MiB</c> (case-insensitive); shared with the rules
+    /// CLI (M2 task 4) via <see cref="ByteSize.TryParse"/>.</summary>
     private static long ParseCapacity(string text)
     {
-        var trimmed = text.Trim();
-        ReadOnlySpan<(string Suffix, long Mult)> units =
-        [
-            ("TiB", 1L << 40),
-            ("GiB", 1L << 30),
-            ("MiB", 1L << 20),
-            ("KiB", 1L << 10),
-            ("B", 1L),
-        ];
-
-        foreach (var (suffix, mult) in units)
+        if (ByteSize.TryParse(text, out var bytes))
         {
-            if (trimmed.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
-            {
-                var numberPart = trimmed[..^suffix.Length].Trim();
-                if (double.TryParse(numberPart, NumberStyles.Float, CultureInfo.InvariantCulture, out var number))
-                {
-                    return (long)(number * mult);
-                }
-
-                throw new CliUsageException($"invalid capacity '{text}'.");
-            }
-        }
-
-        if (long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out var plainBytes))
-        {
-            return plainBytes;
+            return bytes;
         }
 
         throw new CliUsageException($"invalid capacity '{text}' (expected bytes or an IEC size like 10GiB).");

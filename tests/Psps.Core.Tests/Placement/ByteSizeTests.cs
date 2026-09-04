@@ -33,4 +33,37 @@ public sealed class ByteSizeTests
 
         reason.Should().Be("free 1.1 GiB < 5.2 GiB");
     }
+
+    [Theory]
+    [InlineData("0", 0)]
+    [InlineData("1024", 1024)]
+    [InlineData("5GiB", 5L * 1024 * 1024 * 1024)]
+    [InlineData("512MiB", 512L * 1024 * 1024)]
+    [InlineData("1.5GiB", (long)(1.5 * 1024 * 1024 * 1024))]
+    [InlineData("10K", 10L * 1024)]
+    [InlineData("10M", 10L * 1024 * 1024)]
+    [InlineData("10G", 10L * 1024 * 1024 * 1024)]
+    [InlineData("10T", 10L * 1024 * 1024 * 1024 * 1024)]
+    [InlineData("10kib", 10L * 1024)]
+    [InlineData("10gib", 10L * 1024 * 1024 * 1024)]
+    [InlineData("  5GiB  ", 5L * 1024 * 1024 * 1024)]
+    [InlineData("3B", 3)]
+    public void TryParse_accepts_integer_bytes_and_iec_suffixes(string text, long expected)
+    {
+        ByteSize.TryParse(text, out var bytes).Should().BeTrue();
+        bytes.Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("abc")]
+    [InlineData("5XiB")]
+    [InlineData("GiB")]
+    [InlineData("1.5")] // decimal with no unit is not a plain byte count
+    public void TryParse_rejects_invalid_input(string? text)
+    {
+        ByteSize.TryParse(text, out _).Should().BeFalse();
+    }
 }

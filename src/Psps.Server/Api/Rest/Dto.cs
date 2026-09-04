@@ -15,6 +15,30 @@ public sealed record PartitionCreateRequest(string? Name, string? Provider, stri
 
 public sealed record ApiKeyCreateRequest(string? Name, string? Scope);
 
+// ---- Rules (FS §5.3, §13, contracts.md "Rules API") ----
+
+public sealed record RuleMatchJson(string? PathPrefix, string? PathGlob, IReadOnlyList<string>? Extensions, long? MinSize, long? MaxSize);
+
+public sealed record RuleTargetJson(string? Partition, string? Tag);
+
+public sealed record RuleJson(string Id, int Ordinal, string Name, bool Enabled, RuleMatchJson Match, IReadOnlyList<RuleTargetJson> Targets, string Fallback);
+
+public sealed record RuleSetJson(IReadOnlyList<RuleJson> Rules);
+
+/// <summary>PUT request shape: same as <see cref="RuleJson"/> without <c>id</c>/<c>ordinal</c> — the server
+/// assigns both (contracts.md "Rules API").</summary>
+public sealed record RuleInputJson(string? Name, bool? Enabled, RuleMatchJson? Match, IReadOnlyList<RuleTargetJson>? Targets, string? Fallback);
+
+public sealed record RulesPutRequest(IReadOnlyList<RuleInputJson>? Rules);
+
+public sealed record EvaluateRuleRefJson(string Id, string Name);
+
+public sealed record EvaluateCandidateJson(PartitionRefJson Partition, long? FreeBytes);
+
+public sealed record EvaluateRejectedJson(PartitionRefJson Partition, string Reason);
+
+public sealed record EvaluateResponseJson(EvaluateRuleRefJson? MatchedRule, IReadOnlyList<EvaluateCandidateJson> Candidates, IReadOnlyList<EvaluateRejectedJson> Rejected);
+
 // ---- Shared response shapes (contracts.md "REST shapes") ----
 
 public sealed record ListResponseJson(IReadOnlyList<NodeJson> Items, string? NextCursor);

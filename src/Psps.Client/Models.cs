@@ -110,3 +110,31 @@ public sealed record ErrorEnvelope(ErrorBodyModel Error);
 
 /// <summary>Mirrors <c>ErrorBodyJson</c>.</summary>
 public sealed record ErrorBodyModel(string Code, string Message, System.Text.Json.JsonElement? Details, string RequestId);
+
+// ---- Rules (FS §5.3, §13; contracts.md "Rules API") ----
+
+/// <summary>Mirrors <c>RuleMatchJson</c>.</summary>
+public sealed record RuleMatchModel(string? PathPrefix, string? PathGlob, IReadOnlyList<string>? Extensions, long? MinSize, long? MaxSize);
+
+/// <summary>Mirrors <c>RuleTargetJson</c>: exactly one of <see cref="Partition"/>/<see cref="Tag"/> is set.</summary>
+public sealed record RuleTargetModel(string? Partition, string? Tag);
+
+/// <summary>Mirrors <c>RuleJson</c>. <see cref="Id"/> and <see cref="Ordinal"/> are ignored by the server on
+/// <c>PUT /v1/rules</c> (it assigns both); <c>GetRulesAsync</c>/<c>PutRulesAsync</c>'s result always has them
+/// set from the stored rows.</summary>
+public sealed record RuleModel(string Id, int Ordinal, string Name, bool Enabled, RuleMatchModel Match, IReadOnlyList<RuleTargetModel> Targets, string Fallback);
+
+/// <summary>Mirrors <c>RuleSetJson</c>: the request/response body of <c>GET</c>/<c>PUT /v1/rules</c>.</summary>
+public sealed record RuleSetModel(IReadOnlyList<RuleModel> Rules);
+
+/// <summary>Mirrors <c>EvaluateRuleRefJson</c>.</summary>
+public sealed record EvaluateRuleRefModel(string Id, string Name);
+
+/// <summary>Mirrors <c>EvaluateCandidateJson</c>.</summary>
+public sealed record EvaluateCandidateModel(PartitionRefModel Partition, long? FreeBytes);
+
+/// <summary>Mirrors <c>EvaluateRejectedJson</c>.</summary>
+public sealed record EvaluateRejectedModel(PartitionRefModel Partition, string Reason);
+
+/// <summary>Mirrors <c>EvaluateResponseJson</c>: the response of <c>GET /v1/rules/evaluate</c>.</summary>
+public sealed record EvaluateModel(EvaluateRuleRefModel? MatchedRule, IReadOnlyList<EvaluateCandidateModel> Candidates, IReadOnlyList<EvaluateRejectedModel> Rejected);

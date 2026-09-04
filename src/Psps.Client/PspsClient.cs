@@ -250,6 +250,28 @@ public sealed class PspsClient(HttpClient http)
         }
     }
 
+    public Task<RuleSetModel> GetRulesAsync(CancellationToken ct) =>
+        SendJsonAsync<RuleSetModel>(HttpMethod.Get, "v1/rules", null, ct);
+
+    public Task<RuleSetModel> PutRulesAsync(RuleSetModel rules, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(rules);
+        return SendJsonAsync<RuleSetModel>(HttpMethod.Put, "v1/rules", rules, ct);
+    }
+
+    public Task<EvaluateModel> EvaluateAsync(string path, long? size, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+
+        var uri = $"v1/rules/evaluate?path={Uri.EscapeDataString(path)}";
+        if (size is not null)
+        {
+            uri += $"&size={size.Value.ToString(CultureInfo.InvariantCulture)}";
+        }
+
+        return SendJsonAsync<EvaluateModel>(HttpMethod.Get, uri, null, ct);
+    }
+
     private async Task<T> SendJsonAsync<T>(HttpMethod method, string uri, object? body, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(method, uri);

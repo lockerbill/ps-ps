@@ -254,6 +254,7 @@ public static class PspsServer
         app.MapFoldersEndpoints();
         app.MapPartitionsEndpoints();
         app.MapAuthKeysEndpoints();
+        app.MapRulesEndpoints();
 
         app.MapOpenApi("/openapi/{documentName}.json").AllowAnonymous();
     }

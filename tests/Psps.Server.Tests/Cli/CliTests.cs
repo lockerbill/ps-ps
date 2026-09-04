@@ -497,7 +497,8 @@ public sealed class CliTests : IAsyncLifetime
                 _profilesPath,
                 new Dictionary<string, string?>(StringComparer.Ordinal),
                 IsInteractive: false,
-                () => stdout);
+                () => stdout,
+                TextReader.Null);
 
             var exit = await Program.RunAsync(args, env).ConfigureAwait(false);
             return new CliResult(exit, outWriter.ToString(), errWriter.ToString(), stdout.ToArray());
