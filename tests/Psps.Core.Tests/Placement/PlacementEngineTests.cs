@@ -330,6 +330,61 @@ public sealed class PlacementEngineTests
         snapshot.FreeBytes.Should().BeNull();
     }
 
+    [Theory]
+    // reported only; override wins over reported; a shrink caps the override; a shrink caps the reported
+    // figure; a shrink alone is still a real ceiling; nothing known at all is the only "unlimited".
+    [InlineData(1000L, null, null, 1000L)]
+    [InlineData(1000L, 800L, null, 800L)]
+    [InlineData(1000L, 800L, 200L, 200L)]
+    [InlineData(1000L, null, 200L, 200L)]
+    [InlineData(null, null, 200L, 200L)]
+    [InlineData(null, null, null, null)]
+    // a shrink ABOVE the capacity in force never raises it
+    [InlineData(1000L, 800L, 900L, 800L)]
+    public void Snapshot_capacity_is_the_effective_capacity(long? reported, long? overrideBytes, long? shrunk, long? expected)
+    {
+        var partition = new Partition
+        {
+            Id = "n_1",
+            Name = "a",
+            Provider = "fake",
+            CapacityBytes = reported,
+            CapacityOverrideBytes = overrideBytes,
+            CapacityShrunkBytes = shrunk,
+            HeadroomBytes = 0,
+            HeadroomPercent = 0,
+        };
+
+        partition.EffectiveCapacityBytes().Should().Be(expected);
+        PartitionSnapshot.From(partition).CapacityBytes.Should().Be(expected);
+        PartitionSnapshot.From(partition).FreeBytes.Should().Be(expected);
+    }
+
+    [Fact]
+    public void A_capacity_shrink_takes_the_partition_out_of_the_running()
+    {
+        var partition = new Partition
+        {
+            Id = "n_1",
+            Name = "shrunk",
+            Provider = "fake",
+            CapacityOverrideBytes = 1_000_000,
+            UsedBytes = 4096,
+            HeadroomBytes = 0,
+            HeadroomPercent = 0,
+        };
+        var before = Engine.Choose(Req(size: 4096), [PartitionSnapshot.From(partition)], []);
+        before.Candidates.Should().ContainSingle();
+
+        // What RecordHealthAsync(shrinkCapacityToUsed: true) writes after a provider quota error.
+        partition.CapacityShrunkBytes = partition.UsedBytes;
+
+        var after = Engine.Choose(Req(size: 4096), [PartitionSnapshot.From(partition)], []);
+
+        after.Candidates.Should().BeEmpty();
+        after.Rejected.Should().ContainSingle().Which.Reason.Should().Be("free 0 B < 4.0 KiB");
+    }
+
     [Fact]
     public void Rejection_reason_uses_IEC_units_with_one_decimal()
     {

@@ -17,6 +17,13 @@ public sealed class Partition
 
     public long? CapacityOverrideBytes { get; set; }
 
+    /// <summary>A cap recorded by the upload path when the provider refused bytes for lack of space
+    /// (FS §5.4 step 6). It clamps the effective capacity — see
+    /// <see cref="PartitionCapacity.EffectiveCapacityBytes(Partition)"/> — without touching either the
+    /// provider-reported <see cref="CapacityBytes"/> or the user's <see cref="CapacityOverrideBytes"/>, and
+    /// the next successful health check clears it. Null means no shrink is in force.</summary>
+    public long? CapacityShrunkBytes { get; set; }
+
     public long UsedBytes { get; set; }
 
     public long ReservedBytes { get; set; }

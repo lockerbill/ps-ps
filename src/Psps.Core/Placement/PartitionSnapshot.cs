@@ -31,7 +31,9 @@ public sealed record PartitionSnapshot(
         }
     }
 
-    /// <summary>Capacity = <see cref="Partition.CapacityOverrideBytes"/> ?? <see cref="Partition.CapacityBytes"/>.</summary>
+    /// <summary>Capacity comes from <see cref="PartitionCapacity.EffectiveCapacityBytes(Partition)"/> — the
+    /// user's override or the provider's figure, clamped by any recorded capacity shrink — so the engine
+    /// never offers space a failed upload has already proved is not there.</summary>
     public static PartitionSnapshot From(Partition p)
     {
         ArgumentNullException.ThrowIfNull(p);
@@ -42,7 +44,7 @@ public sealed record PartitionSnapshot(
             p.State,
             p.Tags,
             p.Priority,
-            p.CapacityOverrideBytes ?? p.CapacityBytes,
+            p.EffectiveCapacityBytes(),
             p.UsedBytes,
             p.ReservedBytes,
             p.HeadroomBytes,

@@ -14,12 +14,27 @@ public interface IPartitionRepository
 
     Task AddAsync(Partition p, CancellationToken ct);
 
-    /// <summary>Writes every column of <paramref name="p"/> EXCEPT the two live counters
-    /// (<see cref="Partition.UsedBytes"/> and <see cref="Partition.ReservedBytes"/>), which are always left
-    /// at their current database values. Partitions are read detached, so a caller's copy of a counter is
-    /// stale the moment a concurrent upload reserves or commits bytes — writing it back would silently undo
-    /// that. Change the counters through <see cref="AdjustUsedBytesAsync"/> and
-    /// <see cref="IReservationRepository"/> instead.</summary>
+    /// <summary>Writes the columns a user's edit owns, and ONLY those. Partitions are read detached, so a
+    /// caller's copy is stale the moment the health or upload path writes underneath it, and a full-row
+    /// UPDATE would silently roll that back. Never written here:
+    /// <list type="bullet">
+    /// <item>the live counters <see cref="Partition.UsedBytes"/> and <see cref="Partition.ReservedBytes"/> —
+    /// use <see cref="AdjustUsedBytesAsync"/> and <see cref="IReservationRepository"/>;</item>
+    /// <item>the provider's readings <see cref="Partition.CapacityBytes"/> and
+    /// <see cref="Partition.ProviderUsedBytes"/> — use <see cref="RecordQuotaAsync"/>;</item>
+    /// <item>the upload path's <see cref="Partition.CapacityShrunkBytes"/> — use
+    /// <see cref="RecordHealthAsync"/> / <see cref="ClearCapacityShrinkAsync"/>;</item>
+    /// <item>the health outcome <see cref="Partition.HealthOk"/>, <see cref="Partition.HealthError"/>,
+    /// <see cref="Partition.HealthCheckedAt"/> and <see cref="Partition.AuthFailure"/> — use
+    /// <see cref="RecordHealthAsync"/>.</item>
+    /// </list>
+    ///
+    /// <para><see cref="Partition.State"/> and <see cref="Partition.PreviousState"/> ARE written here,
+    /// because PATCH sets them deliberately (FS §4.2). They are the one genuinely shared pair: the
+    /// health-check breaker writes them too, through <see cref="SetStateAsync"/>. A PATCH that lands in the
+    /// same instant as a breaker flip therefore resolves last-writer-wins — which is the intended reading,
+    /// since a user setting a state by hand is an explicit instruction and the next health check re-derives
+    /// the breaker's view anyway.</para></summary>
     Task UpdateAsync(Partition p, CancellationToken ct);
 
     Task DeleteAsync(string id, CancellationToken ct);
@@ -32,9 +47,13 @@ public interface IPartitionRepository
     /// safe to call while another request is mid-upload on the same partition, and deliberately never
     /// <c>updated_at</c>: a health check is not a configuration change, and touching it would re-key the
     /// adapter registry's cache (rebuilding the adapter) on every scheduled sweep. When
-    /// <paramref name="shrinkCapacityToUsed"/> is set it also assigns <c>capacity_bytes = used_bytes</c>
+    /// <paramref name="shrinkCapacityToUsed"/> is set it also assigns <c>capacity_shrunk_bytes = used_bytes</c>
     /// evaluated in SQL against the CURRENT used bytes (FS §5.4 step 6's capacity shrink after a provider
-    /// quota error; the next health check restores the real figure).</summary>
+    /// quota error). It deliberately does NOT touch <c>capacity_bytes</c> or <c>capacity_override_bytes</c>:
+    /// neither is this path's to overwrite, and a shrink written into either would be invisible to a
+    /// partition whose other figure wins. The shrink caps the effective capacity
+    /// (<see cref="Partition.CapacityShrunkBytes"/>) until <see cref="ClearCapacityShrinkAsync"/> lifts it on
+    /// the next successful health check.</summary>
     Task RecordHealthAsync(
         string id,
         bool ok,
@@ -57,6 +76,12 @@ public interface IPartitionRepository
     /// on the partition — and deliberately separate from <see cref="Partition.CapacityOverrideBytes"/>, which
     /// is the user's figure and is never touched by a provider reading.</summary>
     Task RecordQuotaAsync(string id, long? capacityBytes, long? providerUsedBytes, CancellationToken ct);
+
+    /// <summary>Clears <c>capacity_shrunk_bytes</c> in one UPDATE touching nothing else (and never
+    /// <c>updated_at</c>, same reasoning as <see cref="RecordHealthAsync"/>). Called on the successful path
+    /// of a health check: the provider is answering again, so the cap a failed upload recorded is stale
+    /// (FS §5.4 step 6, "until the next successful health check").</summary>
+    Task ClearCapacityShrinkAsync(string id, CancellationToken ct);
 
     Task<int> CountBlobsAsync(string partitionId, CancellationToken ct);
 }

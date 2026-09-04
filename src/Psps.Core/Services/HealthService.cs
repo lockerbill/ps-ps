@@ -120,6 +120,11 @@ public sealed class HealthService(
                 .ConfigureAwait(false);
             await partitions.RecordQuotaAsync(partition.Id, quota.CapacityBytes, quota.UsedBytes, ct).ConfigureAwait(false);
 
+            // FS §5.4 step 6: a capacity shrink recorded by a failed upload holds only until the next
+            // SUCCESSFUL check. The provider has just answered with a real quota, so whatever ceiling that
+            // upload inferred is now stale and must stop clamping the effective capacity.
+            await partitions.ClearCapacityShrinkAsync(partition.Id, ct).ConfigureAwait(false);
+
             state.Reset(partition.Id);
 
             if (partition.State == PartitionState.Unreachable)

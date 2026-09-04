@@ -55,6 +55,58 @@ public sealed class ReservationRepositoryTests(SqliteFixture fixture) : IClassFi
     }
 
     [Fact]
+    public async Task TryReserveAsync_honours_a_capacity_shrink_even_under_a_user_override()
+    {
+        using var scope = fixture.CreateScope();
+        var partitions = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        var reservations = scope.ServiceProvider.GetRequiredService<IReservationRepository>();
+
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"shrink-reserve-{id}", capacityBytes: 10_000);
+        partition.CapacityOverrideBytes = 8_000;
+        await partitions.AddAsync(partition, CancellationToken.None);
+        await partitions.AdjustUsedBytesAsync(id, 100, CancellationToken.None);
+
+        // Without a shrink the override alone leaves 7900 free, so 500 fits easily.
+        (await reservations.TryReserveAsync(NewReservation(id, 500), headroomBytes: 0, CancellationToken.None))
+            .Should().BeTrue();
+
+        // A quota failure records the shrink at used_bytes (100): the effective capacity is now
+        // min(8000, 100), so there is nothing left to reserve even though the override says otherwise.
+        await partitions.RecordHealthAsync(id, ok: false, "full", DateTimeOffset.UtcNow, shrinkCapacityToUsed: true, authFailure: false, CancellationToken.None);
+
+        (await reservations.TryReserveAsync(NewReservation(id, 1), headroomBytes: 0, CancellationToken.None))
+            .Should().BeFalse("the shrink caps the effective capacity under the user's override");
+        (await partitions.GetByIdAsync(id, CancellationToken.None))!.ReservedBytes
+            .Should().Be(500, "a refused reservation writes no row at all");
+
+        // ...and the next successful health check lifts it.
+        await partitions.ClearCapacityShrinkAsync(id, CancellationToken.None);
+        (await reservations.TryReserveAsync(NewReservation(id, 1), headroomBytes: 0, CancellationToken.None))
+            .Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_treats_a_shrink_on_an_unknown_capacity_as_the_ceiling()
+    {
+        using var scope = fixture.CreateScope();
+        var partitions = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        var reservations = scope.ServiceProvider.GetRequiredService<IReservationRepository>();
+
+        var id = Id.New(Id.Partition);
+        // capacity_bytes null: the provider never reported one, so the partition is "unlimited"...
+        await partitions.AddAsync(NewPartition(id, $"shrink-unknown-{id}"), CancellationToken.None);
+        (await reservations.TryReserveAsync(NewReservation(id, 1_000_000), headroomBytes: 0, CancellationToken.None))
+            .Should().BeTrue();
+
+        // ...until a quota failure proves otherwise: the shrink alone is a real ceiling (used_bytes = 0).
+        await partitions.RecordHealthAsync(id, ok: false, "full", DateTimeOffset.UtcNow, shrinkCapacityToUsed: true, authFailure: false, CancellationToken.None);
+
+        (await reservations.TryReserveAsync(NewReservation(id, 1), headroomBytes: 0, CancellationToken.None))
+            .Should().BeFalse("only 'nothing known at all' counts as unlimited");
+    }
+
+    [Fact]
     public async Task TryReserveAsync_fails_one_byte_past_the_capacity_boundary()
     {
         using var scope = fixture.CreateScope();

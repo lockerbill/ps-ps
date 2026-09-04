@@ -20,6 +20,7 @@ internal sealed class PartitionConfiguration : IEntityTypeConfiguration<Partitio
         builder.Property(p => p.State).HasColumnName("state").HasConversion(Conversions.EnumToLowerText<PartitionState>()).IsRequired();
         builder.Property(p => p.CapacityBytes).HasColumnName("capacity_bytes");
         builder.Property(p => p.CapacityOverrideBytes).HasColumnName("capacity_override_bytes");
+        builder.Property(p => p.CapacityShrunkBytes).HasColumnName("capacity_shrunk_bytes");
         builder.Property(p => p.UsedBytes).HasColumnName("used_bytes");
         builder.Property(p => p.ReservedBytes).HasColumnName("reserved_bytes");
         builder.Property(p => p.ProviderUsedBytes).HasColumnName("provider_used_bytes");

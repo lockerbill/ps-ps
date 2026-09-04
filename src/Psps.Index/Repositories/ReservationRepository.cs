@@ -23,8 +23,10 @@ internal sealed class ReservationRepository(PspsDbContext db, IUnitOfWork uow) :
                          UPDATE partitions
                          SET reserved_bytes = reserved_bytes + {r.Bytes}
                          WHERE id = {r.PartitionId}
-                           AND (COALESCE(capacity_override_bytes, capacity_bytes) IS NULL
-                                OR COALESCE(capacity_override_bytes, capacity_bytes) - used_bytes - reserved_bytes - {headroomBytes} >= {r.Bytes})
+                           AND (COALESCE(capacity_override_bytes, capacity_bytes, capacity_shrunk_bytes) IS NULL
+                                OR MIN(COALESCE(capacity_override_bytes, capacity_bytes, 9223372036854775807),
+                                       COALESCE(capacity_shrunk_bytes, 9223372036854775807))
+                                   - used_bytes - reserved_bytes - {headroomBytes} >= {r.Bytes})
                          """,
                         innerCt)
                     .ConfigureAwait(false);

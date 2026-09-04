@@ -5,9 +5,12 @@ namespace Psps.Core.Abstractions.Index;
 public interface IReservationRepository
 {
     /// <summary>Inserts the reservation and bumps <c>partitions.reserved_bytes</c> in one statement pair,
-    /// only if (capacity − used − reserved − <paramref name="headroomBytes"/>) ≥ <c>r.Bytes</c> (capacity
-    /// null = unlimited). Returns false when the partition cannot take it (no row written). Runs inside
-    /// `BEGIN IMMEDIATE` (joins an ambient <see cref="IUnitOfWork"/> transaction if one is open).</summary>
+    /// only if (capacity − used − reserved − <paramref name="headroomBytes"/>) ≥ <c>r.Bytes</c>. "capacity"
+    /// here is the same effective figure <see cref="Psps.Core.Domain.PartitionCapacity"/> computes — the
+    /// override or the provider's reading, clamped by any recorded capacity shrink — evaluated in SQL against
+    /// the CURRENT row, and only "nothing known at all" counts as unlimited. Returns false when the partition
+    /// cannot take it (no row written). Runs inside `BEGIN IMMEDIATE` (joins an ambient
+    /// <see cref="IUnitOfWork"/> transaction if one is open).</summary>
     Task<bool> TryReserveAsync(Reservation r, long headroomBytes, CancellationToken ct);
 
     /// <summary>Deletes the reservation row and decrements the owning partition's <c>reserved_bytes</c>

@@ -274,6 +274,7 @@ public static class PartitionCommands
             w.WriteLine($"state: {p.State}");
             w.WriteLine(string.Create(CultureInfo.InvariantCulture, $"capacity: {Output.FormatOptionalSize(p.CapacityBytes)}"));
             w.WriteLine(string.Create(CultureInfo.InvariantCulture, $"capacityOverride: {Output.FormatOptionalSize(p.CapacityOverrideBytes)}"));
+            w.WriteLine(string.Create(CultureInfo.InvariantCulture, $"capacityShrunk: {Output.FormatOptionalSize(p.CapacityShrunkBytes)}"));
             w.WriteLine(string.Create(CultureInfo.InvariantCulture, $"used: {p.UsedBytes}"));
             w.WriteLine(string.Create(CultureInfo.InvariantCulture, $"reserved: {p.ReservedBytes}"));
             w.WriteLine(string.Create(CultureInfo.InvariantCulture, $"headroomBytes: {p.HeadroomBytes}"));

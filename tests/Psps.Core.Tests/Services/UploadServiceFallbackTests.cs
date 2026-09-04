@@ -4,6 +4,7 @@ using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Ids;
+using Psps.Core.Paths;
 using Psps.Core.Services;
 using Psps.Core.Tests.Fakes;
 
@@ -91,7 +92,8 @@ public sealed class UploadServiceFallbackTests
         adapter1.Calls.Should().NotContain(c => c.StartsWith("put ", StringComparison.Ordinal), "the body is never streamed to a partition whose prepare failed");
         partition1.HealthOk.Should().BeFalse();
         partition1.HealthError.Should().Be("account is full");
-        partition1.CapacityBytes.Should().Be(partition1.UsedBytes, "a quota failure shrinks the recorded capacity to what is already used");
+        partition1.CapacityShrunkBytes.Should().Be(partition1.UsedBytes, "a quota failure records a capacity shrink at what is already used");
+        partition1.CapacityBytes.Should().Be(1000, "the shrink has its own column and never overwrites the provider's reading");
         partition1.ReservedBytes.Should().Be(0, "the failed candidate's reservation is released before the next one is tried");
         partition2.ReservedBytes.Should().Be(0);
         harness.Index.Reservations.Should().BeEmpty();
@@ -131,7 +133,7 @@ public sealed class UploadServiceFallbackTests
         outcome.Node.Blob!.PartitionId.Should().Be(partition2.Id);
         harness.Index.Reservations.Values.Should().ContainSingle().Which.Id.Should().Be(concurrent.Id);
         partition1.ReservedBytes.Should().Be(100, "recording a failed candidate must not roll back another request's reservation");
-        partition1.CapacityBytes.Should().Be(partition1.UsedBytes);
+        partition1.CapacityShrunkBytes.Should().Be(partition1.UsedBytes);
     }
 
     [Fact]
@@ -151,6 +153,7 @@ public sealed class UploadServiceFallbackTests
         partition1.HealthOk.Should().BeFalse();
         partition1.HealthError.Should().Be("provider is down");
         partition1.CapacityBytes.Should().Be(1000, "an outage says nothing about how much space the account has");
+        partition1.CapacityShrunkBytes.Should().BeNull("and so records no capacity shrink either");
         harness.Index.Reservations.Should().BeEmpty();
 
         // M2.6.1 ruling: unlike a quota failure, an availability failure has no capacity shrink to protect,
@@ -206,7 +209,7 @@ public sealed class UploadServiceFallbackTests
             c => c.StartsWith("stat vol/.psps-upload-", StringComparison.Ordinal),
             "the temp object is probed and removed on the way out");
         adapter1.Objects.Should().BeEmpty();
-        partition1.CapacityBytes.Should().Be(partition1.UsedBytes);
+        partition1.CapacityShrunkBytes.Should().Be(partition1.UsedBytes);
         partition1.HealthOk.Should().BeFalse();
         partition1.ReservedBytes.Should().Be(0);
         partition2.ReservedBytes.Should().Be(0);
@@ -231,10 +234,126 @@ public sealed class UploadServiceFallbackTests
         await act.Should().ThrowAsync<StorageUnavailableException>();
         partition.HealthOk.Should().BeFalse();
         partition.CapacityBytes.Should().Be(1000);
+        partition.CapacityShrunkBytes.Should().BeNull();
         partition.ReservedBytes.Should().Be(0);
         harness.Index.Reservations.Should().BeEmpty();
         harness.HealthTrigger.TryRead(out var enqueued).Should().BeTrue("an availability failure must still enqueue an on-demand health check, mid-body or not");
         enqueued.Should().Be(partition.Id);
+    }
+
+    [Fact]
+    public async Task PutAsync_quota_failure_on_an_overridden_partition_makes_the_next_choice_skip_it()
+    {
+        var adapter1 = new InMemoryAdapter
+        {
+            ThrowOn = (op, _) => op == "ensure-folder" ? new StorageQuotaExceededException("fake1", "account is full") : null,
+        };
+        var harness = new ServiceTestHarness(new FakeAdapterFactory("fake1", adapter1), new FakeAdapterFactory("fake2"));
+
+        // I1: the user's override is what every capacity consumer used to read, so a shrink written into
+        // capacity_bytes was a silent no-op here. p1 has the most free space, so placement offers it first.
+        var partition1 = harness.AddPartition("p1", provider: "fake1", capacityBytes: 100, capacityOverrideBytes: 1000, usedBytes: 100);
+        var partition2 = harness.AddPartition("p2", provider: "fake2", capacityBytes: 1000, usedBytes: 500);
+        var ct = TestContext.Current.CancellationToken;
+
+        var first = await harness.Placement.ChooseAsync(VirtualPath.Parse("/vol/file.txt"), 5, null, null, ct);
+        first.Candidates[0].Id.Should().Be(partition1.Id, "the override puts p1 ahead before anything fails");
+
+        var outcome = await TestSupport.UploadAsync(harness, "/vol/file.txt", "hello"u8.ToArray());
+
+        outcome.Node.Blob!.PartitionId.Should().Be(partition2.Id);
+        partition1.CapacityShrunkBytes.Should().Be(100);
+        partition1.CapacityOverrideBytes.Should().Be(1000, "the user's override is not the upload path's to rewrite");
+        partition1.EffectiveCapacityBytes().Should().Be(100, "but the shrink caps it");
+
+        var next = await harness.Placement.ChooseAsync(VirtualPath.Parse("/vol/other.txt"), 5, null, null, ct);
+
+        next.Candidates.Should().NotContain(c => c.Id == partition1.Id);
+        next.Result.Rejected.Should().Contain(r => r.Partition.Id == partition1.Id && r.Reason.StartsWith("free ", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task PutAsync_prepare_step_auth_failure_propagates_and_is_recorded_without_a_fallback()
+    {
+        var adapter1 = new InMemoryAdapter
+        {
+            ThrowOn = (op, _) => op == "ensure-folder" ? new StorageAuthException("fake1", "bad credentials") : null,
+        };
+        var adapter2 = new InMemoryAdapter();
+        var harness = new ServiceTestHarness(new FakeAdapterFactory("fake1", adapter1), new FakeAdapterFactory("fake2", adapter2));
+        var partition1 = harness.AddPartition("p1", provider: "fake1", capacityBytes: 1000, usedBytes: 100);
+        harness.AddPartition("p2", provider: "fake2", capacityBytes: 1000, usedBytes: 500);
+
+        var act = () => TestSupport.UploadAsync(harness, "/vol/file.txt", "hello"u8.ToArray());
+
+        // I3: credentials are not a capacity or availability problem, so FS §5.4 gives them no fallback.
+        await act.Should().ThrowAsync<StorageAuthException>();
+        adapter2.Calls.Should().BeEmpty("an auth failure is not a reason to try the next partition");
+        partition1.HealthOk.Should().BeFalse();
+        partition1.HealthError.Should().Be("bad credentials");
+        partition1.AuthFailure.Should().BeTrue();
+        partition1.CapacityShrunkBytes.Should().BeNull("an auth failure says nothing about how much space there is");
+        partition1.ReservedBytes.Should().Be(0);
+        harness.Index.Reservations.Should().BeEmpty();
+        harness.HealthTrigger.TryRead(out var enqueued).Should().BeTrue("an auth failure still gets the fast on-demand check");
+        enqueued.Should().Be(partition1.Id);
+    }
+
+    [Fact]
+    public async Task PutAsync_auth_failure_mid_body_is_recorded_and_the_temp_object_removed()
+    {
+        var adapter = new InMemoryAdapter
+        {
+            ThrowOn = (op, _) => op == "put" ? new StorageAuthException("fake1", "token expired") : null,
+        };
+        var harness = new ServiceTestHarness(new FakeAdapterFactory("fake1", adapter));
+        var partition = harness.AddPartition("p1", provider: "fake1", capacityBytes: 1000);
+
+        var act = () => TestSupport.UploadAsync(harness, "/vol/file.txt", "hello"u8.ToArray());
+
+        await act.Should().ThrowAsync<StorageAuthException>();
+        partition.HealthOk.Should().BeFalse();
+        partition.HealthError.Should().Be("token expired");
+        partition.AuthFailure.Should().BeTrue();
+        partition.CapacityShrunkBytes.Should().BeNull();
+        partition.ReservedBytes.Should().Be(0);
+        harness.Index.Reservations.Should().BeEmpty();
+        adapter.Objects.Should().BeEmpty("the temp object is deleted on the way out");
+        harness.Index.Nodes.Values.Should().NotContain(n => n.Kind == NodeKind.File);
+        harness.HealthTrigger.TryRead(out var enqueued).Should().BeTrue();
+        enqueued.Should().Be(partition.Id);
+    }
+
+    [Fact]
+    public async Task PutAsync_releases_the_reservation_when_the_index_commit_transaction_fails()
+    {
+        var adapter = new InMemoryAdapter();
+        var harness = new ServiceTestHarness(new FakeAdapterFactory("fake1", adapter));
+        var partition = harness.AddPartition("p1", provider: "fake1", capacityBytes: 1000);
+
+        // The commit is the first transaction after the move, so arming the hook as the move begins makes
+        // exactly that transaction fail (EnsureFolderAsync's own transaction has already run by then).
+        adapter.ThrowOn = (op, _) =>
+        {
+            if (string.Equals(op, "move", StringComparison.Ordinal))
+            {
+                harness.Index.ThrowOnNextTransaction = new InvalidOperationException("commit failed");
+            }
+
+            return null;
+        };
+
+        var act = () => TestSupport.UploadAsync(harness, "/vol/file.txt", "hello"u8.ToArray());
+
+        await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("commit failed");
+        harness.Index.Reservations.Should().BeEmpty("the outer catch releases whatever the commit did not");
+        partition.ReservedBytes.Should().Be(0);
+        partition.UsedBytes.Should().Be(0, "a rolled-back commit adds nothing to used_bytes either");
+        harness.Index.Nodes.Values.Should().NotContain(n => n.Kind == NodeKind.File);
+
+        // Overwrite rule (DS §6.1): a brand-new file has no index row pointing at the moved object, so it is
+        // a safe-to-delete orphan and the service cleans it up.
+        adapter.Objects.Should().BeEmpty();
     }
 
     [Fact]

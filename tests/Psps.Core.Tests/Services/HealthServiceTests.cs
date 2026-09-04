@@ -100,6 +100,36 @@ public sealed class HealthServiceTests
     }
 
     [Fact]
+    public async Task A_successful_check_clears_a_capacity_shrink_left_by_a_failed_upload()
+    {
+        var adapter = new InMemoryAdapter { CapacityBytes = 8000 };
+        var harness = new ServiceTestHarness(new FakeAdapterFactory("fake", adapter));
+        // What RecordHealthAsync(shrinkCapacityToUsed: true) leaves behind after a provider quota error.
+        var partition = harness.AddPartition("p1", adapter, capacityBytes: 8000, capacityShrunkBytes: 500, usedBytes: 500);
+        partition.EffectiveCapacityBytes().Should().Be(500, "the shrink caps the effective capacity while it stands");
+
+        var result = await harness.Health.CheckAsync("p1", Ct);
+
+        result.HealthOk.Should().BeTrue();
+        result.CapacityShrunkBytes.Should().BeNull("the shrink holds only until the next SUCCESSFUL check (FS §5.4 step 6)");
+        result.EffectiveCapacityBytes().Should().Be(8000);
+    }
+
+    [Fact]
+    public async Task A_failed_check_leaves_a_capacity_shrink_standing()
+    {
+        var adapter = new InMemoryAdapter { CapacityBytes = 8000 };
+        var harness = new ServiceTestHarness(new FakeAdapterFactory("fake", adapter));
+        harness.AddPartition("p1", adapter, capacityBytes: 8000, capacityShrunkBytes: 500, usedBytes: 500);
+        adapter.ThrowOn = (op, _) => op == "health" ? new StorageUnavailableException("fake", "down") : null;
+
+        var result = await harness.Health.CheckAsync("p1", Ct);
+
+        result.HealthOk.Should().BeFalse();
+        result.CapacityShrunkBytes.Should().Be(500, "only a check that actually reached the provider can lift it");
+    }
+
+    [Fact]
     public async Task Disabled_partitions_are_skipped_by_the_sweep()
     {
         var adapter = new InMemoryAdapter();

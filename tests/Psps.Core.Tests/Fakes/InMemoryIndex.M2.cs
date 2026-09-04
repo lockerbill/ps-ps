@@ -37,7 +37,8 @@ public sealed partial class InMemoryIndex
             return Task.FromResult(false);
         }
 
-        var capacity = partition.CapacityOverrideBytes ?? partition.CapacityBytes;
+        // Same effective figure the real SQL computes: override ?? reported, clamped by any capacity shrink.
+        var capacity = partition.EffectiveCapacityBytes();
         if (capacity is { } cap && cap - partition.UsedBytes - partition.ReservedBytes - headroomBytes < r.Bytes)
         {
             return Task.FromResult(false);

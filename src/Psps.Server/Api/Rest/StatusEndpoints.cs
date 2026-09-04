@@ -1,5 +1,6 @@
 using System.Reflection;
 using Psps.Core.Abstractions.Index;
+using Psps.Core.Domain;
 using Psps.Core.Services;
 using Psps.Server.Hosting;
 
@@ -33,10 +34,11 @@ public static class StatusEndpoints
         foreach (var partition in all)
         {
             // Same arithmetic placement uses (PartitionSnapshot.FreeBytes / ReservationService.HeadroomBytesFor):
-            // capacity = override ?? reported, free = capacity - used - reserved - headroom. Clamped at zero
-            // here because "free" on a status page is what could still be written, and a partition whose
-            // headroom currently exceeds its remaining space has none — not a negative amount of it.
-            var capacity = partition.CapacityOverrideBytes ?? partition.CapacityBytes;
+            // capacity = PartitionCapacity.EffectiveCapacityBytes, free = capacity - used - reserved -
+            // headroom. Clamped at zero here because "free" on a status page is what could still be written,
+            // and a partition whose headroom currently exceeds its remaining space has none — not a negative
+            // amount of it.
+            var capacity = partition.EffectiveCapacityBytes();
             var headroom = ReservationService.HeadroomBytesFor(partition);
             long? free = capacity is null
                 ? null

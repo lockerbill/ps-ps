@@ -27,6 +27,11 @@ public sealed partial class InMemoryIndex :
     private readonly Dictionary<string, Blob> _blobs = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Partition> _partitions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (long Used, long Reserved)> _partitionCounters = new(StringComparer.Ordinal);
+
+    /// <summary>The columns the health and upload paths own, kept beside the stored partition for the same
+    /// reason as <see cref="_partitionCounters"/>: <see cref="IPartitionRepository.UpdateAsync"/> restores
+    /// them over a caller's stale copy, mirroring the real repository's <c>IsModified = false</c> list.</summary>
+    private readonly Dictionary<string, PartitionOwnedColumns> _partitionOwnedColumns = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ApiKey> _apiKeys = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _settings = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _schemaMeta = new(StringComparer.Ordinal);
@@ -239,19 +244,26 @@ public sealed partial class InMemoryIndex :
     {
         _partitions[p.Id] = p;
         SyncPartitionCounters(p);
+        SyncPartitionOwnedColumns(p);
         return Task.CompletedTask;
     }
 
-    /// <summary>Mirrors the real repository: <c>used_bytes</c> and <c>reserved_bytes</c> keep the values the
-    /// store holds, so a caller writing back a stale copy can never roll back a concurrent reservation or
-    /// commit. The counters come from <see cref="_partitionCounters"/> rather than from the stored object,
-    /// because unit tests usually hand back the very instance the store already holds.</summary>
+    /// <summary>Mirrors the real repository: the live counters and every column the health/upload paths own
+    /// keep the values the store holds, so a caller writing back a stale copy can never roll back a
+    /// concurrent reservation, commit, health check or capacity shrink. They come from
+    /// <see cref="_partitionCounters"/>/<see cref="_partitionOwnedColumns"/> rather than from the stored
+    /// object, because unit tests usually hand back the very instance the store already holds.</summary>
     Task IPartitionRepository.UpdateAsync(Partition p, CancellationToken ct)
     {
         if (_partitionCounters.TryGetValue(p.Id, out var counters))
         {
             p.UsedBytes = counters.Used;
             p.ReservedBytes = counters.Reserved;
+        }
+
+        if (_partitionOwnedColumns.TryGetValue(p.Id, out var owned))
+        {
+            owned.ApplyTo(p);
         }
 
         _partitions[p.Id] = p;
@@ -279,8 +291,12 @@ public sealed partial class InMemoryIndex :
 
             if (shrinkCapacityToUsed)
             {
-                partition.CapacityBytes = partition.UsedBytes;
+                // Own column, never capacity_bytes — the real repository's shrink caps the EFFECTIVE
+                // capacity and leaves both the provider's reading and the user's override alone.
+                partition.CapacityShrunkBytes = partition.UsedBytes;
             }
+
+            SyncPartitionOwnedColumns(partition);
         }
 
         return Task.CompletedTask;
@@ -314,6 +330,7 @@ public sealed partial class InMemoryIndex :
 
         _partitions.Remove(id);
         _partitionCounters.Remove(id);
+        _partitionOwnedColumns.Remove(id);
         return Task.CompletedTask;
     }
 
@@ -332,15 +349,62 @@ public sealed partial class InMemoryIndex :
     /// <see cref="IPartitionRepository.UpdateAsync"/> can restore them over a caller's stale copy.</summary>
     private void SyncPartitionCounters(Partition p) => _partitionCounters[p.Id] = (p.UsedBytes, p.ReservedBytes);
 
+    /// <inheritdoc cref="SyncPartitionCounters"/>
+    private void SyncPartitionOwnedColumns(Partition p) => _partitionOwnedColumns[p.Id] = PartitionOwnedColumns.From(p);
+
     Task IPartitionRepository.RecordQuotaAsync(string id, long? capacityBytes, long? providerUsedBytes, CancellationToken ct)
     {
         if (_partitions.TryGetValue(id, out var partition))
         {
             partition.CapacityBytes = capacityBytes;
             partition.ProviderUsedBytes = providerUsedBytes;
+            SyncPartitionOwnedColumns(partition);
         }
 
         return Task.CompletedTask;
+    }
+
+    Task IPartitionRepository.ClearCapacityShrinkAsync(string id, CancellationToken ct)
+    {
+        if (_partitions.TryGetValue(id, out var partition))
+        {
+            partition.CapacityShrunkBytes = null;
+            SyncPartitionOwnedColumns(partition);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>The health/upload-owned half of a partition row — everything
+    /// <c>PartitionRepository.UpdateAsync</c> marks <c>IsModified = false</c> beyond the two counters.</summary>
+    private readonly record struct PartitionOwnedColumns(
+        long? CapacityBytes,
+        long? ProviderUsedBytes,
+        long? CapacityShrunkBytes,
+        bool HealthOk,
+        string? HealthError,
+        DateTimeOffset? HealthCheckedAt,
+        bool AuthFailure)
+    {
+        public static PartitionOwnedColumns From(Partition p) => new(
+            p.CapacityBytes,
+            p.ProviderUsedBytes,
+            p.CapacityShrunkBytes,
+            p.HealthOk,
+            p.HealthError,
+            p.HealthCheckedAt,
+            p.AuthFailure);
+
+        public void ApplyTo(Partition p)
+        {
+            p.CapacityBytes = CapacityBytes;
+            p.ProviderUsedBytes = ProviderUsedBytes;
+            p.CapacityShrunkBytes = CapacityShrunkBytes;
+            p.HealthOk = HealthOk;
+            p.HealthError = HealthError;
+            p.HealthCheckedAt = HealthCheckedAt;
+            p.AuthFailure = AuthFailure;
+        }
     }
 
     Task<int> IPartitionRepository.CountBlobsAsync(string partitionId, CancellationToken ct) =>

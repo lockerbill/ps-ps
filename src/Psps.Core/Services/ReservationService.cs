@@ -92,12 +92,14 @@ public sealed class ReservationService(
     /// <summary>The headroom the reservation check subtracts (contracts.md): the larger of the partition's
     /// absolute and percentage headroom — the same value <see cref="Placement.PartitionSnapshot.FreeBytes"/>
     /// uses, so a partition placement offered is not then refused by arithmetic it never saw. Unknown
-    /// capacity means unlimited, and a percentage of unlimited is meaningless, so headroom is 0.</summary>
+    /// capacity means unlimited, and a percentage of unlimited is meaningless, so headroom is 0. The
+    /// percentage is taken off the EFFECTIVE capacity (<see cref="PartitionCapacity.EffectiveCapacityBytes(Partition)"/>),
+    /// for the same reason.</summary>
     public static long HeadroomBytesFor(Partition p)
     {
         ArgumentNullException.ThrowIfNull(p);
 
-        return (p.CapacityOverrideBytes ?? p.CapacityBytes) is { } capacity
+        return p.EffectiveCapacityBytes() is { } capacity
             ? Math.Max(p.HeadroomBytes, (long)(capacity * p.HeadroomPercent / 100))
             : 0;
     }

@@ -96,7 +96,7 @@ Package baseline (pin exact versions in `Directory.Packages.props`; *(agent's ch
 
 Names below are the EF entity names; table names are snake_case plural. Ids are a short type prefix plus a ULID, stored as text (`p_` partitions, `n_` nodes, `b_` blobs, `u_` uploads, `r_` rules, `k_` api keys, `sh_` shares, `j_` jobs, `rp_` rebalance plans, `is_` index snapshots, `rv_` reservations) — sortable, no coordination, and self-describing in logs. All timestamps are UTC `INTEGER` unix-ms.
 
-**partitions** — `id`, `name` (unique), `provider`, `root`, `state`, `capacity_bytes` (nullable → provider-reported), `capacity_override_bytes` (nullable), `used_bytes`, `reserved_bytes`, `provider_used_bytes` (nullable), `headroom_bytes`, `headroom_percent`, `priority`, `tags` (JSON array), `config_json` (provider config, secrets encrypted per §9.1), `health_ok`, `health_checked_at`, `health_error`, `auth_failure`, `created_at`, `updated_at`, `drained`.
+**partitions** — `id`, `name` (unique), `provider`, `root`, `state`, `capacity_bytes` (nullable → provider-reported), `capacity_override_bytes` (nullable), `capacity_shrunk_bytes` (nullable → the cap the upload path records after a provider quota error, cleared by the next successful health check; the *effective* capacity is `min(capacity_override_bytes ?? capacity_bytes, capacity_shrunk_bytes)`, null only when all three are null — `PartitionCapacity.EffectiveCapacityBytes`), `used_bytes`, `reserved_bytes`, `provider_used_bytes` (nullable), `headroom_bytes`, `headroom_percent`, `priority`, `tags` (JSON array), `config_json` (provider config, secrets encrypted per §9.1), `health_ok`, `health_checked_at`, `health_error`, `auth_failure`, `created_at`, `updated_at`, `drained`.
 
 **nodes** — `id`, `parent_id` (nullable for volumes; FK nodes), `name`, `kind` (0 folder, 1 file), `path` (materialised absolute path; unique among `state = live`), `state` (0 live, 1 trashed, 2 missing), `size`, `content_type`, `mtime`, `created_at`, `updated_at`, `blob_id` (nullable FK blobs), `is_canonical`, `user_meta_json` (S3 `x-amz-meta-*`), `trashed_at`, `trash_original_path`, `trash_reason`, `trash_provider_ref`.
 Indexes: `(parent_id, name)` unique where live; `(path)` where live; `(state, trashed_at)`; `(blob_id)`.
@@ -258,7 +258,7 @@ Adapters throw only `StorageException` subtypes:
 |---|---|---|
 | `StorageNotFoundException` | object/folder absent | `404` / mark missing |
 | `StorageConflictException` | name conflict on create | retry with lookup; `409` |
-| `StorageQuotaExceededException` | provider says full | placement fallback (FS §5.4 step 6), shrink capacity |
+| `StorageQuotaExceededException` | provider says full | placement fallback (FS §5.4 step 6), record a capacity shrink (`capacity_shrunk_bytes`) |
 | `StorageAuthException` | 401/403 credential problem | `unreachable` + `auth_failure` |
 | `StorageRateLimitedException` | after retries exhausted | `503 ProviderError retryable=true` |
 | `StorageUnavailableException` | network / 5xx after retries | as above, opens breaker |

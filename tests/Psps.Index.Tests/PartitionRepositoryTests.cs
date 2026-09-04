@@ -221,6 +221,47 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
     }
 
     [Fact]
+    public async Task UpdateAsync_leaves_the_health_and_capacity_columns_the_health_path_owns()
+    {
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"owned-columns-{id}");
+        partition.CapacityBytes = 1000;
+        partition.HealthOk = true;
+        await AddAsync(partition);
+
+        // Context A reads the row (detached, like every partition read)...
+        using var contextA = fixture.CreateScope();
+        var repoA = contextA.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        var stale = (await repoA.GetByIdAsync(id, CancellationToken.None))!;
+
+        // ...and the health/upload paths then rewrite everything they own underneath it.
+        await AdjustUsedAsync(id, 400);
+        var checkedAt = DateTimeOffset.FromUnixTimeMilliseconds(1_700_000_000_000);
+        using (var contextB = fixture.CreateScope())
+        {
+            var repoB = contextB.ServiceProvider.GetRequiredService<IPartitionRepository>();
+            await repoB.RecordQuotaAsync(id, 5000, 900, CancellationToken.None);
+            await repoB.RecordHealthAsync(id, ok: false, "account is full", checkedAt, shrinkCapacityToUsed: true, authFailure: true, CancellationToken.None);
+        }
+
+        // The stale copy still carries the pre-failure values for every one of those columns.
+        stale.Priority = 7;
+        stale.Tags = ["archive"];
+        await repoA.UpdateAsync(stale, CancellationToken.None);
+
+        var after = await ReadAsync(id);
+        after.Priority.Should().Be(7, "the columns a user's edit owns are still written");
+        after.Tags.Should().ContainSingle().Which.Should().Be("archive");
+        after.CapacityBytes.Should().Be(5000, "the provider's reading is RecordQuotaAsync's to write");
+        after.ProviderUsedBytes.Should().Be(900);
+        after.CapacityShrunkBytes.Should().Be(400, "a stale write must never lift a capacity shrink");
+        after.HealthOk.Should().BeFalse("nor mark an unhealthy partition healthy again");
+        after.HealthError.Should().Be("account is full");
+        after.HealthCheckedAt.Should().Be(checkedAt);
+        after.AuthFailure.Should().BeTrue();
+    }
+
+    [Fact]
     public async Task RecordHealthAsync_shrinks_the_capacity_to_the_current_used_bytes()
     {
         var id = Id.New(Id.Partition);
@@ -240,7 +281,9 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
         await repoA.RecordHealthAsync(id, ok: false, "account is full", checkedAt, shrinkCapacityToUsed: true, authFailure: false, CancellationToken.None);
 
         var after = await ReadAsync(id);
-        after.CapacityBytes.Should().Be(250, "the shrink reads used_bytes in SQL, not from the caller's snapshot");
+        after.CapacityShrunkBytes.Should().Be(250, "the shrink reads used_bytes in SQL, not from the caller's snapshot");
+        after.CapacityBytes.Should().Be(1000, "the shrink has its own column and never overwrites the provider's reading");
+        after.EffectiveCapacityBytes().Should().Be(250);
         after.UsedBytes.Should().Be(250);
         after.HealthOk.Should().BeFalse();
         after.HealthError.Should().Be("account is full");
@@ -264,9 +307,38 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
 
         var after = await ReadAsync(id);
         after.CapacityBytes.Should().Be(1000);
+        after.CapacityShrunkBytes.Should().BeNull();
         after.UsedBytes.Should().Be(250);
         after.HealthOk.Should().BeTrue();
         after.HealthError.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task ClearCapacityShrinkAsync_lifts_the_shrink_and_touches_nothing_else()
+    {
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"clear-shrink-{id}");
+        partition.CapacityBytes = 1000;
+        partition.Priority = 4;
+        await AddAsync(partition);
+        await AdjustUsedAsync(id, 250);
+        var updatedAtBefore = (await ReadAsync(id)).UpdatedAt;
+
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        await repo.RecordHealthAsync(id, ok: false, "full", DateTimeOffset.UtcNow, shrinkCapacityToUsed: true, authFailure: false, CancellationToken.None);
+        (await ReadAsync(id)).CapacityShrunkBytes.Should().Be(250);
+
+        await repo.ClearCapacityShrinkAsync(id, CancellationToken.None);
+
+        var after = await ReadAsync(id);
+        after.CapacityShrunkBytes.Should().BeNull();
+        after.EffectiveCapacityBytes().Should().Be(1000, "with no shrink in force the provider's reading stands again");
+        after.CapacityBytes.Should().Be(1000);
+        after.UsedBytes.Should().Be(250, "clearing the shrink must not disturb the live counters");
+        after.Priority.Should().Be(4);
+        after.HealthError.Should().Be("full", "clearing the shrink is not a health outcome of its own");
+        after.UpdatedAt.Should().Be(updatedAtBefore, "lifting a shrink must not re-key the adapter registry's cache");
     }
 
     [Fact]

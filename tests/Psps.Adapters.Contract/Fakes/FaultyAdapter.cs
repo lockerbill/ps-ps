@@ -37,6 +37,10 @@ public sealed class FaultyAdapter(IStorageAdapter inner, FaultyAdapterSettings? 
     public const string OpPut = "put";
     public const string OpBeginUpload = "beginUpload";
     public const string OpResumeUpload = "resumeUpload";
+    public const string OpWritePart = "writePart";
+    public const string OpComplete = "complete";
+    public const string OpAbort = "abort";
+    public const string OpSerialize = "serialize";
     public const string OpMove = "move";
     public const string OpCopy = "copy";
     public const string OpDelete = "delete";
@@ -113,16 +117,20 @@ public sealed class FaultyAdapter(IStorageAdapter inner, FaultyAdapterSettings? 
         return await inner.PutAsync(path, content, length, options, ct).ConfigureAwait(false);
     }
 
+    /// <summary>The session is wrapped too, so a multipart upload can be broken part-way through and not
+    /// only at the moment it is opened: every call on the returned <see cref="IUploadSession"/> goes through
+    /// the same injector under the <c>writePart</c>/<c>complete</c>/<c>abort</c>/<c>serialize</c> ops.</summary>
     public async Task<IUploadSession> BeginUploadAsync(ProviderPath path, long? totalLength, PutOptions options, CancellationToken ct)
     {
         await GateAsync(OpBeginUpload, path, ct).ConfigureAwait(false);
-        return await inner.BeginUploadAsync(path, totalLength, options, ct).ConfigureAwait(false);
+        return new FaultySession(await inner.BeginUploadAsync(path, totalLength, options, ct).ConfigureAwait(false), _settings);
     }
 
+    /// <inheritdoc cref="BeginUploadAsync"/>
     public async Task<IUploadSession> ResumeUploadAsync(string serializedState, CancellationToken ct)
     {
         await GateAsync(OpResumeUpload, null, ct).ConfigureAwait(false);
-        return await inner.ResumeUploadAsync(serializedState, ct).ConfigureAwait(false);
+        return new FaultySession(await inner.ResumeUploadAsync(serializedState, ct).ConfigureAwait(false), _settings);
     }
 
     public async Task<ProviderRef> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
@@ -159,17 +167,71 @@ public sealed class FaultyAdapter(IStorageAdapter inner, FaultyAdapterSettings? 
 
     /// <summary>Latency then fault, before the real call: an injected failure must look like a provider that
     /// never did the work, not one that did it and then reported an error.</summary>
-    private async Task GateAsync(string op, ProviderPath? path, CancellationToken ct)
+    private Task GateAsync(string op, ProviderPath? path, CancellationToken ct) => GateAsync(_settings, op, path, ct);
+
+    private static async Task GateAsync(FaultyAdapterSettings settings, string op, ProviderPath? path, CancellationToken ct)
     {
-        if (_settings.Latency > TimeSpan.Zero)
+        if (settings.Latency > TimeSpan.Zero)
         {
-            await Task.Delay(_settings.Latency, ct).ConfigureAwait(false);
+            await Task.Delay(settings.Latency, ct).ConfigureAwait(false);
         }
 
-        if (_settings.FaultInjector?.Invoke(op, path) is { } fault)
+        if (settings.FaultInjector?.Invoke(op, path) is { } fault)
         {
             throw fault;
         }
+    }
+
+    /// <summary>Decorator over the <see cref="IUploadSession"/> the inner adapter hands back, sharing the
+    /// adapter's <see cref="FaultyAdapterSettings"/> so a test breaks a session with the same
+    /// <see cref="FaultyAdapterControl"/> handle it uses for everything else. Ops: <c>writePart</c>,
+    /// <c>complete</c>, <c>abort</c>, <c>serialize</c>; the path is always null (a session has no path of its
+    /// own — the one it was opened on went through <c>beginUpload</c>).</summary>
+    private sealed class FaultySession(IUploadSession inner, FaultyAdapterSettings settings) : IUploadSession
+    {
+        public long BytesAccepted => inner.BytesAccepted;
+
+        public int NextPartNumber => inner.NextPartNumber;
+
+        public bool SupportsUnorderedParts => inner.SupportsUnorderedParts;
+
+        public async Task<PartResult> WritePartAsync(int partNumber, Stream content, long length, CancellationToken ct)
+        {
+            await GateAsync(settings, OpWritePart, null, ct).ConfigureAwait(false);
+            return await inner.WritePartAsync(partNumber, content, length, ct).ConfigureAwait(false);
+        }
+
+        public async Task<PutResult> CompleteAsync(CompleteOptions options, CancellationToken ct)
+        {
+            await GateAsync(settings, OpComplete, null, ct).ConfigureAwait(false);
+            return await inner.CompleteAsync(options, ct).ConfigureAwait(false);
+        }
+
+        public async Task AbortAsync(CancellationToken ct)
+        {
+            await GateAsync(settings, OpAbort, null, ct).ConfigureAwait(false);
+            await inner.AbortAsync(ct).ConfigureAwait(false);
+        }
+
+        /// <summary><see cref="IUploadSession.Serialize"/> is synchronous, so the latency is a real
+        /// <see cref="Thread.Sleep"/> rather than an awaited delay — blocking a test thread on purpose, never
+        /// sync-over-async.</summary>
+        public string Serialize()
+        {
+            if (settings.Latency > TimeSpan.Zero)
+            {
+                Thread.Sleep(settings.Latency);
+            }
+
+            if (settings.FaultInjector?.Invoke(OpSerialize, null) is { } fault)
+            {
+                throw fault;
+            }
+
+            return inner.Serialize();
+        }
+
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
     /// <summary>Read-only pass-through that reports end-of-stream after <c>limit</c> bytes.</summary>

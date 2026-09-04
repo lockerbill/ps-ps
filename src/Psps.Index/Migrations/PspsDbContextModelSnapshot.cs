@@ -333,6 +333,10 @@ namespace Psps.Index.Migrations
                         .HasColumnType("INTEGER")
                         .HasColumnName("capacity_override_bytes");
 
+                    b.Property<long?>("CapacityShrunkBytes")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("capacity_shrunk_bytes");
+
                     b.Property<string>("ConfigJson")
                         .IsRequired()
                         .HasColumnType("TEXT")

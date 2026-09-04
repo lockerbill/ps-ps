@@ -41,6 +41,7 @@ public sealed record PartitionModel(
     string State,
     long? CapacityBytes,
     long? CapacityOverrideBytes,
+    long? CapacityShrunkBytes,
     long UsedBytes,
     long ReservedBytes,
     long? ProviderUsedBytes,

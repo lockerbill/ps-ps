@@ -102,7 +102,7 @@ public sealed class UploadService(
         {
             // FS §5.4 step 6: fallback is only possible before the body is consumed — a client stream cannot
             // be rewound — so the partition gets exactly the bookkeeping a failed prepare would have given it
-            // (capacity shrunk to used, marked unhealthy) and the client gets a 507 and retries, by which
+            // (a capacity shrink recorded, marked unhealthy) and the client gets a 507 and retries, by which
             // time placement will skip this partition.
             await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
             await ReleaseBestEffortAsync(prepared.Reservation).ConfigureAwait(false);
@@ -120,6 +120,18 @@ public sealed class UploadService(
         {
             // Same bookkeeping, but the provider is unavailable rather than full: the HTTP layer maps this to
             // 503 ProviderError (retryable).
+            await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
+            await ReleaseBestEffortAsync(prepared.Reservation).ConfigureAwait(false);
+            await RecordPartitionFailureAsync(partition, ex, ct).ConfigureAwait(false);
+            throw;
+        }
+        catch (StorageAuthException ex)
+        {
+            // Credentials, not capacity: FS §5.4 makes only capacity and availability failures fallback
+            // candidates, so this propagates either way — but the partition must still be marked unhealthy
+            // and flagged auth_failure, or the very next request would pick it again and the breaker would
+            // never learn (contracts.md "Health checks"). RecordPartitionFailureAsync also asks for an
+            // out-of-band check, which is what actually moves it to Unreachable.
             await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
             await ReleaseBestEffortAsync(prepared.Reservation).ConfigureAwait(false);
             await RecordPartitionFailureAsync(partition, ex, ct).ConfigureAwait(false);
@@ -341,6 +353,16 @@ public sealed class UploadService(
                 await RecordPartitionFailureAsync(candidate, ex, ct).ConfigureAwait(false);
                 rejected.Add(PlacementService.Rejection(candidate.Name, $"prepare failed: {ex.Message}"));
             }
+            catch (StorageAuthException ex)
+            {
+                // NOT a fallback candidate (FS §5.4 lists capacity and availability only) — a credential
+                // problem is the operator's to fix, and silently writing the file somewhere else would hide
+                // it. It still gets the full bookkeeping, though: unhealthy + auth_failure + an out-of-band
+                // health check, which is what trips the breaker to Unreachable.
+                await ReleaseBestEffortAsync(reservation).ConfigureAwait(false);
+                await RecordPartitionFailureAsync(candidate, ex, ct).ConfigureAwait(false);
+                throw;
+            }
             catch
             {
                 await ReleaseBestEffortAsync(reservation).ConfigureAwait(false);
@@ -368,9 +390,10 @@ public sealed class UploadService(
     }
 
     /// <summary>Partition bookkeeping for a provider failure on the upload path (FS §5.4 step 6): the
-    /// partition is marked unhealthy so health/placement stop favouring it, and a quota failure additionally
-    /// shrinks its recorded capacity to what is already used, so placement stops offering space the provider
-    /// denies (the next health check restores the real figure).
+    /// partition is marked unhealthy so health/placement stop favouring it; a quota failure additionally
+    /// records a capacity shrink at what is already used, so placement stops offering space the provider
+    /// denies (the next successful health check lifts it); and an auth failure additionally sets
+    /// <c>auth_failure</c>, which is what the breaker reads to open immediately.
     ///
     /// <para>Written through <see cref="IPartitionRepository.RecordHealthAsync"/>, never by writing back the
     /// candidate entity: this runs while other requests may hold reservations on the same partition, and the

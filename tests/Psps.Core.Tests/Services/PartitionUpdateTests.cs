@@ -1,4 +1,5 @@
 using FluentAssertions;
+using Psps.Core.Abstractions.Index;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Options;
@@ -150,6 +151,33 @@ public sealed class PartitionUpdateTests
         checked1.CapacityBytes.Should().Be(8000, "a successful check refreshes what the provider reports");
         checked1.CapacityOverrideBytes.Should().Be(4242, "but never the user's override");
         harness.Index.Partitions[partition.Id].HealthOk.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task A_patch_never_undoes_the_health_and_capacity_columns_the_health_path_owns()
+    {
+        var adapter = new InMemoryAdapter();
+        var harness = new ServiceTestHarness(new FakeAdapterFactory("fake", adapter));
+        var partition = harness.AddPartition("p1", adapter, capacityBytes: 1000);
+        var checkedAt = harness.Clock.UtcNow;
+
+        // The upload path records a quota failure on the partition...
+        await ((IPartitionRepository)harness.Index).RecordHealthAsync(
+            partition.Id, ok: false, "account is full", checkedAt, shrinkCapacityToUsed: true, authFailure: true, Ct);
+
+        // ...and a PATCH arrives afterwards, carrying a copy of the row read before any of that.
+        var patched = await harness.Partitions.UpdateAsync("p1", new PartitionPatch(Priority: 7, Tags: ["archive"]), Ct);
+
+        patched.Priority.Should().Be(7, "the columns a user's edit owns are still written");
+        patched.Tags.Should().ContainSingle().Which.Should().Be("archive");
+
+        var stored = harness.Index.Partitions[partition.Id];
+        stored.HealthOk.Should().BeFalse("a PATCH must never mark an unhealthy partition healthy again");
+        stored.HealthError.Should().Be("account is full");
+        stored.HealthCheckedAt.Should().Be(checkedAt);
+        stored.AuthFailure.Should().BeTrue();
+        stored.CapacityShrunkBytes.Should().Be(0, "nor lift a capacity shrink");
+        stored.CapacityBytes.Should().Be(1000);
     }
 
     [Fact]

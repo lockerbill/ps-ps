@@ -52,10 +52,60 @@ public sealed class FallbackTests : IAsyncLifetime
         response.Headers.GetValues("X-Psps-Partition").Should().ContainSingle().Which.Should().Be("local-1");
 
         var partition = await GetPartitionAsync(client, "faulty-prepare", ct);
+        partition.GetProperty("capacityShrunkBytes").GetInt64()
+            .Should().Be(partition.GetProperty("usedBytes").GetInt64(), "a quota failure records a capacity shrink at what is already used");
         partition.GetProperty("capacityBytes").GetInt64()
-            .Should().Be(partition.GetProperty("usedBytes").GetInt64(), "a quota failure shrinks capacity to what is already used");
+            .Should().Be(capacityBefore, "the shrink has its own column and never overwrites the provider's reading");
         partition.GetProperty("reservedBytes").GetInt64().Should().Be(0);
+
+        // The upload path records the failed check itself (RecordHealthAsync ok: false), which is why this
+        // holds even though a quota failure requests no on-demand check at all.
         partition.GetProperty("health").GetProperty("ok").GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task A_capacity_shrink_beats_a_user_override_until_a_health_check_lifts_it()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // The override is the figure every capacity consumer reads, so a shrink written into capacity_bytes
+        // used to be a silent no-op here (I1). 4 GiB keeps it ahead of local-1 in the placement order.
+        const long CapacityOverride = 4L * 1024 * 1024 * 1024;
+        var created = await AddFaultyPartitionAsync("faulty-override", CapacityOverride);
+        created.GetProperty("capacityOverrideBytes").GetInt64().Should().Be(CapacityOverride);
+
+        Fault("faulty-override", FaultyAdapter.OpEnsureFolder);
+
+        using var client = _factory.CreateClient();
+        using var first = await client.PutContentAsync("/vol/override-1.bin", TestData.RandomBytes(4096), ct: ct);
+        first.StatusCode.Should().Be(HttpStatusCode.Created);
+        first.Headers.GetValues("X-Psps-Partition").Should().ContainSingle().Which.Should().Be("local-1");
+
+        var shrunk = await GetPartitionAsync(client, "faulty-override", ct);
+        shrunk.GetProperty("capacityShrunkBytes").GetInt64().Should().Be(0);
+        shrunk.GetProperty("capacityOverrideBytes").GetInt64()
+            .Should().Be(CapacityOverride, "the user's override is not the upload path's to rewrite");
+
+        // Placement now refuses it outright: the effective capacity is the shrink, so there is no free space.
+        var rejection = await EvaluateRejectionAsync(client, "faulty-override", 4096, ct);
+        rejection.Should().StartWith("free ").And.Contain(" < ", "the engine rejects it on free space, not on state");
+
+        // A successful health check lifts the shrink (FS 5.4 step 6) and the override stands again. The
+        // injector is cleared in place rather than through Reset: the server already built and cached this
+        // partition's adapter, and that instance holds the very settings object Reset would only unregister.
+        FaultyAdapterControl.For("faulty-override").FaultInjector = null;
+        using (var health = await client.PostAsync("/v1/partitions/faulty-override/health", null, ct))
+        {
+            health.StatusCode.Should().Be(HttpStatusCode.OK);
+            var afterCheck = await health.JsonAsync(ct);
+            afterCheck.GetProperty("health").GetProperty("ok").GetBoolean().Should().BeTrue();
+            afterCheck.GetProperty("capacityShrunkBytes").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null);
+        }
+
+        using var second = await client.PutContentAsync("/vol/override-2.bin", TestData.RandomBytes(4096), ct: ct);
+        second.StatusCode.Should().Be(HttpStatusCode.Created);
+        second.Headers.GetValues("X-Psps-Partition").Should().ContainSingle().Which
+            .Should().Be("faulty-override", "with the shrink lifted the override puts it back at the front");
     }
 
     [Fact]
@@ -87,24 +137,39 @@ public sealed class FallbackTests : IAsyncLifetime
         stat.StatusCode.Should().Be(HttpStatusCode.NotFound);
     }
 
-    private async Task<System.Text.Json.JsonElement> AddFaultyPartitionAsync(string name)
+    private async Task<System.Text.Json.JsonElement> AddFaultyPartitionAsync(string name, long? capacityBytes = null)
     {
         // Reset first: the control registry is process-wide, and partition creation itself runs a health
         // check and a root EnsureFolder through the very adapter the test is about to break.
         FaultyAdapterControl.Reset(name);
         _faultyPartitions.Add(name);
-        return await _factory.AddPartitionAsync(name, "localfs-faulty");
+        return await _factory.AddPartitionAsync(name, "localfs-faulty", capacityBytes);
     }
 
-    /// <summary>Faults <paramref name="op"/> AND <see cref="FaultyAdapter.OpHealth"/>: since M2.6, a prepare-
-    /// step failure fires an on-demand health check in the background (<c>HealthCheckTrigger</c>), and a
-    /// health check that then succeeds would restore the very capacity this test is asserting stays shrunk
-    /// (contracts.md "the next health check restores the real figure" — by design, just not the race this
-    /// test wants). Failing health too keeps the shrink observable regardless of how that background check
-    /// interleaves with the assertions below.</summary>
+    /// <summary>The reason GET /v1/rules/evaluate gives for skipping <paramref name="name"/> — the very same
+    /// engine call placement itself makes, so it says exactly why an upload would not land there.</summary>
+    private static async Task<string> EvaluateRejectionAsync(HttpClient client, string name, long size, CancellationToken ct)
+    {
+        using var response = await client.GetAsync($"/v1/rules/evaluate?path=/vol/probe.bin&size={size}", ct);
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var body = await response.JsonAsync(ct);
+
+        body.GetProperty("candidates").EnumerateArray()
+            .Should().NotContain(c => c.GetProperty("partition").GetProperty("name").GetString() == name);
+
+        return body.GetProperty("rejected").EnumerateArray()
+            .Single(r => r.GetProperty("partition").GetProperty("name").GetString() == name)
+            .GetProperty("reason").GetString()!;
+    }
+
+    /// <summary>Faults <paramref name="op"/> and nothing else. A quota failure deliberately does NOT request
+    /// an on-demand health check (M2.6.1: a check that then succeeded would clear the capacity shrink within
+    /// seconds, and the shrink must hold until the next PERIODIC check), so there is no background check to
+    /// race here and no reason to break <see cref="FaultyAdapter.OpHealth"/> as well — the scheduled sweep
+    /// runs once at startup, before any of these partitions exist, and then not again for five minutes.</summary>
     private static void Fault(string partitionName, string op) =>
         FaultyAdapterControl.For(partitionName).FaultInjector = (actual, _) =>
-            string.Equals(actual, op, StringComparison.Ordinal) || string.Equals(actual, FaultyAdapter.OpHealth, StringComparison.Ordinal)
+            string.Equals(actual, op, StringComparison.Ordinal)
                 ? new StorageQuotaExceededException("localfs-faulty", "account is full")
                 : null;
 
