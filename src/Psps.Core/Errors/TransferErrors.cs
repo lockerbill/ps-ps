@@ -44,3 +44,9 @@ public sealed class InvalidPartException(string message) : PspsException("Invali
 /// <summary>The upload session's <c>expires_at</c> has passed (<c>upload.sessionTtl</c> after the last part).
 /// Maps to HTTP 410 — the session is gone and cannot be resumed.</summary>
 public sealed class UploadExpiredException(string message) : PspsException("UploadExpired", message);
+
+/// <summary>The persisted resumable-upload state and the provider disagree — the process died between
+/// forwarding a part and committing the row, the provider dropped or rewrote the temp object, or the
+/// completed object is not the size that was forwarded. The session is torn down and the client must start a
+/// new upload; maps to HTTP 409.</summary>
+public sealed class UploadCorruptedException(string message) : PspsException("UploadCorrupted", message);

@@ -101,10 +101,17 @@ public sealed partial class UploadSessionService(
         {
             sessionJson = session.Serialize();
         }
-        finally
+        catch
         {
+            // Nothing was persisted, so the object opened by the pre-flight and the space held for it would
+            // otherwise be leaked until the cleanup sweep.
             await session.DisposeAsync().ConfigureAwait(false);
+            await TempObjectCleanup.DeleteBestEffortAsync(prepared.Adapter, prepared.TempPath).ConfigureAwait(false);
+            await preparer.ReleaseBestEffortAsync(prepared.Reservation).ConfigureAwait(false);
+            throw;
         }
+
+        await session.DisposeAsync().ConfigureAwait(false);
 
         var now = clock.UtcNow;
         var row = new Upload
@@ -207,10 +214,22 @@ public sealed partial class UploadSessionService(
         var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
 
         PutResult putResult;
-        var session = await adapter.ResumeUploadAsync(row.ProviderSessionJson, ct).ConfigureAwait(false);
+        var session = await ResumeAsync(row, adapter, ct).ConfigureAwait(false);
         await using (session.ConfigureAwait(false))
         {
             putResult = await session.CompleteAsync(new CompleteOptions(), ct).ConfigureAwait(false);
+        }
+
+        // The hash, the recorded size and the object the provider actually assembled must agree; if they do
+        // not, the blob would be committed with a hash that is not the hash of its bytes.
+        if (putResult.Size != row.BytesReceived)
+        {
+            throw await AbandonCorruptedAsync(
+                row,
+                adapter,
+                $"the provider reports {putResult.Size} bytes but {row.BytesReceived} were forwarded",
+                inner: null,
+                ct).ConfigureAwait(false);
         }
 
         // DS §6.2: the object's SHA-256 is the one accumulated over the parts as they were forwarded, and is
@@ -232,23 +251,45 @@ public sealed partial class UploadSessionService(
             ? CompositeETag.Quote(CompositeETag.Compute([.. forwarded.Select(p => Convert.FromHexString(p.Md5))]))
             : $"\"{md5}\"";
 
-        var outcome = await committer.CommitAsync(
-            new CommitInput(
-                VirtualPath.Parse(row.Path),
-                partition,
-                adapter,
-                ProviderPath.Parse(row.TempPath),
-                putResult,
-                sha,
-                md5,
-                putResult.Size,
-                etag,
-                row.ContentType,
-                row.Mtime,
-                UserMeta: null,
-                ReservationHandle(row, partition),
-                FailIfExists: false),
-            ct).ConfigureAwait(false);
+        PutOutcome outcome;
+        try
+        {
+            outcome = await committer.CommitAsync(
+                new CommitInput(
+                    VirtualPath.Parse(row.Path),
+                    partition,
+                    adapter,
+                    ProviderPath.Parse(row.TempPath),
+                    putResult,
+                    sha,
+                    md5,
+                    putResult.Size,
+                    etag,
+                    row.ContentType,
+                    row.Mtime,
+                    UserMeta: null,
+                    ReservationHandle(row, partition),
+                    // The session's own overwrite flag, decided at begin time (FS §6.2) — without this a
+                    // session started with overwrite=false would happily replace a file that appeared while
+                    // it was in flight.
+                    FailIfExists: !row.Overwrite),
+                ct).ConfigureAwait(false);
+        }
+        catch (PreconditionFailedException)
+        {
+            // Reported the same way BeginAsync reports it, so a client sees one error for "something is
+            // already there and you did not ask to overwrite it" whenever the node appeared.
+            await AbandonAfterFailedCommitAsync(row).ConfigureAwait(false);
+            throw new AlreadyExistsException($"'{row.Path}' already exists.");
+        }
+        catch
+        {
+            // The committer has already disposed of the temp object (and released the reservation) on every
+            // failure path, and the provider session is completed, so this upload can never be resumed:
+            // leaving the row would only hand the client a session that fails forever.
+            await AbandonAfterFailedCommitAsync(row).ConfigureAwait(false);
+            throw;
+        }
 
         await uploads.DeleteAsync(row.Id, ct).ConfigureAwait(false);
         await partBuffer.DeleteUploadFilesAsync(row.Id, ct).ConfigureAwait(false);
@@ -358,6 +399,47 @@ public sealed partial class UploadSessionService(
     private async Task<Partition> LoadPartitionAsync(Upload row, CancellationToken ct) =>
         await partitions.GetByIdAsync(row.PartitionId, ct).ConfigureAwait(false)
         ?? throw new NotFoundException($"Partition '{row.PartitionId}' for upload '{row.Id}' no longer exists.");
+
+    /// <summary>Re-hydrates the provider session for <paramref name="row"/>. An adapter that refuses the
+    /// persisted state (the object it names is gone, or its length no longer matches the bytes the row says
+    /// were forwarded — the crash window between a forwarded part and its committed row) means this upload
+    /// can never be finished: it is torn down and the client is told to start again.</summary>
+    private async Task<IUploadSession> ResumeAsync(Upload row, IStorageAdapter adapter, CancellationToken ct)
+    {
+        try
+        {
+            return await adapter.ResumeUploadAsync(row.ProviderSessionJson, ct).ConfigureAwait(false);
+        }
+        catch (StorageException ex)
+        {
+            throw await AbandonCorruptedAsync(row, adapter, "the provider no longer matches the recorded session state", ex, ct)
+                .ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Tears an unrecoverable session down and returns the error to throw. Never itself throws the
+    /// exception, so callers read as <c>throw await AbandonCorruptedAsync(...)</c> and the compiler still
+    /// sees the flow ending.</summary>
+    private async Task<UploadCorruptedException> AbandonCorruptedAsync(
+        Upload row,
+        IStorageAdapter? adapter,
+        string reason,
+        Exception? inner,
+        CancellationToken ct)
+    {
+        log.LogError(inner, "Upload {UploadId} cannot be resumed: {Reason}", row.Id, reason);
+        await DiscardSessionAsync(row, adapter, abortProviderSession: false, ct).ConfigureAwait(false);
+
+        return new UploadCorruptedException(
+            $"Upload '{row.Id}' can no longer be resumed ({reason}); start a new upload.");
+    }
+
+    /// <summary>Teardown for a session whose commit failed: the provider side is already the committer's
+    /// business (temp object gone, reservation released — releasing twice is a no-op), so this only removes
+    /// the row, its part rows and its buffer files. Uses <see cref="CancellationToken.None"/>: a client that
+    /// gave up mid-complete is exactly when the zombie row most needs removing.</summary>
+    private Task AbandonAfterFailedCommitAsync(Upload row) =>
+        DiscardSessionAsync(row, adapter: null, abortProviderSession: false, CancellationToken.None);
 
     private void EnsureNotExpired(Upload row)
     {

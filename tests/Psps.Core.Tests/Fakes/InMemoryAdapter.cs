@@ -49,6 +49,10 @@ public sealed class InMemoryAdapter : IStorageAdapter
     /// object no longer matches what the index records (DS §10.3 short read).</summary>
     public int? TruncateReadsTo { get; set; }
 
+    /// <summary>When set, a fake upload session's <c>CompleteAsync</c> reports this size instead of the bytes
+    /// it actually accepted — a provider that disagrees with what Core forwarded (DS §6.2 crash window).</summary>
+    public long? CompletedSizeOverride { get; set; }
+
     public bool HealthOk { get; set; } = true;
 
     public string? HealthError { get; set; }
@@ -313,6 +317,10 @@ public sealed class InMemoryAdapter : IStorageAdapter
         }
     }
 
+    /// <summary>Test hook: rewrites an object's bytes behind Core's back, so a persisted upload session's
+    /// recorded byte count no longer matches the object and <see cref="ResumeUploadAsync"/> refuses it.</summary>
+    public void OverwriteObjectBytes(ProviderPath path, byte[] data) => _objects[path.Value] = data;
+
     private static ProviderRef MakeRef(ProviderPath path) => new(path.Value);
 
     private static ProviderPath PathFromRef(ProviderRef @ref) => ProviderPath.Parse(@ref.Json);
@@ -380,7 +388,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
 
             return Task.FromResult(new PutResult(
                 MakeRef(path),
-                BytesAccepted,
+                adapter.CompletedSizeOverride ?? BytesAccepted,
                 md5Hex,
                 null,
                 adapter.ProviderHash,

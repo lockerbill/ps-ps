@@ -65,6 +65,7 @@ public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IE
         PartitionReadOnlyException e => (StatusCodes.Status409Conflict, e.Code, e.Message, e.Details),
         JobConflictException e => (StatusCodes.Status409Conflict, e.Code, e.Message, e.Details),
         PartOutOfOrderException e => (StatusCodes.Status409Conflict, e.Code, e.Message, e.Details),
+        UploadCorruptedException e => (StatusCodes.Status409Conflict, e.Code, e.Message, e.Details),
         PreconditionFailedException e => (StatusCodes.Status412PreconditionFailed, e.Code, e.Message, e.Details),
         UploadExpiredException e => (StatusCodes.Status410Gone, e.Code, e.Message, e.Details),
         RangeNotSatisfiableException e => (StatusCodes.Status416RangeNotSatisfiable, e.Code, e.Message, e.Details),

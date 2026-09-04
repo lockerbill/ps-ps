@@ -57,6 +57,13 @@ public sealed partial class UploadSessionService
             throw new InvalidPartException($"Part {partNumber} was already received with different content.");
         }
 
+        // A client retrying a part it already sent is still making progress, so the session's clock is
+        // pushed out here the same way a forwarded or buffered part pushes it (DS §6.2 expiry).
+        var now = clock.UtcNow;
+        row.LastActivityAt = now;
+        row.ExpiresAt = now + settings.Current.Upload.SessionTtl;
+        await uploads.UpdateAsync(row, ct).ConfigureAwait(false);
+
         return new PartOutcome(partNumber, Buffered: !IsForwarded(stored), row.NextPart, row.BytesReceived);
     }
 
@@ -74,7 +81,7 @@ public sealed partial class UploadSessionService
         string sessionJson;
         long written;
 
-        var session = await adapter.ResumeUploadAsync(row.ProviderSessionJson, ct).ConfigureAwait(false);
+        var session = await ResumeAsync(row, adapter, ct).ConfigureAwait(false);
         await using (session.ConfigureAwait(false))
         {
             // The per-part MD5 observes exactly the bytes the whole-object hash state sees, so the composite
@@ -149,12 +156,14 @@ public sealed partial class UploadSessionService
             throw new PartOutOfOrderException(row.NextPart);
         }
 
-        var file = partBuffer.CreatePathFor(row.Id, partNumber);
         var md5 = new IncrementalMd5();
         long written = 0;
 
         try
         {
+            // Inside the try: creating the directory can fail (a full or read-only disk), and the reserved
+            // budget must go back even then — otherwise every such failure permanently shrinks the buffer.
+            var file = partBuffer.CreatePathFor(row.Id, partNumber);
             var target = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.None, CopyBufferSize, FileOptions.Asynchronous);
             await using (target.ConfigureAwait(false))
             {

@@ -403,6 +403,153 @@ public sealed class UploadSessionServiceTests
     }
 
     [Fact]
+    public async Task A_session_begun_without_overwrite_refuses_a_file_that_appeared_while_it_was_in_flight()
+    {
+        using var harness = NewHarness(partSize: 4, out var partition);
+        var adapter = harness.AdapterFor(partition);
+        var content = RandomNumberGenerator.GetBytes(8);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+        await WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+
+        // Someone else put a different file at the path between begin and complete.
+        await TestSupport.UploadAsync(harness, FilePath, "squatter"u8.ToArray());
+        var squatter = harness.Index.Nodes.Values.Single(n => n.Path == FilePath);
+
+        var act = () => harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+
+        await act.Should().ThrowAsync<AlreadyExistsException>();
+
+        harness.Index.Nodes.Values.Single(n => n.Path == FilePath).BlobId.Should().Be(squatter.BlobId, "the squatter is untouched");
+        harness.Index.Uploads.Should().BeEmpty();
+        harness.Index.Reservations.Should().BeEmpty();
+        partition.ReservedBytes.Should().Be(0);
+        adapter.Objects.Keys.Should().NotContain(k => k.Contains(".psps-upload-", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_session_begun_with_overwrite_replaces_a_file_that_appeared_while_it_was_in_flight()
+    {
+        using var harness = NewHarness(partSize: 4, out var partition);
+        var adapter = harness.AdapterFor(partition);
+        var content = RandomNumberGenerator.GetBytes(8);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length, overwrite: true), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+        await WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+        await TestSupport.UploadAsync(harness, FilePath, "squatter"u8.ToArray());
+
+        var outcome = await harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+
+        outcome.Created.Should().BeFalse();
+        outcome.Node.Blob!.Sha256.Should().Be(Convert.ToHexStringLower(SHA256.HashData(content)));
+        adapter.Objects[ProviderFilePath].Should().Equal(content);
+        partition.UsedBytes.Should().Be(content.Length);
+    }
+
+    [Fact]
+    public async Task A_failed_commit_tears_the_session_down_instead_of_leaving_a_zombie_row()
+    {
+        using var harness = NewHarness(partSize: 4, out _);
+        var content = RandomNumberGenerator.GetBytes(12);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length, overwrite: true), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+        await WriteAsync(harness.Sessions, begun.UploadId, 3, content[8..12]);
+        Directory.Exists(System.IO.Path.Combine(harness.PartBuffer.Root, begun.UploadId)).Should().BeTrue();
+
+        // A folder now sits where the file was going: the committer refuses, and the temp object is gone with
+        // it, so the session can never be completed and must not be left behind.
+        await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse(FilePath), ct);
+
+        var act = () => harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+        await act.Should().ThrowAsync<ConflictException>();
+
+        harness.Index.Uploads.Should().BeEmpty();
+        harness.Index.Reservations.Should().BeEmpty();
+        Directory.Exists(System.IO.Path.Combine(harness.PartBuffer.Root, begun.UploadId)).Should().BeFalse();
+
+        var get = () => harness.Sessions.GetAsync(begun.UploadId, ct);
+        await get.Should().ThrowAsync<NotFoundException>();
+    }
+
+    [Fact]
+    public async Task A_provider_that_no_longer_matches_the_recorded_state_abandons_the_upload()
+    {
+        using var harness = NewHarness(partSize: 4, out var partition);
+        var adapter = harness.AdapterFor(partition);
+        var content = RandomNumberGenerator.GetBytes(8);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+
+        // The crash window of DS §6.2: the provider has fewer (or more) bytes than the row says were
+        // forwarded, so the running hash could never match the object.
+        adapter.OverwriteObjectBytes(ProviderPath.Parse(harness.Index.Uploads[begun.UploadId].TempPath), [1, 2, 3]);
+
+        var act = () => WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+
+        (await act.Should().ThrowAsync<UploadCorruptedException>()).Which.Code.Should().Be("UploadCorrupted");
+        harness.Index.Uploads.Should().BeEmpty();
+        harness.Index.Reservations.Should().BeEmpty();
+        partition.ReservedBytes.Should().Be(0);
+        adapter.Objects.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task A_completed_object_whose_size_disagrees_with_the_forwarded_bytes_abandons_the_upload()
+    {
+        using var harness = NewHarness(partSize: 4, out var partition);
+        var adapter = harness.AdapterFor(partition);
+        var content = RandomNumberGenerator.GetBytes(8);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+        await WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+        adapter.CompletedSizeOverride = 7;
+
+        var act = () => harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+
+        (await act.Should().ThrowAsync<UploadCorruptedException>())
+            .Which.Message.Should().Contain("7 bytes but 8 were forwarded");
+
+        harness.Index.Uploads.Should().BeEmpty();
+        harness.Index.Reservations.Should().BeEmpty();
+        partition.ReservedBytes.Should().Be(0);
+        partition.UsedBytes.Should().Be(0);
+        adapter.Objects.Should().BeEmpty();
+        harness.Index.Nodes.Values.Should().NotContain(n => n.Path == FilePath);
+    }
+
+    [Fact]
+    public async Task A_buffer_write_that_cannot_even_create_its_directory_gives_the_budget_back()
+    {
+        using var harness = NewHarness(partSize: 4, out _);
+        var content = RandomNumberGenerator.GetBytes(12);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+
+        // A file where the partbuf directory should be: every CreatePathFor below now fails.
+        Directory.CreateDirectory(harness.DataDir);
+        await File.WriteAllTextAsync(harness.PartBuffer.Root, "not a directory", ct);
+
+        var act = () => WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+        await act.Should().ThrowAsync<IOException>();
+
+        harness.PartBuffer.InflightBytes.Should().Be(0, "the reservation must not leak when the write never started");
+        (await harness.PartBuffer.TryReserveAsync(harness.Settings.Current.Upload.PartBufferBytes, ct))
+            .Should().BeTrue("the whole budget is available again");
+    }
+
+    [Fact]
     public async Task ListForKeyAsync_returns_only_that_keys_uploads_and_GetAsync_404s_on_an_unknown_id()
     {
         using var harness = NewHarness(partSize: 4, out _);
