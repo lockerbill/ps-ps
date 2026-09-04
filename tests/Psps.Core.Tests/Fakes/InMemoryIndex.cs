@@ -264,6 +264,7 @@ public sealed partial class InMemoryIndex :
         string? error,
         DateTimeOffset checkedAt,
         bool shrinkCapacityToUsed,
+        bool authFailure,
         CancellationToken ct)
     {
         if (_partitions.TryGetValue(id, out var partition))
@@ -271,12 +272,29 @@ public sealed partial class InMemoryIndex :
             partition.HealthOk = ok;
             partition.HealthError = error;
             partition.HealthCheckedAt = checkedAt;
-            partition.UpdatedAt = checkedAt;
+            partition.AuthFailure = authFailure;
+            // Deliberately NOT partition.UpdatedAt: a health check is not a configuration change, and
+            // touching it would re-key the adapter registry's cache on every scheduled sweep (mirrors the
+            // real repository).
 
             if (shrinkCapacityToUsed)
             {
                 partition.CapacityBytes = partition.UsedBytes;
             }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Mirrors the real repository: never touches <c>UpdatedAt</c> (a breaker flip is not a
+    /// configuration change), and never writes <see cref="Partition.UsedBytes"/>/<see cref="Partition.ReservedBytes"/>
+    /// — this only ever sets <see cref="Partition.State"/> and <see cref="Partition.PreviousState"/>.</summary>
+    Task IPartitionRepository.SetStateAsync(string id, PartitionState state, string? previousState, CancellationToken ct)
+    {
+        if (_partitions.TryGetValue(id, out var partition))
+        {
+            partition.State = state;
+            partition.PreviousState = previousState;
         }
 
         return Task.CompletedTask;

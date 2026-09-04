@@ -7,7 +7,7 @@ using Psps.Core.Tests.Fakes;
 
 namespace Psps.Core.Tests.Services;
 
-/// <summary><see cref="PartitionService.UpdateAsync"/> and <see cref="HealthProbe"/> (task-5-brief.md;
+/// <summary><see cref="PartitionService.UpdateAsync"/> and <see cref="HealthService"/> (task-5-brief.md;
 /// FS §4.1–4.3): the invariants the HTTP tests cannot see from outside — that a patch never disturbs the live
 /// counters, and that a failed provider check is recorded rather than thrown.</summary>
 public sealed class PartitionUpdateTests

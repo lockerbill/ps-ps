@@ -96,9 +96,15 @@ public sealed class FallbackTests : IAsyncLifetime
         return await _factory.AddPartitionAsync(name, "localfs-faulty");
     }
 
+    /// <summary>Faults <paramref name="op"/> AND <see cref="FaultyAdapter.OpHealth"/>: since M2.6, a prepare-
+    /// step failure fires an on-demand health check in the background (<c>HealthCheckTrigger</c>), and a
+    /// health check that then succeeds would restore the very capacity this test is asserting stays shrunk
+    /// (contracts.md "the next health check restores the real figure" — by design, just not the race this
+    /// test wants). Failing health too keeps the shrink observable regardless of how that background check
+    /// interleaves with the assertions below.</summary>
     private static void Fault(string partitionName, string op) =>
         FaultyAdapterControl.For(partitionName).FaultInjector = (actual, _) =>
-            string.Equals(actual, op, StringComparison.Ordinal)
+            string.Equals(actual, op, StringComparison.Ordinal) || string.Equals(actual, FaultyAdapter.OpHealth, StringComparison.Ordinal)
                 ? new StorageQuotaExceededException("localfs-faulty", "account is full")
                 : null;
 

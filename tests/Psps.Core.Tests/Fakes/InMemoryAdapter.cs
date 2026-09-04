@@ -51,14 +51,27 @@ public sealed class InMemoryAdapter : IStorageAdapter
 
     public string? HealthError { get; set; }
 
-    /// <summary>Return a non-null exception to make the named operation ("stat"|"read"|"put"|"move"|"copy"|
-    /// "delete"|"ensure-folder"|"delete-folder-if-empty") throw for the given path.</summary>
+    /// <summary>When set, <see cref="CheckHealthAsync"/> waits this long (respecting <c>ct</c>) before doing
+    /// anything else — a provider that is slow rather than broken, for exercising a caller's own timeout
+    /// (M2.6: <c>HealthService</c>'s 30 s default).</summary>
+    public TimeSpan? HealthDelay { get; set; }
+
+    /// <summary>Return a non-null exception to make the named operation ("health"|"stat"|"read"|"put"|
+    /// "move"|"copy"|"delete"|"ensure-folder"|"delete-folder-if-empty") throw for the given path. The path is
+    /// <see cref="ProviderPath.Root"/> for "health", which takes no path of its own.</summary>
     public Func<string, ProviderPath, Exception?>? ThrowOn { get; set; }
 
-    public Task<HealthResult> CheckHealthAsync(CancellationToken ct)
+    public async Task<HealthResult> CheckHealthAsync(CancellationToken ct)
     {
         Record("health");
-        return Task.FromResult(new HealthResult(HealthOk, HealthError, new QuotaInfo(CapacityBytes, TotalBytes())));
+
+        if (HealthDelay is { } delay)
+        {
+            await Task.Delay(delay, ct).ConfigureAwait(false);
+        }
+
+        CheckThrow("health", ProviderPath.Root);
+        return new HealthResult(HealthOk, HealthError, new QuotaInfo(CapacityBytes, TotalBytes()));
     }
 
     public Task<QuotaInfo> GetQuotaAsync(CancellationToken ct)

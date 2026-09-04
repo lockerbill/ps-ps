@@ -39,7 +39,11 @@ internal sealed class ServiceTestHarness
 
     public RuleStore Rules { get; }
 
-    public HealthProbe Health { get; }
+    public HealthState HealthState { get; } = new();
+
+    public HealthCheckTrigger HealthTrigger { get; } = new();
+
+    public HealthService Health { get; }
 
     public FakePspsSettings Settings { get; } = new();
 
@@ -51,11 +55,11 @@ internal sealed class ServiceTestHarness
         Rules = new RuleStore(Index, Index, new RuleCache());
         Placement = new PlacementService(Index, Rules, new PlacementEngine());
         Reservations = new ReservationService(Index, Index, Settings, Clock, NullLogger<ReservationService>.Instance);
-        Upload = new UploadService(Index, Index, Index, Registry, Index, Clock, Namespace, Placement, Reservations, NullLogger<UploadService>.Instance);
+        Upload = new UploadService(Index, Index, Index, Registry, Index, Clock, Namespace, Placement, Reservations, HealthTrigger, NullLogger<UploadService>.Instance);
         Download = new DownloadService(Index, Index, Index, Registry, Clock, NullLogger<DownloadService>.Instance);
         Partitions = new PartitionService(Index, Index, Index, Registry, Protector, Index, Settings, Clock);
         ApiKeys = new ApiKeyService(Index, Clock);
-        Health = new HealthProbe(Index, Registry, Clock);
+        Health = new HealthService(Index, Registry, Clock, HealthState, NullLogger<HealthService>.Instance);
     }
 
     /// <summary>Seeds a partition directly into the index (bypassing <see cref="PartitionService.AddAsync"/>),

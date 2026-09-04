@@ -69,6 +69,7 @@ internal sealed class PartitionRepository(PspsDbContext db) : IPartitionReposito
         string? error,
         DateTimeOffset checkedAt,
         bool shrinkCapacityToUsed,
+        bool authFailure,
         CancellationToken ct)
     {
         var rows = db.Partitions.Where(p => p.Id == id);
@@ -80,7 +81,7 @@ internal sealed class PartitionRepository(PspsDbContext db) : IPartitionReposito
                         .SetProperty(p => p.HealthOk, ok)
                         .SetProperty(p => p.HealthError, error)
                         .SetProperty(p => p.HealthCheckedAt, (DateTimeOffset?)checkedAt)
-                        .SetProperty(p => p.UpdatedAt, checkedAt)
+                        .SetProperty(p => p.AuthFailure, authFailure)
                         .SetProperty(p => p.CapacityBytes, p => (long?)p.UsedBytes),
                     ct)
                 .ConfigureAwait(false);
@@ -92,10 +93,24 @@ internal sealed class PartitionRepository(PspsDbContext db) : IPartitionReposito
                     .SetProperty(p => p.HealthOk, ok)
                     .SetProperty(p => p.HealthError, error)
                     .SetProperty(p => p.HealthCheckedAt, (DateTimeOffset?)checkedAt)
-                    .SetProperty(p => p.UpdatedAt, checkedAt),
+                    .SetProperty(p => p.AuthFailure, authFailure),
                 ct)
             .ConfigureAwait(false);
     }
+
+    /// <summary>One narrow UPDATE, so it can run mid-sweep while other requests read the partition — the
+    /// health-check breaker's transition into and out of <see cref="PartitionState.Unreachable"/>. Never
+    /// touches <c>updated_at</c>: a state flip does not change what adapter to build, so it must not re-key
+    /// the adapter registry's cache (see <see cref="RecordQuotaAsync"/> for the same reasoning).</summary>
+    public async Task SetStateAsync(string id, PartitionState state, string? previousState, CancellationToken ct) =>
+        await db.Partitions
+            .Where(p => p.Id == id)
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(p => p.State, state)
+                    .SetProperty(p => p.PreviousState, previousState),
+                ct)
+            .ConfigureAwait(false);
 
     /// <summary>Two columns only — never <c>capacity_override_bytes</c> (the user's figure) and never
     /// <c>updated_at</c>: a health check refreshing quota must not re-key the adapter registry's cache.</summary>

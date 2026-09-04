@@ -23,6 +23,7 @@ public sealed class UploadService(
     NamespaceService namespaceService,
     PlacementService placement,
     ReservationService reservations,
+    HealthCheckTrigger healthTrigger,
     ILogger<UploadService> log)
 {
     public async Task<PutOutcome> PutAsync(PutRequest request, CancellationToken ct)
@@ -384,6 +385,7 @@ public sealed class UploadService(
                 ex.Message,
                 clock.UtcNow,
                 shrinkCapacityToUsed: ex is StorageQuotaExceededException,
+                authFailure: ex is StorageAuthException,
                 ct).ConfigureAwait(false);
         }
         catch (Exception bookkeepingEx)
@@ -392,6 +394,11 @@ public sealed class UploadService(
             // InsufficientStorage) is what the caller needs.
             log.LogWarning(bookkeepingEx, "Failed to record the provider failure for partition {Partition}", candidate.Name);
         }
+
+        // Ask the health-check service to look at this partition out of band rather than waiting for the
+        // next scheduled sweep (contracts.md "Health checks"); Request never throws (the channel is
+        // unbounded), so this needs no guard of its own.
+        healthTrigger.Request(candidate.Id);
     }
 
     /// <summary>Gives reserved space back on a path that is already failing. Uses

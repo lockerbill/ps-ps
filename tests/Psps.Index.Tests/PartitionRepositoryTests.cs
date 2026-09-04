@@ -227,6 +227,7 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
         var partition = NewPartition(id, $"health-shrink-{id}");
         partition.CapacityBytes = 1000;
         await AddAsync(partition);
+        var updatedAtBefore = (await ReadAsync(id)).UpdatedAt;
 
         using var contextA = fixture.CreateScope();
         var repoA = contextA.ServiceProvider.GetRequiredService<IPartitionRepository>();
@@ -236,7 +237,7 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
         await AdjustUsedAsync(id, 250);
 
         var checkedAt = DateTimeOffset.FromUnixTimeMilliseconds(1_700_000_000_000);
-        await repoA.RecordHealthAsync(id, ok: false, "account is full", checkedAt, shrinkCapacityToUsed: true, CancellationToken.None);
+        await repoA.RecordHealthAsync(id, ok: false, "account is full", checkedAt, shrinkCapacityToUsed: true, authFailure: false, CancellationToken.None);
 
         var after = await ReadAsync(id);
         after.CapacityBytes.Should().Be(250, "the shrink reads used_bytes in SQL, not from the caller's snapshot");
@@ -244,7 +245,8 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
         after.HealthOk.Should().BeFalse();
         after.HealthError.Should().Be("account is full");
         after.HealthCheckedAt.Should().Be(checkedAt);
-        after.UpdatedAt.Should().Be(checkedAt);
+        after.AuthFailure.Should().BeFalse();
+        after.UpdatedAt.Should().Be(updatedAtBefore, "a health check is not a configuration change and must not re-key the adapter registry's cache");
     }
 
     [Fact]
@@ -258,13 +260,54 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
 
         using var scope = fixture.CreateScope();
         var repo = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
-        await repo.RecordHealthAsync(id, ok: true, null, DateTimeOffset.UtcNow, shrinkCapacityToUsed: false, CancellationToken.None);
+        await repo.RecordHealthAsync(id, ok: true, null, DateTimeOffset.UtcNow, shrinkCapacityToUsed: false, authFailure: false, CancellationToken.None);
 
         var after = await ReadAsync(id);
         after.CapacityBytes.Should().Be(1000);
         after.UsedBytes.Should().Be(250);
         after.HealthOk.Should().BeTrue();
         after.HealthError.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task RecordHealthAsync_records_auth_failure_and_leaves_updated_at_alone()
+    {
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"health-auth-{id}");
+        await AddAsync(partition);
+        var updatedAtBefore = (await ReadAsync(id)).UpdatedAt;
+
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        await repo.RecordHealthAsync(id, ok: false, "bad credentials", DateTimeOffset.UtcNow, shrinkCapacityToUsed: false, authFailure: true, CancellationToken.None);
+
+        var after = await ReadAsync(id);
+        after.AuthFailure.Should().BeTrue();
+        after.UpdatedAt.Should().Be(updatedAtBefore);
+    }
+
+    [Fact]
+    public async Task SetStateAsync_writes_only_state_and_previous_state()
+    {
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"set-state-{id}");
+        partition.CapacityBytes = 1000;
+        partition.Priority = 9;
+        await AddAsync(partition);
+        await AdjustUsedAsync(id, 250);
+        var updatedAtBefore = (await ReadAsync(id)).UpdatedAt;
+
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        await repo.SetStateAsync(id, PartitionState.Unreachable, "active", CancellationToken.None);
+
+        var after = await ReadAsync(id);
+        after.State.Should().Be(PartitionState.Unreachable);
+        after.PreviousState.Should().Be("active");
+        after.CapacityBytes.Should().Be(1000, "SetStateAsync must not disturb any other column");
+        after.UsedBytes.Should().Be(250);
+        after.Priority.Should().Be(9);
+        after.UpdatedAt.Should().Be(updatedAtBefore, "a breaker flip is not a configuration change and must not re-key the adapter registry's cache");
     }
 
     [Fact]

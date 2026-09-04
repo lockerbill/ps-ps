@@ -190,9 +190,16 @@ public static class PspsServer
         builder.Services.AddScoped<IRuleStore, RuleStore>();
         builder.Services.AddScoped<PlacementService>();
         builder.Services.AddScoped<ReservationService>();
-        builder.Services.AddScoped<IHealthProbe, HealthProbe>();
+        builder.Services.AddSingleton<HealthState>();
+        builder.Services.AddSingleton<HealthCheckTrigger>();
+        builder.Services.AddScoped<HealthService>();
+        builder.Services.AddScoped<IHealthProbe>(sp => sp.GetRequiredService<HealthService>());
 
+        // Registration order is start order for IHostedService (DS §4.1 "schedule health checks → ready"):
+        // HealthCheckService must not begin sweeping until StartupInitializer's reservation reconciliation
+        // (and everything before it) has finished.
         builder.Services.AddHostedService<StartupInitializer>();
+        builder.Services.AddHostedService<HealthCheckService>();
 
         builder.Services
             .AddAuthentication(ApiKeyAuthenticationHandler.SchemeName)
