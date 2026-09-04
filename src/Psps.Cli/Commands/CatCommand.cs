@@ -18,8 +18,8 @@ public static class CatCommand
             var client = ctx.CreateClient(parseResult);
             var download = await client.DownloadAsync(remote.Path.Value, null, ct).ConfigureAwait(false);
             await using (download.Content.ConfigureAwait(false))
+            await using (var stdout = ctx.Env.OpenStdout())
             {
-                var stdout = ctx.Env.OpenStdout();
                 await download.Content.CopyToAsync(stdout, ct).ConfigureAwait(false);
                 await stdout.FlushAsync(ct).ConfigureAwait(false);
             }

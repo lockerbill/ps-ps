@@ -108,7 +108,14 @@ public static class Program
             await env.Err.WriteLineAsync($"error: {ex.Message} ({ex.Code})").ConfigureAwait(false);
             return ExitCodes.Usage;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException)
+        {
+            // Ctrl+C or a caller-supplied CancellationToken firing mid-command (e.g. a large cp) — not a
+            // failure of the command itself, so it gets its own plain message rather than "error: ...".
+            await env.Err.WriteLineAsync("interrupted").ConfigureAwait(false);
+            return ExitCodes.Generic;
+        }
+        catch (Exception ex)
         {
             await env.Err.WriteLineAsync($"error: {ex.Message}").ConfigureAwait(false);
             return ExitCodes.Generic;

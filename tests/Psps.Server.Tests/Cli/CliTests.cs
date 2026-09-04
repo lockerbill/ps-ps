@@ -1,3 +1,7 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using FluentAssertions;
 using Psps.Cli;
@@ -179,6 +183,106 @@ public sealed class CliTests : IAsyncLifetime
         finally
         {
             Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Cp_upload_with_sha256_sends_a_hash_the_server_accepts_and_returns()
+    {
+        var bytes = RandomBytes(4096);
+        var localFile = WriteTempFile(bytes);
+        try
+        {
+            var cp = await _cli.RunAsync("cp", "--sha256", localFile, "ps:/vol/upload-sha.bin");
+            cp.Exit.Should().Be(ExitCodes.Ok);
+
+            using var raw = _factory.CreateClient();
+            using var response = await raw.GetAsync(
+                "/v1/files/stat?path=" + Uri.EscapeDataString("/vol/upload-sha.bin"),
+                TestContext.Current.CancellationToken);
+            response.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+
+            var expected = Convert.ToHexStringLower(SHA256.HashData(bytes));
+            doc.RootElement.GetProperty("sha256").GetString().Should().Be(expected);
+        }
+        finally
+        {
+            File.Delete(localFile);
+        }
+    }
+
+    [Fact]
+    public async Task Cp_download_with_sha256_succeeds_when_the_hash_matches()
+    {
+        var bytes = RandomBytes(2048);
+        await UploadBytesAsync("/vol/sha-ok.bin", bytes);
+
+        var localDir = Path.Combine(Path.GetTempPath(), "psps-tests", "cli-local-" + Ulid.NewString());
+        Directory.CreateDirectory(localDir);
+        var localFile = Path.Combine(localDir, "sha-ok.bin");
+        try
+        {
+            var cp = await _cli.RunAsync("cp", "--sha256", "ps:/vol/sha-ok.bin", localFile);
+            cp.Exit.Should().Be(ExitCodes.Ok);
+            File.ReadAllBytes(localFile).Should().Equal(bytes);
+        }
+        finally
+        {
+            Directory.Delete(localDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Cp_download_with_sha256_mismatch_exits_generic_and_leaves_no_file()
+    {
+        // A real ps-ps server never serves a body whose bytes disagree with its own X-Psps-Sha256 header, so
+        // the mismatch path is driven through a stub HttpMessageHandler that deliberately does exactly that —
+        // this is what task-7-report.md's "fix round 1" review asked for in place of trying to corrupt a real
+        // server response.
+        var content = RandomBytes(1024);
+        var wrongSha = Convert.ToHexStringLower(SHA256.HashData(RandomBytes(1024)));
+        using var httpClient = new HttpClient(new SingleFileFakeHandler("/vol/bad.bin", content, wrongSha)) { BaseAddress = new Uri("http://fake-test/") };
+        var harness = new CliHarness((_, _) => httpClient);
+
+        var localDir = Path.Combine(Path.GetTempPath(), "psps-tests", "cli-local-" + Ulid.NewString());
+        Directory.CreateDirectory(localDir);
+        var localFile = Path.Combine(localDir, "bad.bin");
+        try
+        {
+            var result = await harness.RunAsync("cp", "--sha256", "ps:/vol/bad.bin", localFile);
+            result.Exit.Should().Be(ExitCodes.Generic);
+            result.Err.Should().Contain("sha256 mismatch");
+            File.Exists(localFile).Should().BeFalse();
+        }
+        finally
+        {
+            Directory.Delete(localDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Cp_recursive_download_with_sha256_mismatch_reports_and_removes_the_file()
+    {
+        var content = RandomBytes(512);
+        var wrongSha = Convert.ToHexStringLower(SHA256.HashData(RandomBytes(512)));
+        using var httpClient = new HttpClient(new FolderFakeHandler("/vol", "bad.bin", content, wrongSha)) { BaseAddress = new Uri("http://fake-test/") };
+        var harness = new CliHarness((_, _) => httpClient);
+
+        var localDir = Path.Combine(Path.GetTempPath(), "psps-tests", "cli-local-" + Ulid.NewString());
+        try
+        {
+            var result = await harness.RunAsync("cp", "-r", "--sha256", "ps:/vol", localDir);
+            result.Exit.Should().Be(ExitCodes.Generic);
+            result.Err.Should().Contain("sha256 mismatch");
+            File.Exists(Path.Combine(localDir, "bad.bin")).Should().BeFalse();
+        }
+        finally
+        {
+            if (Directory.Exists(localDir))
+            {
+                Directory.Delete(localDir, recursive: true);
+            }
         }
     }
 
@@ -401,4 +505,86 @@ public sealed class CliTests : IAsyncLifetime
     }
 
     private sealed record CliResult(int Exit, string Out, string Err, byte[] Stdout);
+
+    /// <summary>Serves a single fake file at <paramref name="path"/> (FS §13 Node JSON for
+    /// <c>GET /v1/files/stat</c>, then bytes + a deliberately wrong <c>X-Psps-Sha256</c> header for
+    /// <c>GET /v1/files/content</c>) — enough for a single-file <c>cp --sha256</c> to exercise the
+    /// verify-and-delete path without a real server able to serve corrupt data.</summary>
+    private sealed class SingleFileFakeHandler(string path, byte[] content, string wrongSha) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var requestPath = request.RequestUri!.AbsolutePath;
+
+            if (requestPath == "/v1/files/stat")
+            {
+                return Task.FromResult(NodeJsonResponse(path, isFolder: false, content.Length, wrongSha));
+            }
+
+            if (requestPath == "/v1/files/content")
+            {
+                return Task.FromResult(ContentResponse(content, wrongSha));
+            }
+
+            throw new InvalidOperationException($"unexpected request: {request.Method} {requestPath}");
+        }
+    }
+
+    /// <summary>Serves a fake one-file folder at <paramref name="folderPath"/> — <c>GET /v1/files/stat</c> says
+    /// "folder", <c>GET /v1/files</c> (recursive listing) returns one child file, and
+    /// <c>GET /v1/files/content</c> serves it with a deliberately wrong <c>X-Psps-Sha256</c> header — enough
+    /// for a recursive <c>cp -r --sha256</c> to exercise the collect-mismatches loop.</summary>
+    private sealed class FolderFakeHandler(string folderPath, string fileName, byte[] content, string wrongSha) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var requestPath = request.RequestUri!.AbsolutePath;
+            var filePath = folderPath.TrimEnd('/') + "/" + fileName;
+
+            if (requestPath == "/v1/files/stat")
+            {
+                return Task.FromResult(NodeJsonResponse(folderPath, isFolder: true, 0, null));
+            }
+
+            if (requestPath == "/v1/files")
+            {
+                var node = NodeJsonText(filePath, isFolder: false, content.Length, wrongSha);
+                var json = $$"""{"items":[{{node}}],"nextCursor":null}""";
+                return Task.FromResult(JsonResponse(json));
+            }
+
+            if (requestPath == "/v1/files/content")
+            {
+                return Task.FromResult(ContentResponse(content, wrongSha));
+            }
+
+            throw new InvalidOperationException($"unexpected request: {request.Method} {requestPath}");
+        }
+    }
+
+    private static HttpResponseMessage NodeJsonResponse(string path, bool isFolder, int size, string? sha256) =>
+        JsonResponse(NodeJsonText(path, isFolder, size, sha256));
+
+    private static string NodeJsonText(string path, bool isFolder, int size, string? sha256)
+    {
+        var name = path[(path.LastIndexOf('/') + 1)..];
+        var kind = isFolder ? "folder" : "file";
+        var shaJson = sha256 is null ? "null" : $"\"{sha256}\"";
+        return $$"""
+            {"path":"{{path}}","name":"{{name}}","kind":"{{kind}}","size":{{size}},"sha256":{{shaJson}},"md5":null,"etag":"\"e\"","contentType":"application/octet-stream","createdAt":"2026-01-01T00:00:00Z","modifiedAt":"2026-01-01T00:00:00Z","partition":null,"blobId":null,"canonical":{{(isFolder ? "false" : "true")}},"refCount":{{(isFolder ? 0 : 1)}},"integrity":"ok","state":"live"}
+            """;
+    }
+
+    private static HttpResponseMessage JsonResponse(string json) =>
+        new(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+
+    private static HttpResponseMessage ContentResponse(byte[] content, string wrongSha)
+    {
+        var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(content) };
+        response.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        response.Content.Headers.LastModified = DateTimeOffset.UtcNow;
+        response.Headers.ETag = new EntityTagHeaderValue("\"e\"");
+        response.Headers.Add("X-Psps-Sha256", wrongSha);
+        return response;
+    }
 }

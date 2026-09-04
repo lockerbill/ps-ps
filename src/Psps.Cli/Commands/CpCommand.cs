@@ -168,6 +168,7 @@ public static class CpCommand
                 Directory.CreateDirectory(Path.Combine(destRoot, rel.Replace('/', Path.DirectorySeparatorChar)));
             }
 
+            var mismatchCount = 0;
             foreach (var node in items.Where(n => n.Kind == "file"))
             {
                 var rel = node.Path[prefixLength..].TrimStart('/');
@@ -178,7 +179,18 @@ public static class CpCommand
                     Directory.CreateDirectory(parent);
                 }
 
-                await DownloadFileAsync(ctx, client, VirtualPath.Parse(node.Path), localFile, verifySha, ct).ConfigureAwait(false);
+                var fileMismatch = await DownloadFileAsync(ctx, client, VirtualPath.Parse(node.Path), localFile, verifySha, ct).ConfigureAwait(false);
+                if (fileMismatch)
+                {
+                    ctx.Env.Err.WriteLine($"error: sha256 mismatch for '{node.Path}'.");
+                    DeleteQuietly(localFile);
+                    mismatchCount++;
+                }
+            }
+
+            if (mismatchCount > 0)
+            {
+                return ExitCodes.Generic;
             }
 
             ctx.Env.Out.WriteLine($"copied {remoteSrc.Path.Value} to '{destRoot}'");
@@ -195,12 +207,32 @@ public static class CpCommand
         var mismatch = await DownloadFileAsync(ctx, client, remoteSrc.Path, localTarget, verifySha, ct).ConfigureAwait(false);
         if (mismatch)
         {
-            ctx.Env.Err.WriteLine($"error: SHA-256 mismatch downloading '{remoteSrc.Path.Value}'.");
+            ctx.Env.Err.WriteLine($"error: sha256 mismatch for '{remoteSrc.Path.Value}'.");
+            DeleteQuietly(localTarget);
             return ExitCodes.Generic;
         }
 
         ctx.Env.Out.WriteLine($"copied {remoteSrc.Path.Value} to '{localTarget}'");
         return ExitCodes.Ok;
+    }
+
+    /// <summary>Best-effort cleanup of a partially- or wholly-written local file whose content failed
+    /// <c>--sha256</c> verification — never leave corrupt bytes behind under the requested name.</summary>
+    private static void DeleteQuietly(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
     }
 
     /// <summary>Downloads one file, streaming straight to disk. Returns true only when

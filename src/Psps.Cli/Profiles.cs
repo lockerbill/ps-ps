@@ -128,7 +128,15 @@ public static class Profiles
         var dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir))
         {
-            Directory.CreateDirectory(dir);
+            if (OperatingSystem.IsWindows())
+            {
+                Directory.CreateDirectory(dir);
+            }
+            else
+            {
+                // 0700: only the owner can list or enter the directory holding the (0600) profiles file.
+                Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
         }
 
         var sb = new StringBuilder();
@@ -139,7 +147,7 @@ public static class Profiles
 
         foreach (var pair in file.Profiles.OrderBy(p => p.Key, StringComparer.Ordinal))
         {
-            sb.Append('\n').Append("[profiles.").Append(pair.Key).Append(']').Append('\n');
+            sb.Append('\n').Append("[profiles.").Append(QuoteTableKey(pair.Key)).Append(']').Append('\n');
             if (pair.Value.Server is not null)
             {
                 sb.Append("server = ").Append(Quote(pair.Value.Server)).Append('\n');
@@ -151,18 +159,43 @@ public static class Profiles
             }
         }
 
-        File.WriteAllText(path, sb.ToString());
+        // Write to a sibling temp file in the same directory first (so the rename below is same-filesystem,
+        // hence atomic), chmod *that* file on Unix, and only then rename it over the real path — a reader (or
+        // a crash) can never observe a partially-written file, nor a window where the profiles file
+        // (containing a plaintext API key) briefly exists at the platform's default, non-0600 permissions.
+        var tempPath = path + ".tmp-" + Guid.NewGuid().ToString("N");
+        File.WriteAllText(tempPath, sb.ToString());
 
         if (!OperatingSystem.IsWindows())
         {
-            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            File.SetUnixFileMode(tempPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
+
+        File.Move(tempPath, path, overwrite: true);
     }
 
     private static string Quote(string value)
     {
         var escaped = value.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal);
         return $"\"{escaped}\"";
+    }
+
+    /// <summary>A bare TOML key needs no quotes only when every character is <c>[A-Za-z0-9_-]</c> — anything
+    /// else (spaces, dots, unicode, ...) must be quoted or the emitted <c>[profiles.&lt;name&gt;]</c> line
+    /// would not round-trip through <see cref="Load"/> (dots in particular would be read back as a nested
+    /// table path). <see cref="Load"/> already unquotes table names unconditionally, so no read-side change is
+    /// needed.</summary>
+    private static string QuoteTableKey(string name)
+    {
+        foreach (var ch in name)
+        {
+            if (!(char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-'))
+            {
+                return Quote(name);
+            }
+        }
+
+        return name;
     }
 
     private static string Unquote(string value)
