@@ -1,0 +1,365 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Psps.Core.Abstractions.Storage;
+
+namespace Psps.Client;
+
+/// <summary>Options for <see cref="PspsClient.UploadAsync"/> (contracts.md "CLI shapes" / Task 7 brief).</summary>
+public sealed record UploadOptions(
+    string? ContentType = null,
+    DateTimeOffset? Mtime = null,
+    string? Sha256 = null,
+    string? Partition = null,
+    bool FailIfExists = false);
+
+/// <summary>Result of a successful download: <paramref name="Content"/> is owned by the caller and MUST be
+/// disposed — disposing it also disposes the underlying <see cref="HttpResponseMessage"/>.</summary>
+public sealed record DownloadResponse(
+    Stream Content,
+    long Length,
+    string ETag,
+    string Sha256,
+    string Partition,
+    string ContentType,
+    DateTimeOffset LastModified,
+    bool IsPartial);
+
+/// <summary>Result of a successful upload.</summary>
+public sealed record UploadResult(NodeModel Node, bool Created);
+
+/// <summary>Typed REST client for ps-ps (Task 7 brief / contracts.md "CLI shapes"). The caller owns
+/// <paramref name="http"/> — set its <see cref="HttpClient.BaseAddress"/> and bearer token before use (or use
+/// <see cref="CreateHttpClient"/>) and dispose it when done. Every non-2xx response throws
+/// <see cref="PspsApiException"/>.</summary>
+public sealed class PspsClient(HttpClient http)
+{
+    /// <summary>Builds an <see cref="HttpClient"/> pointed at <paramref name="server"/> with the given bearer
+    /// <paramref name="key"/> (no <c>Authorization</c> header when null or empty).</summary>
+    public static HttpClient CreateHttpClient(string server, string? key)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(server);
+
+        var baseAddress = server.EndsWith('/') ? server : server + "/";
+        var client = new HttpClient { BaseAddress = new Uri(baseAddress) };
+        if (!string.IsNullOrEmpty(key))
+        {
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        }
+
+        return client;
+    }
+
+    public Task<StatusModel> GetStatusAsync(CancellationToken ct) =>
+        SendJsonAsync<StatusModel>(HttpMethod.Get, "v1/status", null, ct);
+
+    public Task<PageModel<NodeModel>> ListAsync(string path, bool recursive, string? cursor, int? limit, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+
+        var uri = $"v1/files?path={Uri.EscapeDataString(path)}&recursive={(recursive ? "true" : "false")}";
+        if (cursor is not null)
+        {
+            uri += $"&cursor={Uri.EscapeDataString(cursor)}";
+        }
+
+        if (limit is not null)
+        {
+            uri += $"&limit={limit.Value.ToString(CultureInfo.InvariantCulture)}";
+        }
+
+        return SendJsonAsync<PageModel<NodeModel>>(HttpMethod.Get, uri, null, ct);
+    }
+
+    public Task<NodeModel> StatAsync(string path, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        return SendJsonAsync<NodeModel>(HttpMethod.Get, StatUri(path), null, ct);
+    }
+
+    /// <summary>Streams a file's content. The returned <see cref="DownloadResponse.Content"/> uses
+    /// <see cref="HttpCompletionOption.ResponseHeadersRead"/> so the body is never buffered in memory; the
+    /// caller MUST dispose it.</summary>
+    public async Task<DownloadResponse> DownloadAsync(string path, ByteRange? range, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, ContentUri(path));
+        if (range is { } r)
+        {
+            request.Headers.Range = new RangeHeaderValue(r.Start, r.End);
+        }
+
+        var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            using (response)
+            {
+                await ThrowApiExceptionAsync(response, ct).ConfigureAwait(false);
+            }
+        }
+
+        var isPartial = response.StatusCode == HttpStatusCode.PartialContent;
+        var length = response.Content.Headers.ContentLength ?? 0;
+        var etag = response.Headers.ETag?.Tag ?? "";
+        var sha256 = GetHeader(response.Headers, "X-Psps-Sha256") ?? "";
+        var partition = GetHeader(response.Headers, "X-Psps-Partition") ?? "";
+        var contentType = response.Content.Headers.ContentType?.ToString() ?? "application/octet-stream";
+        var lastModified = response.Content.Headers.LastModified ?? DateTimeOffset.UtcNow;
+
+        var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        return new DownloadResponse(new ResponseOwnedStream(stream, response), length, etag, sha256, partition, contentType, lastModified, isPartial);
+    }
+
+    /// <summary>Single-shot upload (M1; resumable arrives in M3 per constraints.md). Streams
+    /// <paramref name="content"/> without buffering it whole; <paramref name="length"/> is sent as
+    /// <c>Content-Length</c> (required — the server returns 411 without it).</summary>
+    public async Task<UploadResult> UploadAsync(string path, Stream content, long length, UploadOptions options, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        ArgumentNullException.ThrowIfNull(content);
+        ArgumentNullException.ThrowIfNull(options);
+
+        using var request = new HttpRequestMessage(HttpMethod.Put, ContentUri(path));
+        var streamContent = new StreamContent(content);
+        streamContent.Headers.ContentLength = length;
+        if (options.ContentType is not null)
+        {
+            streamContent.Headers.ContentType = MediaTypeHeaderValue.Parse(options.ContentType);
+        }
+
+        request.Content = streamContent;
+
+        if (options.Sha256 is not null)
+        {
+            request.Headers.Add("X-Psps-Sha256", options.Sha256);
+        }
+
+        if (options.Partition is not null)
+        {
+            request.Headers.Add("X-Psps-Partition", options.Partition);
+        }
+
+        if (options.Mtime is not null)
+        {
+            request.Headers.Add("X-Psps-Mtime", options.Mtime.Value.ToString("O", CultureInfo.InvariantCulture));
+        }
+
+        if (options.FailIfExists)
+        {
+            request.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
+        }
+
+        using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            await ThrowApiExceptionAsync(response, ct).ConfigureAwait(false);
+        }
+
+        var node = await ReadJsonAsync<NodeModel>(response, ct).ConfigureAwait(false);
+        return new UploadResult(node, response.StatusCode == HttpStatusCode.Created);
+    }
+
+    public Task<NodeModel> MoveAsync(string from, string to, bool overwrite, CancellationToken ct) =>
+        SendJsonAsync<NodeModel>(HttpMethod.Post, "v1/files/move", new { from, to, overwrite }, ct);
+
+    public Task<NodeModel> CopyAsync(string from, string to, bool overwrite, CancellationToken ct) =>
+        SendJsonAsync<NodeModel>(HttpMethod.Post, "v1/files/copy", new { from, to, overwrite }, ct);
+
+    /// <summary>mkdir -p (idempotent): <c>Created</c> is false when the folder already existed.</summary>
+    public async Task<(NodeModel Node, bool Created)> MkdirAsync(string path, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, "v1/folders")
+        {
+            Content = JsonContent.Create(new { path }, options: ClientJson.Options),
+        };
+
+        using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            await ThrowApiExceptionAsync(response, ct).ConfigureAwait(false);
+        }
+
+        var node = await ReadJsonAsync<NodeModel>(response, ct).ConfigureAwait(false);
+        return (node, response.StatusCode == HttpStatusCode.Created);
+    }
+
+    public async Task DeleteAsync(string path, bool recursive, bool permanent, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+
+        var uri = $"v1/files?path={Uri.EscapeDataString(path)}&recursive={(recursive ? "true" : "false")}&permanent={(permanent ? "true" : "false")}";
+        using var response = await http.DeleteAsync(uri, ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            await ThrowApiExceptionAsync(response, ct).ConfigureAwait(false);
+        }
+    }
+
+    public Task<IReadOnlyList<PartitionModel>> ListPartitionsAsync(CancellationToken ct) =>
+        SendJsonAsync<IReadOnlyList<PartitionModel>>(HttpMethod.Get, "v1/partitions", null, ct);
+
+    public Task<PartitionModel> GetPartitionAsync(string idOrName, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(idOrName);
+        return SendJsonAsync<PartitionModel>(HttpMethod.Get, $"v1/partitions/{Uri.EscapeDataString(idOrName)}", null, ct);
+    }
+
+    public Task<PartitionModel> AddPartitionAsync(PartitionCreateModel create, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(create);
+        return SendJsonAsync<PartitionModel>(HttpMethod.Post, "v1/partitions", create, ct);
+    }
+
+    public async Task RemovePartitionAsync(string idOrName, bool force, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(idOrName);
+
+        var uri = $"v1/partitions/{Uri.EscapeDataString(idOrName)}?force={(force ? "true" : "false")}";
+        using var response = await http.DeleteAsync(uri, ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            await ThrowApiExceptionAsync(response, ct).ConfigureAwait(false);
+        }
+    }
+
+    public Task<IReadOnlyList<ApiKeyModel>> ListKeysAsync(CancellationToken ct) =>
+        SendJsonAsync<IReadOnlyList<ApiKeyModel>>(HttpMethod.Get, "v1/auth/keys", null, ct);
+
+    public async Task<CreatedKeyModel> CreateKeyAsync(string name, string scope, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(scope);
+
+        var wire = await SendJsonAsync<ApiKeyWireModel>(HttpMethod.Post, "v1/auth/keys", new { name, scope }, ct).ConfigureAwait(false);
+        return new CreatedKeyModel(wire.ToModel(), wire.Token ?? throw new PspsApiException(HttpStatusCode.OK, "Internal", "create-key response had no token", null, null));
+    }
+
+    public async Task RevokeKeyAsync(string id, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+
+        using var response = await http.DeleteAsync($"v1/auth/keys/{Uri.EscapeDataString(id)}", ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            await ThrowApiExceptionAsync(response, ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<T> SendJsonAsync<T>(HttpMethod method, string uri, object? body, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(method, uri);
+        if (body is not null)
+        {
+            request.Content = JsonContent.Create(body, options: ClientJson.Options);
+        }
+
+        using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            await ThrowApiExceptionAsync(response, ct).ConfigureAwait(false);
+        }
+
+        return await ReadJsonAsync<T>(response, ct).ConfigureAwait(false);
+    }
+
+    private static async Task<T> ReadJsonAsync<T>(HttpResponseMessage response, CancellationToken ct)
+    {
+        var result = await response.Content.ReadFromJsonAsync<T>(ClientJson.Options, ct).ConfigureAwait(false);
+        return result ?? throw new PspsApiException(response.StatusCode, "Internal", "empty response body", null, null);
+    }
+
+    /// <summary>Parses the FS §15 error envelope and throws <see cref="PspsApiException"/>; never returns.
+    /// When the body is not a valid envelope, falls back to <c>"Http&lt;status&gt;"</c> with the raw body (or
+    /// reason phrase) as the message.</summary>
+    private static async Task ThrowApiExceptionAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+
+        ErrorEnvelope? envelope = null;
+        try
+        {
+            envelope = JsonSerializer.Deserialize<ErrorEnvelope>(body, ClientJson.Options);
+        }
+        catch (JsonException)
+        {
+            // Not a JSON envelope (proxy error page, empty body, ...) — fall through to the generic case below.
+        }
+
+        if (envelope?.Error is { } error)
+        {
+            throw new PspsApiException(response.StatusCode, error.Code, error.Message, error.Details, error.RequestId);
+        }
+
+        var code = $"Http{(int)response.StatusCode}";
+        var message = string.IsNullOrWhiteSpace(body) ? response.ReasonPhrase ?? code : body;
+        throw new PspsApiException(response.StatusCode, code, message, null, null);
+    }
+
+    private static string? GetHeader(HttpResponseHeaders headers, string name) =>
+        headers.TryGetValues(name, out var values) ? values.FirstOrDefault() : null;
+
+    private static string ContentUri(string path) => $"v1/files/content?path={Uri.EscapeDataString(path)}";
+
+    private static string StatUri(string path) => $"v1/files/stat?path={Uri.EscapeDataString(path)}";
+}
+
+/// <summary>Wraps an <see cref="HttpContent"/> stream so disposing it also disposes the owning
+/// <see cref="HttpResponseMessage"/> — the caller of <see cref="PspsClient.DownloadAsync"/> only ever sees one
+/// disposable (<c>DownloadResponse.Content</c>).</summary>
+internal sealed class ResponseOwnedStream(Stream inner, HttpResponseMessage response) : Stream
+{
+    public override bool CanRead => true;
+
+    public override bool CanSeek => false;
+
+    public override bool CanWrite => false;
+
+    public override long Length => throw new NotSupportedException();
+
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    public override void Flush() => inner.Flush();
+
+    public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+
+    public override int Read(Span<byte> buffer) => inner.Read(buffer);
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+        inner.ReadAsync(buffer, offset, count, cancellationToken);
+
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+        inner.ReadAsync(buffer, cancellationToken);
+
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            inner.Dispose();
+            response.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        await inner.DisposeAsync().ConfigureAwait(false);
+        response.Dispose();
+        await base.DisposeAsync().ConfigureAwait(false);
+    }
+}

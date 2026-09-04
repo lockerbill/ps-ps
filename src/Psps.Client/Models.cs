@@ -1,0 +1,112 @@
+using System.Text.Json.Nodes;
+
+namespace Psps.Client;
+
+/// <summary>Mirrors the server's <c>PartitionRefJson</c> (Psps.Server.Api.Rest.NodeJson).</summary>
+public sealed record PartitionRefModel(string Id, string Name);
+
+/// <summary>Mirrors the server's Node JSON exactly (FS §13, Psps.Server.Api.Rest.NodeJson).</summary>
+public sealed record NodeModel(
+    string Path,
+    string Name,
+    string Kind,
+    long Size,
+    string? Sha256,
+    string? Md5,
+    string? Etag,
+    string? ContentType,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset ModifiedAt,
+    PartitionRefModel? Partition,
+    string? BlobId,
+    bool Canonical,
+    int RefCount,
+    string Integrity,
+    string State);
+
+/// <summary>Mirrors <c>ListResponseJson</c>: <c>{ items, nextCursor }</c>.</summary>
+public sealed record PageModel<T>(IReadOnlyList<T> Items, string? NextCursor);
+
+/// <summary>Mirrors <c>PartitionHealthJson</c>.</summary>
+public sealed record PartitionHealthModel(bool Ok, DateTimeOffset? CheckedAt, string? Error, bool AuthFailure);
+
+/// <summary>Mirrors <c>PartitionJson</c>.</summary>
+public sealed record PartitionModel(
+    string Id,
+    string Name,
+    string Provider,
+    string Root,
+    string State,
+    long? CapacityBytes,
+    long UsedBytes,
+    long ReservedBytes,
+    long? ProviderUsedBytes,
+    long HeadroomBytes,
+    double HeadroomPercent,
+    int Priority,
+    IReadOnlyList<string> Tags,
+    JsonObject Config,
+    PartitionHealthModel Health,
+    bool Drained,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt);
+
+/// <summary>Request body for <c>POST /v1/partitions</c>.</summary>
+public sealed record PartitionCreateModel(
+    string Name,
+    string Provider,
+    string? Root,
+    JsonObject Config,
+    IReadOnlyList<string>? Tags,
+    int? Priority);
+
+/// <summary>Mirrors <c>ApiKeyJson</c> without the one-time <c>token</c> field (never present after creation).</summary>
+public sealed record ApiKeyModel(
+    string Id,
+    string Name,
+    string Prefix,
+    string Scope,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? LastUsedAt,
+    DateTimeOffset? RevokedAt);
+
+/// <summary>Result of <c>POST /v1/auth/keys</c>: the key row plus the one-time plaintext token.</summary>
+public sealed record CreatedKeyModel(ApiKeyModel Key, string Token);
+
+/// <summary>Wire shape for the create-key response only, which additionally carries <c>token</c> — kept
+/// internal so callers can never accidentally hold onto a model type that might carry a token.</summary>
+internal sealed record ApiKeyWireModel(
+    string Id,
+    string Name,
+    string Prefix,
+    string Scope,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? LastUsedAt,
+    DateTimeOffset? RevokedAt,
+    string? Token)
+{
+    public ApiKeyModel ToModel() => new(Id, Name, Prefix, Scope, CreatedAt, LastUsedAt, RevokedAt);
+}
+
+/// <summary>Mirrors <c>StatusTotalsJson</c>.</summary>
+public sealed record StatusTotalsModel(long CapacityBytes, long UsedBytes, long? FreeBytes, int Partitions);
+
+/// <summary>Mirrors <c>StatusPartitionJson</c>.</summary>
+public sealed record StatusPartitionModel(
+    string Id,
+    string Name,
+    string Provider,
+    string State,
+    long? CapacityBytes,
+    long UsedBytes,
+    long? FreeBytes,
+    PartitionHealthModel Health);
+
+/// <summary>Mirrors <c>StatusJson</c>.</summary>
+public sealed record StatusModel(string Version, StatusTotalsModel Totals, IReadOnlyList<StatusPartitionModel> Partitions);
+
+/// <summary>Mirrors the FS §15 error envelope's inner <c>error</c> object.</summary>
+public sealed record ErrorEnvelope(ErrorBodyModel Error);
+
+/// <summary>Mirrors <c>ErrorBodyJson</c>.</summary>
+public sealed record ErrorBodyModel(string Code, string Message, System.Text.Json.JsonElement? Details, string RequestId);

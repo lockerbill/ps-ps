@@ -1,0 +1,404 @@
+using System.Text.Json;
+using FluentAssertions;
+using Psps.Cli;
+using Psps.Core.Ids;
+
+namespace Psps.Server.Tests.Cli;
+
+/// <summary>End-to-end CLI tests (task-7-brief.md): drives <see cref="Program.RunAsync"/> in-process against a
+/// real <see cref="PspsFactory"/> server, through a <see cref="CliEnvironment"/> whose
+/// <see cref="CliEnvironment.HttpClientFactory"/> hands back <c>factory.CreateClient(key)</c> (the server URL
+/// argument is ignored — a sentinel "http://test" satisfies connection resolution) and whose
+/// <see cref="TextWriter"/>s are <see cref="StringWriter"/>s so output can be asserted precisely.</summary>
+public sealed class CliTests : IAsyncLifetime
+{
+    private PspsFactory _factory = null!;
+    private CliHarness _cli = null!;
+
+    public async ValueTask InitializeAsync()
+    {
+        _factory = await PspsFactory.CreateAsync();
+        _cli = new CliHarness(_factory);
+    }
+
+    public async ValueTask DisposeAsync() => await _factory.DisposeAsync();
+
+    [Fact]
+    public async Task Mkdir_creates_a_folder()
+    {
+        var result = await _cli.RunAsync("mkdir", "ps:/vol");
+        result.Exit.Should().Be(ExitCodes.Ok);
+        result.Out.Should().Contain("created");
+
+        var stat = await _cli.RunAsync("stat", "ps:/vol");
+        stat.Exit.Should().Be(ExitCodes.Ok);
+        stat.Out.Should().Contain("kind: folder");
+    }
+
+    [Fact]
+    public async Task Mkdir_is_idempotent()
+    {
+        (await _cli.RunAsync("mkdir", "ps:/vol")).Exit.Should().Be(ExitCodes.Ok);
+        var second = await _cli.RunAsync("mkdir", "ps:/vol");
+        second.Exit.Should().Be(ExitCodes.Ok);
+        second.Out.Should().Contain("already exists");
+    }
+
+    [Fact]
+    public async Task Cp_uploads_a_local_file_to_a_remote_path()
+    {
+        var bytes = RandomBytes(64 * 1024);
+        var localFile = WriteTempFile(bytes);
+        try
+        {
+            var cp = await _cli.RunAsync("cp", localFile, "ps:/vol/upload.bin");
+            cp.Exit.Should().Be(ExitCodes.Ok);
+
+            using var raw = _factory.CreateClient();
+            var downloaded = await raw.GetByteArrayAsync("/v1/files/content?path=" + Uri.EscapeDataString("/vol/upload.bin"), TestContext.Current.CancellationToken);
+            downloaded.Should().Equal(bytes);
+        }
+        finally
+        {
+            File.Delete(localFile);
+        }
+    }
+
+    [Fact]
+    public async Task Ls_lists_top_level_folders()
+    {
+        await _cli.RunAsync("mkdir", "ps:/photos");
+        var ls = await _cli.RunAsync("ls", "ps:/");
+        ls.Exit.Should().Be(ExitCodes.Ok);
+        ls.Out.Should().Contain("photos/");
+    }
+
+    [Fact]
+    public async Task Ls_long_form_prints_size_mtime_and_name_columns()
+    {
+        var bytes = RandomBytes(1024);
+        await UploadBytesAsync("/vol/sized.bin", bytes);
+
+        var ls = await _cli.RunAsync("ls", "-l", "ps:/vol");
+        ls.Exit.Should().Be(ExitCodes.Ok);
+        ls.Out.Should().Contain("1024");
+        ls.Out.Should().Contain("sized.bin");
+    }
+
+    [Fact]
+    public async Task Ls_recursive_prints_full_paths()
+    {
+        await UploadBytesAsync("/vol/nested/deep.bin", RandomBytes(16));
+
+        var ls = await _cli.RunAsync("ls", "-R", "ps:/vol");
+        ls.Exit.Should().Be(ExitCodes.Ok);
+        ls.Out.Should().Contain("/vol/nested/deep.bin");
+    }
+
+    [Fact]
+    public async Task Stat_prints_key_value_metadata()
+    {
+        await UploadBytesAsync("/vol/stat-me.bin", RandomBytes(32));
+
+        var stat = await _cli.RunAsync("stat", "ps:/vol/stat-me.bin");
+        stat.Exit.Should().Be(ExitCodes.Ok);
+        stat.Out.Should().Contain("path: /vol/stat-me.bin");
+        stat.Out.Should().Contain("kind: file");
+        stat.Out.Should().Contain("size: 32");
+    }
+
+    [Fact]
+    public async Task Cat_writes_exact_bytes_to_stdout()
+    {
+        var bytes = RandomBytes(4096);
+        await UploadBytesAsync("/vol/cat-me.bin", bytes);
+
+        var result = await _cli.RunAsync("cat", "ps:/vol/cat-me.bin");
+        result.Exit.Should().Be(ExitCodes.Ok);
+        result.Stdout.Should().Equal(bytes);
+    }
+
+    [Fact]
+    public async Task Mv_moves_a_file()
+    {
+        await UploadBytesAsync("/vol/before.bin", RandomBytes(16));
+
+        var mv = await _cli.RunAsync("mv", "ps:/vol/before.bin", "ps:/vol/after.bin");
+        mv.Exit.Should().Be(ExitCodes.Ok);
+
+        (await _cli.RunAsync("stat", "ps:/vol/before.bin")).Exit.Should().Be(ExitCodes.NotFound);
+        (await _cli.RunAsync("stat", "ps:/vol/after.bin")).Exit.Should().Be(ExitCodes.Ok);
+    }
+
+    [Fact]
+    public async Task Cp_downloads_a_remote_file_to_a_local_path()
+    {
+        var bytes = RandomBytes(8192);
+        await UploadBytesAsync("/vol/download-me.bin", bytes);
+
+        var localDir = Path.Combine(Path.GetTempPath(), "psps-tests", "cli-local-" + Ulid.NewString());
+        Directory.CreateDirectory(localDir);
+        var localFile = Path.Combine(localDir, "downloaded.bin");
+        try
+        {
+            var cp = await _cli.RunAsync("cp", "ps:/vol/download-me.bin", localFile);
+            cp.Exit.Should().Be(ExitCodes.Ok);
+            File.ReadAllBytes(localFile).Should().Equal(bytes);
+        }
+        finally
+        {
+            Directory.Delete(localDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Cp_recursive_round_trips_a_local_tree_through_remote_and_back()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "psps-tests", "cli-tree-" + Ulid.NewString());
+        var srcDir = Path.Combine(root, "src", "tree");
+        Directory.CreateDirectory(Path.Combine(srcDir, "sub"));
+
+        var fileA = RandomBytes(2048);
+        var fileB = RandomBytes(500);
+        File.WriteAllBytes(Path.Combine(srcDir, "a.bin"), fileA);
+        File.WriteAllBytes(Path.Combine(srcDir, "sub", "b.bin"), fileB);
+
+        try
+        {
+            // "ps:/treeup" does not exist yet, so cp -r renames into it (standard cp -r semantics): contents
+            // of srcDir land directly under /treeup, not /treeup/tree.
+            var up = await _cli.RunAsync("cp", "-r", srcDir, "ps:/treeup");
+            up.Exit.Should().Be(ExitCodes.Ok);
+
+            var down = await _cli.RunAsync("cp", "-r", "ps:/treeup", Path.Combine(root, "down"));
+            down.Exit.Should().Be(ExitCodes.Ok);
+
+            File.ReadAllBytes(Path.Combine(root, "down", "a.bin")).Should().Equal(fileA);
+            File.ReadAllBytes(Path.Combine(root, "down", "sub", "b.bin")).Should().Equal(fileB);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Rm_deletes_a_file()
+    {
+        await UploadBytesAsync("/vol/delete-me.bin", RandomBytes(16));
+
+        var rm = await _cli.RunAsync("rm", "ps:/vol/delete-me.bin");
+        rm.Exit.Should().Be(ExitCodes.Ok);
+
+        (await _cli.RunAsync("stat", "ps:/vol/delete-me.bin")).Exit.Should().Be(ExitCodes.NotFound);
+    }
+
+    [Fact]
+    public async Task Json_flag_produces_parseable_json()
+    {
+        await UploadBytesAsync("/vol/json-me.bin", RandomBytes(8));
+
+        var result = await _cli.RunAsync("stat", "--json", "ps:/vol/json-me.bin");
+        result.Exit.Should().Be(ExitCodes.Ok);
+        var act = () => JsonDocument.Parse(result.Out);
+        act.Should().NotThrow();
+    }
+
+    [Fact]
+    public async Task Stat_on_a_missing_path_exits_3()
+    {
+        var result = await _cli.RunAsync("stat", "ps:/vol/does-not-exist.bin");
+        result.Exit.Should().Be(ExitCodes.NotFound);
+    }
+
+    [Fact]
+    public async Task A_bad_key_exits_6()
+    {
+        var result = await _cli.RunAsync("status", "--key", "not-a-real-key");
+        result.Exit.Should().Be(ExitCodes.Auth);
+    }
+
+    [Fact]
+    public async Task An_unknown_option_exits_2()
+    {
+        var result = await _cli.RunAsync("ls", "--not-a-real-option");
+        result.Exit.Should().Be(ExitCodes.Usage);
+    }
+
+    [Fact]
+    public async Task Partition_add_list_show_remove_round_trip()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "psps-tests", "cli-partition-" + Ulid.NewString());
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var add = await _cli.RunAsync("partition", "add", "localfs", "--name", "cli-part", "--path", dir, "--capacity", "10MiB");
+            add.Exit.Should().Be(ExitCodes.Ok);
+            add.Out.Should().Contain("cli-part");
+
+            var list = await _cli.RunAsync("partition", "list");
+            list.Exit.Should().Be(ExitCodes.Ok);
+            list.Out.Should().Contain("cli-part");
+
+            var show = await _cli.RunAsync("partition", "show", "cli-part");
+            show.Exit.Should().Be(ExitCodes.Ok);
+            show.Out.Should().Contain("name: cli-part");
+            show.Out.Should().Contain("provider: localfs");
+
+            var remove = await _cli.RunAsync("partition", "remove", "cli-part");
+            remove.Exit.Should().Be(ExitCodes.Ok);
+
+            var showAfter = await _cli.RunAsync("partition", "show", "cli-part");
+            showAfter.Exit.Should().Be(ExitCodes.NotFound);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Auth_key_create_prints_a_token_once_and_list_shows_only_the_prefix()
+    {
+        var create = await _cli.RunAsync("auth", "key", "create", "--name", "cli-created", "--scope", "ro");
+        create.Exit.Should().Be(ExitCodes.Ok);
+        create.Out.Should().Contain("psps_");
+
+        var list = await _cli.RunAsync("auth", "key", "list");
+        list.Exit.Should().Be(ExitCodes.Ok);
+        list.Out.Should().Contain("cli-created");
+        list.Out.Should().NotContain("psps_");
+    }
+
+    [Fact]
+    public async Task Auth_key_revoke_marks_a_key_revoked()
+    {
+        var create = await _cli.RunAsync("auth", "key", "create", "--name", "to-revoke", "--scope", "ro", "--json");
+        create.Exit.Should().Be(ExitCodes.Ok);
+        using var doc = JsonDocument.Parse(create.Out);
+        var id = doc.RootElement.GetProperty("key").GetProperty("id").GetString()!;
+
+        var revoke = await _cli.RunAsync("auth", "key", "revoke", id);
+        revoke.Exit.Should().Be(ExitCodes.Ok);
+
+        var list = await _cli.RunAsync("auth", "key", "list", "--json");
+        using var listDoc = JsonDocument.Parse(list.Out);
+        var revoked = listDoc.RootElement.EnumerateArray().First(e => e.GetProperty("id").GetString() == id);
+        revoked.GetProperty("revokedAt").ValueKind.Should().NotBe(JsonValueKind.Null);
+    }
+
+    [Fact]
+    public async Task Auth_key_create_with_data_dir_bootstraps_without_contacting_a_server()
+    {
+        // A fresh data directory, not the running factory's own — the factory's server keeps its psps.db
+        // open for the lifetime of the test class, and a second concurrent SQLite writer against the exact
+        // same file has been flaky on Windows in this suite; a fresh dir sidesteps that entirely while still
+        // exercising the same "no server, filesystem access only" bootstrap path (FS §12.3).
+        var dataDir = Path.Combine(Path.GetTempPath(), "psps-tests", "cli-bootstrap-" + Ulid.NewString());
+        Directory.CreateDirectory(dataDir);
+        try
+        {
+            var noServerCli = new CliHarness(httpClientFactory: (_, _) => throw new InvalidOperationException("no server should be contacted for a --data-dir bootstrap"));
+            var result = await noServerCli.RunWithoutServerArgAsync("auth", "key", "create", "--name", "bootstrap", "--scope", "admin", "--data-dir", dataDir);
+
+            result.Exit.Should().Be(ExitCodes.Ok);
+            result.Out.Should().Contain("psps_");
+        }
+        finally
+        {
+            await DeleteDataDirWithRetriesAsync(dataDir);
+        }
+    }
+
+    /// <summary>Mirrors <see cref="PspsFactory"/>'s own teardown: Microsoft.Data.Sqlite pools native
+    /// connections process-wide by connection string, so the CLI's own <c>AddPspsIndex</c> service provider
+    /// disposing does not by itself release the OS file lock on <c>psps.db</c> on Windows.</summary>
+    private static async Task DeleteDataDirWithRetriesAsync(string dataDir)
+    {
+        const int maxAttempts = 10;
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            try
+            {
+                Directory.Delete(dataDir, recursive: true);
+                return;
+            }
+            catch (Exception ex) when (attempt < maxAttempts && ex is IOException or UnauthorizedAccessException)
+            {
+                await Task.Delay(200);
+            }
+        }
+    }
+
+    private async Task UploadBytesAsync(string path, byte[] bytes)
+    {
+        using var raw = _factory.CreateClient();
+        using var content = new ByteArrayContent(bytes);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+        using var response = await raw.PutAsync("/v1/files/content?path=" + Uri.EscapeDataString(path), content, TestContext.Current.CancellationToken);
+        response.EnsureSuccessStatusCode();
+    }
+
+    private static byte[] RandomBytes(int length)
+    {
+        var bytes = new byte[length];
+        Random.Shared.NextBytes(bytes);
+        return bytes;
+    }
+
+    private static string WriteTempFile(byte[] bytes)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "psps-tests");
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "cli-upload-" + Ulid.NewString() + ".bin");
+        File.WriteAllBytes(path, bytes);
+        return path;
+    }
+
+    /// <summary>Wraps <see cref="Program.RunAsync"/> with a fresh <see cref="CliEnvironment"/> per call (its
+    /// own <see cref="StringWriter"/>s and stdout <see cref="MemoryStream"/>), a private temp profiles file,
+    /// and a "--server http://test" prefix so connection resolution succeeds without ever needing a real URL —
+    /// <see cref="PspsFactory"/> is reached purely through <see cref="CliEnvironment.HttpClientFactory"/>.</summary>
+    private sealed class CliHarness
+    {
+        private readonly Func<string, string?, HttpClient> _httpClientFactory;
+        private readonly string _profilesPath;
+
+        public CliHarness(PspsFactory factory)
+            : this((_, key) => factory.CreateClient(key))
+        {
+        }
+
+        public CliHarness(Func<string, string?, HttpClient> httpClientFactory)
+        {
+            _httpClientFactory = httpClientFactory;
+            _profilesPath = Path.Combine(Path.GetTempPath(), "psps-tests", "cli-profiles-" + Ulid.NewString() + ".toml");
+        }
+
+        public Task<CliResult> RunAsync(params string[] args) =>
+            RunWithoutServerArgAsync(["--server", "http://test", .. args]);
+
+        public async Task<CliResult> RunWithoutServerArgAsync(params string[] args)
+        {
+            var outWriter = new StringWriter();
+            var errWriter = new StringWriter();
+            var stdout = new MemoryStream();
+
+            var env = new CliEnvironment(
+                outWriter,
+                errWriter,
+                _httpClientFactory,
+                _profilesPath,
+                new Dictionary<string, string?>(StringComparer.Ordinal),
+                IsInteractive: false,
+                () => stdout);
+
+            var exit = await Program.RunAsync(args, env).ConfigureAwait(false);
+            return new CliResult(exit, outWriter.ToString(), errWriter.ToString(), stdout.ToArray());
+        }
+    }
+
+    private sealed record CliResult(int Exit, string Out, string Err, byte[] Stdout);
+}

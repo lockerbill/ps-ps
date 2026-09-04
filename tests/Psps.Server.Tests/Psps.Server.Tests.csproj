@@ -7,6 +7,7 @@
     <PackageReference Include="NSubstitute" />
     <ProjectReference Include="../../src/Psps.Server/Psps.Server.csproj" />
     <ProjectReference Include="../../src/Psps.Client/Psps.Client.csproj" />
+    <ProjectReference Include="../../src/Psps.Cli/Psps.Cli.csproj" />
     <ProjectReference Include="../Psps.Adapters.Contract/Psps.Adapters.Contract.csproj" />
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
   </ItemGroup>

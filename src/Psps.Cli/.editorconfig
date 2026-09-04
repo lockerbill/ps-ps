@@ -1,0 +1,5 @@
+# CA1303 ("pass a literal as a localized parameter") fires on the CLI's plain Console.Write-style output
+# throughout Commands/*.cs — localisation is out of scope for ps-ps (task-7-brief.md), so it is disabled here
+# rather than suppressed one call at a time.
+[*.cs]
+dotnet_diagnostic.CA1303.severity = none
