@@ -427,7 +427,7 @@ Jobs are visible via the API and CLI with `id`, `kind`, `status` (`queued` · `r
 
 ## 18. Configuration (server)
 
-Sources in precedence order: environment variables (`PSPS_` prefix, `__` for nesting), `appsettings.json` in the data directory, defaults. Key settings:
+Sources in precedence order: runtime overrides stored in the index `settings` table (written by `PATCH /v1/config` / `psps config set`; only the runtime-tunable keys listed below with a dotted name), environment variables (`PSPS_` prefix, `__` for nesting), `appsettings.json` in the data directory, defaults. `GET /v1/config` reports each tunable key's effective value and its source (`setting` · `env` · `file` · `default`). Key settings:
 
 | Setting | Default | Meaning |
 |---|---|---|
