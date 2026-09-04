@@ -5,7 +5,8 @@ namespace Psps.Core.Hashing;
 /// <summary>The resumable hashing state a multipart/resumable upload persists in <c>uploads.hash_state</c>
 /// (DS §3.2, §6.2). Advanced only by <see cref="HashStateStream"/> as forwarded parts are read, and
 /// round-tripped through <see cref="Export"/>/<see cref="Import"/> on every request since sessions have no
-/// in-memory affinity.</summary>
+/// in-memory affinity. Not thread-safe: a single instance must not be used from more than one thread at a
+/// time (the per-upload <c>SemaphoreSlim</c> in <c>UploadLocks</c> serialises access, DS §6.2).</summary>
 public sealed class HashState
 {
     private const byte Version = 0x01;

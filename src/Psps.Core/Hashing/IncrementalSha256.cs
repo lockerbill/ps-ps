@@ -6,11 +6,13 @@ namespace Psps.Core.Hashing;
 /// <summary>Hand-written incremental SHA-256 (RFC 6234) whose internal state can be exported and re-imported
 /// mid-message. <see cref="System.Security.Cryptography.IncrementalHash"/> cannot do this, and it is required
 /// so a resumable upload's hash can be persisted with <c>uploads.hash_state</c> and continued after a
-/// restart (DS §6.2). Big-endian word layout throughout, per the spec.</summary>
+/// restart (DS §6.2). Big-endian word layout throughout, per the spec. Not thread-safe: a single instance
+/// must not be used from more than one thread at a time.</summary>
 public sealed class IncrementalSha256
 {
     private const int BlockSize = 64;
     private const int DigestSize = 32;
+    private const byte Version = 0x01;
 
     /// <summary>Version prefix + 8 h-words + 8-byte total length; the pending block (0..63 bytes) follows.</summary>
     private const int HeaderSize = 1 + (8 * 4) + 8;
@@ -63,13 +65,13 @@ public sealed class IncrementalSha256
         AppendCore(data);
     }
 
-    /// <summary>Exports the state as: 0x01 version byte, 8 h-words (big-endian), the 8-byte total byte count
+    /// <summary>Exports the state as: <see cref="Version"/> byte, 8 h-words (big-endian), the 8-byte total byte count
     /// (big-endian), then the 0..63 pending block bytes. At most 41 + 63 = 104 bytes.</summary>
     public byte[] Export()
     {
         var result = new byte[HeaderSize + _bufferLength];
         var span = result.AsSpan();
-        span[0] = 0x01;
+        span[0] = Version;
         var offset = 1;
         for (var i = 0; i < 8; i++)
         {
@@ -90,7 +92,7 @@ public sealed class IncrementalSha256
             throw new ArgumentException("Invalid SHA-256 state length.", nameof(state));
         }
 
-        if (state[0] != 0x01)
+        if (state[0] != Version)
         {
             throw new ArgumentException("Unsupported SHA-256 state version.", nameof(state));
         }

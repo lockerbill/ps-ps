@@ -201,6 +201,111 @@ public sealed class HashStateStreamTests
         position.Should().Throw<NotSupportedException>();
     }
 
+    [Fact]
+    public void Dispose_disposes_the_inner_stream()
+    {
+        var recording = new RecordingDisposeStream();
+        var state = HashState.New();
+        var wrapped = new HashStateStream(recording, state);
+
+        wrapped.Dispose();
+
+        recording.Disposed.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task DisposeAsync_disposes_the_inner_stream()
+    {
+        var recording = new RecordingDisposeStream();
+        var state = HashState.New();
+        var wrapped = new HashStateStream(recording, state);
+
+        await wrapped.DisposeAsync();
+
+        recording.DisposedAsyncCalled.Should().BeTrue();
+    }
+
+    [Fact]
+    public void Reading_after_dispose_throws_ObjectDisposedException()
+    {
+        var source = new MemoryStream(new byte[10]);
+        var state = HashState.New();
+        var wrapped = new HashStateStream(source, state);
+        wrapped.Dispose();
+
+        var act = () => wrapped.Read(new byte[1], 0, 1);
+
+        act.Should().Throw<ObjectDisposedException>();
+    }
+
+    [Fact]
+    public async Task Reading_after_DisposeAsync_throws_ObjectDisposedException()
+    {
+        var source = new MemoryStream(new byte[10]);
+        var state = HashState.New();
+        var wrapped = new HashStateStream(source, state);
+        await wrapped.DisposeAsync();
+
+        var act = () => wrapped.Read(new byte[1], 0, 1);
+
+        act.Should().Throw<ObjectDisposedException>();
+    }
+
+    /// <summary>Records whether it was disposed synchronously and/or asynchronously, while remaining a
+    /// working stream in between (backed by a real <see cref="MemoryStream"/>), to verify that
+    /// <see cref="HashStateStream.Dispose()"/>/<see cref="HashStateStream.DisposeAsync()"/> propagate to
+    /// the inner stream.</summary>
+    private sealed class RecordingDisposeStream : Stream
+    {
+        private readonly MemoryStream _inner = new(new byte[10]);
+
+        public bool Disposed { get; private set; }
+
+        public bool DisposedAsyncCalled { get; private set; }
+
+        public override bool CanRead => _inner.CanRead;
+
+        public override bool CanSeek => _inner.CanSeek;
+
+        public override bool CanWrite => false;
+
+        public override long Length => _inner.Length;
+
+        public override long Position
+        {
+            get => _inner.Position;
+            set => _inner.Position = value;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+
+        public override void Flush() => _inner.Flush();
+
+        public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Disposed = true;
+                _inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            DisposedAsyncCalled = true;
+            await _inner.DisposeAsync().ConfigureAwait(false);
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
     /// <summary>A stream that never returns more than <paramref name="maxPerRead"/> bytes per call, to
     /// exercise partial-read handling.</summary>
     private sealed class PartialReadStream(byte[] data, int maxPerRead) : Stream

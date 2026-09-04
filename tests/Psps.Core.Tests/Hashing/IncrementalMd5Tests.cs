@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Security.Cryptography;
 using FluentAssertions;
 using Psps.Core.Hashing;
@@ -7,6 +8,25 @@ namespace Psps.Core.Tests.Hashing;
 
 public sealed class IncrementalMd5Tests
 {
+    /// <summary>Documents provenance of the hard-coded round-constant table (RFC 1321) without the
+    /// implementation depending on <see cref="Math.Sin(double)"/> at run time, which is not guaranteed
+    /// bit-identical across runtimes/CPUs.</summary>
+    [Fact]
+    public void Round_constants_match_the_RFC_1321_sine_formula()
+    {
+        var field = typeof(IncrementalMd5).GetField("K", BindingFlags.NonPublic | BindingFlags.Static)
+            ?? throw new InvalidOperationException("IncrementalMd5.K field not found.");
+        var actual = (uint[])field.GetValue(null)!;
+
+        actual.Should().HaveCount(64);
+
+        for (var i = 0; i < 64; i++)
+        {
+            var expected = (uint)(long)(Math.Abs(Math.Sin(i + 1)) * 4294967296.0);
+            actual[i].Should().Be(expected, $"K[{i}] should equal floor(abs(sin({i + 1})) * 2^32)");
+        }
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
