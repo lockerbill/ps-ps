@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Psps.Adapters.Contract.Fakes;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
@@ -206,6 +207,12 @@ public sealed class PspsFactory : IAsyncDisposable
                 {
                     builder.Services.AddSingleton<IStorageAdapterFactory, FaultyLocalFsAdapterFactory>();
                 }
+
+                // A test may stop the host while a request is deliberately still in flight (see
+                // Acceptance/ReservationRestartTests). The host's default 30-second shutdown timeout would
+                // make every such stop wait on a drain that can never finish; 5 seconds keeps StopAsync
+                // bounded without truncating the normal, fast shutdown every other test does.
+                builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(5));
 
                 var config = new Dictionary<string, string?>
                 {
