@@ -95,6 +95,12 @@ public sealed class UploadServiceFallbackTests
         partition1.ReservedBytes.Should().Be(0, "the failed candidate's reservation is released before the next one is tried");
         partition2.ReservedBytes.Should().Be(0);
         harness.Index.Reservations.Should().BeEmpty();
+
+        // M2.6.1 ruling: a quota failure must NOT request an on-demand health check — a check that then
+        // succeeds would call RecordQuotaAsync and undo the capacity shrink just asserted above within
+        // seconds, defeating the whole point of shrinking it. The shrink must hold until the next PERIODIC
+        // check.
+        harness.HealthTrigger.TryRead(out _).Should().BeFalse("a quota failure must not enqueue an on-demand health check");
     }
 
     [Fact]
@@ -146,6 +152,11 @@ public sealed class UploadServiceFallbackTests
         partition1.HealthError.Should().Be("provider is down");
         partition1.CapacityBytes.Should().Be(1000, "an outage says nothing about how much space the account has");
         harness.Index.Reservations.Should().BeEmpty();
+
+        // M2.6.1 ruling: unlike a quota failure, an availability failure has no capacity shrink to protect,
+        // so it still gets the fast on-demand check.
+        harness.HealthTrigger.TryRead(out var enqueued).Should().BeTrue("an availability failure must still enqueue an on-demand health check");
+        enqueued.Should().Be(partition1.Id);
     }
 
     [Fact]
@@ -201,6 +212,7 @@ public sealed class UploadServiceFallbackTests
         partition2.ReservedBytes.Should().Be(0);
         harness.Index.Reservations.Should().BeEmpty();
         harness.Index.Nodes.Values.Should().NotContain(n => n.Kind == NodeKind.File);
+        harness.HealthTrigger.TryRead(out _).Should().BeFalse("a quota failure must not enqueue an on-demand health check, mid-body or not");
     }
 
     [Fact]
@@ -221,6 +233,8 @@ public sealed class UploadServiceFallbackTests
         partition.CapacityBytes.Should().Be(1000);
         partition.ReservedBytes.Should().Be(0);
         harness.Index.Reservations.Should().BeEmpty();
+        harness.HealthTrigger.TryRead(out var enqueued).Should().BeTrue("an availability failure must still enqueue an on-demand health check, mid-body or not");
+        enqueued.Should().Be(partition.Id);
     }
 
     [Fact]

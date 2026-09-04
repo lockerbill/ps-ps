@@ -155,6 +155,83 @@ public sealed class HealthTests : IAsyncLifetime
         }
     }
 
+    [Fact]
+    public async Task An_upload_failure_triggers_a_debounced_on_demand_health_check()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await using var factory = await PspsFactory.CreateAsync(options =>
+        {
+            options.RegisterFaultyLocalFs = true;
+            options.CreateDefaultPartition = false;
+        });
+
+        FaultyAdapterControl.Reset("health-trigger");
+        try
+        {
+            var created = await factory.AddPartitionAsync("health-trigger", "localfs-faulty");
+            var id = created.GetProperty("id").GetString()!;
+            var initialCheckedAt = created.GetProperty("health").GetProperty("checkedAt").GetString();
+
+            var healthHits = 0;
+            FaultyAdapterControl.For("health-trigger").FaultInjector = (op, _) =>
+            {
+                if (string.Equals(op, FaultyAdapter.OpPut, StringComparison.Ordinal))
+                {
+                    return new StorageUnavailableException("localfs-faulty", "provider down");
+                }
+
+                if (string.Equals(op, FaultyAdapter.OpHealth, StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref healthHits);
+                }
+
+                return null;
+            };
+
+            using var client = factory.CreateClient();
+
+            using (var put = await client.PutContentAsync("/vol/trigger.bin", TestData.RandomBytes(16), ct: ct))
+            {
+                put.StatusCode.Should().Be((HttpStatusCode)503, "the mid-body outage has no fallback partition to land on");
+            }
+
+            // Poll health.checkedAt for a CHANGE, without ever calling POST /health ourselves — that proves
+            // the on-demand trigger, not this test, ran the check (within the 3 s the ruling asks for).
+            var deadline = DateTime.UtcNow.AddSeconds(3);
+            string? checkedAtNow;
+            do
+            {
+                var partition = await GetPartitionAsync(client, id, ct);
+                checkedAtNow = partition.GetProperty("health").GetProperty("checkedAt").GetString();
+                if (!string.Equals(checkedAtNow, initialCheckedAt, StringComparison.Ordinal))
+                {
+                    break;
+                }
+
+                await Task.Delay(100, ct);
+            }
+            while (DateTime.UtcNow < deadline);
+
+            checkedAtNow.Should().NotBe(initialCheckedAt, "the on-demand trigger must have run a check within the deadline, with no POST /health call");
+            healthHits.Should().Be(1);
+
+            // A second upload failure inside the debounce window (default 5 s) must not enqueue a second
+            // check.
+            using (var put2 = await client.PutContentAsync("/vol/trigger2.bin", TestData.RandomBytes(16), ct: ct))
+            {
+                put2.StatusCode.Should().Be((HttpStatusCode)503);
+            }
+
+            await Task.Delay(500, ct);
+            healthHits.Should().Be(1, "a second failure inside the debounce window must not produce a second check");
+        }
+        finally
+        {
+            FaultyAdapterControl.Reset("health-trigger");
+        }
+    }
+
     private async Task<JsonElement> AddFaultyPartitionAsync(string name)
     {
         // Reset first: the control registry is process-wide, and partition creation itself runs a health

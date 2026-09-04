@@ -113,6 +113,22 @@ public sealed class HealthServiceTests
     }
 
     [Fact]
+    public async Task Disabled_partitions_are_skipped_by_the_on_demand_check_too()
+    {
+        var adapter = new InMemoryAdapter();
+        var harness = new ServiceTestHarness(new FakeAdapterFactory("fake", adapter));
+        var partition = harness.AddPartition("p1", adapter, state: PartitionState.Disabled);
+        adapter.ThrowOn = (op, _) => op == "health" ? new StorageUnavailableException("fake", "should never be seen") : null;
+
+        var result = await harness.Health.CheckAsync("p1", Ct);
+
+        result.State.Should().Be(PartitionState.Disabled);
+        result.HealthOk.Should().BeTrue("an on-demand check on a Disabled partition must leave it exactly as it was");
+        adapter.Calls.Should().NotContain("health", "a Disabled partition must not be probed by POST /health either");
+        harness.HealthState.RecordFailure(partition.Id).Should().Be(1, "the skip must never have touched the failure counter");
+    }
+
+    [Fact]
     public async Task A_check_that_times_out_is_recorded_as_a_failure()
     {
         var adapter = new InMemoryAdapter { HealthDelay = TimeSpan.FromSeconds(5) };

@@ -20,7 +20,8 @@ public sealed class PartitionService(
     ISecretProtector protector,
     IUnitOfWork uow,
     IPspsSettings settings,
-    IClock clock)
+    IClock clock,
+    HealthState healthState)
 {
     public async Task<IReadOnlyList<Partition>> ListAsync(CancellationToken ct) =>
         await partitions.GetAllAsync(ct).ConfigureAwait(false);
@@ -186,6 +187,11 @@ public sealed class PartitionService(
         {
             partition.State = newState;
             partition.PreviousState = null;
+
+            // The operator's own choice of state supersedes whatever the health-check breaker was counting:
+            // a stale consecutive-failure count left over from before this PATCH must not silently trip the
+            // breaker on the partition's very next (first, post-change) failure.
+            healthState.Reset(partition.Id);
         }
 
         if (patch.Priority is { } priority)
@@ -264,6 +270,10 @@ public sealed class PartitionService(
 
         await partitions.DeleteAsync(partition.Id, ct).ConfigureAwait(false);
         await adapters.InvalidateAsync(partition.Id).ConfigureAwait(false);
+
+        // The partition row is gone; its consecutive-failure count would otherwise sit in HealthState's
+        // dictionary forever with nothing left to ever reset it.
+        healthState.Reset(partition.Id);
     }
 
     public JsonObject Redact(Partition p)

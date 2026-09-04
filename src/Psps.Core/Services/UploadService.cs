@@ -396,9 +396,16 @@ public sealed class UploadService(
         }
 
         // Ask the health-check service to look at this partition out of band rather than waiting for the
-        // next scheduled sweep (contracts.md "Health checks"); Request never throws (the channel is
-        // unbounded), so this needs no guard of its own.
-        healthTrigger.Request(candidate.Id);
+        // next scheduled sweep (contracts.md "Health checks") — EXCEPT on a quota failure: an immediate
+        // check that then succeeds (the account is not otherwise broken) would call RecordQuotaAsync and
+        // undo the capacity shrink above within seconds, defeating the whole point of shrinking it (FS §5.4
+        // step 6 wants the shrink to hold until the next PERIODIC check). Availability/rate-limit/auth
+        // failures have no such shrink to protect, so they still get the fast path. Request never throws
+        // (the channel is unbounded), so this needs no guard of its own.
+        if (ex is not StorageQuotaExceededException)
+        {
+            healthTrigger.Request(candidate.Id);
+        }
     }
 
     /// <summary>Gives reserved space back on a path that is already failing. Uses

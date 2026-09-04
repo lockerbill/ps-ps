@@ -21,4 +21,9 @@ public sealed class HealthCheckTrigger
     /// <summary>The one reader's loop: every requested partition id, in order, until <paramref name="ct"/>
     /// is cancelled.</summary>
     public IAsyncEnumerable<string> ReadAllAsync(CancellationToken ct) => _channel.Reader.ReadAllAsync(ct);
+
+    /// <summary>Non-blocking read of the next requested partition id, or false if none is queued. Exists for
+    /// tests that assert what a failure path did or did not enqueue without standing up the hosted reader
+    /// loop; production code always reads through <see cref="ReadAllAsync"/> instead.</summary>
+    public bool TryRead(out string? partitionId) => _channel.Reader.TryRead(out partitionId);
 }

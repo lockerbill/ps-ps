@@ -20,12 +20,14 @@ public sealed class HealthCheckService(
     IServiceProvider services,
     IPspsSettings settings,
     HealthCheckTrigger trigger,
-    ILogger<HealthCheckService> log) : BackgroundService
+    ILogger<HealthCheckService> log,
+    TimeSpan? debounceWindow = null) : BackgroundService
 {
     /// <summary>An on-demand request for a partition already checked within this window is dropped
     /// (contracts.md): a burst of upload failures on the same partition should not spawn a check per
-    /// failure.</summary>
-    private static readonly TimeSpan DebounceWindow = TimeSpan.FromSeconds(5);
+    /// failure. A constructor parameter (default 5 s) rather than a constant so a test can shrink it without
+    /// waiting out the production window.</summary>
+    private readonly TimeSpan _debounceWindow = debounceWindow ?? TimeSpan.FromSeconds(5);
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
         Task.WhenAll(RunScheduledSweepAsync(stoppingToken), RunOnDemandLoopAsync(stoppingToken));
@@ -67,7 +69,7 @@ public sealed class HealthCheckService(
             await foreach (var partitionId in trigger.ReadAllAsync(ct).ConfigureAwait(false))
             {
                 var now = DateTimeOffset.UtcNow;
-                if (lastCheckedAt.TryGetValue(partitionId, out var last) && now - last < DebounceWindow)
+                if (lastCheckedAt.TryGetValue(partitionId, out var last) && now - last < _debounceWindow)
                 {
                     continue;
                 }

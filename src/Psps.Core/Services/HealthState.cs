@@ -16,6 +16,10 @@ public sealed class HealthState
     public int RecordFailure(string partitionId) =>
         _consecutiveFailures.AddOrUpdate(partitionId, 1, (_, count) => count + 1);
 
-    /// <summary>Clears the partition's consecutive-failure count after a successful check.</summary>
-    public void RecordSuccess(string partitionId) => _consecutiveFailures.TryRemove(partitionId, out _);
+    /// <summary>Clears the partition's consecutive-failure count: after a successful check, but also
+    /// whenever something else has taken the partition's state out of the breaker's hands — a manual
+    /// <c>PATCH</c> (<see cref="PartitionService.UpdateAsync"/>) or removing the partition outright
+    /// (<see cref="PartitionService.RemoveAsync"/>). A stale count left over from before either of those
+    /// must not silently trip the breaker on the partition's very next (first, post-change) failure.</summary>
+    public void Reset(string partitionId) => _consecutiveFailures.TryRemove(partitionId, out _);
 }

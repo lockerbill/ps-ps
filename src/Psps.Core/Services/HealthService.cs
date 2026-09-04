@@ -36,10 +36,19 @@ public sealed class HealthService(
 
     private readonly TimeSpan _timeout = timeout ?? TimeSpan.FromSeconds(30);
 
+    /// <summary>Runs one check now, or returns the partition unchanged if it is <see cref="PartitionState.Disabled"/>
+    /// — same rule as <see cref="CheckAllAsync"/>'s skip, applied to the on-demand path (<c>POST …/health</c>)
+    /// too: a disabled partition is deliberately out of service, so probing it (and touching its failure
+    /// counter) would tell an operator nothing they asked for.</summary>
     public async Task<Partition> CheckAsync(string idOrName, CancellationToken ct)
     {
         var partition = await partitions.GetByIdOrNameAsync(idOrName, ct).ConfigureAwait(false)
             ?? throw new NotFoundException($"Partition '{idOrName}' not found.");
+
+        if (partition.State == PartitionState.Disabled)
+        {
+            return partition;
+        }
 
         await CheckOneAsync(partition, ct).ConfigureAwait(false);
 
@@ -75,7 +84,14 @@ public sealed class HealthService(
     /// <summary>One partition, one check, bounded by <see cref="_timeout"/> (default 30 s, contracts.md).
     /// Any failure — a provider exception, a bad <see cref="HealthResult"/>, a timeout, or even a
     /// factory/config problem resolving the adapter itself — is recorded as a failed check rather than
-    /// thrown; only real caller cancellation (<paramref name="ct"/> itself, not the timeout) propagates.</summary>
+    /// thrown; only real caller cancellation (<paramref name="ct"/> itself, not the timeout) propagates.
+    ///
+    /// <para>The timeout bounds the awaited calls below (<c>adapters.GetAsync</c> awaiting a build already
+    /// in flight, <c>CheckHealthAsync</c>, <c>GetQuotaAsync</c>) — not a hung factory build itself:
+    /// <see cref="AdapterRegistry"/> always builds a NEW adapter with <see cref="CancellationToken.None"/>
+    /// (deliberately, since that build's <c>Task</c> is shared by every concurrently racing caller), so a
+    /// factory that never returns still leaves this check waiting past <see cref="_timeout"/> on the shared
+    /// build task, cancelling only this caller's wait on it, not the build itself.</para></summary>
     private async Task CheckOneAsync(Partition partition, CancellationToken ct)
     {
         var now = clock.UtcNow;
@@ -104,7 +120,7 @@ public sealed class HealthService(
                 .ConfigureAwait(false);
             await partitions.RecordQuotaAsync(partition.Id, quota.CapacityBytes, quota.UsedBytes, ct).ConfigureAwait(false);
 
-            state.RecordSuccess(partition.Id);
+            state.Reset(partition.Id);
 
             if (partition.State == PartitionState.Unreachable)
             {

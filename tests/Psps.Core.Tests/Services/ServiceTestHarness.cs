@@ -57,7 +57,7 @@ internal sealed class ServiceTestHarness
         Reservations = new ReservationService(Index, Index, Settings, Clock, NullLogger<ReservationService>.Instance);
         Upload = new UploadService(Index, Index, Index, Registry, Index, Clock, Namespace, Placement, Reservations, HealthTrigger, NullLogger<UploadService>.Instance);
         Download = new DownloadService(Index, Index, Index, Registry, Clock, NullLogger<DownloadService>.Instance);
-        Partitions = new PartitionService(Index, Index, Index, Registry, Protector, Index, Settings, Clock);
+        Partitions = new PartitionService(Index, Index, Index, Registry, Protector, Index, Settings, Clock, HealthState);
         ApiKeys = new ApiKeyService(Index, Clock);
         Health = new HealthService(Index, Registry, Clock, HealthState, NullLogger<HealthService>.Instance);
     }

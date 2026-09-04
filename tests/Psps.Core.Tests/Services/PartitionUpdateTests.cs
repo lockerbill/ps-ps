@@ -44,6 +44,34 @@ public sealed class PartitionUpdateTests
     }
 
     [Fact]
+    public async Task Setting_a_state_by_hand_resets_the_health_check_failure_counter()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1", state: PartitionState.Active);
+        harness.HealthState.RecordFailure(partition.Id);
+        harness.HealthState.RecordFailure(partition.Id);
+
+        await harness.Partitions.UpdateAsync("p1", new PartitionPatch(State: PartitionState.ReadOnly), Ct);
+
+        // If the two failures above had survived the PATCH, this third RecordFailure would return 3; a reset
+        // counter starts back at 1.
+        harness.HealthState.RecordFailure(partition.Id).Should().Be(1, "a manual state change must reset the breaker's memory of past failures");
+    }
+
+    [Fact]
+    public async Task Removing_a_partition_resets_its_health_check_failure_counter()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        harness.HealthState.RecordFailure(partition.Id);
+        harness.HealthState.RecordFailure(partition.Id);
+
+        await harness.Partitions.RemoveAsync("p1", force: false, Ct);
+
+        harness.HealthState.RecordFailure(partition.Id).Should().Be(1, "removing the partition must reset the breaker's memory of past failures");
+    }
+
+    [Fact]
     public async Task UpdateAsync_moves_updated_at_so_the_adapter_registry_rebuilds()
     {
         var harness = new ServiceTestHarness();
