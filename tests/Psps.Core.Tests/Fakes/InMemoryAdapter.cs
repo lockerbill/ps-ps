@@ -1,6 +1,8 @@
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using System.Text.Json;
 using Psps.Core.Abstractions.Storage;
+using Psps.Core.Hashing;
 using Psps.Core.Paths;
 
 namespace Psps.Core.Tests.Fakes;
@@ -165,11 +167,39 @@ public sealed class InMemoryAdapter : IStorageAdapter
         return new PutResult(MakeRef(path), data.Length, md5, null, ProviderHash, $"\"{md5}\"", ProviderHashKindOnPut);
     }
 
-    public Task<IUploadSession> BeginUploadAsync(ProviderPath path, long? totalLength, PutOptions options, CancellationToken ct) =>
-        throw new NotSupportedException("Resumable uploads arrive in M3; not exercised by M1 services.");
+    /// <summary>Opens a serialisable fake resumable session (DS §6.2). The object is created empty at
+    /// <paramref name="path"/> and each forwarded part is appended to it, so a test can read the object back
+    /// and see exactly the bytes — in exactly the order — Core forwarded.</summary>
+    public Task<IUploadSession> BeginUploadAsync(ProviderPath path, long? totalLength, PutOptions options, CancellationToken ct)
+    {
+        Record($"begin-upload {path}");
+        PutOptionsSeen.Add(options);
+        CheckThrow("begin-upload", path);
 
-    public Task<IUploadSession> ResumeUploadAsync(string serializedState, CancellationToken ct) =>
-        throw new NotSupportedException("Resumable uploads arrive in M3; not exercised by M1 services.");
+        _objects[path.Value] = [];
+        _modified[path.Value] = options?.Mtime ?? DateTimeOffset.UtcNow;
+        _contentType[path.Value] = options?.ContentType;
+        _md5[path.Value] = null;
+
+        return Task.FromResult<IUploadSession>(new FakeUploadSession(this, path, new IncrementalMd5(), 0, 1));
+    }
+
+    public Task<IUploadSession> ResumeUploadAsync(string serializedState, CancellationToken ct)
+    {
+        var state = JsonSerializer.Deserialize<FakeSessionState>(serializedState)
+            ?? throw new StorageException("fake", "invalid upload session state.");
+
+        var path = ProviderPath.Parse(state.Path);
+        Record($"resume-upload {path}");
+
+        if (!_objects.TryGetValue(path.Value, out var data) || data.Length != state.Bytes)
+        {
+            throw new StorageException("fake", "upload state does not match the object.");
+        }
+
+        return Task.FromResult<IUploadSession>(
+            new FakeUploadSession(this, path, IncrementalMd5.Import(Convert.FromBase64String(state.Md5)), state.Bytes, state.NextPart));
+    }
 
     public Task<ProviderRef> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
     {
@@ -286,4 +316,100 @@ public sealed class InMemoryAdapter : IStorageAdapter
     private static ProviderRef MakeRef(ProviderPath path) => new(path.Value);
 
     private static ProviderPath PathFromRef(ProviderRef @ref) => ProviderPath.Parse(@ref.Json);
+
+    private sealed record FakeSessionState(string Path, long Bytes, int NextPart, string Md5);
+
+    /// <summary>Appends parts, in order, to the adapter's byte buffer for the session's path. Serialises to
+    /// the bytes written so far, the next expected part number and the exported incremental MD5, so a second
+    /// service instance can resume it exactly the way a real provider session is resumed.</summary>
+    private sealed class FakeUploadSession(InMemoryAdapter adapter, ProviderPath path, IncrementalMd5 md5, long bytesAccepted, int nextPartNumber)
+        : IUploadSession
+    {
+        private IncrementalMd5 _md5 = md5;
+        private bool _finished;
+
+        public long BytesAccepted { get; private set; } = bytesAccepted;
+
+        public int NextPartNumber { get; private set; } = nextPartNumber;
+
+        public bool SupportsUnorderedParts => false;
+
+        public async Task<PartResult> WritePartAsync(int partNumber, Stream content, long length, CancellationToken ct)
+        {
+            ArgumentNullException.ThrowIfNull(content);
+            EnsureOpen();
+
+            if (partNumber != NextPartNumber)
+            {
+                throw new StorageException("fake", $"expected part {NextPartNumber} but got {partNumber}.");
+            }
+
+            adapter.Record($"write-part {path}#{partNumber}");
+            adapter.CheckThrow("write-part", path);
+
+            using var buffer = new MemoryStream();
+            await content.CopyToAsync(buffer, ct).ConfigureAwait(false);
+            var data = buffer.ToArray();
+
+            if (data.Length != length)
+            {
+                throw new StorageException("fake", $"part length mismatch: expected {length} got {data.Length}.");
+            }
+
+            var existing = adapter._objects.GetValueOrDefault(path.Value, []);
+            var combined = new byte[existing.Length + data.Length];
+            existing.CopyTo(combined, 0);
+            data.CopyTo(combined, existing.Length);
+            adapter._objects[path.Value] = combined;
+
+            _md5.Append(data);
+            BytesAccepted += data.Length;
+            NextPartNumber++;
+            return new PartResult(partNumber, data.Length, null);
+        }
+
+        public Task<PutResult> CompleteAsync(CompleteOptions options, CancellationToken ct)
+        {
+            EnsureOpen();
+            adapter.Record($"complete-upload {path}");
+            adapter.CheckThrow("complete-upload", path);
+
+            _finished = true;
+            var md5Hex = Convert.ToHexStringLower(_md5.Finish());
+            adapter._md5[path.Value] = md5Hex;
+
+            return Task.FromResult(new PutResult(
+                MakeRef(path),
+                BytesAccepted,
+                md5Hex,
+                null,
+                adapter.ProviderHash,
+                $"\"{md5Hex}\"",
+                adapter.ProviderHashKindOnPut));
+        }
+
+        public Task AbortAsync(CancellationToken ct)
+        {
+            adapter.Record($"abort-upload {path}");
+            _finished = true;
+            adapter._objects.Remove(path.Value);
+            adapter._md5.Remove(path.Value);
+            adapter._modified.Remove(path.Value);
+            adapter._contentType.Remove(path.Value);
+            return Task.CompletedTask;
+        }
+
+        public string Serialize() =>
+            JsonSerializer.Serialize(new FakeSessionState(path.Value, BytesAccepted, NextPartNumber, Convert.ToBase64String(_md5.Export())));
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        private void EnsureOpen()
+        {
+            if (_finished)
+            {
+                throw new StorageException("fake", "upload session is already completed or aborted.");
+            }
+        }
+    }
 }

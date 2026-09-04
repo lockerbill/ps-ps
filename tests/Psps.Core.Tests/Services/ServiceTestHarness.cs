@@ -3,6 +3,7 @@ using Psps.Core.Abstractions.Index;
 using Psps.Core.Adapters;
 using Psps.Core.Domain;
 using Psps.Core.Ids;
+using Psps.Core.Paths;
 using Psps.Core.Placement;
 using Psps.Core.Services;
 using Psps.Core.Tests.Fakes;
@@ -11,7 +12,7 @@ namespace Psps.Core.Tests.Services;
 
 /// <summary>Wires up an <see cref="InMemoryIndex"/> + <see cref="AdapterRegistry"/> + every Task 4 service for
 /// a test, with a helper to seed partitions backed by an <see cref="InMemoryAdapter"/>.</summary>
-internal sealed class ServiceTestHarness
+internal sealed class ServiceTestHarness : IDisposable
 {
     public InMemoryIndex Index { get; } = new();
 
@@ -47,6 +48,24 @@ internal sealed class ServiceTestHarness
 
     public FakePspsSettings Settings { get; } = new();
 
+    /// <summary>Scratch <c>dataDir</c> for the part buffer; only ever created on disk when a test actually
+    /// buffers something. Removed by <see cref="Dispose"/>.</summary>
+    public string DataDir { get; } = Path.Combine(Path.GetTempPath(), "psps-tests", Ulid.NewString());
+
+    public UploadPreparer Preparer { get; }
+
+    public UploadCommitter Committer { get; }
+
+    /// <summary>Swappable so a test can stand in for M3 task 5's <c>BlobService</c>; the committer sees this
+    /// property through a forwarding shim, so it can be replaced after construction.</summary>
+    public IDedupPolicy Dedup { get; set; } = new NoDedupPolicy();
+
+    public PartBufferService PartBuffer { get; }
+
+    public UploadLocks Locks { get; } = new();
+
+    public UploadSessionService Sessions { get; }
+
     public ServiceTestHarness(params FakeAdapterFactory[] factories)
     {
         Factories = [.. (factories.Length > 0 ? factories : [new FakeAdapterFactory()])];
@@ -55,7 +74,15 @@ internal sealed class ServiceTestHarness
         Rules = new RuleStore(Index, Index, new RuleCache());
         Placement = new PlacementService(Index, Rules, new PlacementEngine());
         Reservations = new ReservationService(Index, Index, Settings, Clock, NullLogger<ReservationService>.Instance);
-        Upload = new UploadService(Index, Index, Index, Registry, Index, Clock, Namespace, Placement, Reservations, HealthTrigger, NullLogger<UploadService>.Instance);
+        Preparer = new UploadPreparer(Index, Registry, Placement, Reservations, HealthTrigger, Clock, NullLogger<UploadPreparer>.Instance);
+        Committer = new UploadCommitter(
+            Index, Index, Index, Registry, Index, Clock, Namespace, Reservations, Preparer,
+            new ForwardingDedupPolicy(this), Settings, NullLogger<UploadCommitter>.Instance);
+        PartBuffer = new PartBufferService(DataDir, Settings, Index);
+        Sessions = new UploadSessionService(
+            Index, Index, Index, Registry, Index, Index, Clock, Namespace, Preparer, Committer,
+            PartBuffer, Locks, Settings, NullLogger<UploadSessionService>.Instance);
+        Upload = new UploadService(Index, Namespace, Preparer, Committer, NullLogger<UploadService>.Instance);
         Download = new DownloadService(Index, Index, Index, Registry, Clock, NullLogger<DownloadService>.Instance);
         Partitions = new PartitionService(Index, Index, Index, Registry, Protector, Index, Settings, Clock, HealthState);
         ApiKeys = new ApiKeyService(Index, Clock);
@@ -108,6 +135,46 @@ internal sealed class ServiceTestHarness
         return partition;
     }
 
+    /// <summary>A SECOND <see cref="UploadSessionService"/> over the same index and adapters, with its own
+    /// locks, preparer and committer — i.e. what a different process (or the same one after a restart) sees.
+    /// Everything it needs must come from the <c>uploads</c> row.</summary>
+    public UploadSessionService NewSessionService()
+    {
+        var preparer = new UploadPreparer(Index, Registry, Placement, Reservations, HealthTrigger, Clock, NullLogger<UploadPreparer>.Instance);
+        var committer = new UploadCommitter(
+            Index, Index, Index, Registry, Index, Clock, Namespace, Reservations, preparer,
+            new ForwardingDedupPolicy(this), Settings, NullLogger<UploadCommitter>.Instance);
+
+        return new UploadSessionService(
+            Index, Index, Index, Registry, Index, Index, Clock, Namespace, preparer, committer,
+            new PartBufferService(DataDir, Settings, Index), new UploadLocks(), Settings,
+            NullLogger<UploadSessionService>.Instance);
+    }
+
     public InMemoryAdapter AdapterFor(Partition partition) =>
         (InMemoryAdapter)Factories.First(f => f.ProviderKind == partition.Provider).Adapter;
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(DataDir))
+            {
+                Directory.Delete(DataDir, recursive: true);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    /// <summary>Lets <see cref="Dedup"/> be swapped after the committer has already been built.</summary>
+    private sealed class ForwardingDedupPolicy(ServiceTestHarness harness) : IDedupPolicy
+    {
+        public Task<Blob?> FindReusableAsync(string sha256, long size, CancellationToken ct) =>
+            harness.Dedup.FindReusableAsync(sha256, size, ct);
+
+        public Task<Node> AddReferenceAsync(Blob blob, VirtualPath path, NodeMeta meta, CancellationToken ct) =>
+            harness.Dedup.AddReferenceAsync(blob, path, meta, ct);
+    }
 }

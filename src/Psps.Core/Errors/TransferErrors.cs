@@ -20,3 +20,27 @@ public sealed class PartitionUnavailableException(string partitionName, string m
 public sealed class PartitionReadOnlyException(string message) : PspsException("PartitionReadOnly", message);
 
 public sealed class RuleValidationException(string message) : PspsException("RuleValidation", message);
+
+/// <summary>A resumable-upload part arrived ahead of the one the session expects next and could not be
+/// buffered (the <c>upload.partBufferBytes</c> budget is full or zero — DS §6.2/§6.3). The client retries
+/// from <see cref="NextPart"/>; maps to HTTP 409 with <c>details.nextPart</c>.</summary>
+public sealed class PartOutOfOrderException : PspsException
+{
+    public PartOutOfOrderException(int nextPart)
+        : base("PartOutOfOrder", $"Out-of-order part; part {nextPart} is expected next.")
+    {
+        NextPart = nextPart;
+        Details = new Dictionary<string, object?>(StringComparer.Ordinal) { ["nextPart"] = nextPart };
+    }
+
+    public int NextPart { get; }
+}
+
+/// <summary>A part number already received was re-sent with different content (DS §6.2: an identical resend
+/// is idempotent, a different one is a client bug because the earlier bytes are already forwarded and
+/// hashed). Maps to HTTP 400.</summary>
+public sealed class InvalidPartException(string message) : PspsException("InvalidPart", message);
+
+/// <summary>The upload session's <c>expires_at</c> has passed (<c>upload.sessionTtl</c> after the last part).
+/// Maps to HTTP 410 — the session is gone and cannot be resumed.</summary>
+public sealed class UploadExpiredException(string message) : PspsException("UploadExpired", message);

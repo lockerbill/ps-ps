@@ -1,0 +1,273 @@
+using Microsoft.Extensions.Logging;
+using Psps.Core.Domain;
+using Psps.Core.Errors;
+using Psps.Core.Hashing;
+using Psps.Core.Streams;
+
+namespace Psps.Core.Services;
+
+/// <summary>The part-by-part half of <see cref="UploadSessionService"/> (DS §6.2): the forward / buffer /
+/// idempotent-resend decision, ordered forwarding into the provider session and the hash state, and draining
+/// the bounded part buffer behind each newly forwarded part.</summary>
+public sealed partial class UploadSessionService
+{
+    private const int CopyBufferSize = 81920;
+
+    /// <summary>FS §6.2 <c>PUT /v1/uploads/{id}/parts/{n}</c>. Held under the per-upload lock end to end: the
+    /// forward/buffer decision and the row write that follows it must be atomic against another part for the
+    /// same upload.</summary>
+    public async Task<PartOutcome> WritePartAsync(string uploadId, int partNumber, Stream content, long length, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+
+        using var handle = await locks.AcquireAsync(uploadId, ct).ConfigureAwait(false);
+
+        var row = await LoadAsync(uploadId, ct).ConfigureAwait(false);
+        EnsureNotExpired(row);
+        ValidatePartRequest(row, partNumber, length);
+
+        if (partNumber == row.NextPart)
+        {
+            await ForwardAsync(row, partNumber, content, length, ct).ConfigureAwait(false);
+            await DrainBufferedAsync(row, ct).ConfigureAwait(false);
+            return new PartOutcome(partNumber, Buffered: false, row.NextPart, row.BytesReceived);
+        }
+
+        if (partNumber > row.NextPart)
+        {
+            return await BufferAsync(row, partNumber, content, length, ct).ConfigureAwait(false);
+        }
+
+        return await ResendOutcomeAsync(row, partNumber, content, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>DS §6.2: a part number below <c>next_part</c> has already been received. An identical resend
+    /// (same size and MD5) is idempotent — clients retry after a dropped response — but different bytes are a
+    /// client bug we cannot honour, because the earlier ones are already forwarded and hashed.</summary>
+    private async Task<PartOutcome> ResendOutcomeAsync(Upload row, int partNumber, Stream content, CancellationToken ct)
+    {
+        var parts = await uploads.GetPartsAsync(row.Id, ct).ConfigureAwait(false);
+        var stored = parts.FirstOrDefault(p => p.PartNumber == partNumber)
+            ?? throw new InvalidPartException($"Part {partNumber} is not part of upload '{row.Id}'.");
+
+        var (size, md5) = await DrainAndHashAsync(content, ct).ConfigureAwait(false);
+
+        if (size != stored.Size || !string.Equals(md5, stored.Md5, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidPartException($"Part {partNumber} was already received with different content.");
+        }
+
+        return new PartOutcome(partNumber, Buffered: !IsForwarded(stored), row.NextPart, row.BytesReceived);
+    }
+
+    /// <summary>Forwards one part to the provider through the running hash state (DS §6.2), then persists —
+    /// in ONE transaction — the part row, the advanced <c>next_part</c>/<c>bytes_received</c>/<c>hash_state</c>
+    /// and the re-serialised provider session. No adapter call happens inside that transaction.</summary>
+    private async Task ForwardAsync(Upload row, int partNumber, Stream content, long length, CancellationToken ct)
+    {
+        var partition = await LoadPartitionAsync(row, ct).ConfigureAwait(false);
+        var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
+
+        var state = HashState.Import(row.HashState);
+        var partMd5 = new IncrementalMd5();
+
+        string sessionJson;
+        long written;
+
+        var session = await adapter.ResumeUploadAsync(row.ProviderSessionJson, ct).ConfigureAwait(false);
+        await using (session.ConfigureAwait(false))
+        {
+            // The per-part MD5 observes exactly the bytes the whole-object hash state sees, so the composite
+            // ETag and the blob hash can never disagree about what was forwarded.
+            var hashing = new HashStateStream(new Md5ObservingStream(content, partMd5), state);
+            var result = await session.WritePartAsync(partNumber, hashing, length, ct).ConfigureAwait(false);
+            written = result.Size;
+            sessionJson = session.Serialize();
+        }
+
+        var md5Hex = Convert.ToHexStringLower(partMd5.Finish());
+        var now = clock.UtcNow;
+        var ttl = settings.Current.Upload.SessionTtl;
+
+        await uow.RunInTransactionAsync(
+            async innerCt =>
+            {
+                await uploads.UpsertPartAsync(
+                    new UploadPart
+                    {
+                        UploadId = row.Id,
+                        PartNumber = partNumber,
+                        Size = written,
+                        Md5 = md5Hex,
+                        Status = StatusForwarded,
+                        BufferFile = null,
+                    },
+                    innerCt).ConfigureAwait(false);
+
+                row.NextPart = partNumber + 1;
+                row.BytesReceived += written;
+                row.HashState = state.Export();
+                row.ProviderSessionJson = sessionJson;
+                row.LastActivityAt = now;
+                row.ExpiresAt = now + ttl;
+                await uploads.UpdateAsync(row, innerCt).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+    }
+
+    /// <summary>DS §6.2 "drain buffer": after a part is forwarded, forward every consecutive buffered part
+    /// sitting behind it, in order, deleting each buffer file as it goes.</summary>
+    private async Task DrainBufferedAsync(Upload row, CancellationToken ct)
+    {
+        while (true)
+        {
+            var parts = await uploads.GetPartsAsync(row.Id, ct).ConfigureAwait(false);
+            var next = parts.FirstOrDefault(p => p.PartNumber == row.NextPart && !IsForwarded(p));
+            if (next is null)
+            {
+                return;
+            }
+
+            var file = next.BufferFile ?? partBuffer.PathFor(row.Id, next.PartNumber);
+            var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, CopyBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            await using (stream.ConfigureAwait(false))
+            {
+                await ForwardAsync(row, next.PartNumber, stream, next.Size, ct).ConfigureAwait(false);
+            }
+
+            partBuffer.DeletePartFile(row.Id, next.PartNumber);
+        }
+    }
+
+    /// <summary>DS §6.3: a part that arrived ahead of <c>next_part</c> goes to the bounded disk buffer, or is
+    /// refused with the part number the client should send instead when the budget cannot take it (which
+    /// includes <c>upload.partBufferBytes = 0</c>, i.e. strict ordering).</summary>
+    private async Task<PartOutcome> BufferAsync(Upload row, int partNumber, Stream content, long length, CancellationToken ct)
+    {
+        if (!await partBuffer.TryReserveAsync(length, ct).ConfigureAwait(false))
+        {
+            throw new PartOutOfOrderException(row.NextPart);
+        }
+
+        var file = partBuffer.CreatePathFor(row.Id, partNumber);
+        var md5 = new IncrementalMd5();
+        long written = 0;
+
+        try
+        {
+            var target = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.None, CopyBufferSize, FileOptions.Asynchronous);
+            await using (target.ConfigureAwait(false))
+            {
+                var buffer = new byte[CopyBufferSize];
+                int read;
+                while ((read = await content.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                {
+                    md5.Append(buffer.AsSpan(0, read));
+                    await target.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    written += read;
+                }
+            }
+
+            if (written != length)
+            {
+                throw new ValidationException("Request body length does not match Content-Length.");
+            }
+
+            var now = clock.UtcNow;
+            await uploads.UpsertPartAsync(
+                new UploadPart
+                {
+                    UploadId = row.Id,
+                    PartNumber = partNumber,
+                    Size = written,
+                    Md5 = Convert.ToHexStringLower(md5.Finish()),
+                    Status = StatusBuffered,
+                    BufferFile = file,
+                },
+                ct).ConfigureAwait(false);
+
+            row.LastActivityAt = now;
+            row.ExpiresAt = now + settings.Current.Upload.SessionTtl;
+            await uploads.UpdateAsync(row, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            partBuffer.DeletePartFile(row.Id, partNumber);
+            throw;
+        }
+        finally
+        {
+            // The persisted `upload_parts` sum takes over from the in-memory reservation the moment the row
+            // is written (and on failure there is nothing left on disk to account for).
+            partBuffer.Release(length);
+        }
+
+        log.LogDebug("Buffered out-of-order part {PartNumber} of upload {UploadId} ({Bytes} bytes)", partNumber, row.Id, written);
+        return new PartOutcome(partNumber, Buffered: true, row.NextPart, row.BytesReceived);
+    }
+
+    /// <summary>Part-number and part-size rules (DS §6.2): every part but the last is exactly
+    /// <c>part_size</c>. With a declared total size the last part number and its exact length are known; with
+    /// an unknown size a short part simply ends the object, so nothing may follow it.</summary>
+    private static void ValidatePartRequest(Upload row, int partNumber, long length)
+    {
+        if (partNumber < 1)
+        {
+            throw new ValidationException("Part numbers start at 1.");
+        }
+
+        if (length < 0)
+        {
+            throw new ValidationException("Part length must not be negative.");
+        }
+
+        var partSize = row.PartSize;
+
+        if (row.DeclaredSize is { } declared)
+        {
+            var lastPart = declared == 0 ? 1 : (int)((declared + partSize - 1) / partSize);
+            if (partNumber > lastPart)
+            {
+                throw new ValidationException($"Part {partNumber} is beyond the declared size of this upload.");
+            }
+
+            var expected = partNumber == lastPart ? declared - ((long)(lastPart - 1) * partSize) : partSize;
+            if (length != expected)
+            {
+                throw new ValidationException($"part size: part {partNumber} must be exactly {expected} bytes.");
+            }
+
+            return;
+        }
+
+        if (length > partSize)
+        {
+            throw new ValidationException($"part size: a part must not exceed {partSize} bytes.");
+        }
+
+        // Unknown total size: a short part is the last one, so anything after it is a client error.
+        if (partNumber > row.NextPart - 1 && row.BytesReceived % partSize != 0)
+        {
+            throw new ValidationException("part size: a short part ends the upload; no further parts are accepted.");
+        }
+    }
+
+    /// <summary>Reads a resent part to EOF, returning its length and MD5 so it can be compared with what was
+    /// already stored. The body has to be consumed either way — leaving it unread would desynchronise the
+    /// connection.</summary>
+    private static async Task<(long Size, string Md5)> DrainAndHashAsync(Stream content, CancellationToken ct)
+    {
+        var md5 = new IncrementalMd5();
+        var buffer = new byte[CopyBufferSize];
+        long size = 0;
+        int read;
+
+        while ((read = await content.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        {
+            md5.Append(buffer.AsSpan(0, read));
+            size += read;
+        }
+
+        return (size, Convert.ToHexStringLower(md5.Finish()));
+    }
+}

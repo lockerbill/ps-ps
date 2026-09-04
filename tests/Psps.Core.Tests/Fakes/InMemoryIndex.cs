@@ -483,8 +483,24 @@ public sealed partial class InMemoryIndex :
     /// service's compensation/rollback path into failing.</summary>
     public Exception? ThrowOnNextTransaction { get; set; }
 
+    /// <summary>How many <c>RunInTransactionAsync</c> calls to let through before
+    /// <see cref="ThrowOnNextTransaction"/> fires. Lets a test aim the failure at a specific transaction
+    /// (e.g. an upload's commit rather than the <c>EnsureFolderAsync</c> that precedes it).</summary>
+    public int TransactionsToSkipBeforeThrow { get; set; }
+
     private Exception? TakeInjectedTransactionFailure()
     {
+        if (ThrowOnNextTransaction is null)
+        {
+            return null;
+        }
+
+        if (TransactionsToSkipBeforeThrow > 0)
+        {
+            TransactionsToSkipBeforeThrow--;
+            return null;
+        }
+
         var injected = ThrowOnNextTransaction;
         ThrowOnNextTransaction = null;
         return injected;

@@ -1,0 +1,422 @@
+using System.Security.Cryptography;
+using FluentAssertions;
+using Psps.Core.Abstractions.Storage;
+using Psps.Core.Errors;
+using Psps.Core.Hashing;
+using Psps.Core.Paths;
+using Psps.Core.Services;
+using Psps.Core.Tests.Fakes;
+
+namespace Psps.Core.Tests.Services;
+
+/// <summary>Resumable uploads end to end over the in-memory fakes (DS §6.2-6.3): ordered forwarding, the
+/// bounded part buffer, idempotent resends, re-hydration, expiry and the shared commit seam.</summary>
+public sealed class UploadSessionServiceTests
+{
+    private const string FilePath = "/vol/dir/file.bin";
+    private const string ProviderFilePath = "vol/dir/file.bin";
+
+    private static BeginUploadRequest BeginRequest(
+        long? size,
+        string? expectedSha256 = null,
+        bool overwrite = false,
+        string path = FilePath) =>
+        new(VirtualPath.Parse(path), size, expectedSha256, null, null, null, overwrite, "k_test", "rest");
+
+    private static Task<PartOutcome> WriteAsync(UploadSessionService sessions, string uploadId, int partNumber, byte[] data) =>
+        sessions.WritePartAsync(uploadId, partNumber, new MemoryStream(data), data.Length, TestContext.Current.CancellationToken);
+
+    private static ServiceTestHarness NewHarness(long partSize, out Psps.Core.Domain.Partition partition)
+    {
+        var harness = new ServiceTestHarness();
+        harness.Settings.Current.Upload.PartSize = partSize;
+        partition = harness.AddPartition("p1");
+        return harness;
+    }
+
+    [Fact]
+    public async Task Three_in_order_parts_complete_into_one_node_with_the_whole_content_hash()
+    {
+        using var harness = NewHarness(partSize: 4, out var partition);
+        var adapter = harness.AdapterFor(partition);
+        var content = RandomNumberGenerator.GetBytes(10);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        begun.NextPart.Should().Be(1);
+        begun.PartSize.Should().Be(4);
+        begun.DeclaredSize.Should().Be(10);
+        begun.ExpiresAt.Should().Be(harness.Clock.UtcNow + harness.Settings.Current.Upload.SessionTtl);
+
+        (await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4])).NextPart.Should().Be(2);
+        (await WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8])).NextPart.Should().Be(3);
+        var last = await WriteAsync(harness.Sessions, begun.UploadId, 3, content[8..10]);
+        last.Buffered.Should().BeFalse();
+        last.BytesReceived.Should().Be(10);
+
+        var outcome = await harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+
+        outcome.Created.Should().BeTrue();
+        outcome.Node.Node.Path.Should().Be(FilePath);
+        outcome.Node.Node.Size.Should().Be(10);
+        outcome.Node.Node.IsCanonical.Should().BeTrue();
+
+        // The hash is the one accumulated across the parts as they were forwarded (DS §6.2), so it must equal
+        // an oracle over the concatenated content.
+        outcome.Node.Blob!.Sha256.Should().Be(Convert.ToHexStringLower(SHA256.HashData(content)));
+        outcome.Node.Blob.Md5.Should().Be(Convert.ToHexStringLower(MD5.HashData(content)));
+        outcome.Node.Blob.ETag.Should().Be(CompositeETag.Quote(CompositeETag.Compute(
+            [MD5.HashData(content[0..4]), MD5.HashData(content[4..8]), MD5.HashData(content[8..10])])));
+
+        adapter.Objects.Should().ContainKey(ProviderFilePath);
+        adapter.Objects[ProviderFilePath].Should().Equal(content);
+        adapter.Objects.Keys.Should().NotContain(k => k.Contains(".psps-upload-", StringComparison.Ordinal));
+
+        harness.Index.Uploads.Should().BeEmpty();
+        harness.Index.Reservations.Should().BeEmpty();
+        partition.UsedBytes.Should().Be(10);
+        partition.ReservedBytes.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task A_single_part_upload_gets_a_plain_md5_etag()
+    {
+        using var harness = NewHarness(partSize: 16, out _);
+        var content = RandomNumberGenerator.GetBytes(10);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content);
+        var outcome = await harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+
+        outcome.Node.Blob!.ETag.Should().Be($"\"{Convert.ToHexStringLower(MD5.HashData(content))}\"");
+    }
+
+    [Fact]
+    public async Task Out_of_order_parts_are_buffered_and_then_forwarded_in_order()
+    {
+        using var harness = NewHarness(partSize: 4, out var partition);
+        var adapter = harness.AdapterFor(partition);
+        var content = RandomNumberGenerator.GetBytes(12);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+
+        var second = await WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+        second.Buffered.Should().BeTrue();
+        second.NextPart.Should().Be(1, "nothing can be forwarded until part 1 arrives");
+        second.BytesReceived.Should().Be(0);
+
+        (await WriteAsync(harness.Sessions, begun.UploadId, 3, content[8..12])).Buffered.Should().BeTrue();
+        File.Exists(harness.PartBuffer.PathFor(begun.UploadId, 3)).Should().BeTrue();
+
+        var first = await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+        first.Buffered.Should().BeFalse();
+        first.NextPart.Should().Be(4, "the buffered parts drain behind the one they were waiting for");
+        first.BytesReceived.Should().Be(12);
+
+        adapter.Calls
+            .Where(c => c.StartsWith("write-part ", StringComparison.Ordinal))
+            .Select(c => c[c.IndexOf('#', StringComparison.Ordinal)..])
+            .Should().Equal("#1", "#2", "#3");
+
+        var outcome = await harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+        outcome.Node.Blob!.Sha256.Should().Be(Convert.ToHexStringLower(SHA256.HashData(content)));
+        adapter.Objects[ProviderFilePath].Should().Equal(content);
+        Directory.Exists(System.IO.Path.Combine(harness.PartBuffer.Root, begun.UploadId)).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task An_out_of_order_part_over_the_buffer_budget_is_refused_with_the_expected_next_part()
+    {
+        using var harness = NewHarness(partSize: 4, out _);
+        harness.Settings.Current.Upload.PartBufferBytes = 0;
+        var content = RandomNumberGenerator.GetBytes(8);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+
+        var act = () => WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+
+        var thrown = (await act.Should().ThrowAsync<PartOutOfOrderException>()).Which;
+        thrown.NextPart.Should().Be(1);
+        thrown.Code.Should().Be("PartOutOfOrder");
+        thrown.Details.Should().ContainKey("nextPart").WhoseValue.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Re_sending_an_identical_part_is_idempotent_and_a_different_one_is_rejected()
+    {
+        using var harness = NewHarness(partSize: 4, out _);
+        var content = RandomNumberGenerator.GetBytes(8);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+
+        var resend = await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+        resend.PartNumber.Should().Be(1);
+        resend.NextPart.Should().Be(2, "the identical resend changed nothing");
+        resend.BytesReceived.Should().Be(4);
+
+        var act = () => WriteAsync(harness.Sessions, begun.UploadId, 1, "nope"u8.ToArray());
+        (await act.Should().ThrowAsync<InvalidPartException>()).Which.Code.Should().Be("InvalidPart");
+    }
+
+    [Fact]
+    public async Task Completing_with_a_part_still_missing_asks_the_client_for_it()
+    {
+        using var harness = NewHarness(partSize: 4, out _);
+        var content = RandomNumberGenerator.GetBytes(12);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+
+        var act = () => harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+
+        (await act.Should().ThrowAsync<PartOutOfOrderException>()).Which.NextPart.Should().Be(2);
+        harness.Index.Uploads.Should().ContainKey(begun.UploadId, "an incomplete upload stays resumable");
+    }
+
+    [Fact]
+    public async Task Completing_with_a_buffered_part_still_waiting_asks_the_client_for_the_gap()
+    {
+        using var harness = NewHarness(partSize: 4, out _);
+        var content = RandomNumberGenerator.GetBytes(12);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 3, content[8..12]);
+
+        var act = () => harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+
+        await act.Should().ThrowAsync<ValidationException>("no part has been forwarded yet");
+    }
+
+    [Fact]
+    public async Task A_checksum_mismatch_removes_the_temp_object_the_row_and_the_reservation()
+    {
+        using var harness = NewHarness(partSize: 4, out var partition);
+        var adapter = harness.AdapterFor(partition);
+        var content = RandomNumberGenerator.GetBytes(8);
+        var ct = TestContext.Current.CancellationToken;
+
+        var wrongSha = Convert.ToHexStringLower(SHA256.HashData("something else"u8.ToArray()));
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length, expectedSha256: wrongSha), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+        await WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+
+        var act = () => harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+
+        await act.Should().ThrowAsync<ChecksumMismatchException>();
+
+        harness.Index.Uploads.Should().BeEmpty();
+        harness.Index.Reservations.Should().BeEmpty();
+        partition.ReservedBytes.Should().Be(0);
+        partition.UsedBytes.Should().Be(0);
+        adapter.Objects.Should().BeEmpty("the temp object goes with the failed session");
+        harness.Index.Nodes.Values.Should().NotContain(n => n.Path == FilePath);
+    }
+
+    [Fact]
+    public async Task A_second_service_instance_continues_an_upload_from_the_row_alone()
+    {
+        using var harness = NewHarness(partSize: 4, out var partition);
+        var adapter = harness.AdapterFor(partition);
+        var content = RandomNumberGenerator.GetBytes(10);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+
+        // Nothing is cached in the first instance: a different process re-hydrates the provider session and
+        // the running hash from the uploads row.
+        var restarted = harness.NewSessionService();
+        (await restarted.GetAsync(begun.UploadId, ct)).NextPart.Should().Be(2);
+        await WriteAsync(restarted, begun.UploadId, 2, content[4..8]);
+        await WriteAsync(restarted, begun.UploadId, 3, content[8..10]);
+
+        var outcome = await restarted.CompleteAsync(begun.UploadId, null, ct);
+
+        outcome.Node.Blob!.Sha256.Should().Be(Convert.ToHexStringLower(SHA256.HashData(content)));
+        adapter.Objects[ProviderFilePath].Should().Equal(content);
+    }
+
+    [Fact]
+    public async Task An_expired_session_is_gone_for_reads_and_for_parts()
+    {
+        using var harness = NewHarness(partSize: 4, out _);
+        var content = RandomNumberGenerator.GetBytes(8);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        harness.Clock.Advance(harness.Settings.Current.Upload.SessionTtl + TimeSpan.FromMinutes(1));
+
+        var get = () => harness.Sessions.GetAsync(begun.UploadId, ct);
+        var write = () => WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+
+        (await get.Should().ThrowAsync<UploadExpiredException>()).Which.Code.Should().Be("UploadExpired");
+        await write.Should().ThrowAsync<UploadExpiredException>();
+    }
+
+    [Fact]
+    public async Task Each_part_pushes_the_expiry_out()
+    {
+        using var harness = NewHarness(partSize: 4, out _);
+        var content = RandomNumberGenerator.GetBytes(8);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        harness.Clock.Advance(TimeSpan.FromHours(1));
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+
+        var status = await harness.Sessions.GetAsync(begun.UploadId, ct);
+        status.ExpiresAt.Should().Be(harness.Clock.UtcNow + harness.Settings.Current.Upload.SessionTtl);
+    }
+
+    [Fact]
+    public async Task AbortAsync_removes_the_row_the_object_the_buffer_files_and_the_reservation()
+    {
+        using var harness = NewHarness(partSize: 4, out var partition);
+        var adapter = harness.AdapterFor(partition);
+        var content = RandomNumberGenerator.GetBytes(12);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+        await WriteAsync(harness.Sessions, begun.UploadId, 3, content[8..12]);
+        File.Exists(harness.PartBuffer.PathFor(begun.UploadId, 3)).Should().BeTrue();
+
+        await harness.Sessions.AbortAsync(begun.UploadId, ct);
+
+        harness.Index.Uploads.Should().BeEmpty();
+        harness.Index.Reservations.Should().BeEmpty();
+        partition.ReservedBytes.Should().Be(0);
+        adapter.Objects.Should().BeEmpty();
+        Directory.Exists(System.IO.Path.Combine(harness.PartBuffer.Root, begun.UploadId)).Should().BeFalse();
+
+        var act = () => harness.Sessions.AbortAsync(begun.UploadId, ct);
+        await act.Should().ThrowAsync<NotFoundException>();
+    }
+
+    [Fact]
+    public async Task A_part_that_is_not_exactly_the_part_size_is_rejected()
+    {
+        using var harness = NewHarness(partSize: 4, out _);
+        var content = RandomNumberGenerator.GetBytes(12);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+
+        var short1 = () => WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..3]);
+        var beyond = () => WriteAsync(harness.Sessions, begun.UploadId, 4, content[0..4]);
+        var zero = () => WriteAsync(harness.Sessions, begun.UploadId, 0, content[0..4]);
+
+        await short1.Should().ThrowAsync<ValidationException>();
+        await beyond.Should().ThrowAsync<ValidationException>();
+        await zero.Should().ThrowAsync<ValidationException>();
+    }
+
+    [Fact]
+    public async Task An_upload_of_unknown_size_reserves_nothing_and_ends_on_a_short_part()
+    {
+        using var harness = NewHarness(partSize: 4, out var partition);
+        var adapter = harness.AdapterFor(partition);
+        var content = RandomNumberGenerator.GetBytes(6);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(size: null), ct);
+        begun.DeclaredSize.Should().BeNull();
+        harness.Index.Uploads[begun.UploadId].ReservationId.Should().BeNull();
+        harness.Index.Reservations.Should().BeEmpty();
+        partition.ReservedBytes.Should().Be(0);
+
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+        await WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..6]);
+
+        var outcome = await harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+
+        outcome.Node.Node.Size.Should().Be(6);
+        outcome.Node.Blob!.Sha256.Should().Be(Convert.ToHexStringLower(SHA256.HashData(content)));
+        adapter.Objects[ProviderFilePath].Should().Equal(content);
+        partition.UsedBytes.Should().Be(6);
+    }
+
+    [Fact]
+    public async Task Beginning_over_an_existing_file_needs_overwrite()
+    {
+        using var harness = NewHarness(partSize: 4, out _);
+        var ct = TestContext.Current.CancellationToken;
+        await TestSupport.UploadAsync(harness, FilePath, "already here"u8.ToArray());
+
+        var act = () => harness.Sessions.BeginAsync(BeginRequest(size: 4), ct);
+        await act.Should().ThrowAsync<AlreadyExistsException>();
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(size: 4, overwrite: true), ct);
+        begun.UploadId.Should().StartWith("u_");
+    }
+
+    [Fact]
+    public async Task Begin_falls_back_when_the_first_candidates_provider_session_cannot_be_opened()
+    {
+        var adapter1 = new InMemoryAdapter
+        {
+            ThrowOn = (op, _) => op == "begin-upload" ? new StorageQuotaExceededException("fake1", "account is full") : null,
+        };
+        using var harness = new ServiceTestHarness(new FakeAdapterFactory("fake1", adapter1), new FakeAdapterFactory("fake2"));
+        harness.Settings.Current.Upload.PartSize = 4;
+        var partition1 = harness.AddPartition("p1", provider: "fake1", capacityBytes: 1000);
+        var partition2 = harness.AddPartition("p2", provider: "fake2", capacityBytes: 900);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(size: 4), ct);
+
+        harness.Index.Uploads.Should().ContainSingle()
+            .Which.Value.PartitionId.Should().Be(partition2.Id, "the rejected candidate's session is never persisted");
+        adapter1.Objects.Should().BeEmpty();
+        partition1.ReservedBytes.Should().Be(0);
+        partition2.ReservedBytes.Should().Be(4);
+        begun.UploadId.Should().NotBeNullOrEmpty();
+    }
+
+    [Fact]
+    public async Task CleanupExpiredAsync_aborts_the_sessions_whose_ttl_has_run_out_and_leaves_the_rest()
+    {
+        using var harness = NewHarness(partSize: 4, out var partition);
+        var adapter = harness.AdapterFor(partition);
+        var ct = TestContext.Current.CancellationToken;
+
+        var stale = await harness.Sessions.BeginAsync(BeginRequest(size: 4, path: "/vol/dir/stale.bin"), ct);
+        harness.Clock.Advance(harness.Settings.Current.Upload.SessionTtl + TimeSpan.FromMinutes(1));
+        var fresh = await harness.Sessions.BeginAsync(BeginRequest(size: 4, path: "/vol/dir/fresh.bin"), ct);
+
+        var removed = await harness.Sessions.CleanupExpiredAsync(ct);
+
+        removed.Should().Be(1);
+        harness.Index.Uploads.Keys.Should().Equal(fresh.UploadId);
+        harness.Index.Reservations.Values.Should().ContainSingle().Which.OwnerId.Should().Be(fresh.UploadId);
+        partition.ReservedBytes.Should().Be(4);
+        adapter.Objects.Keys.Should().NotContain(k => k.Contains("stale", StringComparison.Ordinal));
+
+        (await harness.Sessions.CleanupExpiredAsync(ct)).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task ListForKeyAsync_returns_only_that_keys_uploads_and_GetAsync_404s_on_an_unknown_id()
+    {
+        using var harness = NewHarness(partSize: 4, out _);
+        var ct = TestContext.Current.CancellationToken;
+
+        var mine = await harness.Sessions.BeginAsync(BeginRequest(size: 4), ct);
+        var other = await harness.Sessions.BeginAsync(
+            new BeginUploadRequest(VirtualPath.Parse("/vol/dir/other.bin"), 4, null, null, null, null, false, "k_other", "rest"),
+            ct);
+
+        (await harness.Sessions.ListForKeyAsync("k_test", ct)).Select(s => s.UploadId).Should().Equal(mine.UploadId);
+        (await harness.Sessions.ListForKeyAsync("k_other", ct)).Select(s => s.UploadId).Should().Equal(other.UploadId);
+
+        var act = () => harness.Sessions.GetAsync("u_missing", ct);
+        await act.Should().ThrowAsync<NotFoundException>();
+    }
+}

@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Psps.Adapters.LocalFs;
+using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Security;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Adapters;
@@ -192,8 +193,32 @@ public static class PspsServer
 
         builder.Services.AddPspsIndex(dataDir);
 
+        // Per-upload serialisation and the part-buffer budget are process-wide state (DS §6.2-6.3), so both
+        // are singletons. PartBufferService reads the persisted buffered-bytes sum through a scope of its
+        // own: the repository behind it is scoped, and Psps.Core must not reference the DI container.
+        builder.Services.AddSingleton<UploadLocks>();
+        builder.Services.AddSingleton(sp => new PartBufferService(
+            dataDir,
+            sp.GetRequiredService<IPspsSettings>(),
+            async ct =>
+            {
+                await using var scope = sp.CreateAsyncScope();
+                return await scope.ServiceProvider.GetRequiredService<IUploadRepository>().SumBufferedBytesAsync(ct);
+            },
+            async (uploadId, ct) =>
+            {
+                await using var scope = sp.CreateAsyncScope();
+                return await scope.ServiceProvider.GetRequiredService<IUploadRepository>().GetByIdAsync(uploadId, ct) is not null;
+            }));
+
         builder.Services.AddScoped<NamespaceService>();
+        builder.Services.AddScoped<UploadPreparer>();
+        builder.Services.AddScoped<UploadCommitter>();
         builder.Services.AddScoped<UploadService>();
+        builder.Services.AddScoped<UploadSessionService>();
+
+        // Replaced by BlobService when dedup lands (M3 task 5).
+        builder.Services.AddScoped<IDedupPolicy, NoDedupPolicy>();
         builder.Services.AddScoped<DownloadService>();
         builder.Services.AddScoped<PartitionService>();
         builder.Services.AddScoped<ApiKeyService>();
@@ -210,6 +235,7 @@ public static class PspsServer
         // (and everything before it) has finished.
         builder.Services.AddHostedService<StartupInitializer>();
         builder.Services.AddHostedService<HealthCheckService>();
+        builder.Services.AddHostedService<UploadCleanupService>();
 
         builder.Services
             .AddAuthentication(ApiKeyAuthenticationHandler.SchemeName)
