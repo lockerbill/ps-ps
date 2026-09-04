@@ -8,7 +8,7 @@ namespace Psps.Index;
 public static class IndexServiceCollectionExtensions
 {
     /// <summary>Registers the scoped <see cref="PspsDbContext"/> (SQLite, pragmas applied via
-    /// <see cref="SqlitePragmaInterceptor"/>), the six index repositories, and <see cref="IUnitOfWork"/>.
+    /// <see cref="SqlitePragmaInterceptor"/>), the index repositories, and <see cref="IUnitOfWork"/>.
     /// Does not apply migrations — call <see cref="IndexInitializer.MigrateAsync"/> at startup for that.</summary>
     public static IServiceCollection AddPspsIndex(this IServiceCollection services, string dataDir)
     {
@@ -30,6 +30,9 @@ public static class IndexServiceCollectionExtensions
         services.AddScoped<IApiKeyRepository, ApiKeyRepository>();
         services.AddScoped<ISettingsRepository, SettingsRepository>();
         services.AddScoped<ISchemaMetaRepository, SchemaMetaRepository>();
+        services.AddScoped<IReservationRepository, ReservationRepository>();
+        services.AddScoped<IPlacementRuleRepository, PlacementRuleRepository>();
+        services.AddScoped<IJobRepository, JobRepository>();
         services.AddScoped<IUnitOfWork, UnitOfWork>();
 
         return services;

@@ -19,8 +19,9 @@ namespace Psps.Core.Tests.Fakes;
 /// <c>blobs.holder_node_id -&gt; nodes.id</c>) plus <c>blobs.partition_id -&gt; partitions.id</c>, throwing
 /// <see cref="InvalidOperationException"/> on violation, so a caller that gets the write order wrong fails
 /// the same way it would against real SQLite with <c>PRAGMA foreign_keys=ON</c>.</summary>
-public sealed class InMemoryIndex :
-    INodeRepository, IBlobRepository, IPartitionRepository, IApiKeyRepository, ISettingsRepository, ISchemaMetaRepository, IUnitOfWork
+public sealed partial class InMemoryIndex :
+    INodeRepository, IBlobRepository, IPartitionRepository, IApiKeyRepository, ISettingsRepository, ISchemaMetaRepository,
+    IReservationRepository, IPlacementRuleRepository, IJobRepository, IUnitOfWork
 {
     private readonly Dictionary<string, Node> _nodes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Blob> _blobs = new(StringComparer.Ordinal);
@@ -250,6 +251,11 @@ public sealed class InMemoryIndex :
         if (_blobs.Values.Any(b => string.Equals(b.PartitionId, id, StringComparison.Ordinal)))
         {
             throw new InvalidOperationException($"FK violation: partition '{id}' still has blobs referencing it (blobs.partition_id -> partitions.id).");
+        }
+
+        if (_reservations.Values.Any(r => string.Equals(r.PartitionId, id, StringComparison.Ordinal)))
+        {
+            throw new InvalidOperationException($"FK violation: partition '{id}' still has reservations referencing it (reservations.partition_id -> partitions.id).");
         }
 
         _partitions.Remove(id);

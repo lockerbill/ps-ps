@@ -1,0 +1,234 @@
+using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
+using Psps.Core.Abstractions.Index;
+using Psps.Core.Domain;
+using Psps.Core.Ids;
+
+namespace Psps.Index.Tests;
+
+public sealed class ReservationRepositoryTests(SqliteFixture fixture) : IClassFixture<SqliteFixture>
+{
+    private static Partition NewPartition(string id, string name, long? capacityBytes = null) =>
+        new()
+        {
+            Id = id,
+            Name = name,
+            Provider = "localfs",
+            CapacityBytes = capacityBytes,
+            HeadroomBytes = 0,
+            HeadroomPercent = 0,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        };
+
+    private static Reservation NewReservation(string partitionId, long bytes, string ownerKind = "request", string? ownerId = null) =>
+        new()
+        {
+            Id = Id.New(Id.Reservation),
+            PartitionId = partitionId,
+            Bytes = bytes,
+            OwnerKind = ownerKind,
+            OwnerId = ownerId,
+            CreatedAt = DateTimeOffset.UtcNow,
+        };
+
+    [Fact]
+    public async Task TryReserveAsync_succeeds_exactly_on_the_capacity_boundary()
+    {
+        using var scope = fixture.CreateScope();
+        var partitions = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        var reservations = scope.ServiceProvider.GetRequiredService<IReservationRepository>();
+
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"boundary-ok-{id}", capacityBytes: 1000);
+        partition.UsedBytes = 200;
+        partition.ReservedBytes = 100;
+        await partitions.AddAsync(partition, CancellationToken.None);
+
+        // free = 1000 - 200 - 100 - headroom(50) = 650; reserving exactly 650 must succeed (>=, not >).
+        var reservation = NewReservation(id, bytes: 650);
+        var ok = await reservations.TryReserveAsync(reservation, headroomBytes: 50, CancellationToken.None);
+
+        ok.Should().BeTrue();
+        (await partitions.GetByIdAsync(id, CancellationToken.None))!.ReservedBytes.Should().Be(750);
+        (await reservations.GetAllAsync(CancellationToken.None)).Should().Contain(r => r.Id == reservation.Id);
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_fails_one_byte_past_the_capacity_boundary()
+    {
+        using var scope = fixture.CreateScope();
+        var partitions = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        var reservations = scope.ServiceProvider.GetRequiredService<IReservationRepository>();
+
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"boundary-fail-{id}", capacityBytes: 1000);
+        partition.UsedBytes = 200;
+        partition.ReservedBytes = 100;
+        await partitions.AddAsync(partition, CancellationToken.None);
+
+        // free = 650; reserving 651 must fail, and no reservation row / reserved_bytes bump happens.
+        var reservation = NewReservation(id, bytes: 651);
+        var ok = await reservations.TryReserveAsync(reservation, headroomBytes: 50, CancellationToken.None);
+
+        ok.Should().BeFalse();
+        (await partitions.GetByIdAsync(id, CancellationToken.None))!.ReservedBytes.Should().Be(100);
+        (await reservations.GetAllAsync(CancellationToken.None)).Should().NotContain(r => r.Id == reservation.Id);
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_with_null_capacity_always_succeeds()
+    {
+        using var scope = fixture.CreateScope();
+        var partitions = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        var reservations = scope.ServiceProvider.GetRequiredService<IReservationRepository>();
+
+        var id = Id.New(Id.Partition);
+        await partitions.AddAsync(NewPartition(id, $"unlimited-{id}", capacityBytes: null), CancellationToken.None);
+
+        var reservation = NewReservation(id, bytes: long.MaxValue / 2);
+        var ok = await reservations.TryReserveAsync(reservation, headroomBytes: 1_000_000, CancellationToken.None);
+
+        ok.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_20_concurrent_calls_against_capacity_100_bytes_10_admits_exactly_10()
+    {
+        var id = Id.New(Id.Partition);
+        using (var setupScope = fixture.CreateScope())
+        {
+            var partitions = setupScope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+            await partitions.AddAsync(NewPartition(id, $"race-{id}", capacityBytes: 100), CancellationToken.None);
+        }
+
+        var tasks = Enumerable.Range(0, 20).Select(async _ =>
+        {
+            // Separate scope per call => separate DbContext/connection, proving the conditional UPDATE
+            // inside BEGIN IMMEDIATE is race-free rather than merely correct within one context.
+            using var scope = fixture.CreateScope();
+            var reservations = scope.ServiceProvider.GetRequiredService<IReservationRepository>();
+            var reservation = NewReservation(id, bytes: 10);
+            return await reservations.TryReserveAsync(reservation, headroomBytes: 0, CancellationToken.None);
+        });
+
+        var results = await Task.WhenAll(tasks);
+
+        results.Count(ok => ok).Should().Be(10);
+
+        using var assertScope = fixture.CreateScope();
+        var finalPartitions = assertScope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        (await finalPartitions.GetByIdAsync(id, CancellationToken.None))!.ReservedBytes.Should().Be(100);
+    }
+
+    [Fact]
+    public async Task ReleaseAsync_is_idempotent_and_never_drives_reserved_bytes_negative()
+    {
+        using var scope = fixture.CreateScope();
+        var partitions = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        var reservations = scope.ServiceProvider.GetRequiredService<IReservationRepository>();
+
+        var id = Id.New(Id.Partition);
+        await partitions.AddAsync(NewPartition(id, $"release-{id}", capacityBytes: 1000), CancellationToken.None);
+
+        var reservation = NewReservation(id, bytes: 40);
+        (await reservations.TryReserveAsync(reservation, headroomBytes: 0, CancellationToken.None)).Should().BeTrue();
+
+        await reservations.ReleaseAsync(reservation.Id, CancellationToken.None);
+        (await partitions.GetByIdAsync(id, CancellationToken.None))!.ReservedBytes.Should().Be(0);
+        (await reservations.GetAllAsync(CancellationToken.None)).Should().NotContain(r => r.Id == reservation.Id);
+
+        // Idempotent: releasing again (unknown id now) is a no-op, not an error, and stays at zero.
+        await reservations.ReleaseAsync(reservation.Id, CancellationToken.None);
+        (await partitions.GetByIdAsync(id, CancellationToken.None))!.ReservedBytes.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task DeleteWhereAsync_then_RecomputeReservedBytesAsync_restores_reserved_bytes_to_zero()
+    {
+        using var scope = fixture.CreateScope();
+        var partitions = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        var reservations = scope.ServiceProvider.GetRequiredService<IReservationRepository>();
+
+        var id = Id.New(Id.Partition);
+        await partitions.AddAsync(NewPartition(id, $"reconcile-{id}", capacityBytes: 1000), CancellationToken.None);
+
+        // "job" (not the shared fixture's default "request", which other tests in this class also write)
+        // keeps DeleteWhereAsync's count scoped to just this test's rows.
+        var r1 = NewReservation(id, bytes: 30, ownerKind: "job");
+        var r2 = NewReservation(id, bytes: 20, ownerKind: "job");
+        (await reservations.TryReserveAsync(r1, 0, CancellationToken.None)).Should().BeTrue();
+        (await reservations.TryReserveAsync(r2, 0, CancellationToken.None)).Should().BeTrue();
+        (await partitions.GetByIdAsync(id, CancellationToken.None))!.ReservedBytes.Should().Be(50);
+
+        var deleted = await reservations.DeleteWhereAsync("job", CancellationToken.None);
+        deleted.Should().Be(2);
+
+        // DeleteWhereAsync alone doesn't touch the cached counter (reconciliation runs recompute right after).
+        (await reservations.GetAllAsync(CancellationToken.None)).Should().NotContain(r => r.Id == r1.Id || r.Id == r2.Id);
+
+        await reservations.RecomputeReservedBytesAsync(CancellationToken.None);
+        (await partitions.GetByIdAsync(id, CancellationToken.None))!.ReservedBytes.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task ReleaseAsync_inside_RunInTransactionAsync_commits_atomically_with_another_write()
+    {
+        using var scope = fixture.CreateScope();
+        var partitions = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        var reservations = scope.ServiceProvider.GetRequiredService<IReservationRepository>();
+        var uow = scope.ServiceProvider.GetRequiredService<IUnitOfWork>();
+
+        var id = Id.New(Id.Partition);
+        await partitions.AddAsync(NewPartition(id, $"commit-{id}", capacityBytes: 1000), CancellationToken.None);
+
+        var reservation = NewReservation(id, bytes: 40);
+        (await reservations.TryReserveAsync(reservation, 0, CancellationToken.None)).Should().BeTrue();
+
+        // Mirrors the upload-commit pattern (contracts.md): release the reservation in the same transaction
+        // as `used_bytes += size`.
+        await uow.RunInTransactionAsync(
+            async ct =>
+            {
+                await reservations.ReleaseAsync(reservation.Id, ct);
+                await partitions.AdjustUsedBytesAsync(id, 40, ct);
+            },
+            CancellationToken.None);
+
+        var final = await partitions.GetByIdAsync(id, CancellationToken.None);
+        final!.ReservedBytes.Should().Be(0);
+        final.UsedBytes.Should().Be(40);
+        (await reservations.GetAllAsync(CancellationToken.None)).Should().NotContain(r => r.Id == reservation.Id);
+    }
+
+    [Fact]
+    public async Task ReleaseAsync_inside_RunInTransactionAsync_rolls_back_with_the_other_write_on_throw()
+    {
+        using var scope = fixture.CreateScope();
+        var partitions = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        var reservations = scope.ServiceProvider.GetRequiredService<IReservationRepository>();
+        var uow = scope.ServiceProvider.GetRequiredService<IUnitOfWork>();
+
+        var id = Id.New(Id.Partition);
+        await partitions.AddAsync(NewPartition(id, $"rollback-{id}", capacityBytes: 1000), CancellationToken.None);
+
+        var reservation = NewReservation(id, bytes: 40);
+        (await reservations.TryReserveAsync(reservation, 0, CancellationToken.None)).Should().BeTrue();
+
+        var act = () => uow.RunInTransactionAsync(
+            async ct =>
+            {
+                await reservations.ReleaseAsync(reservation.Id, ct);
+                await partitions.AdjustUsedBytesAsync(id, 40, ct);
+                throw new InvalidOperationException("boom");
+            },
+            CancellationToken.None);
+
+        await act.Should().ThrowAsync<InvalidOperationException>();
+
+        var final = await partitions.GetByIdAsync(id, CancellationToken.None);
+        final!.ReservedBytes.Should().Be(40);
+        final.UsedBytes.Should().Be(0);
+        (await reservations.GetAllAsync(CancellationToken.None)).Should().Contain(r => r.Id == reservation.Id);
+    }
+}

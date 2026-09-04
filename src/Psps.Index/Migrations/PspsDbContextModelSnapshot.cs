@@ -147,6 +147,76 @@ namespace Psps.Index.Migrations
                     b.ToTable("blobs", (string)null);
                 });
 
+            modelBuilder.Entity("Psps.Core.Domain.Job", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("id");
+
+                    b.Property<bool>("CancelRequested")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("cancel_requested");
+
+                    b.Property<string>("CheckpointJson")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("checkpoint_json");
+
+                    b.Property<long>("CreatedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("Error")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("error");
+
+                    b.Property<long?>("FinishedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("finished_at");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("kind");
+
+                    b.Property<string>("LockedPrefixesJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("locked_prefixes_json");
+
+                    b.Property<string>("ParamsJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("params_json");
+
+                    b.Property<string>("PartitionIdsJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("partition_ids_json");
+
+                    b.Property<string>("ProgressJson")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("progress_json");
+
+                    b.Property<long?>("StartedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("started_at");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("status");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Kind", "Status")
+                        .HasDatabaseName("ix_jobs_kind_status");
+
+                    b.HasIndex("Status", "CreatedAt")
+                        .HasDatabaseName("ix_jobs_status_created_at");
+
+                    b.ToTable("jobs", (string)null);
+                });
+
             modelBuilder.Entity("Psps.Core.Domain.Node", b =>
                 {
                     b.Property<string>("Id")
@@ -301,6 +371,10 @@ namespace Psps.Index.Migrations
                         .HasColumnType("TEXT")
                         .HasColumnName("name");
 
+                    b.Property<string>("PreviousState")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("previous_state");
+
                     b.Property<int>("Priority")
                         .HasColumnType("INTEGER")
                         .HasColumnName("priority");
@@ -348,6 +422,88 @@ namespace Psps.Index.Migrations
                         .HasDatabaseName("ix_partitions_name");
 
                     b.ToTable("partitions", (string)null);
+                });
+
+            modelBuilder.Entity("Psps.Core.Domain.PlacementRuleRow", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("id");
+
+                    b.Property<bool>("Enabled")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("enabled");
+
+                    b.Property<string>("Fallback")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("fallback");
+
+                    b.Property<string>("MatchJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("match_json");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("name");
+
+                    b.Property<int>("Ordinal")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("ordinal");
+
+                    b.Property<string>("TargetsJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("targets_json");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Ordinal")
+                        .IsUnique()
+                        .HasDatabaseName("ix_placement_rules_ordinal");
+
+                    b.ToTable("placement_rules", (string)null);
+                });
+
+            modelBuilder.Entity("Psps.Core.Domain.Reservation", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("id");
+
+                    b.Property<long>("Bytes")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("bytes");
+
+                    b.Property<long>("CreatedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("OwnerId")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("owner_id");
+
+                    b.Property<string>("OwnerKind")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("owner_kind");
+
+                    b.Property<string>("PartitionId")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("partition_id");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("PartitionId")
+                        .HasDatabaseName("ix_reservations_partition_id");
+
+                    b.HasIndex("OwnerKind", "OwnerId")
+                        .HasDatabaseName("ix_reservations_owner_kind_owner_id");
+
+                    b.ToTable("reservations", (string)null);
                 });
 
             modelBuilder.Entity("Psps.Core.Domain.SchemaMeta", b =>
@@ -412,6 +568,15 @@ namespace Psps.Index.Migrations
                         .WithMany()
                         .HasForeignKey("ParentId")
                         .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("Psps.Core.Domain.Reservation", b =>
+                {
+                    b.HasOne("Psps.Core.Domain.Partition", null)
+                        .WithMany()
+                        .HasForeignKey("PartitionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
                 });
 #pragma warning restore 612, 618
         }

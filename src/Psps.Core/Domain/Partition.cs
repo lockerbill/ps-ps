@@ -47,4 +47,8 @@ public sealed class Partition
     public DateTimeOffset UpdatedAt { get; set; }
 
     public bool Drained { get; set; }
+
+    /// <summary>State to restore when health checks recover an <see cref="PartitionState.Unreachable"/>
+    /// partition (FS §4.3). Lowercase state text, same encoding as <see cref="State"/>; null otherwise.</summary>
+    public string? PreviousState { get; set; }
 }

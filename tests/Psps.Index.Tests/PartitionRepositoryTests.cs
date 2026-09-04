@@ -113,6 +113,37 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
     }
 
     [Fact]
+    public async Task PreviousState_round_trips_through_UpdateAsync()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"previous-state-{id}");
+        partition.PreviousState = null;
+        await repo.AddAsync(partition, CancellationToken.None);
+
+        (await repo.GetByIdAsync(id, CancellationToken.None))!.PreviousState.Should().BeNull();
+
+        partition.State = PartitionState.Unreachable;
+        partition.PreviousState = "active";
+        await repo.UpdateAsync(partition, CancellationToken.None);
+
+        var unreachable = await repo.GetByIdAsync(id, CancellationToken.None);
+        unreachable!.State.Should().Be(PartitionState.Unreachable);
+        unreachable.PreviousState.Should().Be("active");
+
+        // Health check recovery: state restored from previous_state, which is then cleared.
+        partition.State = PartitionState.Active;
+        partition.PreviousState = null;
+        await repo.UpdateAsync(partition, CancellationToken.None);
+
+        var recovered = await repo.GetByIdAsync(id, CancellationToken.None);
+        recovered!.State.Should().Be(PartitionState.Active);
+        recovered.PreviousState.Should().BeNull();
+    }
+
+    [Fact]
     public async Task CountBlobsAsync_counts_blobs_referencing_the_partition()
     {
         using var scope = fixture.CreateScope();

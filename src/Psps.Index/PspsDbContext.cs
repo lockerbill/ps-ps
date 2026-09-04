@@ -19,6 +19,12 @@ public sealed class PspsDbContext(DbContextOptions<PspsDbContext> options) : DbC
 
     public DbSet<SchemaMeta> SchemaMetas => Set<SchemaMeta>();
 
+    public DbSet<Reservation> Reservations => Set<Reservation>();
+
+    public DbSet<PlacementRuleRow> PlacementRules => Set<PlacementRuleRow>();
+
+    public DbSet<Job> Jobs => Set<Job>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         ArgumentNullException.ThrowIfNull(modelBuilder);

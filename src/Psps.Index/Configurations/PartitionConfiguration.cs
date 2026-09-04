@@ -38,6 +38,7 @@ internal sealed class PartitionConfiguration : IEntityTypeConfiguration<Partitio
         builder.Property(p => p.CreatedAt).HasColumnName("created_at").HasConversion(Conversions.DateTimeOffsetToUnixMs);
         builder.Property(p => p.UpdatedAt).HasColumnName("updated_at").HasConversion(Conversions.DateTimeOffsetToUnixMs);
         builder.Property(p => p.Drained).HasColumnName("drained");
+        builder.Property(p => p.PreviousState).HasColumnName("previous_state");
 
         builder.HasIndex(p => p.Name).IsUnique().HasDatabaseName("ix_partitions_name");
     }
