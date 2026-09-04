@@ -16,7 +16,8 @@ COPY --from=build /out/ ./
 USER psps
 VOLUME ["/data"]
 EXPOSE 8080
-ENV PSPS_DATADIR=/data ASPNETCORE_URLS=http://0.0.0.0:8080 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=0
+ENV PSPS_DATADIR=/data DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=0
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD curl -f http://localhost:8080/healthz || exit 1
 ENTRYPOINT ["dotnet", "psps.dll"]
-CMD ["serve", "--data-dir", "/data", "--listen", "http://0.0.0.0:8080"]
+# The listen address comes from server.listen (default http://0.0.0.0:8080); override with PSPS_SERVER__LISTEN.
+CMD ["serve", "--data-dir", "/data"]
