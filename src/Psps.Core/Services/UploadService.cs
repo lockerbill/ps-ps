@@ -371,24 +371,20 @@ public sealed class UploadService(
     /// shrinks its recorded capacity to what is already used, so placement stops offering space the provider
     /// denies (the next health check restores the real figure).
     ///
-    /// <para>Callers must release the reservation FIRST: this writes the whole partition row from an entity
-    /// that was read before the reservation existed, so a release afterwards would decrement a
-    /// <c>reserved_bytes</c> that this write had already reset.</para></summary>
+    /// <para>Written through <see cref="IPartitionRepository.RecordHealthAsync"/>, never by writing back the
+    /// candidate entity: this runs while other requests may hold reservations on the same partition, and the
+    /// candidate was loaded before any of them existed.</para></summary>
     private async Task RecordPartitionFailureAsync(Partition candidate, StorageException ex, CancellationToken ct)
     {
         try
         {
-            candidate.HealthOk = false;
-            candidate.HealthError = ex.Message;
-            candidate.HealthCheckedAt = clock.UtcNow;
-
-            if (ex is StorageQuotaExceededException)
-            {
-                candidate.CapacityBytes = candidate.UsedBytes;
-            }
-
-            candidate.UpdatedAt = clock.UtcNow;
-            await partitions.UpdateAsync(candidate, ct).ConfigureAwait(false);
+            await partitions.RecordHealthAsync(
+                candidate.Id,
+                ok: false,
+                ex.Message,
+                clock.UtcNow,
+                shrinkCapacityToUsed: ex is StorageQuotaExceededException,
+                ct).ConfigureAwait(false);
         }
         catch (Exception bookkeepingEx)
         {

@@ -2,6 +2,7 @@ using FluentAssertions;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Errors;
 using Psps.Core.Placement;
+using Psps.Core.Services;
 
 namespace Psps.Core.Tests.Services;
 
@@ -65,6 +66,23 @@ public sealed class RuleStoreTests
         problems.Should().ContainSingle().Which.Should().Contain("does-not-exist");
 
         (await harness.Rules.GetAsync(ct)).Should().ContainSingle().Which.Name.Should().Be("keep");
+    }
+
+    [Fact]
+    public void TrySet_refuses_a_publish_that_started_before_an_invalidation()
+    {
+        var cache = new RuleCache();
+        var (_, versionSeenByTheLoad) = cache.Read();
+
+        // A PUT /v1/rules lands while the load above is still waiting on the database.
+        cache.Invalidate();
+
+        cache.TrySet([Rule("stale", "p1")], versionSeenByTheLoad).Should().BeFalse();
+        cache.Read().Rules.Should().BeNull("a stale list must not be resurrected into the cache");
+
+        var (_, currentVersion) = cache.Read();
+        cache.TrySet([Rule("fresh", "p1")], currentVersion).Should().BeTrue();
+        cache.Read().Rules.Should().ContainSingle().Which.Name.Should().Be("fresh");
     }
 
     private static PlacementRule Rule(string name, string targetPartition) => new(

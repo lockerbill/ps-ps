@@ -9,9 +9,11 @@ namespace Psps.Adapters.Contract.Fakes;
 /// that waited for the instance would be waiting for the very request it wants to fault.</summary>
 public sealed class FaultyAdapterSettings
 {
-    /// <summary>Consulted before every delegated call. Return an exception to make that call throw it,
-    /// or null to let it through. The operation name is one of the <see cref="FaultyAdapter"/> <c>Ops</c>
-    /// constants; the path is null for the operations that do not take one (health, quota, resumeUpload).</summary>
+    /// <summary>Consulted before every delegated call. Return an exception to make that call throw it, or
+    /// null to let it through. The operation name is one of the <see cref="FaultyAdapter"/> <c>Op*</c>
+    /// constants. The path is null for <c>health</c>, <c>quota</c> and <c>resumeUpload</c> (which take no
+    /// path at all) and for <c>read</c> and <c>delete</c> (which take a <c>ProviderRef</c>, whose shape is
+    /// the provider's business, not a path); <c>move</c> and <c>copy</c> pass their DESTINATION path.</summary>
     public Func<string, ProviderPath?, Exception?>? FaultInjector { get; set; }
 
     /// <summary>Awaited before every delegated call — a provider that is slow rather than broken.</summary>

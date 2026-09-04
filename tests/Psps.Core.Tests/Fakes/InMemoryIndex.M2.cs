@@ -45,6 +45,7 @@ public sealed partial class InMemoryIndex
 
         _reservations[r.Id] = r;
         partition.ReservedBytes += r.Bytes;
+        SyncPartitionCounters(partition);
         return Task.FromResult(true);
     }
 
@@ -58,6 +59,7 @@ public sealed partial class InMemoryIndex
         if (_partitions.TryGetValue(reservation.PartitionId, out var partition))
         {
             partition.ReservedBytes = Math.Max(0, partition.ReservedBytes - reservation.Bytes);
+            SyncPartitionCounters(partition);
         }
 
         return Task.CompletedTask;
@@ -88,6 +90,7 @@ public sealed partial class InMemoryIndex
             partition.ReservedBytes = _reservations.Values
                 .Where(r => string.Equals(r.PartitionId, partition.Id, StringComparison.Ordinal))
                 .Sum(r => r.Bytes);
+            SyncPartitionCounters(partition);
         }
 
         return Task.CompletedTask;

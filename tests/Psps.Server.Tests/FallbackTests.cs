@@ -62,7 +62,10 @@ public sealed class FallbackTests : IAsyncLifetime
     public async Task Quota_failure_mid_body_returns_507_and_leaves_nothing_behind()
     {
         var ct = TestContext.Current.CancellationToken;
-        await AddFaultyPartitionAsync("faulty-body");
+        var created = await AddFaultyPartitionAsync("faulty-body");
+        created.GetProperty("capacityBytes").GetInt64()
+            .Should().BeGreaterThan(Local1Capacity, "the faulty partition must be the one the upload lands on");
+
         Fault("faulty-body", FaultyAdapter.OpPut);
 
         using var client = _factory.CreateClient();

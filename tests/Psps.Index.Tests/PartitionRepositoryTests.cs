@@ -189,4 +189,108 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
 
         count.Should().Be(1);
     }
+
+    [Fact]
+    public async Task UpdateAsync_leaves_the_used_and_reserved_counters_at_their_current_values()
+    {
+        var id = Id.New(Id.Partition);
+        await AddAsync(NewPartition(id, $"counters-{id}"));
+
+        // Context A reads the row (detached, like every partition read)...
+        using var contextA = fixture.CreateScope();
+        var repoA = contextA.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        var stale = (await repoA.GetByIdAsync(id, CancellationToken.None))!;
+
+        // ...and context B then reserves 10 bytes and commits 5 used bytes underneath it.
+        using (var contextB = fixture.CreateScope())
+        {
+            var reserved = await contextB.ServiceProvider.GetRequiredService<IReservationRepository>()
+                .TryReserveAsync(NewReservation(id, 10), 0, CancellationToken.None);
+            reserved.Should().BeTrue();
+            await contextB.ServiceProvider.GetRequiredService<IPartitionRepository>()
+                .AdjustUsedBytesAsync(id, 5, CancellationToken.None);
+        }
+
+        stale.Priority = 7;
+        await repoA.UpdateAsync(stale, CancellationToken.None);
+
+        var after = await ReadAsync(id);
+        after.ReservedBytes.Should().Be(10, "a stale full-row write must never roll back a live reservation");
+        after.UsedBytes.Should().Be(5, "nor a committed used-bytes adjustment");
+        after.Priority.Should().Be(7, "every other column is still written");
+    }
+
+    [Fact]
+    public async Task RecordHealthAsync_shrinks_the_capacity_to_the_current_used_bytes()
+    {
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"health-shrink-{id}");
+        partition.CapacityBytes = 1000;
+        await AddAsync(partition);
+
+        using var contextA = fixture.CreateScope();
+        var repoA = contextA.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        var stale = (await repoA.GetByIdAsync(id, CancellationToken.None))!;
+        stale.UsedBytes.Should().Be(0);
+
+        await AdjustUsedAsync(id, 250);
+
+        var checkedAt = DateTimeOffset.FromUnixTimeMilliseconds(1_700_000_000_000);
+        await repoA.RecordHealthAsync(id, ok: false, "account is full", checkedAt, shrinkCapacityToUsed: true, CancellationToken.None);
+
+        var after = await ReadAsync(id);
+        after.CapacityBytes.Should().Be(250, "the shrink reads used_bytes in SQL, not from the caller's snapshot");
+        after.UsedBytes.Should().Be(250);
+        after.HealthOk.Should().BeFalse();
+        after.HealthError.Should().Be("account is full");
+        after.HealthCheckedAt.Should().Be(checkedAt);
+        after.UpdatedAt.Should().Be(checkedAt);
+    }
+
+    [Fact]
+    public async Task RecordHealthAsync_without_a_shrink_touches_neither_capacity_nor_the_counters()
+    {
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"health-ok-{id}");
+        partition.CapacityBytes = 1000;
+        await AddAsync(partition);
+        await AdjustUsedAsync(id, 250);
+
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        await repo.RecordHealthAsync(id, ok: true, null, DateTimeOffset.UtcNow, shrinkCapacityToUsed: false, CancellationToken.None);
+
+        var after = await ReadAsync(id);
+        after.CapacityBytes.Should().Be(1000);
+        after.UsedBytes.Should().Be(250);
+        after.HealthOk.Should().BeTrue();
+        after.HealthError.Should().BeNull();
+    }
+
+    private static Reservation NewReservation(string partitionId, long bytes) => new()
+    {
+        Id = Id.New(Id.Reservation),
+        PartitionId = partitionId,
+        Bytes = bytes,
+        OwnerKind = "request",
+        CreatedAt = DateTimeOffset.UtcNow,
+    };
+
+    private async Task AddAsync(Partition partition)
+    {
+        using var scope = fixture.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<IPartitionRepository>().AddAsync(partition, CancellationToken.None);
+    }
+
+    private async Task AdjustUsedAsync(string id, long delta)
+    {
+        using var scope = fixture.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<IPartitionRepository>().AdjustUsedBytesAsync(id, delta, CancellationToken.None);
+    }
+
+    private async Task<Partition> ReadAsync(string id)
+    {
+        using var scope = fixture.CreateScope();
+        return (await scope.ServiceProvider.GetRequiredService<IPartitionRepository>().GetByIdAsync(id, CancellationToken.None))!;
+    }
 }

@@ -1,6 +1,10 @@
 using FluentAssertions;
+using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Storage;
+using Psps.Core.Domain;
 using Psps.Core.Errors;
+using Psps.Core.Ids;
+using Psps.Core.Services;
 using Psps.Core.Tests.Fakes;
 
 namespace Psps.Core.Tests.Services;
@@ -94,6 +98,37 @@ public sealed class UploadServiceFallbackTests
     }
 
     [Fact]
+    public async Task PutAsync_prepare_failure_leaves_another_request_s_reservation_alone()
+    {
+        var adapter1 = new InMemoryAdapter
+        {
+            ThrowOn = (op, _) => op == "ensure-folder" ? new StorageQuotaExceededException("fake1", "account is full") : null,
+        };
+        var harness = new ServiceTestHarness(new FakeAdapterFactory("fake1", adapter1), new FakeAdapterFactory("fake2"));
+        var partition1 = harness.AddPartition("p1", provider: "fake1", capacityBytes: 1000, usedBytes: 100);
+        var partition2 = harness.AddPartition("p2", provider: "fake2", capacityBytes: 1000, usedBytes: 500);
+        var ct = TestContext.Current.CancellationToken;
+
+        // Another request is already streaming its body to p1 and holds 100 bytes there.
+        var concurrent = new Reservation
+        {
+            Id = Id.New(Id.Reservation),
+            PartitionId = partition1.Id,
+            Bytes = 100,
+            OwnerKind = ReservationService.OwnerKindRequest,
+            CreatedAt = harness.Clock.UtcNow,
+        };
+        (await ((IReservationRepository)harness.Index).TryReserveAsync(concurrent, 0, ct)).Should().BeTrue();
+
+        var outcome = await TestSupport.UploadAsync(harness, "/vol/file.txt", "hello"u8.ToArray());
+
+        outcome.Node.Blob!.PartitionId.Should().Be(partition2.Id);
+        harness.Index.Reservations.Values.Should().ContainSingle().Which.Id.Should().Be(concurrent.Id);
+        partition1.ReservedBytes.Should().Be(100, "recording a failed candidate must not roll back another request's reservation");
+        partition1.CapacityBytes.Should().Be(partition1.UsedBytes);
+    }
+
+    [Fact]
     public async Task PutAsync_falls_back_and_marks_the_partition_unhealthy_when_a_prepare_hits_an_outage()
     {
         var adapter1 = new InMemoryAdapter
@@ -165,7 +200,7 @@ public sealed class UploadServiceFallbackTests
         partition1.ReservedBytes.Should().Be(0);
         partition2.ReservedBytes.Should().Be(0);
         harness.Index.Reservations.Should().BeEmpty();
-        harness.Index.Nodes.Values.Should().NotContain(n => n.Kind == Core.Domain.NodeKind.File);
+        harness.Index.Nodes.Values.Should().NotContain(n => n.Kind == NodeKind.File);
     }
 
     [Fact]

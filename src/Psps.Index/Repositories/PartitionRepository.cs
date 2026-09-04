@@ -27,10 +27,18 @@ internal sealed class PartitionRepository(PspsDbContext db) : IPartitionReposito
         await db.SaveChangesMappingUniqueViolationAsync(ct).ConfigureAwait(false);
     }
 
+    /// <summary>Every column except <c>used_bytes</c> and <c>reserved_bytes</c>: partitions are read
+    /// <c>AsNoTracking</c>, so the caller's copy of a counter is stale as soon as a concurrent upload
+    /// reserves or commits bytes, and a full-row UPDATE would silently roll that back. Excluding the two
+    /// properties from the change set is what keeps <see cref="AdjustUsedBytesAsync"/> and
+    /// <see cref="ReservationRepository"/> the only writers of either.</summary>
     public async Task UpdateAsync(Partition p, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(p);
-        db.Partitions.Update(p);
+
+        var entry = db.Partitions.Update(p);
+        entry.Property(x => x.UsedBytes).IsModified = false;
+        entry.Property(x => x.ReservedBytes).IsModified = false;
         await db.SaveChangesMappingUniqueViolationAsync(ct).ConfigureAwait(false);
     }
 
@@ -51,6 +59,43 @@ internal sealed class PartitionRepository(PspsDbContext db) : IPartitionReposito
             .Where(p => p.Id == id)
             .ExecuteUpdateAsync(setters => setters.SetProperty(p => p.UsedBytes, p => p.UsedBytes + delta), ct)
             .ConfigureAwait(false);
+
+    /// <summary>One narrow UPDATE, so it can run while another request holds a reservation on the same
+    /// partition. The capacity shrink reads <c>used_bytes</c> in SQL rather than from a caller's snapshot,
+    /// which may already be behind.</summary>
+    public async Task RecordHealthAsync(
+        string id,
+        bool ok,
+        string? error,
+        DateTimeOffset checkedAt,
+        bool shrinkCapacityToUsed,
+        CancellationToken ct)
+    {
+        var rows = db.Partitions.Where(p => p.Id == id);
+
+        if (shrinkCapacityToUsed)
+        {
+            await rows.ExecuteUpdateAsync(
+                    setters => setters
+                        .SetProperty(p => p.HealthOk, ok)
+                        .SetProperty(p => p.HealthError, error)
+                        .SetProperty(p => p.HealthCheckedAt, (DateTimeOffset?)checkedAt)
+                        .SetProperty(p => p.UpdatedAt, checkedAt)
+                        .SetProperty(p => p.CapacityBytes, p => (long?)p.UsedBytes),
+                    ct)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        await rows.ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(p => p.HealthOk, ok)
+                    .SetProperty(p => p.HealthError, error)
+                    .SetProperty(p => p.HealthCheckedAt, (DateTimeOffset?)checkedAt)
+                    .SetProperty(p => p.UpdatedAt, checkedAt),
+                ct)
+            .ConfigureAwait(false);
+    }
 
     public async Task<int> CountBlobsAsync(string partitionId, CancellationToken ct) =>
         await db.Blobs.AsNoTracking().CountAsync(b => b.PartitionId == partitionId, ct).ConfigureAwait(false);

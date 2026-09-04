@@ -26,6 +26,7 @@ public sealed partial class InMemoryIndex :
     private readonly Dictionary<string, Node> _nodes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Blob> _blobs = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Partition> _partitions = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (long Used, long Reserved)> _partitionCounters = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ApiKey> _apiKeys = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _settings = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _schemaMeta = new(StringComparer.Ordinal);
@@ -237,12 +238,47 @@ public sealed partial class InMemoryIndex :
     Task IPartitionRepository.AddAsync(Partition p, CancellationToken ct)
     {
         _partitions[p.Id] = p;
+        SyncPartitionCounters(p);
         return Task.CompletedTask;
     }
 
+    /// <summary>Mirrors the real repository: <c>used_bytes</c> and <c>reserved_bytes</c> keep the values the
+    /// store holds, so a caller writing back a stale copy can never roll back a concurrent reservation or
+    /// commit. The counters come from <see cref="_partitionCounters"/> rather than from the stored object,
+    /// because unit tests usually hand back the very instance the store already holds.</summary>
     Task IPartitionRepository.UpdateAsync(Partition p, CancellationToken ct)
     {
+        if (_partitionCounters.TryGetValue(p.Id, out var counters))
+        {
+            p.UsedBytes = counters.Used;
+            p.ReservedBytes = counters.Reserved;
+        }
+
         _partitions[p.Id] = p;
+        return Task.CompletedTask;
+    }
+
+    Task IPartitionRepository.RecordHealthAsync(
+        string id,
+        bool ok,
+        string? error,
+        DateTimeOffset checkedAt,
+        bool shrinkCapacityToUsed,
+        CancellationToken ct)
+    {
+        if (_partitions.TryGetValue(id, out var partition))
+        {
+            partition.HealthOk = ok;
+            partition.HealthError = error;
+            partition.HealthCheckedAt = checkedAt;
+            partition.UpdatedAt = checkedAt;
+
+            if (shrinkCapacityToUsed)
+            {
+                partition.CapacityBytes = partition.UsedBytes;
+            }
+        }
+
         return Task.CompletedTask;
     }
 
@@ -259,6 +295,7 @@ public sealed partial class InMemoryIndex :
         }
 
         _partitions.Remove(id);
+        _partitionCounters.Remove(id);
         return Task.CompletedTask;
     }
 
@@ -267,10 +304,15 @@ public sealed partial class InMemoryIndex :
         if (_partitions.TryGetValue(id, out var partition))
         {
             partition.UsedBytes += delta;
+            SyncPartitionCounters(partition);
         }
 
         return Task.CompletedTask;
     }
+
+    /// <summary>Records the authoritative counter values after any write that legitimately changes them, so
+    /// <see cref="IPartitionRepository.UpdateAsync"/> can restore them over a caller's stale copy.</summary>
+    private void SyncPartitionCounters(Partition p) => _partitionCounters[p.Id] = (p.UsedBytes, p.ReservedBytes);
 
     Task<int> IPartitionRepository.CountBlobsAsync(string partitionId, CancellationToken ct) =>
         Task.FromResult(_blobs.Values.Count(b => string.Equals(b.PartitionId, partitionId, StringComparison.Ordinal)));
