@@ -173,3 +173,42 @@ Migration adds `jobs` with every column from DS §3.2 and the `Job` domain class
 | Kill mid-upload + restart → `reserved_bytes` = 0 | Pass — `Acceptance/ReservationRestartTests`: reservation visible mid-body (8 MiB), restart over the same data dir, `reservedBytes == 0` from startup reconciliation; one `.psps-upload-*` temp remains until M6's cleanup job; 7.3 s |
 
 Gate at close: 708 tests, 0 failed, 0 skipped, 0 warnings (2026-09-04).
+
+## Rulings made during execution (controller decisions, in order)
+
+- | T4 | YamlDotNet added to Cli only | Ruling: allowed — FS §5.3/§17 mandate YAML for rules; API stays JSON — cost: one CLI dependency |
+- | T5 | ReservationService ctor mentions "IOptionsSnapshot-free options accessor: IPspsSettings" — awkward wording | Ruling: ReservationService takes IPspsSettings (Core interface, Task 5 defines it; Task 3 defines the interface stub with the two placement keys and Task 5 completes it) — cost: interface grows in T5 |
+- | T7 | Scenario 1 scaled by 1/64 (capacities 16/32/80 MiB, 30 × 3.125 MiB files) | Ruling: scaled scenario is acceptable for the automated test; IP wording is 1/2/5 GiB — a comment documents the scaling — cost if wrong: none (ratios preserved) |
+- | T3 self | "copy uses PlacementService only for … no" wording | Ruling: CopyAsync stays on the source partition (FS §5.1 copy never triggers placement) |
+- Task 3: Ruling: RuleStore split into singleton RuleCache + scoped RuleStore (Core has no DI abstractions) — cost: two small types instead of one.
+- Task 3: Ruling: PartitionsEndpoints accepts any provider registered in IAdapterRegistry.Factories (was: localfs only) — this is the intended M2+ rule.
+- Task 2: review Approved; Important (documentation): repositories taking IUnitOfWork is a new precedent. Ruling: allowed for operations needing intrinsic multi-statement atomicity; documented in DS §4 (commit above) — cost: none.
+- Task 3: Ruling: systemic fix — PartitionRepository.UpdateAsync must never write the counter columns (used_bytes, reserved_bytes): mark them unmodified so every service path (PATCH, health, failure bookkeeping) is safe; counters change only via AdjustUsedBytesAsync and the reservation repository. Plus a narrow IPartitionRepository.RecordHealthAsync(id, ok, error, checkedAt, shrinkCapacityToUsed) using ExecuteUpdate for the upload failure path so state/name/tags are not touched either. Fake gets the same semantics. Cost if wrong: none (counters were never meant to be set through UpdateAsync).
+- Task 3: Ruling: RuleCache gets a version counter (publish-if-unchanged) — include in fix round 1 (cheap, durable failure mode otherwise).
+- Task 5: Ruling: IStorageAdapterFactory gains a default-interface ValidateConfig(JsonObject) hook (LocalFs requires an absolute path) — small DS §5 extension; document in DS §5 when Task 5 lands.
+- Task 5: Ruling: settings-table configuration source is registered last (overrides env/file per FS §18); tests in-memory config (configure callback) still wins over settings rows.
+- Task 6: Ruling: HealthService is scoped with a singleton HealthState for failure counters; RecordHealthAsync gains authFailure; new narrow IPartitionRepository.SetStateAsync; HealthCheckTrigger (Channel) lives in Core — cost: two more small Core types.
+- Task 6: review Approved; Important needing ruling: on-demand trigger after a quota failure undoes the FS §5.4 capacity shrink within seconds. Ruling: quota-exceeded failures do NOT request an on-demand check (shrink holds until the periodic check); availability/rate-limit/auth failures still do — cost if wrong: a partition that recovers capacity is re-offered only after health.interval (5 min default), which is exactly FS §5.4's wording.
+- Task 7: first implementer stalled waiting on a background monitor and was stopped; three acceptance files left uncommitted. Controller verified Scenario1/2 pass alone; ReservationRestartTests hangs (app disposal vs blocked request). Fresh implementer (opus) dispatched to finish. Ruling: EF Core command logging → Warning (M2.7.1).
+- Ruling: I1 via new partitions.capacity_shrunk_bytes (effective capacity = min(override ?? reported, shrunk); cleared on a successful health check) — DS §3.2/FS §5.4 updated — cost if wrong: one nullable column and a helper.
+- Ruling: I2 — UpdateAsync also excludes CapacityBytes, ProviderUsedBytes, CapacityShrunkBytes, Health*, AuthFailure; State/PreviousState stay writable (documented residual race) — cost: none.
+- Ruling: I3 — auth failures recorded (+trigger) but never fallback candidates — cost: none.
+- Fix wave committed (b4496dd, 840/840 green, gate green). Deviation accepted as Ruling: reservation SQL uses a third COALESCE so MIN never sees NULL — matches the C# helper. Note: FaultyAdapterControl.Reset cannot clear faults on an already-cached adapter (test-infra limitation; M3 Task 3 may address). Scoped re-review dispatched (opus).
+
+## Deferred minors carried forward
+
+- Task 1: minor (deferred): double headroom math (exact below 2^53); cache-cap check not atomic; black-box cache test; theory rows without reason text; empty extensions array treated as no restriction (untested)
+- Task 1: minor (deferred): unterminated-glob problem text names the glob twice
+- Task 2: minor (deferred): COALESCE repeated in TryReserve SQL; ReplaceAllAsync atomicity test only shows old rows gone
+- Task 3: minor (deferred): FaultyAdapter session wrapping (M3 needs it); doc null-path ops; double release; commit-failure release test; rate-limited mid-body test; FallbackTests premise assert in 2nd case
+- Task 4: minor (deferred): YAML plain-scalar '-' leading char not quoted; no direct RulesYaml.Parse robustness unit tests
+- Task 4: minor (deferred): EditorCommandLine escaped-quote handling undocumented; rounding change (AwayFromZero) untested; production editor failure path untested end-to-end
+- Task 5: minor (deferred): LocalFs IsPathRooted vs IsPathFullyQualified; config PATCH writes not transactional; GET /v1/config source can misreport when the test in-memory source pins a tunable; urls written into every provider; settings source lives in Server not Index; rename allows id-shaped names; Optional<T> positional ctor; no >32-char tag test
+- Task 6: minor (deferred): FallbackTests faults OpHealth too (implicit coupling); double increment sweep-vs-on-demand race; stale snapshot state in long sweeps; unbounded trigger channel; FS §4.3 exponential backoff is adapter-level (M4+ Polly)
+- Task 7: review Approved. minor (deferred): ShutdownTimeout=5s global to the test factory (perf test safe but uncommented); two WaitAsync calls not on TestContext token; temp-file note discarded instead of logged
+- Task 6: minor (deferred): HealthCheckTrigger.TryRead is test-only public surface
+
+## Final review
+
+- Whole-milestone review (opus) found 3 important cross-cutting items (capacity shrink ignored under an override, PATCH able to revert health columns, auth failures on the upload path unrecorded); all fixed in `M2.8` (840 tests) and verified by a scoped re-review (6/6). The reservation SQL deviates from the ruling text (third `COALESCE` argument) because `MIN(NULL, x)` is NULL in SQLite — approved.
+- Residuals for M3+: `StorageAuthException`/quota/availability errors thrown by `adapter.MoveAsync` at the commit seam get no partition bookkeeping (M3 Task 4 refactor); `FaultyAdapterControl.Reset` cannot clear faults on an already-cached adapter (clear the injector in place instead); server `FallbackTests` determinism rests on the 5-minute default sweep interval; rule targets dangle silently after a partition rename; `GET /v1/config` `source` for unparseable rows; config PATCH not transactional; cron validation at M6; `Cache=Shared` ADR at M6.
