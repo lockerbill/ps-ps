@@ -46,6 +46,9 @@ public static class PspsServer
         builder.Host.UseSerilog((context, services, loggerConfig) => loggerConfig
             .MinimumLevel.Information()
             .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
+            // EF Core logs every executed command (with its full SQL) at Information; that is one line per
+            // query on every request, which drowns the server's own log and any test output.
+            .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
             .Enrich.FromLogContext()
             .Enrich.With<LogRedactionEnricher>()
             .WriteTo.Console(new CompactJsonFormatter()));
