@@ -248,18 +248,24 @@ public sealed class PartitionService(
             // its blob row would dangle past the partition's own deletion.
             await foreach (var blob in blobs.StreamByPartitionAsync(partition.Id, ct).ConfigureAwait(false))
             {
-                var holderNode = await nodes.GetByIdAsync(blob.HolderNodeId, ct).ConfigureAwait(false);
+                // EVERY node referencing the blob, not just its holder: with dedup on (FS §8.1) a blob can
+                // have any number of reference nodes, and `nodes.blob_id -> blobs.id` is a non-deferrable
+                // RESTRICT FK — leaving one behind turns the blob delete into a raw constraint violation and
+                // strands the partition half-dismantled. All states, because a trashed or already-missing
+                // node holds the FK just as firmly as a live one.
+                var referencing = await nodes.ListByBlobAsync(blob.Id, ct).ConfigureAwait(false);
                 var capturedBlob = blob;
 
                 await uow.RunInTransactionAsync(
                     async innerCt =>
                     {
-                        // FK-safe order: null the holder's reference before deleting the blob row.
-                        if (holderNode is not null)
+                        // FK-safe order: every reference is nulled before the blob row goes.
+                        foreach (var node in referencing)
                         {
-                            holderNode.BlobId = null;
-                            holderNode.State = NodeState.Missing;
-                            await nodes.UpdateAsync(holderNode, innerCt).ConfigureAwait(false);
+                            node.BlobId = null;
+                            node.State = NodeState.Missing;
+                            node.IsCanonical = false;
+                            await nodes.UpdateAsync(node, innerCt).ConfigureAwait(false);
                         }
 
                         await blobs.DeleteAsync(capturedBlob.Id, innerCt).ConfigureAwait(false);

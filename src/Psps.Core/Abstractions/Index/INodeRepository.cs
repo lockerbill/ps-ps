@@ -27,6 +27,12 @@ public interface INodeRepository
     /// reference.</summary>
     Task<IReadOnlyList<Node>> ListLiveByBlobAsync(string blobId, CancellationToken ct);
 
+    /// <summary>Every node referencing <paramref name="blobId"/> whatever its state (live, trashed or already
+    /// missing), ordered by path. Used where a blob row is about to disappear and EVERY referencing node has
+    /// to let go of it first — <c>nodes.blob_id -&gt; blobs.id</c> is a non-deferrable RESTRICT FK, so a
+    /// reference left behind turns the delete into a constraint violation.</summary>
+    Task<IReadOnlyList<Node>> ListByBlobAsync(string blobId, CancellationToken ct);
+
     Task AddAsync(Node node, CancellationToken ct);
 
     Task UpdateAsync(Node node, CancellationToken ct);

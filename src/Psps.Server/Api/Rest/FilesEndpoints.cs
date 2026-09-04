@@ -240,11 +240,16 @@ public static class FilesEndpoints
         }
 
         var path = VirtualPath.Parse(body.Path);
-        var info = await namespaceService
+        var (info, created) = await namespaceService
             .LinkAsync(path, body.Sha256, body.Size.Value, body.Overwrite ?? false, ct)
             .ConfigureAwait(false);
 
-        return Results.Json(NodeJson.From(info), statusCode: StatusCodes.Status201Created);
+        // 200 when an existing node was replaced, or when the path already referenced this exact blob and
+        // nothing had to change — same 201/200 split as PUT /v1/files/content.
+        var json = NodeJson.From(info);
+        return created
+            ? Results.Json(json, statusCode: StatusCodes.Status201Created)
+            : Results.Ok(json);
     }
 
     private static async Task<IResult> ExecuteMoveOrCopyAsync(

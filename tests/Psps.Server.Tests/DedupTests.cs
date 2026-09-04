@@ -121,6 +121,22 @@ public sealed class DedupTests : IAsyncLifetime
         (await client.GetBytesAsync("/vol/link/c.bin", ct)).Should().Equal(payload);
         Directory.EnumerateFiles(ProviderPath("vol", "link")).Select(Path.GetFileName).Should().BeEquivalentTo(["src.bin"]);
 
+        // Linking the same content onto a path that already references it changes nothing, so it is a 200,
+        // not a 201 — and above all not a remove-and-re-add, which for a last reference would delete the very
+        // object the new reference needs.
+        using (var again = await client.PostAsJsonAsync(
+            "/v1/files/link",
+            new { path = "/vol/link/c.bin", sha256 = sha, size = payload.Length, overwrite = true },
+            PspsJsonOptions.Web,
+            ct))
+        {
+            again.StatusCode.Should().Be(HttpStatusCode.OK);
+            (await again.JsonAsync(ct)).GetProperty("refCount").GetInt32().Should().Be(2);
+        }
+
+        (await client.GetBytesAsync("/vol/link/c.bin", ct)).Should().Equal(payload);
+        Directory.EnumerateFiles(ProviderPath("vol", "link")).Select(Path.GetFileName).Should().BeEquivalentTo(["src.bin"]);
+
         using var missing = await client.PostAsJsonAsync(
             "/v1/files/link", new { path = "/vol/link/d.bin", sha256 = new string('0', 64), size = payload.Length }, PspsJsonOptions.Web, ct);
         missing.StatusCode.Should().Be(HttpStatusCode.NotFound);

@@ -74,6 +74,13 @@ internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
             .ToListAsync(ct)
             .ConfigureAwait(false);
 
+    public async Task<IReadOnlyList<Node>> ListByBlobAsync(string blobId, CancellationToken ct) =>
+        await db.Nodes.AsNoTracking()
+            .Where(n => n.BlobId == blobId)
+            .OrderBy(n => n.Path)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
     public async Task AddAsync(Node node, CancellationToken ct)
     {
         db.Nodes.Add(node);

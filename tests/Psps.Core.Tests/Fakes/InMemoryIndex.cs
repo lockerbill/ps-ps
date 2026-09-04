@@ -92,6 +92,12 @@ public sealed partial class InMemoryIndex :
                 .Where(n => n.State == NodeState.Live && string.Equals(n.BlobId, blobId, StringComparison.Ordinal))
                 .OrderBy(n => n.Path, StringComparer.Ordinal)]);
 
+    Task<IReadOnlyList<Node>> INodeRepository.ListByBlobAsync(string blobId, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<Node>>(
+            [.. _nodes.Values
+                .Where(n => string.Equals(n.BlobId, blobId, StringComparison.Ordinal))
+                .OrderBy(n => n.Path, StringComparer.Ordinal)]);
+
     Task INodeRepository.AddAsync(Node node, CancellationToken ct)
     {
         if (LiveNodeAt(node.Path) is not null)
@@ -212,7 +218,7 @@ public sealed partial class InMemoryIndex :
 
     Task<Blob?> IBlobRepository.FindLiveAsync(string sha256, long size, CancellationToken ct)
     {
-        var match = _blobs.Values.FirstOrDefault(b =>
+        var match = _blobs.Values.OrderBy(b => b.Id, StringComparer.Ordinal).FirstOrDefault(b =>
             string.Equals(b.Sha256, sha256, StringComparison.OrdinalIgnoreCase) &&
             b.Size == size &&
             _nodes.TryGetValue(b.HolderNodeId, out var holder) &&

@@ -283,10 +283,13 @@ public sealed class BlobServiceTests
         var original = await TestSupport.UploadAsync(harness, "/vol/a.bin", content);
         var sha = original.Node.Blob!.Sha256;
 
-        var linked = await harness.Namespace.LinkAsync(VirtualPath.Parse("/vol/sub/c.bin"), sha, content.Length, overwrite: false, ct);
+        var (linked, created) = await harness.Namespace.LinkAsync(VirtualPath.Parse("/vol/sub/c.bin"), sha, content.Length, overwrite: false, ct);
 
+        created.Should().BeTrue();
         linked.Blob!.Id.Should().Be(original.Node.Blob.Id);
         linked.Node.IsCanonical.Should().BeFalse();
+        linked.Node.ContentType.Should().Be(original.Node.Node.ContentType, "a link inherits the canonical node's metadata");
+        linked.Node.Mtime.Should().Be(original.Node.Node.Mtime);
         linked.Blob.RefCount.Should().Be(2);
         linked.Partition!.Id.Should().Be(partition.Id);
         harness.Index.Nodes.Values.Should().Contain(n => n.Path == "/vol/sub", "the parent folder is created like an upload's");
@@ -312,8 +315,9 @@ public sealed class BlobServiceTests
         var refused = () => harness.Namespace.LinkAsync(VirtualPath.Parse("/vol/b.bin"), sha, content.Length, overwrite: false, ct);
         await refused.Should().ThrowAsync<AlreadyExistsException>();
 
-        var linked = await harness.Namespace.LinkAsync(VirtualPath.Parse("/vol/b.bin"), sha, content.Length, overwrite: true, ct);
+        var (linked, created) = await harness.Namespace.LinkAsync(VirtualPath.Parse("/vol/b.bin"), sha, content.Length, overwrite: true, ct);
 
+        created.Should().BeFalse("an existing node was replaced");
         linked.Blob!.Id.Should().Be(original.Node.Blob.Id);
         linked.Blob.RefCount.Should().Be(2);
         adapter.Objects.Should().NotContainKey("vol/b.bin", "the overwritten node held that blob's last reference");
@@ -330,9 +334,10 @@ public sealed class BlobServiceTests
         var original = await TestSupport.UploadAsync(harness, "/vol/a.bin", content);
         var reference = await TestSupport.UploadAsync(harness, "/vol/b.bin", content);
 
-        var linked = await harness.Namespace.LinkAsync(
+        var (linked, created) = await harness.Namespace.LinkAsync(
             VirtualPath.Parse("/vol/b.bin"), original.Node.Blob!.Sha256, content.Length, overwrite: true, ct);
 
+        created.Should().BeFalse("nothing was created");
         linked.Node.Id.Should().Be(reference.Node.Node.Id);
         harness.Index.Blobs[original.Node.Blob.Id].RefCount.Should().Be(2, "nothing was added or removed");
         adapter.Objects.Keys.Should().ContainSingle().Which.Should().Be("vol/a.bin");
@@ -354,5 +359,212 @@ public sealed class BlobServiceTests
         harness.Index.Blobs.Should().BeEmpty();
         adapter.Objects.Should().BeEmpty();
         partition.UsedBytes.Should().Be(0);
+    }
+
+    /// <summary>The window between "object moved" and "index committed": if the transaction fails, both paths
+    /// would otherwise be unreadable — the old canonical row points at an empty location and the promoted
+    /// node is still a reference. The move is undone and the ORIGINAL exception propagates.</summary>
+    [Fact]
+    public async Task A_promotion_whose_transaction_fails_moves_the_object_back()
+    {
+        using var harness = NewDedupHarness(out var partition, out var adapter);
+        var content = "shared bytes"u8.ToArray();
+        var ct = TestContext.Current.CancellationToken;
+
+        var canonical = await TestSupport.UploadAsync(harness, "/vol/a.bin", content);
+        var reference = await TestSupport.UploadAsync(harness, "/vol/b.bin", content);
+
+        // Armed from inside the adapter so the failure lands on the promotion's OWN transaction, after the
+        // object has already moved — not on anything before it.
+        adapter.ThrowOn = (op, _) =>
+        {
+            if (op == "move")
+            {
+                harness.Index.ThrowOnNextTransaction = new InvalidOperationException("index is busy");
+            }
+
+            return null;
+        };
+
+        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.bin"), recursive: false, ct);
+
+        (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Message.Should().Be("index is busy");
+
+        adapter.Objects.Keys.Should().ContainSingle().Which.Should().Be("vol/a.bin");
+        adapter.Objects["vol/a.bin"].Should().Equal(content);
+        adapter.Calls.Should().Contain("move vol/b.bin -> vol/a.bin", "the object is put back where the rolled-back index says it is");
+
+        var blob = harness.Index.Blobs[canonical.Node.Blob!.Id];
+        blob.ProviderRef.Should().Be("vol/a.bin");
+        blob.HolderNodeId.Should().Be(canonical.Node.Node.Id);
+        harness.Index.Nodes.Should().ContainKey(canonical.Node.Node.Id);
+        harness.Index.Nodes[canonical.Node.Node.Id].BlobId.Should().Be(blob.Id);
+        harness.Index.Nodes[reference.Node.Node.Id].IsCanonical.Should().BeFalse();
+        partition.UsedBytes.Should().Be(content.Length);
+    }
+
+    /// <summary>Replace-then-remove at the upload commit seam: the old node's object is only deleted once the
+    /// replacement node is committed, so the path is never left holding neither.</summary>
+    [Fact]
+    public async Task A_dedup_overwrite_deletes_the_replaced_object_only_after_the_new_node_exists()
+    {
+        using var harness = NewDedupHarness(out _, out var adapter);
+        var shared = "content that already exists"u8.ToArray();
+        var doomed = "content only b.bin has"u8.ToArray();
+
+        await TestSupport.UploadAsync(harness, "/vol/a.bin", shared);
+        await TestSupport.UploadAsync(harness, "/vol/b.bin", doomed);
+
+        var nodesAtDelete = ObserveNodesWhenDeleting(harness, adapter, "vol/b.bin", "/vol/b.bin");
+
+        await TestSupport.UploadAsync(harness, "/vol/b.bin", shared);
+
+        nodesAtDelete.Should().ContainSingle("the replacement node is committed before the old object is touched");
+        nodesAtDelete[0].IsCanonical.Should().BeFalse();
+        adapter.Objects.Keys.Should().ContainSingle().Which.Should().Be("vol/a.bin");
+    }
+
+    /// <summary>...and if that one transaction fails, the old node and its object are exactly as they were —
+    /// the path never went empty.</summary>
+    [Fact]
+    public async Task A_dedup_overwrite_whose_transaction_fails_leaves_the_old_node_and_object_intact()
+    {
+        using var harness = NewDedupHarness(out var partition, out var adapter);
+        var shared = "content that already exists"u8.ToArray();
+        var doomed = "content only b.bin has"u8.ToArray();
+
+        await TestSupport.UploadAsync(harness, "/vol/a.bin", shared);
+        var replaced = await TestSupport.UploadAsync(harness, "/vol/b.bin", doomed);
+
+        // The committer runs EnsureFolderAsync first; the removal's own transaction is the next one.
+        harness.Index.ThrowOnNextTransaction = new InvalidOperationException("index is busy");
+        harness.Index.TransactionsToSkipBeforeThrow = 1;
+
+        var act = () => TestSupport.UploadAsync(harness, "/vol/b.bin", shared);
+
+        await act.Should().ThrowAsync<InvalidOperationException>();
+
+        harness.Index.Nodes.Should().ContainKey(replaced.Node.Node.Id);
+        harness.Index.Nodes[replaced.Node.Node.Id].BlobId.Should().Be(replaced.Node.Blob!.Id);
+        harness.Index.Blobs.Should().ContainKey(replaced.Node.Blob.Id);
+        adapter.Objects["vol/b.bin"].Should().Equal(doomed, "the old content is never deleted before its replacement commits");
+        partition.UsedBytes.Should().Be(shared.Length + doomed.Length);
+    }
+
+    [Fact]
+    public async Task A_link_overwrite_deletes_the_replaced_object_only_after_the_new_node_exists()
+    {
+        using var harness = NewDedupHarness(out _, out var adapter);
+        var content = "link me"u8.ToArray();
+        var other = "something else"u8.ToArray();
+        var ct = TestContext.Current.CancellationToken;
+
+        var original = await TestSupport.UploadAsync(harness, "/vol/a.bin", content);
+        await TestSupport.UploadAsync(harness, "/vol/b.bin", other);
+
+        var nodesAtDelete = ObserveNodesWhenDeleting(harness, adapter, "vol/b.bin", "/vol/b.bin");
+
+        var (linked, _) = await harness.Namespace.LinkAsync(
+            VirtualPath.Parse("/vol/b.bin"), original.Node.Blob!.Sha256, content.Length, overwrite: true, ct);
+
+        nodesAtDelete.Should().ContainSingle().Which.BlobId.Should().Be(original.Node.Blob.Id);
+        linked.Blob!.RefCount.Should().Be(2);
+        adapter.Objects.Keys.Should().ContainSingle().Which.Should().Be("vol/a.bin");
+    }
+
+    [Fact]
+    public async Task A_failed_link_overwrite_leaves_the_old_node_and_object_intact()
+    {
+        using var harness = NewDedupHarness(out _, out var adapter);
+        var content = "link me"u8.ToArray();
+        var other = "something else"u8.ToArray();
+        var ct = TestContext.Current.CancellationToken;
+
+        var original = await TestSupport.UploadAsync(harness, "/vol/a.bin", content);
+        var replaced = await TestSupport.UploadAsync(harness, "/vol/b.bin", other);
+
+        // LinkAsync runs EnsureFolderAsync first; the removal's own transaction is the next one.
+        harness.Index.ThrowOnNextTransaction = new InvalidOperationException("index is busy");
+        harness.Index.TransactionsToSkipBeforeThrow = 1;
+
+        var act = () => harness.Namespace.LinkAsync(
+            VirtualPath.Parse("/vol/b.bin"), original.Node.Blob!.Sha256, content.Length, overwrite: true, ct);
+
+        await act.Should().ThrowAsync<InvalidOperationException>();
+
+        harness.Index.Nodes.Should().ContainKey(replaced.Node.Node.Id);
+        harness.Index.Nodes[replaced.Node.Node.Id].BlobId.Should().Be(replaced.Node.Blob!.Id);
+        adapter.Objects["vol/b.bin"].Should().Equal(other);
+        harness.Index.Blobs[original.Node.Blob!.Id].RefCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task A_reference_copy_over_a_destination_deletes_its_object_only_after_the_new_node_exists()
+    {
+        using var harness = NewDedupHarness(out _, out var adapter);
+        var content = "copy me"u8.ToArray();
+        var other = "something else"u8.ToArray();
+        var ct = TestContext.Current.CancellationToken;
+
+        var original = await TestSupport.UploadAsync(harness, "/vol/a.txt", content);
+        await TestSupport.UploadAsync(harness, "/vol/b.txt", other);
+
+        var nodesAtDelete = ObserveNodesWhenDeleting(harness, adapter, "vol/b.txt", "/vol/b.txt");
+
+        var copy = await harness.Namespace.CopyAsync(
+            VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, ct);
+
+        nodesAtDelete.Should().ContainSingle().Which.BlobId.Should().Be(original.Node.Blob!.Id);
+        copy.Blob!.Id.Should().Be(original.Node.Blob.Id);
+        copy.Blob.RefCount.Should().Be(2);
+        adapter.Objects.Keys.Should().ContainSingle().Which.Should().Be("vol/a.txt");
+    }
+
+    [Fact]
+    public async Task A_failed_reference_copy_over_a_destination_leaves_it_intact()
+    {
+        using var harness = NewDedupHarness(out _, out var adapter);
+        var content = "copy me"u8.ToArray();
+        var other = "something else"u8.ToArray();
+        var ct = TestContext.Current.CancellationToken;
+
+        await TestSupport.UploadAsync(harness, "/vol/a.txt", content);
+        var destination = await TestSupport.UploadAsync(harness, "/vol/b.txt", other);
+
+        // CopyAsync runs EnsureFolderAsync first; the removal's own transaction is the next one.
+        harness.Index.ThrowOnNextTransaction = new InvalidOperationException("index is busy");
+        harness.Index.TransactionsToSkipBeforeThrow = 1;
+
+        var act = () => harness.Namespace.CopyAsync(
+            VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, ct);
+
+        await act.Should().ThrowAsync<InvalidOperationException>();
+
+        harness.Index.Nodes.Should().ContainKey(destination.Node.Node.Id);
+        harness.Index.Nodes[destination.Node.Node.Id].BlobId.Should().Be(destination.Node.Blob!.Id);
+        adapter.Objects["vol/b.txt"].Should().Equal(other);
+    }
+
+    /// <summary>Records the live nodes sitting at <paramref name="virtualPath"/> at the exact moment the
+    /// adapter is asked to delete <paramref name="providerPath"/>. Replace-then-remove means the list must
+    /// hold the REPLACEMENT node: the delete only ever happens after the new node has committed.</summary>
+    private static List<Node> ObserveNodesWhenDeleting(
+        ServiceTestHarness harness,
+        InMemoryAdapter adapter,
+        string providerPath,
+        string virtualPath)
+    {
+        var seen = new List<Node>();
+        adapter.ThrowOn = (op, path) =>
+        {
+            if (op == "delete" && string.Equals(path.Value, providerPath, StringComparison.Ordinal))
+            {
+                seen.AddRange(harness.Index.Nodes.Values.Where(n => n.Path == virtualPath && n.State == NodeState.Live));
+            }
+
+            return null;
+        };
+
+        return seen;
     }
 }

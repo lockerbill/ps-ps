@@ -534,6 +534,7 @@ public sealed class NamespaceServiceTests
     public async Task CopyAsync_on_a_ReadOnly_partition_throws_PartitionReadOnly()
     {
         var harness = new ServiceTestHarness();
+        harness.DisableDedup(); // a reference copy writes nothing, so read-only is no obstacle to it
         var partition = harness.AddPartition("p1");
         await TestSupport.UploadAsync(harness, "/vol/a.txt", "x"u8.ToArray());
         partition.State = PartitionState.ReadOnly;

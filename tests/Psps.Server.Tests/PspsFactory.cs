@@ -23,7 +23,9 @@ namespace Psps.Server.Tests;
 /// directory, boots <see cref="PspsServer.BuildApp"/> either on <see cref="TestServer"/> (default) or a real
 /// Kestrel listener, bootstraps an admin API key, and optionally creates a <c>local-1</c> LocalFs partition.
 /// One instance per test class (see each test class's <c>IAsyncLifetime</c> implementation) — never shared
-/// across classes, so tests never see each other's state.</summary>
+/// across classes, so no test sees another CLASS's state. Tests within a class DO share it, index included:
+/// with dedup on (FS §8.1) two of them uploading identical bytes share one blob, so a test that cares about
+/// placement, reference counts or the provider's file list must use a payload of its own.</summary>
 public sealed class PspsFactory : IAsyncDisposable
 {
     // PSPS_BOOTSTRAP_ADMIN_KEY is unavoidably a real *process* environment variable: StartupInitializer reads

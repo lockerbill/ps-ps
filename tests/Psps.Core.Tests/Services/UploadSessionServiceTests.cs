@@ -600,4 +600,3 @@ public sealed class UploadSessionServiceTests
         adapter.Objects.Keys.Should().ContainSingle().Which.Should().Be("vol/dir/original.bin");
     }
 }
-

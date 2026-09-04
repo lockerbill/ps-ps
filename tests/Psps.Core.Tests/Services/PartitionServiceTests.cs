@@ -145,6 +145,37 @@ public sealed class PartitionServiceTests
     }
 
     [Fact]
+    public async Task RemoveAsync_with_force_clears_every_reference_to_a_shared_blob()
+    {
+        var harness = new ServiceTestHarness();
+        harness.EnableDedup();
+        var partition = harness.AddPartition("p1");
+        var content = "shared bytes"u8.ToArray();
+
+        var canonical = await TestSupport.UploadAsync(harness, "/vol/a.bin", content);
+        var reference1 = await TestSupport.UploadAsync(harness, "/vol/b.bin", content);
+        var reference2 = await TestSupport.UploadAsync(harness, "/vol/c.bin", content);
+        harness.Index.Blobs.Should().ContainSingle("the three paths share one blob");
+        harness.Index.Blobs[canonical.Node.Blob!.Id].RefCount.Should().Be(3);
+
+        await harness.Partitions.RemoveAsync(partition.Id, force: true, TestContext.Current.CancellationToken);
+
+        // Every referencing node has to let go before the blob row can be deleted: nodes.blob_id -> blobs.id
+        // is a non-deferrable RESTRICT FK, so a reference left behind used to turn this into a raw
+        // DbUpdateException and a half-dismantled partition.
+        harness.Index.Partitions.Should().NotContainKey(partition.Id);
+        harness.Index.Blobs.Should().NotContainKey(canonical.Node.Blob.Id);
+
+        foreach (var nodeId in new[] { canonical.Node.Node.Id, reference1.Node.Node.Id, reference2.Node.Node.Id })
+        {
+            var node = harness.Index.Nodes[nodeId];
+            node.State.Should().Be(NodeState.Missing);
+            node.BlobId.Should().BeNull();
+            node.IsCanonical.Should().BeFalse();
+        }
+    }
+
+    [Fact]
     public async Task RemoveAsync_throws_NotFound_for_an_unknown_partition()
     {
         var harness = new ServiceTestHarness();

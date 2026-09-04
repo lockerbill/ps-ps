@@ -59,6 +59,7 @@ internal sealed class BlobRepository(PspsDbContext db) : IBlobRepository
             where node.State == NodeState.Live
                   && node.IsCanonical
                   && (partition.State == PartitionState.Active || partition.State == PartitionState.ReadOnly)
+            orderby blob.Id
             select blob
         ).FirstOrDefaultAsync(ct).ConfigureAwait(false);
 

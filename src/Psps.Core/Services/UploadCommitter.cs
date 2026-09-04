@@ -149,27 +149,46 @@ public sealed class UploadCommitter(
     /// dropped and the node becomes a reference to the existing blob. The upload partition's
     /// <c>used_bytes</c> is untouched — the reservation is simply released.
     ///
-    /// <para>Overwrite (step 8 seen from here): the node already at the path loses its own reference first.
-    /// That is what physically removes the old content — the last reference deletes its object, the canonical
-    /// one with references left hands it on. Step 7 has already ruled out the case where the old node
+    /// <para>Overwrite (step 8 seen from here): the node already at the path loses its own reference, and the
+    /// new reference is created in the SAME transaction (replace-then-remove), so the path is never
+    /// momentarily empty and a failure before the commit leaves the old node and its content untouched. Any
+    /// promotion the removal needs still moves the object first, outside the transaction; a last reference's
+    /// object is deleted only after the commit. Step 7 has already ruled out the case where the old node
     /// references this very blob, so the removal can never take away the object the new reference needs.</para></summary>
     private async Task<PutOutcome> CommitReferenceAsync(CommitInput input, Node? existing, Blob? oldBlob, Blob reusable, CancellationToken ct)
     {
         await DiscardAsync(input).ConfigureAwait(false);
 
-        if (existing is not null)
+        Node? node;
+
+        if (existing is null)
         {
+            node = await dedup.AddReferenceAsync(reusable, input.Path, input.Meta, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            Node? created = null;
+            Func<CancellationToken, Task> add = async innerCt =>
+                created = await dedup.AddReferenceAsync(reusable, input.Path, input.Meta, innerCt).ConfigureAwait(false);
+
             if (oldBlob is not null)
             {
-                await blobService.RemoveReferenceAsync(oldBlob, existing, ct).ConfigureAwait(false);
+                await blobService.RemoveReferenceAsync(oldBlob, existing, add, ct).ConfigureAwait(false);
             }
             else
             {
-                await uow.RunInTransactionAsync(innerCt => nodes.DeleteAsync(existing.Id, innerCt), ct).ConfigureAwait(false);
+                await uow.RunInTransactionAsync(
+                    async innerCt =>
+                    {
+                        await nodes.DeleteAsync(existing.Id, innerCt).ConfigureAwait(false);
+                        await add(innerCt).ConfigureAwait(false);
+                    },
+                    ct).ConfigureAwait(false);
             }
+
+            node = created!;
         }
 
-        var node = await dedup.AddReferenceAsync(reusable, input.Path, input.Meta, ct).ConfigureAwait(false);
         var blobPartition = await partitions.GetByIdAsync(reusable.PartitionId, ct).ConfigureAwait(false);
 
         log.LogInformation(

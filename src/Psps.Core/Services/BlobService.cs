@@ -112,9 +112,24 @@ public sealed class BlobService(
     /// <item><b>The canonical node while live references remain</b> — the object moves to the smallest-path
     /// remaining reference FIRST (outside any transaction); only if that succeeds does one transaction flip
     /// <c>is_canonical</c>, repoint <c>provider_ref</c>/<c>holder_node_id</c>, delete the node row and drop the
-    /// count. A failed move changes nothing at all.</item>
+    /// count. A failed move is compensated by moving the object back and rethrows.</item>
     /// </list></summary>
-    public async Task RemoveReferenceAsync(Blob blob, Node node, CancellationToken ct)
+    public Task RemoveReferenceAsync(Blob blob, Node node, CancellationToken ct) =>
+        RemoveReferenceAsync(blob, node, alsoInTransaction: null, ct);
+
+    /// <summary><b>Replace-then-remove.</b> Same as <see cref="RemoveReferenceAsync(Blob, Node, CancellationToken)"/>
+    /// except that <paramref name="alsoInTransaction"/> runs as the LAST step inside the very transaction that
+    /// removes the reference — the callers that replace a node rather than just deleting it (dedup overwrite,
+    /// <c>link --overwrite</c>, a reference copy over an existing file) use it to create the replacement node
+    /// there, so the path is never momentarily absent and a failure anywhere before the commit leaves the old
+    /// node and its content exactly as they were.
+    ///
+    /// <para>The consequence for the last-reference case is that the old object can only be deleted AFTER the
+    /// commit — deleting it first, as the plain overload does, would destroy the old content before the
+    /// replacement existed. That post-commit delete is therefore best effort and logged (a stray object is a
+    /// job for a later milestone's scrub), whereas the plain overload keeps the M1 "a refused delete fails the
+    /// whole operation" behaviour.</para></summary>
+    public async Task RemoveReferenceAsync(Blob blob, Node node, Func<CancellationToken, Task>? alsoInTransaction, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(blob);
         ArgumentNullException.ThrowIfNull(node);
@@ -131,7 +146,7 @@ public sealed class BlobService(
 
         if (survivors.Count == 0)
         {
-            await DeleteLastReferenceAsync(blob, node, ct).ConfigureAwait(false);
+            await DeleteLastReferenceAsync(blob, node, alsoInTransaction, ct).ConfigureAwait(false);
             return;
         }
 
@@ -141,22 +156,26 @@ public sealed class BlobService(
         var isHolder = node.IsCanonical || string.Equals(blob.HolderNodeId, node.Id, StringComparison.Ordinal);
         if (!isHolder)
         {
-            await DropPlainReferenceAsync(blob, node, ct).ConfigureAwait(false);
+            await DropPlainReferenceAsync(blob, node, alsoInTransaction, ct).ConfigureAwait(false);
             return;
         }
 
-        await PromoteAsync(blob, node, survivors[0], ct).ConfigureAwait(false);
+        await PromoteAsync(blob, node, survivors[0], alsoInTransaction, ct).ConfigureAwait(false);
     }
 
-    private async Task DeleteLastReferenceAsync(Blob blob, Node node, CancellationToken ct)
+    private async Task DeleteLastReferenceAsync(Blob blob, Node node, Func<CancellationToken, Task>? alsoInTransaction, CancellationToken ct)
     {
         var partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
-        if (partition is not null)
+        var adapter = partition is null ? null : await adapters.GetAsync(partition, ct).ConfigureAwait(false);
+        var objectRef = new ProviderRef(blob.ProviderRef);
+
+        // FS §7 lists "permanent delete of a last reference" among the paths allowed to delete a provider
+        // object. Plain removal deletes it first, so a provider that refuses fails the whole operation and
+        // the index still describes real content (the M1 delete this replaces). A replacing caller cannot
+        // afford that order — see the overload's remarks — so its delete waits until after the commit.
+        if (adapter is not null && alsoInTransaction is null)
         {
-            // FS §7 lists "permanent delete of a last reference" among the paths allowed to delete a provider
-            // object. A failure propagates (the index is untouched), matching the M1 delete this replaces.
-            var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
-            await adapter.DeleteAsync(new ProviderRef(blob.ProviderRef), ct).ConfigureAwait(false);
+            await adapter.DeleteAsync(objectRef, ct).ConfigureAwait(false);
         }
 
         await uow.RunInTransactionAsync(
@@ -173,19 +192,41 @@ public sealed class BlobService(
                 {
                     await partitions.AdjustUsedBytesAsync(partition.Id, -blob.Size, innerCt).ConfigureAwait(false);
                 }
+
+                if (alsoInTransaction is not null)
+                {
+                    await alsoInTransaction(innerCt).ConfigureAwait(false);
+                }
             },
             ct).ConfigureAwait(false);
+
+        if (adapter is not null && alsoInTransaction is not null)
+        {
+            try
+            {
+                await adapter.DeleteAsync(objectRef, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                log.LogWarning(ex, "Failed to delete the replaced object for blob {BlobId} at {Path} after its replacement committed", blob.Id, node.Path);
+            }
+        }
 
         log.LogInformation("Removed the last reference to blob {BlobId} at {Path}; the object was deleted", blob.Id, node.Path);
     }
 
-    private async Task DropPlainReferenceAsync(Blob blob, Node node, CancellationToken ct)
+    private async Task DropPlainReferenceAsync(Blob blob, Node node, Func<CancellationToken, Task>? alsoInTransaction, CancellationToken ct)
     {
         await uow.RunInTransactionAsync(
             async innerCt =>
             {
                 await nodes.DeleteAsync(node.Id, innerCt).ConfigureAwait(false);
                 await blobs.AdjustRefCountAsync(blob.Id, -1, innerCt).ConfigureAwait(false);
+
+                if (alsoInTransaction is not null)
+                {
+                    await alsoInTransaction(innerCt).ConfigureAwait(false);
+                }
             },
             ct).ConfigureAwait(false);
 
@@ -198,7 +239,7 @@ public sealed class BlobService(
             blob.RefCount);
     }
 
-    private async Task PromoteAsync(Blob blob, Node node, Node newCanonical, CancellationToken ct)
+    private async Task PromoteAsync(Blob blob, Node node, Node newCanonical, Func<CancellationToken, Task>? alsoInTransaction, CancellationToken ct)
     {
         var partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false)
             ?? throw new NotFoundException($"Partition '{blob.PartitionId}' not found.");
@@ -212,27 +253,70 @@ public sealed class BlobService(
         var movedRef = await adapter.MoveAsync(new ProviderRef(blob.ProviderRef), target, ct).ConfigureAwait(false);
 
         var now = clock.UtcNow;
+        var originalRef = blob.ProviderRef;
 
-        await uow.RunInTransactionAsync(
-            async innerCt =>
+        // Where the object came from, as a PATH the adapter can move back to: `provider_ref` is
+        // adapter-specific JSON (a Drive file id, say), not necessarily a location. The holder rule says the
+        // object was at the removed node's own mirrored path, which is exactly what a move back needs.
+        var originalPath = VirtualPath.Parse(node.Path).ToProviderPath();
+
+        try
+        {
+            await uow.RunInTransactionAsync(
+                async innerCt =>
+                {
+                    // FK-safe order: the removed node stops referencing the blob, the blob stops naming it as
+                    // holder, and only then can the node row go.
+                    node.BlobId = null;
+                    await nodes.UpdateAsync(node, innerCt).ConfigureAwait(false);
+
+                    blob.ProviderRef = movedRef.Json;
+                    blob.HolderNodeId = newCanonical.Id;
+                    await blobs.UpdateAsync(blob, innerCt).ConfigureAwait(false);
+
+                    newCanonical.IsCanonical = true;
+                    newCanonical.UpdatedAt = now;
+                    await nodes.UpdateAsync(newCanonical, innerCt).ConfigureAwait(false);
+
+                    await nodes.DeleteAsync(node.Id, innerCt).ConfigureAwait(false);
+                    await blobs.AdjustRefCountAsync(blob.Id, -1, innerCt).ConfigureAwait(false);
+
+                    if (alsoInTransaction is not null)
+                    {
+                        await alsoInTransaction(innerCt).ConfigureAwait(false);
+                    }
+                },
+                ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // The object already moved but the index rolled back, so both paths are now unreadable: the old
+            // canonical's row still points at a location that is empty, and the promoted node is still a
+            // reference. Put the object back where the (rolled-back) index says it is. Guarded like
+            // NamespaceService.MoveFileAsync's compensation — a failure here is genuinely inconsistent and
+            // must be logged, but the caller still needs the ORIGINAL exception, not a secondary one.
+            blob.HolderNodeId = node.Id;
+            blob.ProviderRef = originalRef;
+            node.BlobId = blob.Id;
+            newCanonical.IsCanonical = false;
+
+            try
             {
-                // FK-safe order: the removed node stops referencing the blob, the blob stops naming it as
-                // holder, and only then can the node row go.
-                node.BlobId = null;
-                await nodes.UpdateAsync(node, innerCt).ConfigureAwait(false);
+                await adapter.MoveAsync(movedRef, originalPath, CancellationToken.None).ConfigureAwait(false);
+                log.LogError(ex, "Promoting {NewCanonical} for blob {BlobId} failed at the index commit; the object was moved back to {OriginalPath}", newCanonical.Path, blob.Id, originalPath);
+            }
+            catch (Exception compensationEx)
+            {
+                log.LogError(
+                    compensationEx,
+                    "Promoting {NewCanonical} for blob {BlobId} failed at the index commit AND the object could not be moved back to {OriginalPath}; the blob is unreadable at both paths and needs manual reconciliation",
+                    newCanonical.Path,
+                    blob.Id,
+                    originalPath);
+            }
 
-                blob.ProviderRef = movedRef.Json;
-                blob.HolderNodeId = newCanonical.Id;
-                await blobs.UpdateAsync(blob, innerCt).ConfigureAwait(false);
-
-                newCanonical.IsCanonical = true;
-                newCanonical.UpdatedAt = now;
-                await nodes.UpdateAsync(newCanonical, innerCt).ConfigureAwait(false);
-
-                await nodes.DeleteAsync(node.Id, innerCt).ConfigureAwait(false);
-                await blobs.AdjustRefCountAsync(blob.Id, -1, innerCt).ConfigureAwait(false);
-            },
-            ct).ConfigureAwait(false);
+            throw;
+        }
 
         await RefreshRefCountAsync(blob, ct).ConfigureAwait(false);
 
