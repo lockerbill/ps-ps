@@ -163,6 +163,7 @@ public interface IStorageAdapterFactory
     Task<IStorageAdapter> CreateAsync(PartitionConfig config, CancellationToken ct);
     // Optional OAuth support:
     IOAuthFlow? OAuth { get; }                         // null for s3/localfs
+    IReadOnlyList<string> ValidateConfig(JsonObject config) => [];   // provider-specific checks beyond the schema (e.g. LocalFs requires an absolute path); problems → 400 Validation at partition add
 }
 
 public interface IStorageAdapter : IAsyncDisposable
