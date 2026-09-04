@@ -5,13 +5,19 @@ using Psps.Core.Adapters;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Ids;
+using Psps.Core.Options;
 using Psps.Core.Paths;
 using Psps.Core.Time;
 
 namespace Psps.Core.Services;
 
 /// <summary>Namespace-wide operations over the index, coordinated with the provider adapter for the file(s)
-/// involved (DS §8.2). Folder move/delete's recursive helpers live in <c>NamespaceService.Folders.cs</c>.</summary>
+/// involved (DS §8.2). Folder move/delete's recursive helpers live in <c>NamespaceService.Folders.cs</c>.
+///
+/// <para>Every operation here is dedup-aware (FS §8.1): a file may share its blob with other nodes, so a
+/// delete or an overwrite is a <see cref="BlobService.RemoveReferenceAsync"/> rather than an unconditional
+/// object delete, a copy in <c>dedup.mode: reference</c> creates a reference instead of a second object, and
+/// moving a non-canonical node is pure index work because its object is not the one at that path.</para></summary>
 public sealed partial class NamespaceService(
     INodeRepository nodes,
     IBlobRepository blobs,
@@ -19,6 +25,8 @@ public sealed partial class NamespaceService(
     IAdapterRegistry adapters,
     IUnitOfWork uow,
     IClock clock,
+    BlobService blobService,
+    IPspsSettings settings,
     ILogger<NamespaceService> log)
 {
     public async Task<NodeInfo> StatAsync(VirtualPath path, CancellationToken ct)
@@ -157,6 +165,16 @@ public sealed partial class NamespaceService(
             await EnsureFolderAsync(to.Parent, ct).ConfigureAwait(false);
         }
 
+        if (destination is not null && await TryRemoveSharedDestinationAsync(destination, ct).ConfigureAwait(false))
+        {
+            destination = null;
+
+            // A promotion may have made the source canonical (it can be the very node the destination's
+            // object was moved onto), so the snapshot loaded above is no longer trustworthy.
+            source = await nodes.GetLiveByPathAsync(from, ct).ConfigureAwait(false)
+                ?? throw new NotFoundException($"'{from}' does not exist.");
+        }
+
         // The destination (if any) is purged from the index as part of each move's own transaction, and its
         // provider object is only ever touched after that commits — see MoveFileAsync/MoveFolderAsync.
         return source.Kind == NodeKind.File
@@ -233,6 +251,22 @@ public sealed partial class NamespaceService(
         if (!to.Parent.IsRoot)
         {
             await EnsureFolderAsync(to.Parent, ct).ConfigureAwait(false);
+        }
+
+        if (IsDedupOn)
+        {
+            return await CopyAsReferenceAsync(source, sourceBlob, sourcePartition, to, destination, ct).ConfigureAwait(false);
+        }
+
+        if (destination is not null && await TryRemoveSharedDestinationAsync(destination, ct).ConfigureAwait(false))
+        {
+            destination = null;
+            destinationBlob = null;
+            destinationPartition = null;
+
+            // A promotion may have moved the shared object onto the SOURCE's path, changing its provider_ref.
+            sourceBlob = await blobs.GetByIdAsync(source.BlobId, ct).ConfigureAwait(false)
+                ?? throw new BlobNotFoundException($"Blob '{source.BlobId}' not found.");
         }
 
         var adapter = await adapters.GetAsync(sourcePartition, ct).ConfigureAwait(false);
@@ -373,6 +407,113 @@ public sealed partial class NamespaceService(
         return new NodeInfo(newNode!, newBlob, sourcePartition);
     }
 
+    /// <summary><c>dedup.mode: reference</c> (FS §3.3, §8.1): a copy creates a second node pointing at the
+    /// SAME blob, so no bytes are read, written or counted — the provider is not touched at all and the
+    /// source's own object stays canonical where it is.</summary>
+    private async Task<NodeInfo> CopyAsReferenceAsync(
+        Node source,
+        Blob sourceBlob,
+        Partition sourcePartition,
+        VirtualPath to,
+        Node? destination,
+        CancellationToken ct)
+    {
+        if (destination is not null)
+        {
+            if (string.Equals(destination.BlobId, sourceBlob.Id, StringComparison.Ordinal))
+            {
+                // The destination already references exactly this content. Removing that reference and
+                // adding it straight back would, when it is the blob's last one, delete the very object the
+                // new reference is about to point at — so leave it alone, the way step 7 of the upload
+                // pipeline leaves an identical re-upload alone.
+                return new NodeInfo(destination, sourceBlob, sourcePartition);
+            }
+
+            var destinationBlob = destination.BlobId is null
+                ? null
+                : await blobs.GetByIdAsync(destination.BlobId, ct).ConfigureAwait(false);
+
+            if (destinationBlob is not null)
+            {
+                await blobService.RemoveReferenceAsync(destinationBlob, destination, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await uow.RunInTransactionAsync(innerCt => nodes.DeleteAsync(destination.Id, innerCt), ct).ConfigureAwait(false);
+            }
+        }
+
+        var node = await blobService
+            .AddReferenceAsync(sourceBlob, to, new NodeMeta(source.ContentType, source.Mtime, null), ct)
+            .ConfigureAwait(false);
+
+        return new NodeInfo(node, sourceBlob, sourcePartition);
+    }
+
+    /// <summary>FS §8.1 / <c>POST /v1/files/link</c>: point a new node at content already stored, without
+    /// transferring it. The path rules are an upload's (depth >= 2, parents created, a folder in the way is a
+    /// conflict) and an existing live node needs <paramref name="overwrite"/>, whose old reference is removed
+    /// first.</summary>
+    public async Task<NodeInfo> LinkAsync(VirtualPath path, string sha256, long size, bool overwrite, CancellationToken ct)
+    {
+        if (path.IsRoot || path.IsVolume)
+        {
+            throw new InvalidPathException(path.IsRoot ? "Root" : "FileAtRoot", "Files need a parent folder (depth >= 2).");
+        }
+
+        var blob = await blobService.FindReusableAsync(sha256, size, ct).ConfigureAwait(false)
+            ?? throw new BlobNotFoundException($"No stored content matches sha256 '{sha256}' and size {size}.");
+
+        var existing = await nodes.GetLiveByPathAsync(path, ct).ConfigureAwait(false);
+        if (existing is not null)
+        {
+            if (existing.Kind == NodeKind.Folder)
+            {
+                throw new ConflictException($"'{path}' is a folder.");
+            }
+
+            if (!overwrite)
+            {
+                throw new AlreadyExistsException($"'{path}' already exists.");
+            }
+
+            if (string.Equals(existing.BlobId, blob.Id, StringComparison.Ordinal))
+            {
+                // Already a reference to exactly this blob: re-creating it would drop and re-add the same
+                // reference, deleting the object if it happened to be the last one.
+                var existingPartition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
+                return new NodeInfo(existing, blob, existingPartition);
+            }
+        }
+
+        await EnsureFolderAsync(path.Parent, ct).ConfigureAwait(false);
+
+        if (existing is not null)
+        {
+            var existingBlob = existing.BlobId is null
+                ? null
+                : await blobs.GetByIdAsync(existing.BlobId, ct).ConfigureAwait(false);
+
+            if (existingBlob is not null)
+            {
+                await blobService.RemoveReferenceAsync(existingBlob, existing, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await uow.RunInTransactionAsync(innerCt => nodes.DeleteAsync(existing.Id, innerCt), ct).ConfigureAwait(false);
+            }
+        }
+
+        var node = await blobService.AddReferenceAsync(blob, path, new NodeMeta(null, null, null), ct).ConfigureAwait(false);
+        var partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
+
+        return new NodeInfo(node, blob, partition);
+    }
+
+    /// <summary>Read per call, never cached: <c>dedup.mode</c> is runtime-tunable (FS §18).</summary>
+    private bool IsDedupOn =>
+        string.Equals(settings.Current.Dedup.Mode, DedupPolicySelector.ReferenceMode, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>M1 runs this synchronously and without checkpointing. The index path is rewritten first, then
     /// the provider object is moved, then <c>provider_ref</c> is updated — three steps that no single
     /// transaction can span (a transaction must never wrap an adapter call), so a crash between them leaves
@@ -409,8 +550,14 @@ public sealed partial class NamespaceService(
             }
         }
 
-        var samePartitionOverwrite = sourcePartition is not null && destinationPartition is not null &&
-            string.Equals(sourcePartition.Id, destinationPartition.Id, StringComparison.Ordinal);
+        // A non-canonical node's object is not the one sitting at its path — the canonical node's is — so a
+        // reference move is pure index work (FS §8.1: "moving or renaming the canonical node moves the object
+        // with it", and only that). With no adapter move to overwrite it atomically, an overwritten
+        // destination's object always needs the explicit delete below.
+        var movesTheObject = sourceBlob is not null && sourcePartition is not null && source.IsCanonical;
+
+        var samePartitionOverwrite = movesTheObject && destinationPartition is not null &&
+            string.Equals(sourcePartition!.Id, destinationPartition.Id, StringComparison.Ordinal);
 
         await uow.RunInTransactionAsync(
             async innerCt =>
@@ -429,15 +576,18 @@ public sealed partial class NamespaceService(
             },
             ct).ConfigureAwait(false);
 
-        if (sourceBlob is null || sourcePartition is null)
+        if (!movesTheObject)
         {
-            return await ToNodeInfoAsync(source, ct).ConfigureAwait(false);
+            await DeleteOverwrittenDestinationObjectAsync(samePartitionOverwrite, destinationBlob, destinationPartition, oldPath, to, ct).ConfigureAwait(false);
+            return sourceBlob is null || sourcePartition is null
+                ? await ToNodeInfoAsync(source, ct).ConfigureAwait(false)
+                : new NodeInfo(source, sourceBlob, sourcePartition);
         }
 
         try
         {
-            var adapter = await adapters.GetAsync(sourcePartition, ct).ConfigureAwait(false);
-            var newRef = await adapter.MoveAsync(new ProviderRef(sourceBlob.ProviderRef), to.ToProviderPath(), ct).ConfigureAwait(false);
+            var adapter = await adapters.GetAsync(sourcePartition!, ct).ConfigureAwait(false);
+            var newRef = await adapter.MoveAsync(new ProviderRef(sourceBlob!.ProviderRef), to.ToProviderPath(), ct).ConfigureAwait(false);
             sourceBlob.ProviderRef = newRef.Json;
             await blobs.UpdateAsync(sourceBlob, ct).ConfigureAwait(false);
         }
@@ -490,24 +640,39 @@ public sealed partial class NamespaceService(
             throw;
         }
 
-        // Cross-partition overwrite: the destination's object still exists on its own partition (the move
-        // above only ever touched the source's partition) — clean it up now that the index has committed and
-        // the new content is safely in place. Same-partition overwrites never get here: the move above
-        // already replaced the object atomically (IStorageAdapter.MoveAsync doc comment).
-        if (!samePartitionOverwrite && destinationBlob is not null && destinationPartition is not null)
-        {
-            try
-            {
-                var destinationAdapter = await adapters.GetAsync(destinationPartition, ct).ConfigureAwait(false);
-                await destinationAdapter.DeleteAsync(new ProviderRef(destinationBlob.ProviderRef), ct).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                log.LogWarning(ex, "Failed to delete the destination object on partition {Partition} after moving {From} to {To}", destinationPartition.Name, oldPath, to);
-            }
-        }
+        await DeleteOverwrittenDestinationObjectAsync(samePartitionOverwrite, destinationBlob, destinationPartition, oldPath, to, ct).ConfigureAwait(false);
 
         return new NodeInfo(source, sourceBlob, sourcePartition);
+    }
+
+    /// <summary>Cross-partition overwrite (and any overwrite by a move that never touched the provider at
+    /// all — see <c>movesTheObject</c>): the destination's object still exists on its own partition, so clean
+    /// it up now that the index has committed and the new content is safely in place. Same-partition
+    /// overwrites skip this: the move already replaced the object atomically
+    /// (<c>IStorageAdapter.MoveAsync</c>). Best effort by design — the move is committed, and a stray object
+    /// is a job for a later milestone's scrub, not a reason to fail.</summary>
+    private async Task DeleteOverwrittenDestinationObjectAsync(
+        bool samePartitionOverwrite,
+        Blob? destinationBlob,
+        Partition? destinationPartition,
+        string oldPath,
+        VirtualPath to,
+        CancellationToken ct)
+    {
+        if (samePartitionOverwrite || destinationBlob is null || destinationPartition is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var destinationAdapter = await adapters.GetAsync(destinationPartition, ct).ConfigureAwait(false);
+            await destinationAdapter.DeleteAsync(new ProviderRef(destinationBlob.ProviderRef), ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            log.LogWarning(ex, "Failed to delete the destination object on partition {Partition} after moving {From} to {To}", destinationPartition.Name, oldPath, to);
+        }
     }
 
     /// <summary>Removes a destination node's INDEX rows only (blob row, then node row, then the used-bytes
@@ -544,55 +709,76 @@ public sealed partial class NamespaceService(
         return (blob, partition);
     }
 
-    /// <summary>Permanently removes a single file: provider object, blob row, node row, partition bookkeeping,
-    /// then a best-effort provider folder cleanup. M1 interim (no trash until M6): this is unconditional,
-    /// used both by <see cref="DeleteAsync"/> and by move/copy overwrite.</summary>
+    /// <summary>Removes a single file's reference to its content (DS §8.3), then cleans up the now-possibly
+    /// empty provider folder. What that costs physically depends on how many nodes share the blob: the last
+    /// reference deletes the object (M1 interim — no trash until M6, so this is a permanent delete, one of
+    /// the paths FS §7 allows), the canonical node with references left moves the object to whichever
+    /// reference takes over, and a plain reference is index-only. Used by <see cref="DeleteAsync"/> and by
+    /// folder delete.</summary>
     private async Task DeleteFileAsync(Node fileNode, CancellationToken ct)
     {
-        Blob? blob = null;
-        Partition? partition = null;
+        var blob = fileNode.BlobId is null
+            ? null
+            : await blobs.GetByIdAsync(fileNode.BlobId, ct).ConfigureAwait(false);
+        var partition = blob is null
+            ? null
+            : await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
 
-        if (fileNode.BlobId is not null)
+        if (blob is not null)
         {
-            blob = await blobs.GetByIdAsync(fileNode.BlobId, ct).ConfigureAwait(false);
-            if (blob is not null)
-            {
-                partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
-                if (partition is not null)
-                {
-                    var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
-                    await adapter.DeleteAsync(new ProviderRef(blob.ProviderRef), ct).ConfigureAwait(false);
-                }
-            }
+            await blobService.RemoveReferenceAsync(blob, fileNode, ct).ConfigureAwait(false);
         }
-
-        await uow.RunInTransactionAsync(
-            async innerCt =>
-            {
-                // FK-safe order (blobs.holder_node_id -> nodes.id is a non-deferrable RESTRICT FK): break the
-                // node's reference to the blob before deleting the blob row, and delete the blob row before
-                // deleting the node row it used to hold.
-                if (blob is not null)
-                {
-                    fileNode.BlobId = null;
-                    await nodes.UpdateAsync(fileNode, innerCt).ConfigureAwait(false);
-                    await blobs.DeleteAsync(blob.Id, innerCt).ConfigureAwait(false);
-                }
-
-                await nodes.DeleteAsync(fileNode.Id, innerCt).ConfigureAwait(false);
-
-                if (partition is not null)
-                {
-                    await partitions.AdjustUsedBytesAsync(partition.Id, -blob!.Size, innerCt).ConfigureAwait(false);
-                }
-            },
-            ct).ConfigureAwait(false);
+        else
+        {
+            // A file node with no content of its own (or whose blob row has already gone): only the node row
+            // is left to remove.
+            await uow.RunInTransactionAsync(
+                innerCt => nodes.DeleteAsync(fileNode.Id, innerCt),
+                ct).ConfigureAwait(false);
+        }
 
         if (partition is not null)
         {
             var parentPath = VirtualPath.Parse(fileNode.Path).Parent;
             await DeleteFolderIfEmptyBestEffortAsync(parentPath, partition, ct).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>An overwritten destination whose blob is ALSO referenced by other live nodes cannot go
+    /// through <see cref="PurgeDestinationIndexAsync"/>: deleting the blob row would strand those references,
+    /// and deleting the object would destroy content they still point at. Dropping such a destination is a
+    /// reference removal (promoting the object to another reference's path when the destination was the
+    /// canonical one), which is an adapter move and so cannot live inside the caller's transaction — it
+    /// happens here, up front.
+    ///
+    /// <para>That is the one place the "never touch the destination until the replacement is in place" rule
+    /// bends: if the move/copy then fails, the destination path is gone. No bytes are ever lost, though —
+    /// another live node still references the blob — so the cost is an index entry, not content.</para>
+    ///
+    /// <para>Returns true when the destination was removed, i.e. the caller must carry on as if nothing had
+    /// been there. A destination holding the blob's LAST reference returns false and keeps the M1 deferred
+    /// handling, where its object is only deleted once the new content is committed.</para></summary>
+    private async Task<bool> TryRemoveSharedDestinationAsync(Node destination, CancellationToken ct)
+    {
+        if (destination.Kind != NodeKind.File || destination.BlobId is null)
+        {
+            return false;
+        }
+
+        var blob = await blobs.GetByIdAsync(destination.BlobId, ct).ConfigureAwait(false);
+        if (blob is null)
+        {
+            return false;
+        }
+
+        var live = await nodes.ListLiveByBlobAsync(blob.Id, ct).ConfigureAwait(false);
+        if (!live.Any(n => !string.Equals(n.Id, destination.Id, StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
+        await blobService.RemoveReferenceAsync(blob, destination, ct).ConfigureAwait(false);
+        return true;
     }
 
     private async Task DeleteFolderIfEmptyBestEffortAsync(VirtualPath folderPath, Partition partition, CancellationToken ct)

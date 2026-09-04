@@ -211,14 +211,18 @@ public static class PspsServer
                 return await scope.ServiceProvider.GetRequiredService<IUploadRepository>().GetByIdAsync(uploadId, ct) is not null;
             }));
 
+        builder.Services.AddScoped<BlobService>();
         builder.Services.AddScoped<NamespaceService>();
         builder.Services.AddScoped<UploadPreparer>();
         builder.Services.AddScoped<UploadCommitter>();
         builder.Services.AddScoped<UploadService>();
         builder.Services.AddScoped<UploadSessionService>();
 
-        // Replaced by BlobService when dedup lands (M3 task 5).
-        builder.Services.AddScoped<IDedupPolicy, NoDedupPolicy>();
+        // The reuse decision only: BlobService when dedup.mode is "reference", NoDedupPolicy otherwise, read
+        // per call because the mode is runtime-tunable (FS §18). Reference REMOVAL is not behind this seam —
+        // NamespaceService and UploadCommitter take BlobService directly, since references created while
+        // dedup was on must still be honoured after it is switched off.
+        builder.Services.AddScoped<IDedupPolicy, DedupPolicySelector>();
         builder.Services.AddScoped<DownloadService>();
         builder.Services.AddScoped<PartitionService>();
         builder.Services.AddScoped<ApiKeyService>();

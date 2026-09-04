@@ -151,8 +151,9 @@ public sealed class PartitionPatchTests : IAsyncLifetime
         await _factory.AddLocalFsPartitionAsync("local-2");
         await PatchAsync(client, "local-1", new { state = "readonly" });
 
-        // New uploads go elsewhere...
-        using (var upload = await client.PutContentAsync("/vol/after-readonly.bin", TestData.RandomBytes(64), ct: ct))
+        // New uploads go elsewhere... (a different payload: identical bytes would be a dedup hit, which
+        // never reaches placement at all and would report the EXISTING blob's partition)
+        using (var upload = await client.PutContentAsync("/vol/after-readonly.bin", TestData.RandomBytes(64, seed: 4711), ct: ct))
         {
             upload.StatusCode.Should().Be(HttpStatusCode.Created);
             upload.Headers.GetValues("X-Psps-Partition").Should().ContainSingle().Which.Should().Be("local-2");

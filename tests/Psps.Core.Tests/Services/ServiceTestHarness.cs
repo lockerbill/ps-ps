@@ -56,9 +56,16 @@ internal sealed class ServiceTestHarness : IDisposable
 
     public UploadCommitter Committer { get; }
 
-    /// <summary>Swappable so a test can stand in for M3 task 5's <c>BlobService</c>; the committer sees this
-    /// property through a forwarding shim, so it can be replaced after construction.</summary>
-    public IDedupPolicy Dedup { get; set; } = new NoDedupPolicy();
+    /// <summary>The reuse DECISION the committer asks (<c>dedup.mode</c> gate). Defaults to
+    /// <see cref="NoDedupPolicy"/> so a test only sees dedup when it opts in with
+    /// <see cref="EnableDedup"/> or its own stand-in; the committer sees this property through a forwarding
+    /// shim, so it can be replaced after construction. Reference REMOVAL always goes to the real
+    /// <see cref="Blobs"/>.</summary>
+    public IDedupPolicy Dedup { get; set; } = NoDedupPolicy.Instance;
+
+    /// <summary>The real <see cref="BlobService"/>: what <see cref="Namespace"/> and <see cref="Committer"/>
+    /// use for reference removal, and what <see cref="EnableDedup"/> points <see cref="Dedup"/> at.</summary>
+    public BlobService Blobs { get; }
 
     public PartBufferService PartBuffer { get; }
 
@@ -70,14 +77,15 @@ internal sealed class ServiceTestHarness : IDisposable
     {
         Factories = [.. (factories.Length > 0 ? factories : [new FakeAdapterFactory()])];
         Registry = new AdapterRegistry(Factories, Protector, NullLogger<AdapterRegistry>.Instance);
-        Namespace = new NamespaceService(Index, Index, Index, Registry, Index, Clock, NullLogger<NamespaceService>.Instance);
+        Blobs = new BlobService(Index, Index, Index, Registry, Index, Clock, NullLogger<BlobService>.Instance);
+        Namespace = new NamespaceService(Index, Index, Index, Registry, Index, Clock, Blobs, Settings, NullLogger<NamespaceService>.Instance);
         Rules = new RuleStore(Index, Index, new RuleCache());
         Placement = new PlacementService(Index, Rules, new PlacementEngine());
         Reservations = new ReservationService(Index, Index, Settings, Clock, NullLogger<ReservationService>.Instance);
         Preparer = new UploadPreparer(Index, Registry, Placement, Reservations, HealthTrigger, Clock, NullLogger<UploadPreparer>.Instance);
         Committer = new UploadCommitter(
             Index, Index, Index, Registry, Index, Clock, Namespace, Reservations, Preparer,
-            new ForwardingDedupPolicy(this), Settings, NullLogger<UploadCommitter>.Instance);
+            new ForwardingDedupPolicy(this), Blobs, Settings, NullLogger<UploadCommitter>.Instance);
         PartBuffer = new PartBufferService(DataDir, Settings, Index);
         Sessions = new UploadSessionService(
             Index, Index, Index, Registry, Index, Index, Clock, Namespace, Preparer, Committer,
@@ -87,6 +95,23 @@ internal sealed class ServiceTestHarness : IDisposable
         Partitions = new PartitionService(Index, Index, Index, Registry, Protector, Index, Settings, Clock, HealthState);
         ApiKeys = new ApiKeyService(Index, Clock);
         Health = new HealthService(Index, Registry, Clock, HealthState, NullLogger<HealthService>.Instance);
+    }
+
+    /// <summary>Turns on real reference-mode dedup: the setting the namespace and committer read, plus the
+    /// real <see cref="BlobService"/> behind the committer's reuse lookup — i.e. what
+    /// <c>DedupPolicySelector</c> wires up in the server.</summary>
+    public void EnableDedup()
+    {
+        Settings.Current.Dedup.Mode = DedupPolicySelector.ReferenceMode;
+        Dedup = Blobs;
+    }
+
+    /// <summary>Turns dedup off for a test that wants the pre-dedup behaviour (a copy that really copies).
+    /// The default <see cref="PspsOptions"/> mode is <c>reference</c>, so this is an explicit opt-out.</summary>
+    public void DisableDedup()
+    {
+        Settings.Current.Dedup.Mode = "off";
+        Dedup = NoDedupPolicy.Instance;
     }
 
     /// <summary>Seeds a partition directly into the index (bypassing <see cref="PartitionService.AddAsync"/>),
@@ -143,7 +168,7 @@ internal sealed class ServiceTestHarness : IDisposable
         var preparer = new UploadPreparer(Index, Registry, Placement, Reservations, HealthTrigger, Clock, NullLogger<UploadPreparer>.Instance);
         var committer = new UploadCommitter(
             Index, Index, Index, Registry, Index, Clock, Namespace, Reservations, preparer,
-            new ForwardingDedupPolicy(this), Settings, NullLogger<UploadCommitter>.Instance);
+            new ForwardingDedupPolicy(this), Blobs, Settings, NullLogger<UploadCommitter>.Instance);
 
         return new UploadSessionService(
             Index, Index, Index, Registry, Index, Index, Clock, Namespace, preparer, committer,

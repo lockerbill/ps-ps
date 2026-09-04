@@ -174,6 +174,15 @@ public sealed partial class NamespaceService
 
                 CollectAncestorFolders(oldFilePath, from, folderSet);
 
+                // A non-canonical node's object is not the one at its path — the canonical node's is, and
+                // that node may well be outside this subtree — so a reference moves in the index only
+                // (FS §8.1). Its old provider folders are still collected above: the upload that created the
+                // reference created them.
+                if (!file.IsCanonical)
+                {
+                    continue;
+                }
+
                 var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
                 var newRef = await adapter.MoveAsync(new ProviderRef(blob.ProviderRef), filePath.ToProviderPath(), ct).ConfigureAwait(false);
                 blob.ProviderRef = newRef.Json;

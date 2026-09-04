@@ -86,6 +86,12 @@ public sealed partial class InMemoryIndex :
     Task<bool> INodeRepository.HasLiveChildrenAsync(string nodeId, CancellationToken ct) =>
         Task.FromResult(_nodes.Values.Any(n => n.State == NodeState.Live && n.ParentId == nodeId));
 
+    Task<IReadOnlyList<Node>> INodeRepository.ListLiveByBlobAsync(string blobId, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<Node>>(
+            [.. _nodes.Values
+                .Where(n => n.State == NodeState.Live && string.Equals(n.BlobId, blobId, StringComparison.Ordinal))
+                .OrderBy(n => n.Path, StringComparer.Ordinal)]);
+
     Task INodeRepository.AddAsync(Node node, CancellationToken ct)
     {
         if (LiveNodeAt(node.Path) is not null)
@@ -167,10 +173,29 @@ public sealed partial class InMemoryIndex :
         return Task.CompletedTask;
     }
 
+    /// <summary>Mirrors the real repository's <c>IsModified = false</c> on <c>ref_count</c>: the stored
+    /// count survives an entity write, so <see cref="IBlobRepository.AdjustRefCountAsync"/> stays its only
+    /// writer.</summary>
     Task IBlobRepository.UpdateAsync(Blob blob, CancellationToken ct)
     {
         CheckBlobHolderFk(blob);
+
+        if (_blobs.TryGetValue(blob.Id, out var stored) && !ReferenceEquals(stored, blob))
+        {
+            blob.RefCount = stored.RefCount;
+        }
+
         _blobs[blob.Id] = blob;
+        return Task.CompletedTask;
+    }
+
+    Task IBlobRepository.AdjustRefCountAsync(string id, int delta, CancellationToken ct)
+    {
+        if (_blobs.TryGetValue(id, out var blob))
+        {
+            blob.RefCount += delta;
+        }
+
         return Task.CompletedTask;
     }
 

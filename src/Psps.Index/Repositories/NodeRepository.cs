@@ -65,6 +65,15 @@ internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
             .AnyAsync(n => n.State == NodeState.Live && n.ParentId == nodeId, ct)
             .ConfigureAwait(false);
 
+    /// <summary>SQLite's default TEXT collation is BINARY, so <c>ORDER BY path</c> is already the ordinal
+    /// order DS §8.3 requires for deterministic holder selection.</summary>
+    public async Task<IReadOnlyList<Node>> ListLiveByBlobAsync(string blobId, CancellationToken ct) =>
+        await db.Nodes.AsNoTracking()
+            .Where(n => n.State == NodeState.Live && n.BlobId == blobId)
+            .OrderBy(n => n.Path)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
     public async Task AddAsync(Node node, CancellationToken ct)
     {
         db.Nodes.Add(node);
@@ -73,6 +82,7 @@ internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
 
     public async Task UpdateAsync(Node node, CancellationToken ct)
     {
+        db.DetachConflicting(node, static (tracked, incoming) => tracked.Id == incoming.Id);
         db.Nodes.Update(node);
         await db.SaveChangesMappingUniqueViolationAsync(ct).ConfigureAwait(false);
     }

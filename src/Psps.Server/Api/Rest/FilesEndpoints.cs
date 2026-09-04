@@ -33,6 +33,7 @@ public static class FilesEndpoints
         group.MapPut("/content", PutContentAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithName("PutFileContent");
         group.MapPost("/move", MoveAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithJsonBodySizeLimit().WithName("MoveFile");
         group.MapPost("/copy", CopyAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithJsonBodySizeLimit().WithName("CopyFile");
+        group.MapPost("/link", LinkAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithJsonBodySizeLimit().WithName("LinkFile");
         group.MapDelete("/", DeleteAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithName("DeleteFile");
 
         return app;
@@ -223,6 +224,28 @@ public static class FilesEndpoints
 
     private static Task<IResult> CopyAsync(MoveCopyRequest? body, NamespaceService namespaceService, CancellationToken ct) =>
         ExecuteMoveOrCopyAsync(body, namespaceService.CopyAsync, ct);
+
+    /// <summary>FS §8.1: a client that already knows a file's hash can skip the transfer entirely. 404
+    /// <c>BlobNotFound</c> when nothing stored matches, which is the signal to fall back to a real upload.</summary>
+    private static async Task<IResult> LinkAsync(LinkRequest? body, NamespaceService namespaceService, CancellationToken ct)
+    {
+        if (body is null || string.IsNullOrEmpty(body.Path) || string.IsNullOrEmpty(body.Sha256) || body.Size is null)
+        {
+            throw new ValidationException("'path', 'sha256' and 'size' are required.");
+        }
+
+        if (body.Size.Value < 0)
+        {
+            throw new ValidationException("'size' must not be negative.");
+        }
+
+        var path = VirtualPath.Parse(body.Path);
+        var info = await namespaceService
+            .LinkAsync(path, body.Sha256, body.Size.Value, body.Overwrite ?? false, ct)
+            .ConfigureAwait(false);
+
+        return Results.Json(NodeJson.From(info), statusCode: StatusCodes.Status201Created);
+    }
 
     private static async Task<IResult> ExecuteMoveOrCopyAsync(
         MoveCopyRequest? body,

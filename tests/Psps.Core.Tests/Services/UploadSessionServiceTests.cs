@@ -419,4 +419,38 @@ public sealed class UploadSessionServiceTests
         var act = () => harness.Sessions.GetAsync("u_missing", ct);
         await act.Should().ThrowAsync<NotFoundException>();
     }
+
+    /// <summary>The resumable path shares the commit seam, so a session whose content already exists ends as
+    /// a reference too: nothing new is stored and the temp object is gone (DS §6.2 -> §6.1 step 9).</summary>
+    [Fact]
+    public async Task Complete_of_content_that_already_exists_creates_a_reference_and_deletes_the_temp()
+    {
+        using var harness = NewHarness(partSize: 4, out var partition);
+        harness.EnableDedup();
+        var adapter = harness.AdapterFor(partition);
+        var content = RandomNumberGenerator.GetBytes(10);
+        var ct = TestContext.Current.CancellationToken;
+
+        var canonical = await TestSupport.UploadAsync(harness, "/vol/dir/original.bin", content);
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+        await WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+        await WriteAsync(harness.Sessions, begun.UploadId, 3, content[8..10]);
+
+        var outcome = await harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+
+        outcome.Created.Should().BeTrue();
+        outcome.Node.Node.Path.Should().Be(FilePath);
+        outcome.Node.Node.IsCanonical.Should().BeFalse();
+        outcome.Node.Blob!.Id.Should().Be(canonical.Node.Blob!.Id);
+        outcome.Node.Blob.RefCount.Should().Be(2);
+
+        partition.UsedBytes.Should().Be(content.Length, "a reference stores no new bytes");
+        partition.ReservedBytes.Should().Be(0);
+        harness.Index.Reservations.Should().BeEmpty();
+        harness.Index.Uploads.Should().BeEmpty();
+        adapter.Objects.Keys.Should().ContainSingle().Which.Should().Be("vol/dir/original.bin");
+    }
 }
+

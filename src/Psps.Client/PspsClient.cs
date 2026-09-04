@@ -169,6 +169,12 @@ public sealed class PspsClient(HttpClient http)
     public Task<NodeModel> CopyAsync(string from, string to, bool overwrite, CancellationToken ct) =>
         SendJsonAsync<NodeModel>(HttpMethod.Post, "v1/files/copy", new { from, to, overwrite }, ct);
 
+    /// <summary>Creates a node at <paramref name="path"/> referencing content the server already stores
+    /// (FS §8.1) — no bytes are transferred. Throws <c>PspsApiException</c> with code <c>BlobNotFound</c>
+    /// (404) when nothing stored matches, which is the caller's cue to upload normally.</summary>
+    public Task<NodeModel> LinkAsync(string path, string sha256, long size, bool overwrite, CancellationToken ct) =>
+        SendJsonAsync<NodeModel>(HttpMethod.Post, "v1/files/link", new { path, sha256, size, overwrite }, ct);
+
     /// <summary>mkdir -p (idempotent): <c>Created</c> is false when the folder already existed.</summary>
     public async Task<(NodeModel Node, bool Created)> MkdirAsync(string path, CancellationToken ct)
     {

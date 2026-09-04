@@ -22,6 +22,11 @@ public interface INodeRepository
 
     Task<bool> HasLiveChildrenAsync(string nodeId, CancellationToken ct);
 
+    /// <summary>Every LIVE node referencing <paramref name="blobId"/>, ordered by path (ordinal/BINARY) —
+    /// the deterministic holder order of DS §8.3, so a canonical node's removal always promotes the same
+    /// reference.</summary>
+    Task<IReadOnlyList<Node>> ListLiveByBlobAsync(string blobId, CancellationToken ct);
+
     Task AddAsync(Node node, CancellationToken ct);
 
     Task UpdateAsync(Node node, CancellationToken ct);

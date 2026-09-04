@@ -18,11 +18,23 @@ internal sealed class BlobRepository(PspsDbContext db) : IBlobRepository
         await db.SaveChangesMappingUniqueViolationAsync(ct).ConfigureAwait(false);
     }
 
+    /// <summary><c>ref_count</c> is excluded from every entity write so <see cref="AdjustRefCountAsync"/>
+    /// stays its only writer (see <see cref="IBlobRepository.UpdateAsync"/>): a caller updating
+    /// <c>provider_ref</c> after a canonical promotion must not push back the reference count its own
+    /// snapshot happened to carry.</summary>
     public async Task UpdateAsync(Blob blob, CancellationToken ct)
     {
-        db.Blobs.Update(blob);
+        db.DetachConflicting(blob, static (tracked, incoming) => tracked.Id == incoming.Id);
+        var entry = db.Blobs.Update(blob);
+        entry.Property(x => x.RefCount).IsModified = false;
         await db.SaveChangesMappingUniqueViolationAsync(ct).ConfigureAwait(false);
     }
+
+    public async Task AdjustRefCountAsync(string id, int delta, CancellationToken ct) =>
+        await db.Blobs
+            .Where(b => b.Id == id)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(b => b.RefCount, b => b.RefCount + delta), ct)
+            .ConfigureAwait(false);
 
     public async Task DeleteAsync(string id, CancellationToken ct)
     {

@@ -501,6 +501,7 @@ public sealed class NamespaceServiceTests
     public async Task CopyAsync_file_creates_a_new_blob_and_node_and_adds_to_UsedBytes()
     {
         var harness = new ServiceTestHarness();
+        harness.DisableDedup(); // dedup.mode "reference" turns this into a reference; see the dedup tests
         var partition = harness.AddPartition("p1");
         var content = "copy me"u8.ToArray();
         var original = await TestSupport.UploadAsync(harness, "/vol/a.txt", content);
@@ -559,6 +560,7 @@ public sealed class NamespaceServiceTests
     public async Task CopyAsync_streamed_copy_failure_leaves_no_temp_object()
     {
         var harness = new ServiceTestHarness();
+        harness.DisableDedup(); // dedup.mode "reference" turns this into a reference; see the dedup tests
         var partition = harness.AddPartition("p1");
         var adapter = harness.AdapterFor(partition);
         adapter.Capabilities &= ~AdapterCapabilities.ServerSideCopy; // force the streamed OpenRead+Put+Move fallback
@@ -576,6 +578,7 @@ public sealed class NamespaceServiceTests
     public async Task CopyAsync_overwrite_writes_the_temp_before_touching_the_destination()
     {
         var harness = new ServiceTestHarness();
+        harness.DisableDedup(); // dedup.mode "reference" turns this into a reference; see the dedup tests
         var partition = harness.AddPartition("p1");
         var adapter = harness.AdapterFor(partition);
         await TestSupport.UploadAsync(harness, "/vol/a.txt", "source"u8.ToArray());
@@ -594,6 +597,7 @@ public sealed class NamespaceServiceTests
     public async Task CopyAsync_overwrite_completes_even_when_the_destination_delete_throws()
     {
         var harness = new ServiceTestHarness();
+        harness.DisableDedup(); // dedup.mode "reference" turns this into a reference; see the dedup tests
         var partition = harness.AddPartition("p1");
         var adapter = harness.AdapterFor(partition);
         await TestSupport.UploadAsync(harness, "/vol/a.txt", "source"u8.ToArray());
@@ -615,6 +619,7 @@ public sealed class NamespaceServiceTests
     public async Task CopyAsync_overwrite_failing_at_the_final_move_leaves_the_destination_readable()
     {
         var harness = new ServiceTestHarness();
+        harness.DisableDedup(); // dedup.mode "reference" turns this into a reference; see the dedup tests
         var partition = harness.AddPartition("p1");
         var adapter = harness.AdapterFor(partition);
         await TestSupport.UploadAsync(harness, "/vol/a.txt", "source"u8.ToArray());
@@ -642,6 +647,7 @@ public sealed class NamespaceServiceTests
     public async Task CopyAsync_overwrite_never_deletes_the_destination_before_the_move()
     {
         var harness = new ServiceTestHarness();
+        harness.DisableDedup(); // dedup.mode "reference" turns this into a reference; see the dedup tests
         var partition = harness.AddPartition("p1");
         var adapter = harness.AdapterFor(partition);
         await TestSupport.UploadAsync(harness, "/vol/a.txt", "source"u8.ToArray());

@@ -11,6 +11,10 @@ public sealed record MoveCopyRequest(string? From, string? To, bool? Overwrite);
 
 public sealed record FolderCreateRequest(string? Path);
 
+/// <summary>Request body for <c>POST /v1/files/link</c> (FS §8.1): point a new node at content the server
+/// already stores, identified by its SHA-256 and size.</summary>
+public sealed record LinkRequest(string? Path, string? Sha256, long? Size, bool? Overwrite);
+
 public sealed record PartitionCreateRequest(string? Name, string? Provider, string? Root, JsonObject? Config, List<string>? Tags, int? Priority);
 
 public sealed record ApiKeyCreateRequest(string? Name, string? Scope);

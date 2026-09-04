@@ -102,7 +102,9 @@ public sealed class FallbackTests : IAsyncLifetime
             afterCheck.GetProperty("capacityShrunkBytes").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null);
         }
 
-        using var second = await client.PutContentAsync("/vol/override-2.bin", TestData.RandomBytes(4096), ct: ct);
+        // A different payload from override-1.bin: identical bytes would be a dedup hit, which skips
+        // placement entirely and would report the existing blob's partition.
+        using var second = await client.PutContentAsync("/vol/override-2.bin", TestData.RandomBytes(4096, seed: 4712), ct: ct);
         second.StatusCode.Should().Be(HttpStatusCode.Created);
         second.Headers.GetValues("X-Psps-Partition").Should().ContainSingle().Which
             .Should().Be("faulty-override", "with the shrink lifted the override puts it back at the front");

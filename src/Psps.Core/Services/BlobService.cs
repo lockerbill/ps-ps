@@ -1,0 +1,256 @@
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using Psps.Core.Abstractions.Index;
+using Psps.Core.Abstractions.Storage;
+using Psps.Core.Adapters;
+using Psps.Core.Domain;
+using Psps.Core.Errors;
+using Psps.Core.Ids;
+using Psps.Core.Paths;
+using Psps.Core.Time;
+
+namespace Psps.Core.Services;
+
+/// <summary>Reference-mode deduplication (DS §8.3, FS §8.1): the bookkeeping that lets several nodes share
+/// one physical object.
+///
+/// <para>The <b>holder rule</b> (DS §3.3): a blob's object always sits at its holder node's mirrored path, and
+/// exactly one node per blob is <c>is_canonical</c>. Adding a reference is therefore pure index work; removing
+/// one is not, because dropping the canonical node has to move the object to whichever reference takes over.
+/// Holder selection is deterministic — the live node with the lexicographically smallest path — so the same
+/// removal always promotes the same reference.</para>
+///
+/// <para>M3 scope: live nodes only. Trash does not exist yet (constraints.md), so removing the last reference
+/// is a permanent delete — one of the code paths FS §7 allows to delete a provider object. DS §8.3 cases
+/// (b)–(e), which involve trashed nodes, arrive with the trash in M6.</para>
+///
+/// <para>Every provider call happens OUTSIDE a transaction, and a failed promotion move leaves the index
+/// exactly as it was and rethrows: FS §8.1 wants a failed delete rather than a dangling reference.</para></summary>
+public sealed class BlobService(
+    INodeRepository nodes,
+    IBlobRepository blobs,
+    IPartitionRepository partitions,
+    IAdapterRegistry adapters,
+    IUnitOfWork uow,
+    IClock clock,
+    ILogger<BlobService> log) : IDedupPolicy
+{
+    private const string DefaultContentType = "application/octet-stream";
+
+    public Task<Blob?> FindReusableAsync(string sha256, long size, CancellationToken ct) =>
+        // The repository already restricts the match to a live canonical holder on an active|readonly
+        // partition (DS §8.3), which is exactly the reusability rule.
+        blobs.FindLiveAsync(sha256, size, ct);
+
+    /// <summary>Creates a non-canonical node at <paramref name="path"/> pointing at
+    /// <paramref name="blob"/> and bumps its reference count, in one transaction. Nothing is written to any
+    /// provider and the blob's partition keeps its <c>used_bytes</c> — the bytes were counted when the
+    /// canonical node was created.
+    ///
+    /// <para>The parent folder must already exist: every caller runs
+    /// <see cref="NamespaceService.EnsureFolderAsync"/> first, outside this transaction, because creating it
+    /// here would widen the transaction for no benefit.</para></summary>
+    public async Task<Node> AddReferenceAsync(Blob blob, VirtualPath path, NodeMeta meta, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(blob);
+        ArgumentNullException.ThrowIfNull(meta);
+
+        var parent = path.Parent.IsRoot ? null : await nodes.GetLiveByPathAsync(path.Parent, ct).ConfigureAwait(false);
+        if (parent is null && !path.Parent.IsRoot)
+        {
+            throw new NotFoundException($"'{path.Parent}' does not exist.");
+        }
+
+        var now = clock.UtcNow;
+        var node = new Node
+        {
+            Id = Id.New(Id.Node),
+            ParentId = parent?.Id,
+            Name = path.Name,
+            Kind = NodeKind.File,
+            Path = path.Value,
+            State = NodeState.Live,
+            Size = blob.Size,
+            ContentType = meta.ContentType ?? DefaultContentType,
+            Mtime = meta.Mtime ?? now,
+            CreatedAt = now,
+            UpdatedAt = now,
+            BlobId = blob.Id,
+            IsCanonical = false,
+            UserMetaJson = meta.UserMeta is null ? null : JsonSerializer.Serialize(meta.UserMeta),
+        };
+
+        await uow.RunInTransactionAsync(
+            async innerCt =>
+            {
+                await nodes.AddAsync(node, innerCt).ConfigureAwait(false);
+                await blobs.AdjustRefCountAsync(blob.Id, 1, innerCt).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+
+        await RefreshRefCountAsync(blob, ct).ConfigureAwait(false);
+
+        log.LogInformation(
+            "Added a reference to blob {BlobId} at {Path}; reference count is now {RefCount}",
+            blob.Id,
+            path,
+            blob.RefCount);
+
+        return node;
+    }
+
+    /// <summary>Drops one LIVE node's reference to <paramref name="blob"/> (DS §8.3 case (a) and the
+    /// live-only half of the holder rule). Three outcomes:
+    ///
+    /// <list type="bullet">
+    /// <item><b>Last reference</b> — the object is deleted from the provider, then the blob row, the node row
+    /// and the partition's <c>used_bytes</c> go in one transaction. Object first, index second: exactly the
+    /// M1 permanent-delete ordering this replaces (<c>NamespaceService.DeleteFileAsync</c>), so a provider
+    /// that refuses the delete fails the whole operation rather than orphaning the object.</item>
+    /// <item><b>A plain reference</b> — index only: the node row goes and the count drops. The object belongs
+    /// to the canonical node and is never touched.</item>
+    /// <item><b>The canonical node while live references remain</b> — the object moves to the smallest-path
+    /// remaining reference FIRST (outside any transaction); only if that succeeds does one transaction flip
+    /// <c>is_canonical</c>, repoint <c>provider_ref</c>/<c>holder_node_id</c>, delete the node row and drop the
+    /// count. A failed move changes nothing at all.</item>
+    /// </list></summary>
+    public async Task RemoveReferenceAsync(Blob blob, Node node, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(blob);
+        ArgumentNullException.ThrowIfNull(node);
+
+        if (node.State != NodeState.Live)
+        {
+            // Trashed references are DS §8.3 cases (b)-(e), which need the trash slots M6 introduces.
+            throw new InvalidOperationException($"Node '{node.Id}' is not live; trashed references arrive with the trash (M6).");
+        }
+
+        var survivors = (await nodes.ListLiveByBlobAsync(blob.Id, ct).ConfigureAwait(false))
+            .Where(n => !string.Equals(n.Id, node.Id, StringComparison.Ordinal))
+            .ToList();
+
+        if (survivors.Count == 0)
+        {
+            await DeleteLastReferenceAsync(blob, node, ct).ConfigureAwait(false);
+            return;
+        }
+
+        // The holder is the node the object physically sits under; `is_canonical` is the same fact seen from
+        // the node side. Both are checked so a row that has drifted still promotes rather than silently
+        // leaving the object under a path that no longer exists.
+        var isHolder = node.IsCanonical || string.Equals(blob.HolderNodeId, node.Id, StringComparison.Ordinal);
+        if (!isHolder)
+        {
+            await DropPlainReferenceAsync(blob, node, ct).ConfigureAwait(false);
+            return;
+        }
+
+        await PromoteAsync(blob, node, survivors[0], ct).ConfigureAwait(false);
+    }
+
+    private async Task DeleteLastReferenceAsync(Blob blob, Node node, CancellationToken ct)
+    {
+        var partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
+        if (partition is not null)
+        {
+            // FS §7 lists "permanent delete of a last reference" among the paths allowed to delete a provider
+            // object. A failure propagates (the index is untouched), matching the M1 delete this replaces.
+            var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
+            await adapter.DeleteAsync(new ProviderRef(blob.ProviderRef), ct).ConfigureAwait(false);
+        }
+
+        await uow.RunInTransactionAsync(
+            async innerCt =>
+            {
+                // FK-safe order (nodes.blob_id -> blobs.id, blobs.holder_node_id -> nodes.id): break the
+                // node's reference, drop the blob row, then the node row it used to hold.
+                node.BlobId = null;
+                await nodes.UpdateAsync(node, innerCt).ConfigureAwait(false);
+                await blobs.DeleteAsync(blob.Id, innerCt).ConfigureAwait(false);
+                await nodes.DeleteAsync(node.Id, innerCt).ConfigureAwait(false);
+
+                if (partition is not null)
+                {
+                    await partitions.AdjustUsedBytesAsync(partition.Id, -blob.Size, innerCt).ConfigureAwait(false);
+                }
+            },
+            ct).ConfigureAwait(false);
+
+        log.LogInformation("Removed the last reference to blob {BlobId} at {Path}; the object was deleted", blob.Id, node.Path);
+    }
+
+    private async Task DropPlainReferenceAsync(Blob blob, Node node, CancellationToken ct)
+    {
+        await uow.RunInTransactionAsync(
+            async innerCt =>
+            {
+                await nodes.DeleteAsync(node.Id, innerCt).ConfigureAwait(false);
+                await blobs.AdjustRefCountAsync(blob.Id, -1, innerCt).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+
+        await RefreshRefCountAsync(blob, ct).ConfigureAwait(false);
+
+        log.LogInformation(
+            "Removed the reference to blob {BlobId} at {Path}; reference count is now {RefCount} and the object was not touched",
+            blob.Id,
+            node.Path,
+            blob.RefCount);
+    }
+
+    private async Task PromoteAsync(Blob blob, Node node, Node newCanonical, CancellationToken ct)
+    {
+        var partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false)
+            ?? throw new NotFoundException($"Partition '{blob.PartitionId}' not found.");
+
+        var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
+        var target = VirtualPath.Parse(newCanonical.Path).ToProviderPath();
+
+        // Outside every transaction, and BEFORE any index write: if the provider refuses, nothing has
+        // changed and the caller's delete/overwrite fails as a whole (FS §8.1 — better a failed delete than
+        // a dangling reference).
+        var movedRef = await adapter.MoveAsync(new ProviderRef(blob.ProviderRef), target, ct).ConfigureAwait(false);
+
+        var now = clock.UtcNow;
+
+        await uow.RunInTransactionAsync(
+            async innerCt =>
+            {
+                // FK-safe order: the removed node stops referencing the blob, the blob stops naming it as
+                // holder, and only then can the node row go.
+                node.BlobId = null;
+                await nodes.UpdateAsync(node, innerCt).ConfigureAwait(false);
+
+                blob.ProviderRef = movedRef.Json;
+                blob.HolderNodeId = newCanonical.Id;
+                await blobs.UpdateAsync(blob, innerCt).ConfigureAwait(false);
+
+                newCanonical.IsCanonical = true;
+                newCanonical.UpdatedAt = now;
+                await nodes.UpdateAsync(newCanonical, innerCt).ConfigureAwait(false);
+
+                await nodes.DeleteAsync(node.Id, innerCt).ConfigureAwait(false);
+                await blobs.AdjustRefCountAsync(blob.Id, -1, innerCt).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+
+        await RefreshRefCountAsync(blob, ct).ConfigureAwait(false);
+
+        log.LogInformation(
+            "Promoted {NewCanonical} to canonical for blob {BlobId} after removing {Path}; the object moved with it",
+            newCanonical.Path,
+            blob.Id,
+            node.Path);
+    }
+
+    /// <summary>Reads <c>ref_count</c> back after a narrow UPDATE so the caller's snapshot — which is what the
+    /// API renders as <c>refCount</c> — reports the committed value rather than a stale one.</summary>
+    private async Task RefreshRefCountAsync(Blob blob, CancellationToken ct)
+    {
+        var stored = await blobs.GetByIdAsync(blob.Id, ct).ConfigureAwait(false);
+        if (stored is not null)
+        {
+            blob.RefCount = stored.RefCount;
+        }
+    }
+}

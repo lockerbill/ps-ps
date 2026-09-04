@@ -83,6 +83,35 @@ public sealed class UploadCommitterTests
         adapter.Objects.Keys.Should().NotContain(k => k.Contains(".psps-upload-", StringComparison.Ordinal));
     }
 
+    /// <summary>Step 9 over an EXISTING node (Task 4 skipped this because it needs
+    /// <see cref="BlobService.RemoveReferenceAsync"/>): the overwritten node's own reference is dropped
+    /// first, so its content really goes away, and the response is still a 200.</summary>
+    [Fact]
+    public async Task Dedup_overwrite_drops_the_old_reference_before_creating_the_new_one()
+    {
+        using var harness = new ServiceTestHarness();
+        harness.EnableDedup();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        var shared = "content that already exists"u8.ToArray();
+        var doomed = "content only b.bin has"u8.ToArray();
+
+        var canonical = await TestSupport.UploadAsync(harness, "/vol/a.bin", shared);
+        var replaced = await TestSupport.UploadAsync(harness, "/vol/b.bin", doomed);
+
+        var outcome = await TestSupport.UploadAsync(harness, "/vol/b.bin", shared);
+
+        outcome.Created.Should().BeFalse("an existing live node was replaced");
+        outcome.Node.Blob!.Id.Should().Be(canonical.Node.Blob!.Id);
+        outcome.Node.Node.IsCanonical.Should().BeFalse();
+        outcome.Node.Blob.RefCount.Should().Be(2);
+
+        harness.Index.Blobs.Should().NotContainKey(replaced.Node.Blob!.Id, "b.bin held that blob's last reference");
+        harness.Index.Nodes.Values.Should().NotContain(n => n.Id == replaced.Node.Node.Id);
+        adapter.Objects.Keys.Should().ContainSingle().Which.Should().Be("vol/a.bin");
+        partition.UsedBytes.Should().Be(shared.Length);
+    }
+
     [Fact]
     public async Task Dedup_is_skipped_when_the_mode_is_off()
     {
