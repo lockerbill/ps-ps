@@ -15,7 +15,10 @@ public sealed class SimplePlacementTests
 
         var chosen = await harness.Placement.ChooseAsync(10, null, TestContext.Current.CancellationToken);
 
-        chosen.Id.Should().Be(roomy.Id);
+        // Candidates in preference order (DS §6.1 step 3): most free space first, so UploadService's
+        // prepare loop tries `roomy` before falling through to anything else.
+        chosen[0].Id.Should().Be(roomy.Id);
+        chosen.Should().HaveCount(2);
     }
 
     [Fact]
@@ -27,7 +30,7 @@ public sealed class SimplePlacementTests
 
         var chosen = await harness.Placement.ChooseAsync(10, null, TestContext.Current.CancellationToken);
 
-        chosen.Id.Should().Be(active.Id);
+        chosen.Should().ContainSingle().Which.Id.Should().Be(active.Id);
     }
 
     [Fact]
@@ -64,7 +67,8 @@ public sealed class SimplePlacementTests
 
         var chosen = await harness.Placement.ChooseAsync(10, "target", TestContext.Current.CancellationToken);
 
-        chosen.Id.Should().Be(target.Id);
+        // An override is a single candidate: no falling back to "other".
+        chosen.Should().ContainSingle().Which.Id.Should().Be(target.Id);
     }
 
     [Fact]
@@ -122,6 +126,6 @@ public sealed class SimplePlacementTests
         await failing.Should().ThrowAsync<InsufficientStorageException>();
 
         var chosen = await harness.Placement.ChooseAsync(900, "p", TestContext.Current.CancellationToken);
-        chosen.Name.Should().Be("p");
+        chosen.Should().ContainSingle().Which.Name.Should().Be("p");
     }
 }

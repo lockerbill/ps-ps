@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using FluentAssertions;
 using Psps.Adapters.LocalFs;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Paths;
@@ -25,6 +26,19 @@ public sealed class LocalFsContractTests(AdapterFixture fixture) : StorageAdapte
             });
 
         return factory.CreateAsync(config, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task PutAsync_reports_the_provider_hash_kind_md5()
+    {
+        await using var adapter = await CreateAdapterAsync();
+        var bytes = "hash kind"u8.ToArray();
+        using var content = new MemoryStream(bytes);
+
+        var putResult = await adapter.PutAsync(UniquePath("kind.txt"), content, bytes.Length, new PutOptions(), CancellationToken.None);
+
+        putResult.ProviderHash.Should().Be(putResult.Md5);
+        putResult.ProviderHashKind.Should().Be("md5");
     }
 
     protected override Task<byte[]?> ReadRawAsync(ProviderPath path)

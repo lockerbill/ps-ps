@@ -29,6 +29,14 @@ public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IE
         {
             log.LogError(exception, "Unhandled exception for request {RequestId}", httpContext.TraceIdentifier);
         }
+        else if (status == StatusCodes.Status502BadGateway)
+        {
+            // The envelope says only "provider error" (see Map): a provider's own message can carry an
+            // absolute filesystem path, a bucket key or another internal detail, and the response body is
+            // the one place that must not. The full message goes to the log, keyed by the request id the
+            // client is given, so it is still one grep away.
+            log.LogError(exception, "Provider error for request {RequestId}", httpContext.TraceIdentifier);
+        }
 
         httpContext.Response.StatusCode = status;
         httpContext.Response.ContentType = "application/json; charset=utf-8";
@@ -70,7 +78,10 @@ public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IE
         StorageRateLimitedException e => (StatusCodes.Status503ServiceUnavailable, "ProviderError", e.Message, ProviderDetails(e, retryable: true)),
         StorageUnavailableException e => (StatusCodes.Status503ServiceUnavailable, "ProviderError", e.Message, ProviderDetails(e, retryable: true)),
         StorageNotFoundException e => (StatusCodes.Status404NotFound, "NotFound", e.Message, null),
-        StorageException e => (StatusCodes.Status502BadGateway, "ProviderError", e.Message, ProviderDetails(e, retryable: false)),
+        // Deliberately NOT e.Message: a base StorageException's message is the provider's/BCL's own text and
+        // can contain absolute paths or keys. Everything the client can act on is in details; the full
+        // message is logged against the same request id (see TryHandleAsync).
+        StorageException e => (StatusCodes.Status502BadGateway, "ProviderError", "provider error", ProviderDetails(e, retryable: false)),
         // Kestrel throws this at 413 when a request exceeds an endpoint's RequestSizeLimitAttribute (see
         // EndpointFilterExtensions.WithJsonBodySizeLimit) and at other statuses for assorted malformed-request
         // conditions (bad Content-Length, invalid headers, ...) — only the former gets its own FS §15 code.

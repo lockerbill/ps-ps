@@ -32,6 +32,21 @@ public sealed class InMemoryAdapter : IStorageAdapter
 
     public long? CapacityBytes { get; set; }
 
+    /// <summary>What <see cref="PutAsync"/> reports as the provider's own hash, and which algorithm it is
+    /// (DS §5 / ADR-0016). Null by default: this fake computes an MD5 for its own bookkeeping but does not
+    /// claim it as a PROVIDER hash unless a test says so.</summary>
+    public string? ProviderHash { get; set; }
+
+    public string? ProviderHashKindOnPut { get; set; }
+
+    /// <summary>The <see cref="PutOptions"/> of every <see cref="PutAsync"/> call, in order — lets a test
+    /// prove what Core forwarded to the adapter (content type, mtime, expected SHA-256).</summary>
+    public List<PutOptions> PutOptionsSeen { get; } = [];
+
+    /// <summary>When set, <see cref="OpenReadAsync"/> hands back only the first N bytes: a provider whose
+    /// object no longer matches what the index records (DS §10.3 short read).</summary>
+    public int? TruncateReadsTo { get; set; }
+
     public bool HealthOk { get; set; } = true;
 
     public string? HealthError { get; set; }
@@ -110,12 +125,18 @@ public sealed class InMemoryAdapter : IStorageAdapter
             slice = data.AsSpan((int)r.Start, length).ToArray();
         }
 
+        if (TruncateReadsTo is { } max && slice.Length > max)
+        {
+            slice = slice.AsSpan(0, max).ToArray();
+        }
+
         return Task.FromResult<Stream>(new MemoryStream(slice, writable: false));
     }
 
     public async Task<PutResult> PutAsync(ProviderPath path, Stream content, long length, PutOptions options, CancellationToken ct)
     {
         Record($"put {path}");
+        PutOptionsSeen.Add(options);
         CheckThrow("put", path);
 
         using var buffer = new MemoryStream();
@@ -128,7 +149,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
         _contentType[path.Value] = options.ContentType;
         _md5[path.Value] = md5;
 
-        return new PutResult(MakeRef(path), data.Length, md5, null, null, $"\"{md5}\"");
+        return new PutResult(MakeRef(path), data.Length, md5, null, ProviderHash, $"\"{md5}\"", ProviderHashKindOnPut);
     }
 
     public Task<IUploadSession> BeginUploadAsync(ProviderPath path, long? totalLength, PutOptions options, CancellationToken ct) =>

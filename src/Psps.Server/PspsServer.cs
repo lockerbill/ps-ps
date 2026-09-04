@@ -53,6 +53,11 @@ public static class PspsServer
 
         configure?.Invoke(builder);
 
+        // After `configure`, so a caller that adds configuration of its own (tests, and any embedding host)
+        // is still heard: `server.listen` is the FS §18 setting for what to bind, and without this it was
+        // dead config — only the `--urls` switch reached Kestrel.
+        ApplyListenFallback(builder);
+
         var app = builder.Build();
         ConfigurePipeline(app, trustedProxies);
         return app;
@@ -113,6 +118,23 @@ public static class PspsServer
         builder.Configuration["DataDir"] = dataDir;
 
         return dataDir;
+    }
+
+    /// <summary>Kestrel binds what the <c>urls</c> configuration key says. An explicit <c>--urls</c> (which
+    /// <c>psps serve --listen</c> passes only when the user actually gave <c>--listen</c>) always wins;
+    /// otherwise <c>server.listen</c> from appsettings/env supplies it, and only if neither is set does the
+    /// framework default apply.</summary>
+    private static void ApplyListenFallback(WebApplicationBuilder builder)
+    {
+        if (!string.IsNullOrEmpty(builder.Configuration["urls"]))
+        {
+            return;
+        }
+
+        // ServerOptions.Listen's own default (http://0.0.0.0:8080, FS §18) applies when nothing is
+        // configured — the ASP.NET Core default (localhost:5000) is never what a container should bind.
+        var listen = builder.Configuration["Server:Listen"];
+        builder.Configuration["urls"] = string.IsNullOrEmpty(listen) ? new ServerOptions().Listen : listen;
     }
 
     /// <summary>Registers everything except the pipeline itself. Returns the configured trusted-proxy list so

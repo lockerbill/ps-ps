@@ -26,7 +26,7 @@ internal sealed class BlobConfiguration : IEntityTypeConfiguration<Blob>
         builder.Property(b => b.RefCount).HasColumnName("ref_count");
         builder.Property(b => b.CreatedAt).HasColumnName("created_at").HasConversion(Conversions.DateTimeOffsetToUnixMs);
         builder.Property(b => b.LastVerifiedAt).HasColumnName("last_verified_at").HasConversion(Conversions.NullableDateTimeOffsetToUnixMs);
-        builder.Property(b => b.VerifyStatus).HasColumnName("verify_status").HasConversion(Conversions.EnumToLowerText<VerifyStatus>()).IsRequired();
+        builder.Property(b => b.VerifyStatus).HasColumnName("verify_status").HasConversion(Conversions.VerifyStatusToText).IsRequired();
         builder.Property(b => b.VerifyDetail).HasColumnName("verify_detail");
 
         builder.HasIndex(b => new { b.Sha256, b.Size }).HasDatabaseName("ix_blobs_sha256_size");

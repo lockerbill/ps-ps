@@ -11,9 +11,21 @@ public sealed record ObjectInfo(
     string? Md5,
     string? Sha256,
     string? ProviderHash,
-    string? ETag);
+    string? ETag,
+    string? ProviderHashKind = null);
 
-public sealed record PutResult(ProviderRef Ref, long Size, string? Md5, string? Sha256, string? ProviderHash, string? ETag);
+/// <summary><paramref name="ProviderHashKind"/> names which algorithm <paramref name="ProviderHash"/> is
+/// (<c>md5|sha256|quickxor|dropbox|composite-etag</c>), or null when the provider returned no hash. Core
+/// copies it verbatim to <c>blobs.provider_hash_kind</c>; it must never be inferred from which of the other
+/// fields happen to be populated, because scrub compares the stored hash using this kind (ADR-0016).</summary>
+public sealed record PutResult(
+    ProviderRef Ref,
+    long Size,
+    string? Md5,
+    string? Sha256,
+    string? ProviderHash,
+    string? ETag,
+    string? ProviderHashKind = null);
 
 public sealed record PartResult(int PartNumber, long Size, string? ETag);
 

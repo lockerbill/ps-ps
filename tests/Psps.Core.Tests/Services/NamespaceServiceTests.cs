@@ -610,4 +610,51 @@ public sealed class NamespaceServiceTests
         harness.Index.Blobs.Should().NotContainKey(destination.Node.Blob!.Id);
         harness.Index.Nodes.Should().ContainKey(copy.Node.Id);
     }
+
+    [Fact]
+    public async Task CopyAsync_overwrite_failing_at_the_final_move_leaves_the_destination_readable()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        await TestSupport.UploadAsync(harness, "/vol/a.txt", "source"u8.ToArray());
+        var destination = await TestSupport.UploadAsync(harness, "/vol/b.txt", "destination"u8.ToArray());
+        var usedBytesBefore = partition.UsedBytes;
+        adapter.ThrowOn = (op, path) => op == "move" ? new IOException("boom") : null;
+
+        var act = () => harness.Namespace.CopyAsync(
+            VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<IOException>();
+
+        // The destination is untouched in every sense: object, node row, blob row and used-bytes.
+        adapter.Objects["vol/b.txt"].Should().Equal("destination"u8.ToArray());
+        harness.Index.Nodes.Should().ContainKey(destination.Node.Node.Id);
+        harness.Index.Blobs.Should().ContainKey(destination.Node.Blob!.Id);
+        harness.Index.Nodes[destination.Node.Node.Id].BlobId.Should().Be(destination.Node.Blob.Id);
+        partition.UsedBytes.Should().Be(usedBytesBefore);
+
+        var stat = await harness.Namespace.StatAsync(VirtualPath.Parse("/vol/b.txt"), TestContext.Current.CancellationToken);
+        stat.Blob!.Id.Should().Be(destination.Node.Blob.Id);
+    }
+
+    [Fact]
+    public async Task CopyAsync_overwrite_never_deletes_the_destination_before_the_move()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        await TestSupport.UploadAsync(harness, "/vol/a.txt", "source"u8.ToArray());
+        await TestSupport.UploadAsync(harness, "/vol/b.txt", "destination"u8.ToArray());
+        adapter.Calls.Clear();
+
+        await harness.Namespace.CopyAsync(
+            VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
+
+        // A same-partition overwrite needs no delete at all: the move replaces the destination atomically.
+        var moveIndex = adapter.Calls.FindIndex(c => c.EndsWith("-> vol/b.txt", StringComparison.Ordinal));
+        moveIndex.Should().BeGreaterThanOrEqualTo(0);
+        adapter.Calls.Should().NotContain("delete vol/b.txt");
+        adapter.Objects["vol/b.txt"].Should().Equal("source"u8.ToArray());
+    }
 }

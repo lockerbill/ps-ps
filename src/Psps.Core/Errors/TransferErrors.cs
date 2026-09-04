@@ -7,6 +7,10 @@ public sealed class LengthRequiredException(string message) : PspsException("Len
 
 public sealed class InsufficientStorageException(string message) : PspsException("InsufficientStorage", message);
 
+/// <summary>A provider read stream ended before the blob's recorded size. The blob is flagged
+/// <c>size-mismatch</c> and the response is aborted mid-body (a truncated body must never look complete).</summary>
+public sealed class TruncatedContentException(string message) : PspsException("TruncatedContent", message);
+
 public sealed class PartitionUnavailableException(string partitionName, string message)
     : PspsException("PartitionUnavailable", message)
 {

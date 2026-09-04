@@ -376,6 +376,39 @@ public abstract class StorageAdapterContractTests
     }
 
     [Fact]
+    public async Task PutAsync_reads_the_content_stream_to_end_of_stream()
+    {
+        await using var adapter = await CreateAdapterAsync();
+        var path = UniquePath("eof.txt");
+        var bytes = Encoding.UTF8.GetBytes("read me to the end");
+        var content = new EofRecordingStream(bytes);
+
+        await adapter.PutAsync(path, content, bytes.Length, new PutOptions(), CancellationToken.None);
+
+        // Core's HashingStream finalises the blob hash on the zero-length read; an adapter that stops at
+        // `length` would leave every uploaded blob unhashed.
+        content.ReadToEof.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task PutAsync_that_reports_a_provider_hash_also_reports_its_kind()
+    {
+        await using var adapter = await CreateAdapterAsync();
+
+        var putResult = await PutTextAsync(adapter, UniquePath("hash-kind.txt"), "hash me");
+
+        // ADR-0016: Core stores the kind verbatim, so a hash without a kind is unusable to the scrub.
+        if (putResult.ProviderHash is not null)
+        {
+            putResult.ProviderHashKind.Should().NotBeNull();
+        }
+        else
+        {
+            putResult.ProviderHashKind.Should().BeNull();
+        }
+    }
+
+    [Fact]
     public async Task BeginUploadAsync_starts_at_part_one_and_AbortAsync_removes_temp_file()
     {
         await using var adapter = await CreateAdapterAsync();

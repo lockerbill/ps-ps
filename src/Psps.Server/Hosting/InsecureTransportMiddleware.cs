@@ -8,9 +8,12 @@ namespace Psps.Server.Hosting;
 
 /// <summary>Rejects plain-HTTP requests from untrusted sources (FS §12.4, DS §9.4) unless
 /// <c>server.allowInsecure</c> is set. Runs before <c>UseForwardedHeaders</c>, so <c>Request.Scheme</c> and
-/// <c>Connection.RemoteIpAddress</c> here are always the raw TCP-level values — a reverse proxy is recognised
-/// by its own (direct) peer IP being listed in <c>server.trustedProxies</c>, and an
-/// <c>X-Forwarded-Proto: https</c> header is honoured only when it comes from that same trusted peer.</summary>
+/// <c>Connection.RemoteIpAddress</c> here are always the raw TCP-level values.
+///
+/// <para>Forwarded headers are not read at all: the decision is made from the peer IP alone. Loopback peers
+/// pass, and a peer listed in <c>server.trustedProxies</c> passes as a whole — trusting the proxy means
+/// trusting that it terminated TLS, whatever it did or did not put in <c>X-Forwarded-Proto</c>. Every other
+/// plain-HTTP peer, and any request with no peer address at all, is rejected.</para></summary>
 public sealed class InsecureTransportMiddleware(RequestDelegate next, IOptionsMonitor<PspsOptions> options)
 {
     public async Task InvokeAsync(HttpContext context)
@@ -54,9 +57,10 @@ public sealed class InsecureTransportMiddleware(RequestDelegate next, IOptionsMo
             return false;
         }
 
-        // Forwarded headers (and the connection they describe) are only ever honoured from a trusted peer
-        // (DS §9.4) — an untrusted peer's X-Forwarded-Proto cannot legitimately vouch for the connection, so
-        // reaching here with a non-loopback, non-trusted-proxy plain-HTTP peer is always a reject.
+        // A trusted proxy is trusted wholesale (DS §9.4): if it is listed in server.trustedProxies, ps-ps
+        // relies on it to have terminated TLS, and no header from it is consulted here. An untrusted peer
+        // could claim anything, so nothing it sends could change this outcome either — reaching here with a
+        // non-loopback, non-trusted-proxy plain-HTTP peer is always a reject.
         return remoteIp is null || !IsTrustedProxy(remoteIp, server.TrustedProxies);
     }
 

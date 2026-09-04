@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using FluentAssertions;
+using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Paths;
@@ -258,5 +259,96 @@ public sealed class UploadServiceTests
         harness.Index.Nodes.Values.Should().NotContain(n => n.Kind == NodeKind.File);
         harness.Index.Blobs.Should().BeEmpty();
         partition.UsedBytes.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task PutAsync_stores_the_provider_hash_kind_the_adapter_reports()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        adapter.ProviderHash = "0123abcd";
+        adapter.ProviderHashKindOnPut = "quickxor";
+
+        var outcome = await TestSupport.UploadAsync(harness, "/vol/file.txt", "hello"u8.ToArray());
+
+        // Verbatim (ADR-0016): the fake also returns an MD5, which the old inference would have latched on
+        // to and mislabelled the quickXor hash with.
+        outcome.Node.Blob!.ProviderHash.Should().Be("0123abcd");
+        outcome.Node.Blob.ProviderHashKind.Should().Be("quickxor");
+    }
+
+    [Fact]
+    public async Task PutAsync_stores_no_provider_hash_kind_when_the_adapter_reports_none()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+
+        var outcome = await TestSupport.UploadAsync(harness, "/vol/file.txt", "hello"u8.ToArray());
+
+        outcome.Node.Blob!.ProviderHashKind.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task PutAsync_forwards_the_expected_sha256_to_the_adapter_as_a_put_option()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        var content = "hello"u8.ToArray();
+        var sha = Convert.ToHexStringLower(SHA256.HashData(content));
+
+        await TestSupport.UploadAsync(harness, "/vol/file.txt", content, expectedSha256: sha);
+
+        // Providers that can verify a checksum server-side need it in PutOptions; Core also verifies it
+        // itself afterwards.
+        adapter.PutOptionsSeen.Should().ContainSingle().Which.ExpectedSha256.Should().Be(sha);
+    }
+
+    [Fact]
+    public async Task PutAsync_falls_back_to_the_next_candidate_when_a_prepare_hits_quota()
+    {
+        var adapter1 = new InMemoryAdapter
+        {
+            ThrowOn = (op, _) => op == "ensure-folder" ? new StorageQuotaExceededException("fake1", "account is full") : null,
+        };
+        var adapter2 = new InMemoryAdapter();
+        var harness = new ServiceTestHarness(new FakeAdapterFactory("fake1", adapter1), new FakeAdapterFactory("fake2", adapter2));
+        // p1 has the most free space, so placement offers it first.
+        var partition1 = harness.AddPartition("p1", provider: "fake1", capacityBytes: 1000, usedBytes: 100);
+        var partition2 = harness.AddPartition("p2", provider: "fake2", capacityBytes: 1000, usedBytes: 500);
+
+        var outcome = await TestSupport.UploadAsync(harness, "/vol/file.txt", "hello"u8.ToArray());
+
+        outcome.Node.Blob!.PartitionId.Should().Be(partition2.Id);
+        adapter1.Calls.Should().NotContain(c => c.StartsWith("put ", StringComparison.Ordinal), "the body is never streamed to a partition whose prepare failed");
+        partition1.HealthOk.Should().BeFalse();
+        partition1.HealthError.Should().Be("account is full");
+        partition1.CapacityBytes.Should().Be(partition1.UsedBytes, "a quota failure shrinks the recorded capacity to what is already used");
+    }
+
+    [Fact]
+    public async Task PutAsync_when_every_candidate_prepare_fails_throws_InsufficientStorage_listing_both()
+    {
+        var adapter1 = new InMemoryAdapter
+        {
+            ThrowOn = (op, _) => op == "ensure-folder" ? new StorageQuotaExceededException("fake1", "account is full") : null,
+        };
+        var adapter2 = new InMemoryAdapter
+        {
+            ThrowOn = (op, _) => op == "ensure-folder" ? new StorageUnavailableException("fake2", "provider is down") : null,
+        };
+        var harness = new ServiceTestHarness(new FakeAdapterFactory("fake1", adapter1), new FakeAdapterFactory("fake2", adapter2));
+        harness.AddPartition("p1", provider: "fake1", capacityBytes: 1000, usedBytes: 100);
+        harness.AddPartition("p2", provider: "fake2", capacityBytes: 1000, usedBytes: 500);
+
+        var act = () => TestSupport.UploadAsync(harness, "/vol/file.txt", "hello"u8.ToArray());
+
+        var exception = await act.Should().ThrowAsync<InsufficientStorageException>();
+        var rejected = ((System.Collections.IEnumerable)exception.Which.Details!["rejected"]!).Cast<object>().ToList();
+        rejected.Should().HaveCount(2);
+        rejected.Select(r => ((IReadOnlyDictionary<string, object?>)r)["reason"]!.ToString())
+            .Should().Contain(r => r!.Contains("account is full", StringComparison.Ordinal))
+            .And.Contain(r => r!.Contains("provider is down", StringComparison.Ordinal));
     }
 }

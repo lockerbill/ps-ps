@@ -14,12 +14,20 @@ internal sealed class LocalFsAdapter : IStorageAdapter
     private const int BufferSize = 81920; // 80 KiB, per DS §6.2/§7.1.
 
     private readonly string _root;
+    private readonly string _rootPrefix;
     private readonly long? _capacityBytes;
+    private readonly long _usedBytesCacheTicks;
+    private readonly Lock _usedBytesGate = new();
+    private bool _usedBytesCacheValid;
+    private long _usedBytesCachedAt;
+    private long _usedBytesCached;
 
-    public LocalFsAdapter(string root, long? capacityBytes, bool caseSensitive)
+    public LocalFsAdapter(string root, long? capacityBytes, bool caseSensitive, int usedBytesCacheSeconds = LocalFsConfig.DefaultUsedBytesCacheSeconds)
     {
         _root = root;
+        _rootPrefix = PathContainment.RootPrefix(root);
         _capacityBytes = capacityBytes;
+        _usedBytesCacheTicks = Math.Max(0, usedBytesCacheSeconds) * 1000L;
 
         Capabilities = AdapterCapabilities.ServerSideMove
             | AdapterCapabilities.ServerSideCopy
@@ -64,6 +72,7 @@ internal sealed class LocalFsAdapter : IStorageAdapter
             if (File.Exists(osPath))
             {
                 var info = new FileInfo(osPath);
+                // No hash: stat does not read the file, so there is no provider hash and no kind to name.
                 return new ObjectInfo(path, LocalFsProviderRef.ToRef(path), false, info.Length, info.LastWriteTimeUtc, null, null, null, null);
             }
 
@@ -178,7 +187,7 @@ internal sealed class LocalFsAdapter : IStorageAdapter
         }
 
         var md5Hex = Convert.ToHexStringLower(md5.GetHashAndReset());
-        return new PutResult(LocalFsProviderRef.ToRef(path), written, md5Hex, null, md5Hex, $"\"{md5Hex}\"");
+        return new PutResult(LocalFsProviderRef.ToRef(path), written, md5Hex, null, md5Hex, $"\"{md5Hex}\"", ProviderHashKind: "md5");
     }
 
     public Task<IUploadSession> BeginUploadAsync(ProviderPath path, long? totalLength, PutOptions options, CancellationToken ct)
@@ -297,7 +306,10 @@ internal sealed class LocalFsAdapter : IStorageAdapter
 
     /// <summary>Maps a <see cref="ProviderPath"/> onto an OS path under <see cref="_root"/>. Defensive
     /// only: <see cref="ProviderPath.Parse"/> already rejects ".." segments before Core ever calls the
-    /// adapter, but a raw <c>new ProviderPath(...)</c> can bypass that.</summary>
+    /// adapter, but a raw <c>new ProviderPath(...)</c> can bypass that. Segment checks are not enough on
+    /// their own — a drive-rooted segment such as <c>C:evil.txt</c> makes <see cref="Path.Combine(string,
+    /// string)"/> discard the root — so the combined path is re-checked against the root (see
+    /// <see cref="PathContainment"/>).</summary>
     private string ToOsPath(ProviderPath path)
     {
         var osPath = _root;
@@ -309,15 +321,17 @@ internal sealed class LocalFsAdapter : IStorageAdapter
                 throw new StorageException(Provider, $"invalid path segment '{segment}'.");
             }
 
+            PathContainment.RequireStorableSegment(segment);
             osPath = Path.Combine(osPath, segment);
         }
 
+        PathContainment.RequireInsideRoot(osPath, _rootPrefix);
         return osPath;
     }
 
     private QuotaInfo ComputeQuota()
     {
-        var used = ComputeUsedBytes(_root);
+        var used = UsedBytes();
         var capacity = _capacityBytes;
 
         if (capacity is null)
@@ -333,6 +347,29 @@ internal sealed class LocalFsAdapter : IStorageAdapter
         }
 
         return new QuotaInfo(capacity, used);
+    }
+
+    /// <summary>Used bytes, cached for <c>usedBytesCacheSeconds</c> (config; 60 s by default). The walk is
+    /// O(files in the partition) and quota is read on every placement decision and every health check, so an
+    /// uncached walk would dominate both. The cached value is only ever a lower bound between refreshes;
+    /// authoritative accounting is <c>partitions.used_bytes</c> in the index, not this. A TTL of 0 disables
+    /// the cache (used by tests).</summary>
+    private long UsedBytes()
+    {
+        var now = Environment.TickCount64;
+
+        lock (_usedBytesGate)
+        {
+            if (_usedBytesCacheValid && _usedBytesCacheTicks > 0 && now - _usedBytesCachedAt < _usedBytesCacheTicks)
+            {
+                return _usedBytesCached;
+            }
+
+            _usedBytesCached = ComputeUsedBytes(_root);
+            _usedBytesCachedAt = now;
+            _usedBytesCacheValid = true;
+            return _usedBytesCached;
+        }
     }
 
     private static long ComputeUsedBytes(string root)

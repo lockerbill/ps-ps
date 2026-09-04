@@ -112,7 +112,7 @@ internal sealed class LocalFsUploadSession : IUploadSession
         _finished = true;
 
         var (length, md5Hex) = await LocalFsErrors.WrapAsync(() => ReadBackAsync(ct)).ConfigureAwait(false);
-        return new PutResult(LocalFsProviderRef.ToRef(_path), length, md5Hex, null, md5Hex, $"\"{md5Hex}\"");
+        return new PutResult(LocalFsProviderRef.ToRef(_path), length, md5Hex, null, md5Hex, $"\"{md5Hex}\"", ProviderHashKind: "md5");
     }
 
     public async Task AbortAsync(CancellationToken ct)

@@ -41,7 +41,7 @@ internal sealed class ServiceTestHarness
         Namespace = new NamespaceService(Index, Index, Index, Registry, Index, Clock, NullLogger<NamespaceService>.Instance);
         Placement = new SimplePlacement(Index);
         Upload = new UploadService(Index, Index, Index, Registry, Index, Clock, Namespace, Placement, NullLogger<UploadService>.Instance);
-        Download = new DownloadService(Index, Index, Index, Registry);
+        Download = new DownloadService(Index, Index, Index, Registry, Clock, NullLogger<DownloadService>.Instance);
         Partitions = new PartitionService(Index, Index, Index, Registry, Protector, Index, Clock);
         ApiKeys = new ApiKeyService(Index, Clock);
     }

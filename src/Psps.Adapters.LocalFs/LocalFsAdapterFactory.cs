@@ -13,6 +13,7 @@ public sealed class LocalFsAdapterFactory : IStorageAdapterFactory
     [
         new ConfigField("path", "string", Required: true, Secret: false, Description: "Absolute directory on the local filesystem to store files under."),
         new ConfigField("capacityBytes", "integer", Required: false, Secret: false, Description: "Caps reported capacity instead of using the drive's free space."),
+        new ConfigField("usedBytesCacheSeconds", "integer", Required: false, Secret: false, Description: "How long a used-bytes tree walk is cached for (default 60; 0 disables the cache)."),
     ]);
 
     public IOAuthFlow? OAuth => null;
@@ -23,11 +24,18 @@ public sealed class LocalFsAdapterFactory : IStorageAdapterFactory
         ct.ThrowIfCancellationRequested();
 
         var localFsConfig = LocalFsConfig.Parse(config.Config);
-        var root = Path.Combine(localFsConfig.Path, string.IsNullOrEmpty(config.Root) ? "ps-ps" : config.Root);
+        var rootName = string.IsNullOrEmpty(config.Root) ? "ps-ps" : config.Root;
+
+        // The partition's root is caller-supplied too, and Path.Combine happily accepts a rooted or
+        // escaping value ("..", "/etc", "C:evil") by discarding `path` — so it gets the same containment
+        // check the adapter applies to every object path. Thrown as a StorageException, which
+        // PartitionService.AddAsync surfaces as the partition's pre-flight failure.
+        var root = Path.Combine(localFsConfig.Path, rootName);
+        PathContainment.RequireInsideRoot(root, PathContainment.RootPrefix(localFsConfig.Path));
 
         var caseSensitive = await ProbeCaseSensitivityAsync(root, ct).ConfigureAwait(false);
 
-        return new LocalFsAdapter(root, localFsConfig.CapacityBytes, caseSensitive);
+        return new LocalFsAdapter(root, localFsConfig.CapacityBytes, caseSensitive, localFsConfig.UsedBytesCacheSeconds);
     }
 
     /// <summary>Creates <c>&lt;root&gt;/.psps-case-probe-&lt;ulid&gt;</c> and checks whether the same

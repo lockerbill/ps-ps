@@ -267,53 +267,27 @@ public sealed partial class NamespaceService(
             throw;
         }
 
-        // The temp copy exists: only now is it safe to remove whatever previously sat at the destination.
-        // The destination's INDEX rows are purged unconditionally — the copy cannot proceed with a stale row
-        // still occupying `to` — but its provider OBJECT is only ever deleted best-effort: a failure there
-        // must not abort an otherwise-successful copy (the final MoveAsync below overwrites it anyway when
-        // it happens to share the source's partition; a stray object on a different partition is left for a
-        // later milestone's scrub/reconciliation to find, not a reason to fail).
-        var destinationPurged = false;
-        if (destination is not null)
-        {
-            await uow.RunInTransactionAsync(innerCt => PurgeDestinationIndexAsync(destination, innerCt), ct).ConfigureAwait(false);
-            destinationPurged = true;
-
-            if (destinationBlob is not null && destinationPartition is not null)
-            {
-                try
-                {
-                    var destinationAdapter = await adapters.GetAsync(destinationPartition, ct).ConfigureAwait(false);
-                    await destinationAdapter.DeleteAsync(new ProviderRef(destinationBlob.ProviderRef), ct).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    log.LogWarning(ex, "Failed to delete the destination object on partition {Partition} before copying {From} to {To}; proceeding with the copy anyway", destinationPartition.Name, from, to);
-                }
-            }
-        }
+        // Same as MoveFileAsync: nothing at the destination is touched until the replacement is in place.
+        // A same-partition overwrite needs no destination delete at all — the MoveAsync below replaces the
+        // object atomically — and a cross-partition one is deleted only after the index transaction commits.
+        var samePartitionOverwrite = destinationPartition is not null &&
+            string.Equals(sourcePartition.Id, destinationPartition.Id, StringComparison.Ordinal);
 
         ProviderRef finalRef;
         try
         {
             finalRef = await adapter.MoveAsync(tempRef, toProviderPath, ct).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch
         {
-            if (destinationPurged)
-            {
-                // The destination's index row is already gone and the copy still isn't in place at `to` —
-                // M1 has no trash/compensation to restore the destination from here, so this needs to be
-                // loud; M6's checkpointed job replaces this whole synchronous path.
-                log.LogError(ex, "Copy from {From} to {To} removed the destination's index row but failed to move the copy into place; the destination has no live content until this is retried", from, to);
-            }
-
+            // Nothing at `to` was disturbed: its object is still there and its index rows were never
+            // purged, so the destination is exactly as it was before the copy started.
             await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
             throw;
         }
 
         var putResult = streamedTempResult is null
-            ? new PutResult(finalRef, sourceBlob.Size, sourceBlob.Md5, sourceBlob.Sha256, sourceBlob.ProviderHash, sourceBlob.ETag)
+            ? new PutResult(finalRef, sourceBlob.Size, sourceBlob.Md5, sourceBlob.Sha256, sourceBlob.ProviderHash, sourceBlob.ETag, sourceBlob.ProviderHashKind)
             : streamedTempResult with { Ref = finalRef };
 
         var now = clock.UtcNow;
@@ -325,7 +299,9 @@ public sealed partial class NamespaceService(
             Md5 = sourceBlob.Md5,
             Size = sourceBlob.Size,
             ETag = putResult.ETag ?? sourceBlob.ETag,
-            ProviderHashKind = putResult.Md5 is not null ? "md5" : sourceBlob.ProviderHashKind,
+            // Verbatim from the adapter (ADR-0016): a server-side copy reports the source blob's own kind
+            // back (see the PutResult built just above), a streamed copy whatever it actually computed.
+            ProviderHashKind = putResult.ProviderHashKind,
             ProviderHash = putResult.ProviderHash ?? sourceBlob.ProviderHash,
             PartitionId = sourcePartition.Id,
             ProviderRef = putResult.Ref.Json,
@@ -341,6 +317,13 @@ public sealed partial class NamespaceService(
         await uow.RunInTransactionAsync(
             async innerCt =>
             {
+                // The destination's index rows go in the SAME transaction that creates the copy's rows, so
+                // `to` is never left without a live node: either both happen or neither does.
+                if (destination is not null)
+                {
+                    await PurgeDestinationIndexAsync(destination, innerCt).ConfigureAwait(false);
+                }
+
                 // FK-safe order: the node must exist (with BlobId = null) before the blob can name it as
                 // holder; only then can the node's BlobId be pointed at the new blob.
                 newNode = new Node
@@ -370,9 +353,32 @@ public sealed partial class NamespaceService(
             },
             ct).ConfigureAwait(false);
 
+        // Cross-partition overwrite only: the destination's object lives on a partition this copy never
+        // touched, so nothing else would ever clean it up. Same-partition overwrites never get here — the
+        // MoveAsync above already replaced the object atomically. Best effort by design: the copy is
+        // committed, and a stray object is a job for a later milestone's scrub, not a reason to fail.
+        if (!samePartitionOverwrite && destinationBlob is not null && destinationPartition is not null)
+        {
+            try
+            {
+                var destinationAdapter = await adapters.GetAsync(destinationPartition, ct).ConfigureAwait(false);
+                await destinationAdapter.DeleteAsync(new ProviderRef(destinationBlob.ProviderRef), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                log.LogWarning(ex, "Failed to delete the destination object on partition {Partition} after copying {From} to {To}", destinationPartition.Name, from, to);
+            }
+        }
+
         return new NodeInfo(newNode!, newBlob, sourcePartition);
     }
 
+    /// <summary>M1 runs this synchronously and without checkpointing. The index path is rewritten first, then
+    /// the provider object is moved, then <c>provider_ref</c> is updated — three steps that no single
+    /// transaction can span (a transaction must never wrap an adapter call), so a crash between them leaves
+    /// the index and the provider briefly disagreeing: an adapter failure is compensated below, but a
+    /// process death is not. M6 converts this whole synchronous path into a checkpointed, resumable,
+    /// lock-guarded job (DS §8.2) that can compensate correctly.</summary>
     private async Task<NodeInfo> MoveFileAsync(Node source, VirtualPath to, Node? destination, CancellationToken ct)
     {
         var oldParentId = source.ParentId;

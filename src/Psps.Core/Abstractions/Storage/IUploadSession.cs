@@ -11,6 +11,9 @@ public interface IUploadSession : IAsyncDisposable
     /// <summary>Mirrors <see cref="AdapterCapabilities.UnorderedParts"/>.</summary>
     bool SupportsUnorderedParts { get; }
 
+    /// <summary>Writes one part. Like <see cref="IStorageAdapter.PutAsync"/>, the implementation MUST read
+    /// <paramref name="content"/> until a read returns 0 bytes and must NOT stop at <paramref name="length"/>:
+    /// Core's hashing stream advances the part's incremental hash on that final zero-length read (DS §6.2).</summary>
     Task<PartResult> WritePartAsync(int partNumber, Stream content, long length, CancellationToken ct);
 
     Task<PutResult> CompleteAsync(CompleteOptions options, CancellationToken ct);

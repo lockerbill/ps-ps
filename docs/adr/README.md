@@ -17,3 +17,4 @@ Decisions from the design interview of 2026-09-03. Add new ADRs with the next nu
 - [ADR-0013: Content-hash dedup by reference with a canonical physical copy](0013-reference-dedup-with-canonical-copy.md)
 - [ADR-0014: Bounded disk buffer for out-of-order multipart parts](0014-bounded-part-buffer-for-out-of-order-multipart.md)
 - [ADR-0015: ICU globalization is required because NFC normalisation needs it](0015-icu-required-for-nfc-normalisation.md)
+- [ADR-0016: Adapters report which hash a provider hash is](0016-provider-hash-kind-on-adapter-results.md)

@@ -218,9 +218,14 @@ public interface IUploadSession : IAsyncDisposable
     CaseSensitive       = 1 << 10,
 }
 
+// ProviderHashKind names which algorithm ProviderHash is (md5|sha256|quickxor|dropbox|composite-etag),
+// null when the provider returned no hash. The adapter sets it; Core copies it verbatim to
+// blobs.provider_hash_kind and never infers it from the other fields (ADR-0016).
 public sealed record ObjectInfo(ProviderPath Path, ProviderRef Ref, bool IsFolder, long Size, DateTimeOffset? Modified,
-                                string? Md5, string? Sha256, string? ProviderHash, string? ETag);
-public sealed record PutResult(ProviderRef Ref, long Size, string? Md5, string? Sha256, string? ProviderHash, string? ETag);
+                                string? Md5, string? Sha256, string? ProviderHash, string? ETag,
+                                string? ProviderHashKind = null);
+public sealed record PutResult(ProviderRef Ref, long Size, string? Md5, string? Sha256, string? ProviderHash, string? ETag,
+                               string? ProviderHashKind = null);
 public sealed record QuotaInfo(long? CapacityBytes, long? UsedBytes);                 // null = unknown
 public sealed record ProviderRef(string Json);                                       // opaque to Core
 ```

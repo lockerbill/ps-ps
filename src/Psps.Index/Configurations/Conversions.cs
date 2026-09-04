@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
+using Psps.Core.Domain;
 
 namespace Psps.Index.Configurations;
 
@@ -33,4 +34,35 @@ internal static class Conversions
         new(
             v => v.ToString().ToLowerInvariant(),
             v => Enum.Parse<TEnum>(v, ignoreCase: true));
+
+    /// <summary>DS §3.2 spells two of these with a hyphen ("size-mismatch", "hash-mismatch"), which the
+    /// generic lowercase mapping would store as "sizemismatch"/"hashmismatch". Explicit map instead of a
+    /// naming convention, so the wire/DB text is never an accident of the C# identifier.
+    ///
+    /// <para>No data migration is needed: M1 only ever wrote "ok" (the default), and nothing sets the
+    /// mismatch statuses until the size-mismatch flagging added alongside this — so no existing row can
+    /// carry the old spelling.</para></summary>
+    public static ValueConverter<VerifyStatus, string> VerifyStatusToText { get; } = new(
+        v => VerifyStatusText(v),
+        v => ParseVerifyStatus(v));
+
+    private static string VerifyStatusText(VerifyStatus status) => status switch
+    {
+        VerifyStatus.Ok => "ok",
+        VerifyStatus.Missing => "missing",
+        VerifyStatus.SizeMismatch => "size-mismatch",
+        VerifyStatus.HashMismatch => "hash-mismatch",
+        VerifyStatus.Unverifiable => "unverifiable",
+        _ => status.ToString().ToLowerInvariant(),
+    };
+
+    private static VerifyStatus ParseVerifyStatus(string text) => text switch
+    {
+        "ok" => VerifyStatus.Ok,
+        "missing" => VerifyStatus.Missing,
+        "size-mismatch" => VerifyStatus.SizeMismatch,
+        "hash-mismatch" => VerifyStatus.HashMismatch,
+        "unverifiable" => VerifyStatus.Unverifiable,
+        _ => Enum.Parse<VerifyStatus>(text.Replace("-", "", StringComparison.Ordinal), ignoreCase: true),
+    };
 }

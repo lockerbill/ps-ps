@@ -63,11 +63,27 @@ public sealed class MasterKey
 
         var generated = Generate();
         Directory.CreateDirectory(dataDir);
-        File.WriteAllText(path, Convert.ToHexStringLower(generated.Key.Span) + "\n");
+        var contents = Convert.ToHexStringLower(generated.Key.Span) + "\n";
 
-        if (!OperatingSystem.IsWindows())
+        if (OperatingSystem.IsWindows())
         {
-            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            File.WriteAllText(path, contents);
+            return generated;
+        }
+
+        // The mode is set as part of CREATING the file, not afterwards: a chmod after the write leaves a
+        // window in which the key is on disk world-readable.
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
+        };
+
+        using (var stream = new FileStream(path, options))
+        using (var writer = new StreamWriter(stream))
+        {
+            writer.Write(contents);
         }
 
         return generated;

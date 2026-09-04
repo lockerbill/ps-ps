@@ -149,14 +149,26 @@ public sealed class PartitionService(
         ArgumentNullException.ThrowIfNull(p);
 
         var config = JsonNode.Parse(p.ConfigJson) as JsonObject ?? [];
-        if (adapters.Factories.TryGetValue(p.Provider, out var factory))
+        if (!adapters.Factories.TryGetValue(p.Provider, out var factory))
         {
-            foreach (var name in factory.ConfigSchema.SecretFieldNames)
+            // No schema to tell secrets from plain fields (a provider that was removed, or a config written
+            // by a newer build). Redact EVERYTHING: returning the raw values could hand out a credential,
+            // and returning the stored ciphertext ("enc:v1:...") is no better — it is still secret material
+            // leaving the process (DS §9.1).
+            var redacted = new JsonObject();
+            foreach (var (name, _) in config)
             {
-                if (config.ContainsKey(name))
-                {
-                    config[name] = "***";
-                }
+                redacted[name] = "***";
+            }
+
+            return redacted;
+        }
+
+        foreach (var name in factory.ConfigSchema.SecretFieldNames)
+        {
+            if (config.ContainsKey(name))
+            {
+                config[name] = "***";
             }
         }
 

@@ -4,15 +4,20 @@ using Psps.Core.Errors;
 
 namespace Psps.Core.Services;
 
-/// <summary>M1-only placement: no rules, no reservations (M2 replaces this with <c>PlacementEngine</c>).
-/// Picks the override partition if given, else the Active partition with the most free space.</summary>
+/// <summary>M1-only placement: no rules, no reservations (M2 Task 3 replaces this with
+/// <c>PlacementEngine</c>, whose <c>Choose</c> returns the same shape). Returns the acceptable Active
+/// partitions in preference order — most free space first — or exactly the override partition when one is
+/// given. <see cref="UploadService"/> tries them in order, so a candidate that fails its prepare step falls
+/// through to the next (DS §6.1 step 4).</summary>
 public sealed class SimplePlacement(IPartitionRepository partitions)
 {
-    public async Task<Partition> ChooseAsync(long size, string? overrideIdOrName, CancellationToken ct)
+    public async Task<IReadOnlyList<Partition>> ChooseAsync(long size, string? overrideIdOrName, CancellationToken ct)
     {
         if (overrideIdOrName is not null)
         {
-            return await ChooseOverrideAsync(size, overrideIdOrName, ct).ConfigureAwait(false);
+            // An explicit override is a single candidate by definition: falling back to somewhere else
+            // would silently ignore what the caller asked for.
+            return [await ChooseOverrideAsync(size, overrideIdOrName, ct).ConfigureAwait(false)];
         }
 
         var all = await partitions.GetAllAsync(ct).ConfigureAwait(false);
@@ -21,8 +26,7 @@ public sealed class SimplePlacement(IPartitionRepository partitions)
             throw new InsufficientStorageException("no active partitions") { Details = EmptyRejected };
         }
 
-        Partition? best = null;
-        var bestFree = long.MinValue;
+        var candidates = new List<(Partition Partition, long Free)>();
         var rejected = new List<object?>();
 
         foreach (var partition in all)
@@ -40,17 +44,18 @@ public sealed class SimplePlacement(IPartitionRepository partitions)
                 continue;
             }
 
-            if (best is null || free > bestFree)
-            {
-                best = partition;
-                bestFree = free;
-            }
+            candidates.Add((partition, free));
         }
 
-        return best ?? throw new InsufficientStorageException("No active partition has enough free space.")
+        if (candidates.Count == 0)
         {
-            Details = new Dictionary<string, object?> { ["rejected"] = rejected },
-        };
+            throw new InsufficientStorageException("No active partition has enough free space.")
+            {
+                Details = new Dictionary<string, object?> { ["rejected"] = rejected },
+            };
+        }
+
+        return [.. candidates.OrderByDescending(c => c.Free).Select(c => c.Partition)];
     }
 
     private async Task<Partition> ChooseOverrideAsync(long size, string overrideIdOrName, CancellationToken ct)

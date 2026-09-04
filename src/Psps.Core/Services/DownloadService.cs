@@ -1,13 +1,22 @@
+using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Adapters;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Paths;
+using Psps.Core.Streams;
+using Psps.Core.Time;
 
 namespace Psps.Core.Services;
 
-public sealed class DownloadService(INodeRepository nodes, IBlobRepository blobs, IPartitionRepository partitions, IAdapterRegistry adapters)
+public sealed class DownloadService(
+    INodeRepository nodes,
+    IBlobRepository blobs,
+    IPartitionRepository partitions,
+    IAdapterRegistry adapters,
+    IClock clock,
+    ILogger<DownloadService> log)
 {
     public async Task<DownloadResult> OpenAsync(VirtualPath path, ByteRange? range, CancellationToken ct)
     {
@@ -70,6 +79,35 @@ public sealed class DownloadService(INodeRepository nodes, IBlobRepository blobs
 
         var nodeInfo = new NodeInfo(node, blob, partition);
         var length = size == 0 ? 0 : end - start + 1;
-        return new DownloadResult(nodeInfo, stream, start, length, size, isPartial);
+
+        // The provider's stream is held to the length the index says the blob has. Ending early means the
+        // object no longer matches the index, which is exactly what verify_status records — the flagging
+        // lives here, in Core, so every caller (REST now, S3 later) gets it, not just one endpoint.
+        var checkedStream = new LengthCheckedReadStream(
+            stream,
+            length,
+            // CancellationToken.None deliberately: the request's own token is usually already cancelled by
+            // the time a broken download unwinds, and the flag has to survive that.
+            (copied, _) => FlagSizeMismatchAsync(blob, copied, length, CancellationToken.None));
+
+        return new DownloadResult(nodeInfo, checkedStream, start, length, size, isPartial);
+    }
+
+    /// <summary>Records that the provider returned fewer bytes than the index expects (FS §10
+    /// <c>size-mismatch</c>). Best effort: the download is already failing, and losing the flag must not
+    /// replace that failure with a bookkeeping one.</summary>
+    private async Task FlagSizeMismatchAsync(Blob blob, long copied, long expected, CancellationToken ct)
+    {
+        try
+        {
+            blob.VerifyStatus = VerifyStatus.SizeMismatch;
+            blob.VerifyDetail = $"download returned {copied} of {expected} bytes";
+            blob.LastVerifiedAt = clock.UtcNow;
+            await blobs.UpdateAsync(blob, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            log.LogWarning(ex, "Failed to flag blob {BlobId} as size-mismatch after a short provider read", blob.Id);
+        }
     }
 }

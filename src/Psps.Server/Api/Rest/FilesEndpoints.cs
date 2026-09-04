@@ -153,10 +153,17 @@ public static class FilesEndpoints
         {
             http.Response.StatusCode = isPartial ? StatusCodes.Status206PartialContent : StatusCodes.Status200OK;
 
-            var copied = await CopyWithLengthCheckAsync(result.Content, http.Response.Body, length, ct).ConfigureAwait(false);
-            if (copied < length && !ct.IsCancellationRequested)
+            try
             {
-                log.LogError("Adapter stream for {Path} ended after {Copied} of {Expected} bytes", vp.Value, copied, length);
+                // The stream DownloadService hands back is already held to `length` and throws when the
+                // provider ends early (having flagged the blob size-mismatch), so this is a plain copy.
+                await result.Content.CopyToAsync(http.Response.Body, CopyBufferSize, ct).ConfigureAwait(false);
+            }
+            catch (TruncatedContentException ex)
+            {
+                // Headers (including Content-Length) are already on the wire, so the only honest signal
+                // left is to kill the connection: a short body must never look like a complete one.
+                log.LogError(ex, "Adapter stream for {Path} ended early; aborting the response", vp.Value);
                 http.Abort();
             }
         }
@@ -324,27 +331,4 @@ public static class FilesEndpoints
         }
     }
 
-    /// <summary>Copies exactly <paramref name="expectedLength"/> bytes like <c>Stream.CopyToAsync</c> would,
-    /// but tracks how many bytes were actually read so a short adapter stream can be detected and reported
-    /// (DS §10.3 / task brief: log + <c>HttpContext.Abort()</c> rather than silently truncating the body).</summary>
-    private static async Task<long> CopyWithLengthCheckAsync(Stream source, Stream destination, long expectedLength, CancellationToken ct)
-    {
-        var buffer = new byte[CopyBufferSize];
-        var total = 0L;
-
-        while (total < expectedLength)
-        {
-            var toRead = (int)Math.Min(buffer.Length, expectedLength - total);
-            var read = await source.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
-            if (read == 0)
-            {
-                break;
-            }
-
-            await destination.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-            total += read;
-        }
-
-        return total;
-    }
 }

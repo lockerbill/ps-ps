@@ -166,4 +166,23 @@ public sealed class PartitionServiceTests
         redacted["path"]!.GetValue<string>().Should().Be("/mnt/x");
         redacted["secret"]!.GetValue<string>().Should().Be("***");
     }
+
+    [Fact]
+    public void Redact_replaces_every_field_when_the_provider_is_unknown()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        partition.Provider = "provider-that-was-removed";
+        partition.ConfigJson = """{"path":"/mnt/x","secret":"enc:v1:abc","token":"plaintext"}""";
+
+        var redacted = harness.Partitions.Redact(partition);
+
+        // No schema means no way to tell a secret from a plain field: nothing is returned in the clear, and
+        // the stored ciphertext is not returned either.
+        redacted.Should().HaveCount(3);
+        redacted["path"]!.GetValue<string>().Should().Be("***");
+        redacted["secret"]!.GetValue<string>().Should().Be("***");
+        redacted["token"]!.GetValue<string>().Should().Be("***");
+        redacted.ToJsonString().Should().NotContain("enc:v1:");
+    }
 }

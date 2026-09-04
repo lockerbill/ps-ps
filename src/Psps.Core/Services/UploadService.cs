@@ -51,14 +51,15 @@ public sealed class UploadService(
             }
         }
 
-        var partition = await placement.ChooseAsync(request.Length, request.PartitionOverride, ct).ConfigureAwait(false);
-        var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
+        // DS §6.1 steps 3-4: candidates, then PREPARE each in turn until one succeeds. Nothing of the body
+        // is read until a prepare has succeeded, and there is no fallback afterwards.
+        var candidates = await placement.ChooseAsync(request.Length, request.PartitionOverride, ct).ConfigureAwait(false);
+        var prepared = await PrepareFirstUsableAsync(candidates, parentPath, path.Name, ct).ConfigureAwait(false);
 
-        var parentProviderPath = parentPath.ToProviderPath();
-        await adapter.EnsureFolderAsync(parentProviderPath, ct).ConfigureAwait(false);
-
-        var tempPath = parentProviderPath.Combine($".psps-upload-{Ulid.NewString()}-{path.Name}");
-        var options = new PutOptions(request.ContentType, request.Mtime);
+        var partition = prepared.Partition;
+        var adapter = prepared.Adapter;
+        var tempPath = prepared.TempPath;
+        var options = new PutOptions(request.ContentType, request.Mtime, ExpectedSha256: request.ExpectedSha256);
 
         // Order matters: hashing sits inside length-enforcement, so the recorded hash covers exactly the
         // bytes accepted (never bytes beyond a declared-but-wrong Content-Length).
@@ -121,7 +122,8 @@ public sealed class UploadService(
             Md5 = hashing.Md5Hex,
             Size = putResult.Size,
             ETag = $"\"{hashing.Md5Hex}\"",
-            ProviderHashKind = putResult.Md5 is not null ? "md5" : null,
+            // Verbatim from the adapter (ADR-0016) — never inferred from which hash fields are populated.
+            ProviderHashKind = putResult.ProviderHashKind,
             ProviderHash = putResult.ProviderHash,
             PartitionId = partition.Id,
             ProviderRef = movedRef.Json,
@@ -246,4 +248,84 @@ public sealed class UploadService(
         var nodeInfo = new NodeInfo(finalNode, newBlob, partition);
         return new PutOutcome(nodeInfo, Created: existing is null);
     }
+
+    /// <summary>Tries each candidate's prepare step in order and returns the first that succeeds. A
+    /// candidate that fails with a quota / availability / rate-limit error is recorded (health, and a
+    /// capacity shrink on quota) and skipped; when every candidate fails the caller gets an
+    /// <see cref="InsufficientStorageException"/> listing each partition's reason. Because prepare happens
+    /// before any of the body is read, falling back here costs nothing — DS §6.1 forbids falling back once
+    /// streaming has started.</summary>
+    private async Task<Prepared> PrepareFirstUsableAsync(
+        IReadOnlyList<Partition> candidates,
+        VirtualPath parentPath,
+        string name,
+        CancellationToken ct)
+    {
+        var rejected = new List<object?>();
+
+        foreach (var candidate in candidates)
+        {
+            try
+            {
+                return await PrepareAsync(candidate, parentPath, name, ct).ConfigureAwait(false);
+            }
+            catch (StorageException ex) when (ex is StorageQuotaExceededException or StorageUnavailableException or StorageRateLimitedException)
+            {
+                await RecordPrepareFailureAsync(candidate, ex, ct).ConfigureAwait(false);
+                rejected.Add(new Dictionary<string, object?>
+                {
+                    ["partition"] = candidate.Name,
+                    ["reason"] = $"prepare failed: {ex.Message}",
+                });
+            }
+        }
+
+        throw new InsufficientStorageException("No partition accepted the upload.")
+        {
+            Details = new Dictionary<string, object?> { ["rejected"] = rejected },
+        };
+    }
+
+    /// <summary>The prepare step for one candidate (DS §6.1 step 4): build its adapter and create the
+    /// destination folder. Providers with a real pre-flight (Drive/OneDrive upload sessions) open it here
+    /// too, from M3. Returns everything the streaming step needs, including the reserved temp name the body
+    /// is written to.</summary>
+    private async Task<Prepared> PrepareAsync(Partition candidate, VirtualPath parent, string name, CancellationToken ct)
+    {
+        var adapter = await adapters.GetAsync(candidate, ct).ConfigureAwait(false);
+        var parentProviderPath = parent.ToProviderPath();
+        await adapter.EnsureFolderAsync(parentProviderPath, ct).ConfigureAwait(false);
+
+        return new Prepared(candidate, adapter, parentProviderPath.Combine($".psps-upload-{Ulid.NewString()}-{name}"));
+    }
+
+    /// <summary>Partition bookkeeping for a failed prepare (FS §5.4 step 6): the partition is marked
+    /// unhealthy so health/placement stop favouring it, and a quota failure additionally shrinks its
+    /// recorded capacity to what is already used, so placement stops offering space the provider denies.</summary>
+    private async Task RecordPrepareFailureAsync(Partition candidate, StorageException ex, CancellationToken ct)
+    {
+        try
+        {
+            candidate.HealthOk = false;
+            candidate.HealthError = ex.Message;
+            candidate.HealthCheckedAt = clock.UtcNow;
+
+            if (ex is StorageQuotaExceededException)
+            {
+                candidate.CapacityBytes = candidate.UsedBytes;
+            }
+
+            candidate.UpdatedAt = clock.UtcNow;
+            await partitions.UpdateAsync(candidate, ct).ConfigureAwait(false);
+        }
+        catch (Exception bookkeepingEx)
+        {
+            // Never let bookkeeping mask the placement outcome: the next candidate (or the final
+            // InsufficientStorage) is what the caller needs.
+            log.LogWarning(bookkeepingEx, "Failed to record the prepare failure for partition {Partition}", candidate.Name);
+        }
+    }
+
+    /// <summary>One candidate's successful prepare: where the body will be streamed, and through what.</summary>
+    private sealed record Prepared(Partition Partition, IStorageAdapter Adapter, ProviderPath TempPath);
 }

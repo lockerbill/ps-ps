@@ -5,9 +5,13 @@ using Psps.Core.Abstractions.Storage;
 namespace Psps.Adapters.LocalFs;
 
 /// <summary>Parsed shape of a localfs partition's <c>config_json</c> (DS §7.1): <c>{ "path": "...",
-/// "capacityBytes"?: n }</c>.</summary>
-internal sealed record LocalFsConfig(string Path, long? CapacityBytes)
+/// "capacityBytes"?: n, "usedBytesCacheSeconds"?: n }</c>.</summary>
+internal sealed record LocalFsConfig(string Path, long? CapacityBytes, int UsedBytesCacheSeconds)
 {
+    /// <summary>Default TTL of the used-bytes cache: walking the whole tree on every quota/health call is
+    /// O(files), and quota is read on every placement decision.</summary>
+    public const int DefaultUsedBytesCacheSeconds = 60;
+
     public static LocalFsConfig Parse(JsonObject config)
     {
         ArgumentNullException.ThrowIfNull(config);
@@ -34,6 +38,24 @@ internal sealed record LocalFsConfig(string Path, long? CapacityBytes)
             }
         }
 
-        return new LocalFsConfig(path, capacityBytes);
+        var usedBytesCacheSeconds = DefaultUsedBytesCacheSeconds;
+        if (config.TryGetPropertyValue("usedBytesCacheSeconds", out var cacheNode) && cacheNode is not null)
+        {
+            try
+            {
+                usedBytesCacheSeconds = cacheNode.GetValue<int>();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or FormatException)
+            {
+                throw new StorageException("localfs", "config 'usedBytesCacheSeconds' must be an integer.", inner: ex);
+            }
+
+            if (usedBytesCacheSeconds < 0)
+            {
+                throw new StorageException("localfs", "config 'usedBytesCacheSeconds' must not be negative.");
+            }
+        }
+
+        return new LocalFsConfig(path, capacityBytes, usedBytesCacheSeconds);
     }
 }

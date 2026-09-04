@@ -131,4 +131,25 @@ public sealed class DownloadServiceTests
 
         await act.Should().ThrowAsync<PartitionUnavailableException>();
     }
+
+    [Fact]
+    public async Task OpenAsync_stream_that_ends_early_flags_the_blob_and_throws_TruncatedContent()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        var upload = await TestSupport.UploadAsync(harness, "/vol/file.txt", "0123456789"u8.ToArray());
+        adapter.TruncateReadsTo = 4; // the provider object no longer holds what the index says it does
+
+        await using var result = await harness.Download.OpenAsync(VirtualPath.Parse("/vol/file.txt"), null, TestContext.Current.CancellationToken);
+        using var sink = new MemoryStream();
+        var act = () => result.Content.CopyToAsync(sink, TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<TruncatedContentException>();
+
+        var blob = harness.Index.Blobs[upload.Node.Blob!.Id];
+        blob.VerifyStatus.Should().Be(VerifyStatus.SizeMismatch);
+        blob.VerifyDetail.Should().Be("download returned 4 of 10 bytes");
+        blob.LastVerifiedAt.Should().NotBeNull();
+    }
 }
