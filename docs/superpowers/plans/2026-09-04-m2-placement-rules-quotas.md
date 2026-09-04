@@ -167,7 +167,9 @@ Migration adds `jobs` with every column from DS §3.2 and the `Job` domain class
 
 | Criterion | Result |
 |---|---|
-| FS §20 scenario 1 (three partitions, 30 uploads, headroom respected, fuller last, totals) | |
-| FS §20 scenario 2 (rule → gdrive-bill, rules test, fallback header) | |
-| `rules test` matches the engine | |
-| Kill mid-upload + restart → `reserved_bytes` = 0 | |
+| FS §20 scenario 1 (three partitions, 30 uploads, headroom respected, fuller last, totals) | Pass (scaled 1/64) — `Acceptance/Scenario1PlacementTests`: all 30 uploads 201, per-partition `used ≤ capacity − headroom`, observed `X-Psps-Partition` sequence equals a greedy most-free simulation with the server's formula, totals exact; 2.8 s |
+| FS §20 scenario 2 (rule → gdrive-bill, rules test, fallback header) | Pass — `Acceptance/Scenario2RulesTests`: first photo on `gdrive-bill`, CLI `rules test` names the rule and lists it first, after filling to headroom the next photo lands elsewhere; 2.1 s |
+| `rules test` matches the engine | Pass — `rules test` and `GET /v1/rules/evaluate` call the same `PlacementEngine.Choose`; `RulesCliTests`/`RulesApiTests` |
+| Kill mid-upload + restart → `reserved_bytes` = 0 | Pass — `Acceptance/ReservationRestartTests`: reservation visible mid-body (8 MiB), restart over the same data dir, `reservedBytes == 0` from startup reconciliation; one `.psps-upload-*` temp remains until M6's cleanup job; 7.3 s |
+
+Gate at close: 708 tests, 0 failed, 0 skipped, 0 warnings (2026-09-04).
