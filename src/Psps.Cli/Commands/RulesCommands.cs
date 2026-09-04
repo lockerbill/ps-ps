@@ -1,4 +1,5 @@
 using System.CommandLine;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
@@ -151,7 +152,15 @@ public static class RulesCommands
 
                     ctx.Env.Out.Write("Edit again? [Y/n] ");
                     var answer = (await ctx.Env.In.ReadLineAsync().ConfigureAwait(false))?.Trim();
-                    if (string.Equals(answer, "n", StringComparison.OrdinalIgnoreCase))
+
+                    // Ruling (M2.4 fix round 1): EOF (null — ReadLineAsync hit the end of input) or an empty
+                    // line stop, same as an explicit "n"/"no"; only "y"/"yes" loops back to the editor. The
+                    // previous behaviour treated EOF as "yes", which spins forever against a closed/empty
+                    // stream instead of ever reaching the exit-2 the caller needs to see.
+                    var editAgain = string.Equals(answer, "y", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(answer, "yes", StringComparison.OrdinalIgnoreCase);
+
+                    if (!editAgain)
                     {
                         return ExitCodes.Usage;
                     }
@@ -271,7 +280,13 @@ public static class RulesCommands
 
     /// <summary>Launches <c>$EDITOR</c>/<c>%EDITOR%</c> (fallback <c>notepad</c> on Windows, <c>vi</c>
     /// elsewhere) on <paramref name="tempFile"/> and waits for it to exit. Only reached in production —
-    /// <see cref="CliEnvironment.EditorLauncher"/> is always set in tests.</summary>
+    /// <see cref="CliEnvironment.EditorLauncher"/> is always set in tests. <c>EDITOR</c> may carry arguments
+    /// (e.g. <c>"code --wait"</c>); <see cref="EditorCommandLine.Split"/> splits it into the executable and its
+    /// arguments so <see cref="Process.Start(ProcessStartInfo)"/> — which has no shell to do that splitting
+    /// itself — launches the right thing. A launch failure is reported as a plain (uncaught-by-name) exception
+    /// so it falls through to <c>Program.RunAsync</c>'s generic <c>catch (Exception ex)</c>, which prints
+    /// <c>error: {ex.Message}</c> and exits 1 — not <see cref="CliUsageException"/>'s exit 2, since this is not
+    /// a usage mistake in the rules the user typed.</summary>
     private static async Task<int> LaunchDefaultEditorAsync(string tempFile)
     {
         var editor = Environment.GetEnvironmentVariable("EDITOR");
@@ -280,11 +295,30 @@ public static class RulesCommands
             editor = OperatingSystem.IsWindows() ? "notepad" : "vi";
         }
 
-        var startInfo = new ProcessStartInfo { FileName = editor, UseShellExecute = false };
+        var (fileName, arguments) = EditorCommandLine.Split(editor);
+
+        var startInfo = new ProcessStartInfo { FileName = fileName, UseShellExecute = false };
+        foreach (var argument in arguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
         startInfo.ArgumentList.Add(tempFile);
 
-        using var process = Process.Start(startInfo) ?? throw new CliUsageException($"failed to start editor '{editor}'.");
-        await process.WaitForExitAsync().ConfigureAwait(false);
-        return process.ExitCode;
+        Process process;
+        try
+        {
+            process = Process.Start(startInfo) ?? throw new InvalidOperationException("the process did not start.");
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            throw new InvalidOperationException($"cannot start editor '{fileName}': {ex.Message}", ex);
+        }
+
+        using (process)
+        {
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            return process.ExitCode;
+        }
     }
 }

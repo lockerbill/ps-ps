@@ -59,8 +59,11 @@ public static class ByteSize
 
         if (unitPart.Length == 0)
         {
-            // No unit: plain byte count, integer only.
-            return long.TryParse(numberPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out bytes);
+            // No unit: plain byte count, integer only. The digit/'.' scan above can never capture a leading
+            // '-' (or '+'), so a negative or explicitly-signed value never reaches here — numberPart would
+            // already be empty and the check above would have returned false — but NumberStyles.None is used
+            // anyway rather than relying on that as the only guard.
+            return long.TryParse(numberPart, NumberStyles.None, CultureInfo.InvariantCulture, out bytes);
         }
 
         var multiplier = unitPart.ToUpperInvariant() switch
@@ -83,7 +86,20 @@ public static class ByteSize
             return false;
         }
 
-        bytes = (long)(number * multiplier);
+        var scaled = number * multiplier;
+
+        // A plain (long) cast of a double that is NaN, infinite, or outside the long range is an unspecified
+        // value per the C# spec (ECMA-334 §10.2.3) rather than a thrown exception — so an input like
+        // "9999999999TiB" would otherwise silently produce garbage instead of failing. Comparing in double
+        // against a value safely below long.MaxValue (9_223_372_036_854_775_807) before ever casting catches
+        // that (M2.4 fix-round-1 ruling); negative is redundant with the leading-sign guard above but kept
+        // explicit since a future refactor of the digit scan could otherwise let one slip through silently.
+        if (double.IsNaN(scaled) || double.IsInfinity(scaled) || scaled < 0 || scaled > 9.2e18)
+        {
+            return false;
+        }
+
+        bytes = (long)Math.Round(scaled, MidpointRounding.AwayFromZero);
         return true;
     }
 }

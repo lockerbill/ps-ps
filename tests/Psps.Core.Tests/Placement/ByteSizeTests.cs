@@ -62,8 +62,12 @@ public sealed class ByteSizeTests
     [InlineData("5XiB")]
     [InlineData("GiB")]
     [InlineData("1.5")] // decimal with no unit is not a plain byte count
+    [InlineData("-1")]
+    [InlineData("-5GiB")]
+    [InlineData("9999999999TiB")] // overflows long when scaled — must not silently wrap/truncate (fix round 1)
     public void TryParse_rejects_invalid_input(string? text)
     {
-        ByteSize.TryParse(text, out _).Should().BeFalse();
+        ByteSize.TryParse(text, out var bytes).Should().BeFalse();
+        bytes.Should().Be(0, "a failed TryParse must leave the out parameter at its default");
     }
 }

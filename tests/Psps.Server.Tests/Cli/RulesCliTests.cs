@@ -224,6 +224,29 @@ public sealed class RulesCliTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Edit_interactive_with_eof_on_the_reedit_prompt_stops_after_one_launch()
+    {
+        // Fix round 1 ruling: EOF on the "Edit again?" prompt (In.ReadLineAsync returns null, the same thing
+        // a closed/empty stdin stream produces) must stop, not loop forever treating EOF as "yes". Interactive
+        // has to be true here — that prompt is only reached when it is.
+        const string broken = "name: not-a-sequence\n";
+        var launchCount = 0;
+
+        _cli.IsInteractive = true;
+        _cli.In = new StringReader(""); // ReadLineAsync() on an empty reader returns null (EOF) immediately.
+        _cli.EditorLauncher = tempFile =>
+        {
+            launchCount++;
+            File.WriteAllText(tempFile, broken);
+            return Task.FromResult(0);
+        };
+
+        var result = await _cli.RunAsync("rules", "edit");
+        result.Exit.Should().Be(ExitCodes.Usage);
+        launchCount.Should().Be(1);
+    }
+
+    [Fact]
     public async Task Edit_with_a_server_rejected_rule_noninteractive_exits_2_with_problems_printed()
     {
         // Syntactically valid YAML naming a partition that does not exist — accepted locally, rejected by the
@@ -268,6 +291,10 @@ public sealed class RulesCliTests : IAsyncLifetime
 
         public TextReader In { get; set; } = TextReader.Null;
 
+        /// <summary>False by default, matching every non-edit command family's tests; a <c>rules edit</c> test
+        /// exercising the "Edit again?" prompt (and so <see cref="In"/>) must opt into true.</summary>
+        public bool IsInteractive { get; set; }
+
         public async Task<CliResult> RunAsync(params string[] args)
         {
             var outWriter = new StringWriter();
@@ -280,7 +307,7 @@ public sealed class RulesCliTests : IAsyncLifetime
                 (_, key) => factory.CreateClient(key),
                 _profilesPath,
                 new Dictionary<string, string?>(StringComparer.Ordinal),
-                IsInteractive: false,
+                IsInteractive,
                 () => stdout,
                 In,
                 EditorLauncher);
