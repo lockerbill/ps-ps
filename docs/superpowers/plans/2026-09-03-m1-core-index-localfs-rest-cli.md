@@ -468,6 +468,8 @@ Global options: `--server` (env `PSPS_SERVER`), `--key` (env `PSPS_API_KEY`), `-
 
 | Criterion | Result |
 |---|---|
-| 1 000 files via CLI, `ls -R` matches, bytes identical, provider mirrors tree | |
-| `dotnet test` ≥ 60 tests | |
-| 1 GiB upload+download, peak working set growth < 300 MiB | |
+| 1 000 files via CLI, `ls -R` matches, bytes identical, provider mirrors tree | Pass — `Acceptance/ThousandFilesTests` (27.9 s on the dev machine): set-equality on `ls -R`, per-file SHA-256 via `cat`, provider walk paths+sizes, `/v1/status` used bytes |
+| `dotnet test` ≥ 60 tests | 343 tests, 0 failed, 0 skipped, 0 warnings (2026-09-04) |
+| 1 GiB upload+download, peak working set growth < 300 MiB | Pass — `Perf/LargeTransferTests` over real Kestrel: growth 85.7 MiB (59.8 → 145.5 MiB), upload 7.66 s (133.7 MiB/s), download 2.06 s (497 MiB/s) |
+
+Review history: every task got a spec+quality review; Tasks 3, 4 (4 rounds), 5, 6, 7 needed fix rounds. Deferred minors and rulings are in the SDD ledger and summarised in the M1 closing commit.
