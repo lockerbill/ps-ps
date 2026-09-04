@@ -68,10 +68,12 @@ public sealed class ReservationService(
         // that died mid-upload.
         var requestCount = await reservations.DeleteWhereAsync(OwnerKindRequest, ct).ConfigureAwait(false);
 
-        // M2 interim: "upload"/"job" reservations should only be dropped when their owning uploads/jobs row
-        // is gone, but neither table is ever written before M3/M6 — so every such row is orphaned by
-        // definition today. M3 (uploads) and M6 (jobs) narrow these two deletes to the ownerless rows.
-        var uploadCount = await reservations.DeleteWhereAsync(OwnerKindUpload, ct).ConfigureAwait(false);
+        // M3: an "upload" reservation is only dropped when its owning `uploads` row is gone (DS §3.3).
+        var uploadCount = await reservations.DeleteUploadOrphansAsync(ct).ConfigureAwait(false);
+
+        // M2 interim: "job" reservations should only be dropped when their owning job is not queued/running,
+        // but the jobs table is never written before M6 — so every such row is orphaned by definition today.
+        // M6 narrows this to the ownerless/non-active rows.
         var jobCount = await reservations.DeleteWhereAsync(OwnerKindJob, ct).ConfigureAwait(false);
 
         await reservations.RecomputeReservedBytesAsync(ct).ConfigureAwait(false);

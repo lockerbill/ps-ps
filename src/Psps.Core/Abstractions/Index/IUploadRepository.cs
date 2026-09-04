@@ -1,0 +1,33 @@
+using Psps.Core.Domain;
+
+namespace Psps.Core.Abstractions.Index;
+
+/// <summary>DS §3.2 "uploads"/"upload_parts" repository. Every write saves immediately. Callers serialise
+/// per-upload access via <c>UploadLocks</c> (Task 4) — <see cref="UpdateAsync"/> writes the whole row and has
+/// no concurrent-counter hazard to guard against on its own.</summary>
+public interface IUploadRepository
+{
+    Task<Upload?> GetByIdAsync(string id, CancellationToken ct);
+
+    Task AddAsync(Upload upload, CancellationToken ct);
+
+    Task UpdateAsync(Upload upload, CancellationToken ct);
+
+    /// <summary>Idempotent: a missing id is a no-op. Cascades <c>upload_parts</c> rows.</summary>
+    Task DeleteAsync(string id, CancellationToken ct);
+
+    Task<IReadOnlyList<Upload>> ListByApiKeyAsync(string apiKeyId, CancellationToken ct);
+
+    /// <summary><c>expires_at &lt; now</c>.</summary>
+    Task<IReadOnlyList<Upload>> ListExpiredAsync(DateTimeOffset now, CancellationToken ct);
+
+    /// <summary>Ordered by <c>part_number</c> ascending.</summary>
+    Task<IReadOnlyList<UploadPart>> GetPartsAsync(string uploadId, CancellationToken ct);
+
+    Task UpsertPartAsync(UploadPart part, CancellationToken ct);
+
+    /// <summary>Σ <c>size</c> where <c>status = 'buffered'</c>, across every upload.</summary>
+    Task<long> SumBufferedBytesAsync(CancellationToken ct);
+
+    Task<Upload?> GetByS3UploadIdAsync(string s3UploadId, CancellationToken ct);
+}

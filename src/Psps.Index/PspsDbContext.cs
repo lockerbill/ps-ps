@@ -25,6 +25,10 @@ public sealed class PspsDbContext(DbContextOptions<PspsDbContext> options) : DbC
 
     public DbSet<Job> Jobs => Set<Job>();
 
+    public DbSet<Upload> Uploads => Set<Upload>();
+
+    public DbSet<UploadPart> UploadParts => Set<UploadPart>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         ArgumentNullException.ThrowIfNull(modelBuilder);

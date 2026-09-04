@@ -22,6 +22,12 @@ public interface IReservationRepository
     /// startup reconciliation (DS §4.1). Returns the number of rows deleted.</summary>
     Task<int> DeleteWhereAsync(string ownerKind, CancellationToken ct);
 
+    /// <summary>Deletes reservations with <c>owner_kind = "upload"</c> whose <c>owner_id</c> has no matching
+    /// row in <c>uploads</c> (DS §3.3: an "upload" reservation is dropped only when its owning row is gone).
+    /// Does not adjust <c>reserved_bytes</c> — callers recompute via <see cref="RecomputeReservedBytesAsync"/>.
+    /// Used by startup reconciliation (DS §4.1). Returns the number of rows deleted.</summary>
+    Task<int> DeleteUploadOrphansAsync(CancellationToken ct);
+
     /// <summary>Recomputes every partition's <c>reserved_bytes</c> as Σ reservations.bytes for that
     /// partition, in one statement.</summary>
     Task RecomputeReservedBytesAsync(CancellationToken ct);

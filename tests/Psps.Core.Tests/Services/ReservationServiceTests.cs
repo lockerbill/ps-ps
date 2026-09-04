@@ -127,6 +127,44 @@ public sealed class ReservationServiceTests
     }
 
     [Fact]
+    public async Task ReconcileAtStartupAsync_keeps_an_upload_reservation_whose_uploads_row_still_exists()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1", capacityBytes: 10_000);
+        var ct = TestContext.Current.CancellationToken;
+
+        var upload = new Upload
+        {
+            Id = Id.New(Id.Upload),
+            Kind = "rest",
+            Path = "/x.bin",
+            PartitionId = partition.Id,
+            DeclaredSize = 200,
+            PartSize = 200,
+            HashState = [],
+            ProviderSessionJson = "{}",
+            ApiKeyId = "k_test",
+            TempPath = ".psps-upload-x",
+            CreatedAt = harness.Clock.UtcNow,
+            LastActivityAt = harness.Clock.UtcNow,
+            ExpiresAt = harness.Clock.UtcNow.AddHours(1),
+        };
+        await ((IUploadRepository)harness.Index).AddAsync(upload, ct);
+
+        var live = await harness.Reservations.TryReserveAsync(partition, 200, ReservationService.OwnerKindUpload, upload.Id, ct);
+        var orphan = await harness.Reservations.TryReserveAsync(partition, 100, ReservationService.OwnerKindUpload, "u_gone", ct);
+        await harness.Reservations.TryReserveAsync(partition, 50, ReservationService.OwnerKindRequest, null, ct);
+        partition.ReservedBytes.Should().Be(350);
+
+        await harness.Reservations.ReconcileAtStartupAsync(ct);
+
+        harness.Index.Reservations.Should().ContainSingle();
+        harness.Index.Reservations.Should().ContainKey(live!.Id);
+        harness.Index.Reservations.Should().NotContainKey(orphan!.Id);
+        partition.ReservedBytes.Should().Be(200);
+    }
+
+    [Fact]
     public async Task ReconcileAtStartupAsync_recomputes_from_the_rows_that_survive()
     {
         var harness = new ServiceTestHarness();

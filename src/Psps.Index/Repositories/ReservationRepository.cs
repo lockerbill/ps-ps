@@ -69,6 +69,16 @@ internal sealed class ReservationRepository(PspsDbContext db, IUnitOfWork uow) :
     public async Task<int> DeleteWhereAsync(string ownerKind, CancellationToken ct) =>
         await db.Reservations.Where(r => r.OwnerKind == ownerKind).ExecuteDeleteAsync(ct).ConfigureAwait(false);
 
+    public async Task<int> DeleteUploadOrphansAsync(CancellationToken ct) =>
+        await db.Database.ExecuteSqlInterpolatedAsync(
+                $"""
+                 DELETE FROM reservations
+                 WHERE owner_kind = 'upload'
+                   AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.id = reservations.owner_id)
+                 """,
+                ct)
+            .ConfigureAwait(false);
+
     public async Task RecomputeReservedBytesAsync(CancellationToken ct) =>
         await db.Database.ExecuteSqlInterpolatedAsync(
                 $"UPDATE partitions SET reserved_bytes = (SELECT COALESCE(SUM(bytes), 0) FROM reservations WHERE partition_id = partitions.id)",

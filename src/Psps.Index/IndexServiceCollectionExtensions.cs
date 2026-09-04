@@ -33,6 +33,7 @@ public static class IndexServiceCollectionExtensions
         services.AddScoped<IReservationRepository, ReservationRepository>();
         services.AddScoped<IPlacementRuleRepository, PlacementRuleRepository>();
         services.AddScoped<IJobRepository, JobRepository>();
+        services.AddScoped<IUploadRepository, UploadRepository>();
         services.AddScoped<IUnitOfWork, UnitOfWork>();
 
         return services;

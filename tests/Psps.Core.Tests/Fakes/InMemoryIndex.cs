@@ -21,7 +21,7 @@ namespace Psps.Core.Tests.Fakes;
 /// the same way it would against real SQLite with <c>PRAGMA foreign_keys=ON</c>.</summary>
 public sealed partial class InMemoryIndex :
     INodeRepository, IBlobRepository, IPartitionRepository, IApiKeyRepository, ISettingsRepository, ISchemaMetaRepository,
-    IReservationRepository, IPlacementRuleRepository, IJobRepository, IUnitOfWork
+    IReservationRepository, IPlacementRuleRepository, IJobRepository, IUploadRepository, IUnitOfWork
 {
     private readonly Dictionary<string, Node> _nodes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Blob> _blobs = new(StringComparer.Ordinal);

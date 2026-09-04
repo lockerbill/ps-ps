@@ -1,0 +1,340 @@
+using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
+using Psps.Core.Abstractions.Index;
+using Psps.Core.Domain;
+using Psps.Core.Errors;
+using Psps.Core.Ids;
+
+namespace Psps.Index.Tests;
+
+public sealed class UploadRepositoryTests(SqliteFixture fixture) : IClassFixture<SqliteFixture>
+{
+    private static Partition NewPartition(string id, string name) =>
+        new()
+        {
+            Id = id,
+            Name = name,
+            Provider = "localfs",
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        };
+
+    private static Upload NewUpload(string partitionId, string? id = null) =>
+        new()
+        {
+            Id = id ?? Id.New(Id.Upload),
+            Kind = "rest",
+            Path = "/a/b.txt",
+            PartitionId = partitionId,
+            DeclaredSize = 1024,
+            ExpectedSha256 = null,
+            ContentType = "text/plain",
+            Mtime = null,
+            UserMetaJson = null,
+            PartSize = 256,
+            NextPart = 1,
+            BytesReceived = 0,
+            HashState = [1, 2, 3, 4],
+            ProviderSessionJson = "{}",
+            Overwrite = false,
+            ApiKeyId = "k_test",
+            S3UploadId = null,
+            TempPath = ".psps-upload-abc",
+            ReservationId = null,
+            CreatedAt = DateTimeOffset.UtcNow,
+            LastActivityAt = DateTimeOffset.UtcNow,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(1),
+        };
+
+    private async Task<Partition> SeedPartitionAsync(IServiceProvider services, string? name = null)
+    {
+        var partitions = services.GetRequiredService<IPartitionRepository>();
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, name ?? $"upload-tests-{id}");
+        await partitions.AddAsync(partition, CancellationToken.None);
+        return partition;
+    }
+
+    [Fact]
+    public async Task AddAsync_then_GetByIdAsync_roundtrips_every_field()
+    {
+        using var scope = fixture.CreateScope();
+        var partition = await SeedPartitionAsync(scope.ServiceProvider);
+        var repo = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+
+        var upload = NewUpload(partition.Id);
+        upload.Mtime = DateTimeOffset.UtcNow.AddMinutes(-5);
+        upload.UserMetaJson = "{\"x\":\"y\"}";
+        upload.ExpectedSha256 = "deadbeef";
+        upload.ReservationId = Id.New(Id.Reservation);
+        upload.HashState = [9, 8, 7, 6, 5];
+        await repo.AddAsync(upload, CancellationToken.None);
+
+        var fetched = await repo.GetByIdAsync(upload.Id, CancellationToken.None);
+
+        fetched.Should().NotBeNull();
+        fetched!.Kind.Should().Be("rest");
+        fetched.Path.Should().Be("/a/b.txt");
+        fetched.PartitionId.Should().Be(partition.Id);
+        fetched.DeclaredSize.Should().Be(1024);
+        fetched.ExpectedSha256.Should().Be("deadbeef");
+        fetched.ContentType.Should().Be("text/plain");
+        fetched.Mtime.Should().BeCloseTo(upload.Mtime.Value, TimeSpan.FromSeconds(1));
+        fetched.UserMetaJson.Should().Be("{\"x\":\"y\"}");
+        fetched.PartSize.Should().Be(256);
+        fetched.NextPart.Should().Be(1);
+        fetched.BytesReceived.Should().Be(0);
+        fetched.HashState.Should().Equal(upload.HashState);
+        fetched.ProviderSessionJson.Should().Be("{}");
+        fetched.Overwrite.Should().BeFalse();
+        fetched.ApiKeyId.Should().Be("k_test");
+        fetched.S3UploadId.Should().BeNull();
+        fetched.TempPath.Should().Be(".psps-upload-abc");
+        fetched.ReservationId.Should().Be(upload.ReservationId);
+    }
+
+    [Fact]
+    public async Task AddAsync_with_null_Mtime_roundtrips_as_null()
+    {
+        using var scope = fixture.CreateScope();
+        var partition = await SeedPartitionAsync(scope.ServiceProvider);
+        var repo = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+
+        var upload = NewUpload(partition.Id);
+        upload.Mtime = null;
+        await repo.AddAsync(upload, CancellationToken.None);
+
+        var fetched = await repo.GetByIdAsync(upload.Id, CancellationToken.None);
+        fetched!.Mtime.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task UpdateAsync_writes_the_whole_row()
+    {
+        using var scope = fixture.CreateScope();
+        var partition = await SeedPartitionAsync(scope.ServiceProvider);
+        var repo = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+
+        var upload = NewUpload(partition.Id);
+        await repo.AddAsync(upload, CancellationToken.None);
+
+        upload.NextPart = 3;
+        upload.BytesReceived = 512;
+        upload.HashState = [1, 1, 1];
+        upload.ProviderSessionJson = "{\"n\":3}";
+        upload.LastActivityAt = DateTimeOffset.UtcNow.AddMinutes(1);
+        await repo.UpdateAsync(upload, CancellationToken.None);
+
+        var fetched = await repo.GetByIdAsync(upload.Id, CancellationToken.None);
+        fetched!.NextPart.Should().Be(3);
+        fetched.BytesReceived.Should().Be(512);
+        fetched.HashState.Should().Equal(1, 1, 1);
+        fetched.ProviderSessionJson.Should().Be("{\"n\":3}");
+    }
+
+    [Fact]
+    public async Task GetByIdAsync_returns_null_for_a_missing_id()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+
+        (await repo.GetByIdAsync("u_does-not-exist", CancellationToken.None)).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task DeleteAsync_cascades_parts()
+    {
+        using var scope = fixture.CreateScope();
+        var partition = await SeedPartitionAsync(scope.ServiceProvider);
+        var repo = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+
+        var upload = NewUpload(partition.Id);
+        await repo.AddAsync(upload, CancellationToken.None);
+        await repo.UpsertPartAsync(
+            new UploadPart { UploadId = upload.Id, PartNumber = 1, Size = 256, Md5 = "aa", Status = "forwarded" },
+            CancellationToken.None);
+        await repo.UpsertPartAsync(
+            new UploadPart { UploadId = upload.Id, PartNumber = 2, Size = 256, Md5 = "bb", Status = "buffered" },
+            CancellationToken.None);
+
+        (await repo.GetPartsAsync(upload.Id, CancellationToken.None)).Should().HaveCount(2);
+
+        await repo.DeleteAsync(upload.Id, CancellationToken.None);
+
+        (await repo.GetByIdAsync(upload.Id, CancellationToken.None)).Should().BeNull();
+        (await repo.GetPartsAsync(upload.Id, CancellationToken.None)).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task DeleteAsync_of_a_missing_id_is_a_noop()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+
+        await repo.DeleteAsync("u_does-not-exist", CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task ListByApiKeyAsync_returns_only_that_keys_uploads()
+    {
+        using var scope = fixture.CreateScope();
+        var partition = await SeedPartitionAsync(scope.ServiceProvider);
+        var repo = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+
+        var keyId = $"k_{Guid.NewGuid():N}";
+        var mine1 = NewUpload(partition.Id);
+        mine1.ApiKeyId = keyId;
+        var mine2 = NewUpload(partition.Id);
+        mine2.ApiKeyId = keyId;
+        var other = NewUpload(partition.Id);
+        other.ApiKeyId = "k_other";
+
+        await repo.AddAsync(mine1, CancellationToken.None);
+        await repo.AddAsync(mine2, CancellationToken.None);
+        await repo.AddAsync(other, CancellationToken.None);
+
+        var mine = await repo.ListByApiKeyAsync(keyId, CancellationToken.None);
+        mine.Select(u => u.Id).Should().BeEquivalentTo([mine1.Id, mine2.Id]);
+    }
+
+    [Fact]
+    public async Task ListExpiredAsync_returns_only_rows_whose_expires_at_is_strictly_before_now()
+    {
+        using var scope = fixture.CreateScope();
+        var partition = await SeedPartitionAsync(scope.ServiceProvider);
+        var repo = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+
+        var now = DateTimeOffset.UtcNow;
+
+        var expired = NewUpload(partition.Id);
+        expired.ExpiresAt = now.AddMinutes(-1);
+        var boundary = NewUpload(partition.Id);
+        boundary.ExpiresAt = now;
+        var alive = NewUpload(partition.Id);
+        alive.ExpiresAt = now.AddMinutes(1);
+
+        await repo.AddAsync(expired, CancellationToken.None);
+        await repo.AddAsync(boundary, CancellationToken.None);
+        await repo.AddAsync(alive, CancellationToken.None);
+
+        var result = await repo.ListExpiredAsync(now, CancellationToken.None);
+
+        result.Select(u => u.Id).Should().Contain(expired.Id);
+        result.Select(u => u.Id).Should().NotContain(boundary.Id);
+        result.Select(u => u.Id).Should().NotContain(alive.Id);
+    }
+
+    [Fact]
+    public async Task UpsertPartAsync_inserts_then_updates_status_and_buffer_file()
+    {
+        using var scope = fixture.CreateScope();
+        var partition = await SeedPartitionAsync(scope.ServiceProvider);
+        var repo = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+
+        var upload = NewUpload(partition.Id);
+        await repo.AddAsync(upload, CancellationToken.None);
+
+        await repo.UpsertPartAsync(
+            new UploadPart { UploadId = upload.Id, PartNumber = 1, Size = 256, Md5 = "aa", Status = "buffered", BufferFile = "1" },
+            CancellationToken.None);
+
+        var afterInsert = await repo.GetPartsAsync(upload.Id, CancellationToken.None);
+        afterInsert.Should().ContainSingle();
+        afterInsert[0].Status.Should().Be("buffered");
+        afterInsert[0].BufferFile.Should().Be("1");
+
+        await repo.UpsertPartAsync(
+            new UploadPart { UploadId = upload.Id, PartNumber = 1, Size = 256, Md5 = "aa", Status = "forwarded", BufferFile = null },
+            CancellationToken.None);
+
+        var afterUpdate = await repo.GetPartsAsync(upload.Id, CancellationToken.None);
+        afterUpdate.Should().ContainSingle();
+        afterUpdate[0].Status.Should().Be("forwarded");
+        afterUpdate[0].BufferFile.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task GetPartsAsync_orders_by_part_number_ascending()
+    {
+        using var scope = fixture.CreateScope();
+        var partition = await SeedPartitionAsync(scope.ServiceProvider);
+        var repo = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+
+        var upload = NewUpload(partition.Id);
+        await repo.AddAsync(upload, CancellationToken.None);
+
+        foreach (var n in new[] { 3, 1, 2 })
+        {
+            await repo.UpsertPartAsync(
+                new UploadPart { UploadId = upload.Id, PartNumber = n, Size = 10, Md5 = "x", Status = "forwarded" },
+                CancellationToken.None);
+        }
+
+        var parts = await repo.GetPartsAsync(upload.Id, CancellationToken.None);
+        parts.Select(p => p.PartNumber).Should().Equal(1, 2, 3);
+    }
+
+    [Fact]
+    public async Task SumBufferedBytesAsync_sums_only_buffered_parts_across_uploads()
+    {
+        using var scope = fixture.CreateScope();
+        var partition = await SeedPartitionAsync(scope.ServiceProvider);
+        var repo = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+
+        var uploadA = NewUpload(partition.Id);
+        var uploadB = NewUpload(partition.Id);
+        await repo.AddAsync(uploadA, CancellationToken.None);
+        await repo.AddAsync(uploadB, CancellationToken.None);
+
+        await repo.UpsertPartAsync(
+            new UploadPart { UploadId = uploadA.Id, PartNumber = 1, Size = 100, Md5 = "a", Status = "buffered" },
+            CancellationToken.None);
+        await repo.UpsertPartAsync(
+            new UploadPart { UploadId = uploadA.Id, PartNumber = 2, Size = 50, Md5 = "b", Status = "forwarded" },
+            CancellationToken.None);
+        await repo.UpsertPartAsync(
+            new UploadPart { UploadId = uploadB.Id, PartNumber = 1, Size = 25, Md5 = "c", Status = "buffered" },
+            CancellationToken.None);
+
+        (await repo.SumBufferedBytesAsync(CancellationToken.None)).Should().Be(125);
+    }
+
+    [Fact]
+    public async Task GetByS3UploadIdAsync_finds_the_matching_upload()
+    {
+        using var scope = fixture.CreateScope();
+        var partition = await SeedPartitionAsync(scope.ServiceProvider);
+        var repo = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+
+        var s3Id = $"s3-{Guid.NewGuid():N}";
+        var upload = NewUpload(partition.Id);
+        upload.Kind = "s3";
+        upload.S3UploadId = s3Id;
+        await repo.AddAsync(upload, CancellationToken.None);
+
+        var fetched = await repo.GetByS3UploadIdAsync(s3Id, CancellationToken.None);
+        fetched.Should().NotBeNull();
+        fetched!.Id.Should().Be(upload.Id);
+
+        (await repo.GetByS3UploadIdAsync("does-not-exist", CancellationToken.None)).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task AddAsync_with_a_duplicate_s3_upload_id_throws_AlreadyExistsException()
+    {
+        using var scope = fixture.CreateScope();
+        var partition = await SeedPartitionAsync(scope.ServiceProvider);
+        var repo = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+
+        var s3Id = $"dup-{Guid.NewGuid():N}";
+        var first = NewUpload(partition.Id);
+        first.S3UploadId = s3Id;
+        await repo.AddAsync(first, CancellationToken.None);
+
+        var second = NewUpload(partition.Id);
+        second.S3UploadId = s3Id;
+
+        var act = () => repo.AddAsync(second, CancellationToken.None);
+        await act.Should().ThrowAsync<AlreadyExistsException>();
+    }
+}

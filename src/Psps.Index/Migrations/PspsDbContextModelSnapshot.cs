@@ -542,6 +542,160 @@ namespace Psps.Index.Migrations
                     b.ToTable("settings", (string)null);
                 });
 
+            modelBuilder.Entity("Psps.Core.Domain.Upload", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("id");
+
+                    b.Property<string>("ApiKeyId")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("api_key_id");
+
+                    b.Property<long>("BytesReceived")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("bytes_received");
+
+                    b.Property<string>("ContentType")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("content_type");
+
+                    b.Property<long>("CreatedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("created_at");
+
+                    b.Property<long?>("DeclaredSize")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("declared_size");
+
+                    b.Property<string>("ExpectedSha256")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("expected_sha256");
+
+                    b.Property<long>("ExpiresAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("expires_at");
+
+                    b.Property<byte[]>("HashState")
+                        .IsRequired()
+                        .HasColumnType("BLOB")
+                        .HasColumnName("hash_state");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("kind");
+
+                    b.Property<long>("LastActivityAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("last_activity_at");
+
+                    b.Property<long?>("Mtime")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("mtime");
+
+                    b.Property<int>("NextPart")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("next_part");
+
+                    b.Property<bool>("Overwrite")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("overwrite");
+
+                    b.Property<long>("PartSize")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("part_size");
+
+                    b.Property<string>("PartitionId")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("partition_id");
+
+                    b.Property<string>("Path")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("path");
+
+                    b.Property<string>("ProviderSessionJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("provider_session_json");
+
+                    b.Property<string>("ReservationId")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("reservation_id");
+
+                    b.Property<string>("S3UploadId")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("s3_upload_id");
+
+                    b.Property<string>("TempPath")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("temp_path");
+
+                    b.Property<string>("UserMetaJson")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("user_meta_json");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ApiKeyId")
+                        .HasDatabaseName("ix_uploads_api_key_id");
+
+                    b.HasIndex("ExpiresAt")
+                        .HasDatabaseName("ix_uploads_expires_at");
+
+                    b.HasIndex("PartitionId");
+
+                    b.HasIndex("S3UploadId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_uploads_s3_upload_id")
+                        .HasFilter("s3_upload_id IS NOT NULL");
+
+                    b.ToTable("uploads", (string)null);
+                });
+
+            modelBuilder.Entity("Psps.Core.Domain.UploadPart", b =>
+                {
+                    b.Property<string>("UploadId")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("upload_id");
+
+                    b.Property<int>("PartNumber")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("part_number");
+
+                    b.Property<string>("BufferFile")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("buffer_file");
+
+                    b.Property<string>("Md5")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("md5");
+
+                    b.Property<long>("Size")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("size");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("status");
+
+                    b.HasKey("UploadId", "PartNumber");
+
+                    b.HasIndex("Status")
+                        .HasDatabaseName("ix_upload_parts_status");
+
+                    b.HasIndex("UploadId", "Status")
+                        .HasDatabaseName("ix_upload_parts_upload_id_status");
+
+                    b.ToTable("upload_parts", (string)null);
+                });
+
             modelBuilder.Entity("Psps.Core.Domain.Blob", b =>
                 {
                     b.HasOne("Psps.Core.Domain.Node", null)
@@ -576,6 +730,24 @@ namespace Psps.Index.Migrations
                         .WithMany()
                         .HasForeignKey("PartitionId")
                         .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Psps.Core.Domain.Upload", b =>
+                {
+                    b.HasOne("Psps.Core.Domain.Partition", null)
+                        .WithMany()
+                        .HasForeignKey("PartitionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Psps.Core.Domain.UploadPart", b =>
+                {
+                    b.HasOne("Psps.Core.Domain.Upload", null)
+                        .WithMany()
+                        .HasForeignKey("UploadId")
+                        .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
 #pragma warning restore 612, 618

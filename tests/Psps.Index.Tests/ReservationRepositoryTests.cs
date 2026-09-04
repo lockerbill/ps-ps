@@ -172,6 +172,47 @@ public sealed class ReservationRepositoryTests(SqliteFixture fixture) : IClassFi
     }
 
     [Fact]
+    public async Task DeleteUploadOrphansAsync_keeps_a_reservation_whose_upload_row_exists_and_drops_the_orphan()
+    {
+        using var scope = fixture.CreateScope();
+        var partitions = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        var reservations = scope.ServiceProvider.GetRequiredService<IReservationRepository>();
+        var uploads = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+
+        var id = Id.New(Id.Partition);
+        await partitions.AddAsync(NewPartition(id, $"orphans-{id}", capacityBytes: 1000), CancellationToken.None);
+
+        var upload = new Upload
+        {
+            Id = Id.New(Id.Upload),
+            Kind = "rest",
+            Path = "/x.bin",
+            PartitionId = id,
+            DeclaredSize = 10,
+            PartSize = 10,
+            HashState = [],
+            ProviderSessionJson = "{}",
+            ApiKeyId = "k_test",
+            TempPath = ".psps-upload-x",
+            CreatedAt = DateTimeOffset.UtcNow,
+            LastActivityAt = DateTimeOffset.UtcNow,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(1),
+        };
+        await uploads.AddAsync(upload, CancellationToken.None);
+
+        var live = NewReservation(id, bytes: 10, ownerKind: "upload", ownerId: upload.Id);
+        var orphan = NewReservation(id, bytes: 20, ownerKind: "upload", ownerId: Id.New(Id.Upload));
+        (await reservations.TryReserveAsync(live, 0, CancellationToken.None)).Should().BeTrue();
+        (await reservations.TryReserveAsync(orphan, 0, CancellationToken.None)).Should().BeTrue();
+
+        var deleted = await reservations.DeleteUploadOrphansAsync(CancellationToken.None);
+
+        deleted.Should().Be(1);
+        (await reservations.GetAllAsync(CancellationToken.None)).Should().Contain(r => r.Id == live.Id);
+        (await reservations.GetAllAsync(CancellationToken.None)).Should().NotContain(r => r.Id == orphan.Id);
+    }
+
+    [Fact]
     public async Task ReleaseAsync_inside_RunInTransactionAsync_commits_atomically_with_another_write()
     {
         using var scope = fixture.CreateScope();

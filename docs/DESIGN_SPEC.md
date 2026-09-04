@@ -106,7 +106,7 @@ Indexes: `(sha256, size)`; `(partition_id)`; `(verify_status)`.
 
 **reservations** — `id`, `partition_id` FK, `bytes`, `owner_kind` (`request` | `upload` | `job`), `owner_id` (nullable for `request`), `created_at`. `partitions.reserved_bytes` is a cached sum of this table.
 
-**uploads** — `id`, `kind` (rest|s3), `path`, `partition_id`, `declared_size` (nullable), `expected_sha256`, `content_type`, `mtime`, `user_meta_json`, `part_size`, `next_part`, `bytes_received`, `hash_state` (BLOB: serialised incremental SHA-256 + MD5 state after the last **forwarded** part, ≤ 256 bytes), `provider_session_json` (adapter-serialised resumable state), `overwrite`, `api_key_id`, `s3_upload_id` (nullable, client-visible id for S3), `created_at`, `last_activity_at`, `expires_at`.
+**uploads** — `id`, `kind` (rest|s3), `path`, `partition_id`, `declared_size` (nullable), `expected_sha256`, `content_type`, `mtime`, `user_meta_json`, `part_size`, `next_part`, `bytes_received`, `hash_state` (BLOB: serialised incremental SHA-256 + MD5 state after the last **forwarded** part, ≤ 256 bytes), `provider_session_json` (adapter-serialised resumable state), `overwrite`, `api_key_id`, `s3_upload_id` (nullable, client-visible id for S3), `temp_path` (provider path of the temporary object; also recoverable from `provider_session_json`, stored explicitly for direct cleanup/abort access), `reservation_id` (nullable; the `owner_kind = upload` reservation backing this session's declared size, when known at begin time), `created_at`, `last_activity_at`, `expires_at`.
 
 **upload_parts** — `upload_id` FK, `part_number`, `size`, `md5` (of the part, for the S3 composite ETag), `status` (buffered|forwarded), `buffer_file` (nullable). PK `(upload_id, part_number)`.
 
