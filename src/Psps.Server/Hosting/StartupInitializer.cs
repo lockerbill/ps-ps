@@ -9,22 +9,29 @@ using Psps.Index;
 
 namespace Psps.Server.Hosting;
 
-/// <summary>Startup order restricted to what exists so far (DS §4.1): apply index migrations → verify/record
-/// the master-key fingerprint (a mismatch fails the host to start, so the process never talks to providers
-/// with the wrong key) → assign the instance id once → drop orphaned reservations and recompute
-/// <c>reserved_bytes</c> → optionally bootstrap the first admin key from <c>PSPS_BOOTSTRAP_ADMIN_KEY</c> →
-/// mark the server ready. The remaining DS §4.1 steps (upload cleanup, requeuing running jobs, scheduling
-/// health checks) arrive with the milestones that introduce them.</summary>
+/// <summary>Startup order restricted to what exists so far (DS §4.1): apply index migrations → re-read the
+/// <c>settings</c> table now that it exists → verify/record the master-key fingerprint (a mismatch fails the
+/// host to start, so the process never talks to providers with the wrong key) → assign the instance id once →
+/// drop orphaned reservations and recompute <c>reserved_bytes</c> → optionally bootstrap the first admin key
+/// from <c>PSPS_BOOTSTRAP_ADMIN_KEY</c> → mark the server ready. The remaining DS §4.1 steps (upload cleanup,
+/// requeuing running jobs) arrive with the milestones that introduce them.</summary>
 public sealed class StartupInitializer(
     IServiceProvider services,
     MasterKey masterKey,
     ReadinessState readiness,
+    ISettingsReloader settingsReloader,
     IClock clock,
     ILogger<StartupInitializer> log) : IHostedService
 {
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         await IndexInitializer.MigrateAsync(services, cancellationToken).ConfigureAwait(false);
+
+        // Configuration is built before the index exists, so on a first start (and on any start that raced
+        // its own migrations) the settings provider found no table and loaded nothing. Now that the schema is
+        // there, re-read it: without this, stored overrides would only take effect after the next
+        // PATCH /v1/config or restart (FS §18, DS §12).
+        settingsReloader.Reload();
 
         await using var scope = services.CreateAsyncScope();
         var schemaMeta = scope.ServiceProvider.GetRequiredService<ISchemaMetaRepository>();

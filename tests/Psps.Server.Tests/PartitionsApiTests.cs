@@ -61,18 +61,21 @@ public sealed class PartitionsApiTests : IAsyncLifetime
         envelope.Code.Should().Be("Validation");
     }
 
-    [Fact]
-    public async Task Post_localfs_partition_with_a_relative_path_returns_400_validation()
+    [Theory]
+    [InlineData("some/relative/dir")]
+    [InlineData("C:foo")]
+    public async Task Post_localfs_partition_with_a_relative_path_returns_400_validation(string path)
     {
         var ct = TestContext.Current.CancellationToken;
         using var client = _factory.CreateClient();
 
-        // A relative path would resolve against whatever working directory the server process happens to
-        // have, so it is refused at add time (M1 final-review residual (c)) rather than silently pointing
-        // somewhere different on the next start.
+        // A path that is not fully qualified resolves against whatever working directory the server process
+        // happens to have, so it is refused at add time (M1 final-review residual (c)) rather than silently
+        // pointing somewhere different on the next start. "C:foo" is the drive-relative form that
+        // Path.IsPathRooted would have let through on Windows.
         using var response = await client.PostAsJsonAsync(
             "/v1/partitions",
-            new { name = "relative-1", provider = "localfs", config = new { path = "some/relative/dir" } },
+            new { name = "relative-1", provider = "localfs", config = new { path } },
             ct);
 
         response.StatusCode.Should().Be(HttpStatusCode.BadRequest);

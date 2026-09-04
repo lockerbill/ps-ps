@@ -20,10 +20,13 @@ public sealed class LocalFsAdapterFactory : IStorageAdapterFactory
 
     public IOAuthFlow? OAuth => null;
 
-    /// <summary>A relative <c>path</c> would resolve against the *server process's* working directory —
-    /// which differs between a container, a service and a developer shell — so the same partition would point
-    /// at different directories on different starts. Required to be absolute at add time (M1 final-review
-    /// residual (c)), where it is a 400 naming the field rather than a mystery 502 later.</summary>
+    /// <summary>A <c>path</c> that is not fully qualified resolves against the *server process's* working
+    /// directory — which differs between a container, a service and a developer shell — so the same partition
+    /// would point at different directories on different starts. Required to be absolute at add time (M1
+    /// final-review residual (c)), where it is a 400 naming the field rather than a mystery 502 later.
+    ///
+    /// <para><c>IsPathFullyQualified</c>, not <c>IsPathRooted</c>: on Windows the latter accepts the
+    /// drive-relative <c>C:foo</c>, which is exactly the working-directory dependence this rejects.</para></summary>
     public IReadOnlyList<string> ValidateConfig(JsonObject config)
     {
         ArgumentNullException.ThrowIfNull(config);
@@ -31,7 +34,7 @@ public sealed class LocalFsAdapterFactory : IStorageAdapterFactory
         if (config.TryGetPropertyValue("path", out var node) &&
             node is not null &&
             node.GetValueKind() == JsonValueKind.String &&
-            !Path.IsPathRooted(node.GetValue<string>()))
+            !Path.IsPathFullyQualified(node.GetValue<string>()))
         {
             return ["'path' must be absolute."];
         }

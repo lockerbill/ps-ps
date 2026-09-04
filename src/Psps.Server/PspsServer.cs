@@ -60,6 +60,13 @@ public static class PspsServer
         ApplyListenFallback(builder);
 
         var app = builder.Build();
+
+        // The settings provider is built with the configuration, long before the logging stack exists, so it
+        // is handed a logger here; a read failure from that earlier window is flushed by the setter.
+        settingsSource.Provider.Logger = app.Services
+            .GetRequiredService<ILoggerFactory>()
+            .CreateLogger<SettingsConfigurationProvider>();
+
         ConfigurePipeline(app, trustedProxies);
         return app;
     }
