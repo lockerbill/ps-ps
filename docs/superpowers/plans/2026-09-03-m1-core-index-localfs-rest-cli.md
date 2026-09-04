@@ -473,3 +473,51 @@ Global options: `--server` (env `PSPS_SERVER`), `--key` (env `PSPS_API_KEY`), `-
 | 1 GiB upload+download, peak working set growth < 300 MiB | Pass — `Perf/LargeTransferTests` over real Kestrel: growth 85.7 MiB (59.8 → 145.5 MiB), upload 7.66 s (133.7 MiB/s), download 2.06 s (497 MiB/s) |
 
 Review history: every task got a spec+quality review; Tasks 3, 4 (4 rounds), 5, 6, 7 needed fix rounds. Deferred minors and rulings are in the SDD ledger and summarised in the M1 closing commit.
+
+## Rulings made during execution (controller decisions, in order)
+
+- | T1 self | Errors table says "LengthRequired(411)… → 400 except … LengthRequired 411" | Ruling: LengthRequired maps to 411 — wording slip — cost if wrong: one status code |
+- | T1 self | `IOAuthFlow` is an empty placeholder interface | Ruling: keep — DS §5 names it on the factory; M7 fills it — cost: none |
+- | T3 self | `LocalFsUploadSession.CompleteAsync` recomputes MD5 by re-reading the file (interim until M3 hashing) | Ruling: acceptable interim, must carry a comment naming M3 — cost: extra read on resumable completes in M1 only |
+- | T1 self | `VirtualPath.RelativeTo` listed then dropped | Ruling: dropped for M1 |
+- Task 4: Ruling: FK ordering fixed in Core (node w/o blob → blob → node.BlobId; reverse on delete), fakes enforce FKs — not deferrable FKs in schema — cost if wrong: extra UPDATE per upload.
+- Task 4: Ruling: IStorageAdapter.MoveAsync overwrites an existing destination (documented on the interface); UploadService drops the explicit pre-move delete — cost if wrong: an adapter that refuses overwriting moves breaks overwrite uploads (contract suite must keep the "move onto existing overwrites" test).
+- Task 4: Ruling: IBlobRepository gains StreamByPartitionAsync and GetByIdsAsync (Core interface + Index + fake) — cost: small interface growth.
+- Task 4: Ruling: CopyAsync refuses non-Active partitions (ReadOnly → PartitionReadOnly) and uses temp+move — cost: copies on readonly partitions need dedup (M3) to work.
+- Task 4: Ruling: superseded objects (overwrite by upload/move/copy) are deleted only after the replacement is in place and the index committed; same-partition moves rely on MoveAsync overwrite — cost if wrong: transient double storage between move and delete.
+- Task 4: Ruling: overwrite-move failure compensates fully (re-insert destination node+blob rows, restore used bytes) — cost if wrong: more compensation code in NamespaceService.
+- Task 5: Ruling: invalid Range syntax is ignored (full 200); only syntactically valid but unsatisfiable → 416. contracts.md sentence "invalid/unsatisfiable → 416" is corrected to this — cost if wrong: one status code on malformed Range headers.
+- Task 5: Ruling: insecure-transport check fails closed on null remote IP; PspsFactory sets Server:AllowInsecure=true; Task 6 adds a test that a non-loopback plain-HTTP peer gets 403 when AllowInsecure=false — cost: none.
+- Task 5: Ruling: JSON body cap via RequestSizeLimitAttribute metadata (Kestrel-enforced), 413 envelope code PayloadTooLarge — cost: one new error code beyond FS §15's non-exhaustive list.
+- Task 6: Ruling: the folder-move cleanup defect is fixed now (small Core change + un-skip test) rather than deferred to M6 — cost: none. Fix dispatched in parallel with the Task 6 review (reviewer reads a static diff; the fixer edits Core + the skipped test only).
+- Task 6: Ruling: Task 7 implementer dispatched in parallel with the Task 6 re-review (reviewer is read-only; one implementer at a time is preserved) — cost if wrong: a Task 6 fix round would queue behind Task 7.
+- Ruling: C1 fixed by containment check in LocalFs + Windows-only hostile-segment rejection in the adapter (PathRules unchanged, namespace stays spec-portable) + docs/providers/localfs.md — cost if wrong: names legal in the spec are unstorable on Windows LocalFs partitions (documented).
+- Ruling: I3 — PutResult/ObjectInfo gain ProviderHashKind (DS §5 updated + ADR-0016) — cost: small record change across adapters/fakes.
+- Ruling: I4 — SimplePlacement returns a candidate list; UploadService gets PrepareAsync + candidate loop now; M2 T3 swaps the engine in — cost: some rework in M2 T3 either way.
+- Ruling: I6 — short-read detection moves into DownloadService (LengthCheckedReadStream) so Core flags the blob; endpoint aborts — cost: none.
+- Ruling: I8 — Server:Listen is the fallback for urls; ServeCommand passes --urls only when --listen given — cost: none.
+- Final fix wave committed (5d9cc1a, 455/455 green, gate green). Deviation accepted as Ruling: SimplePlacement.ChooseAsync returns Active partitions ranked by free space (override → one) so the prepare-loop fallback is testable — cost: none (M2 T3 replaces it). Controller edit: deploy/Dockerfile no longer hard-codes --listen (M1.9.1). Scoped re-review dispatched (opus) on review-5ac2419..5d9cc1a.diff.
+
+## Deferred minors carried forward
+
+- Task 1: minor (deferred): PathRules.ValidateName rejects DEL/C1 via char.IsControl (stricter than FS §3.1)
+- Task 1: minor (deferred): InvalidPathException.Reason adds "NotAbsolute"/"InvalidVolumeName" beyond the brief vocabulary (carry to Server error mapping — Reason is free text)
+- Task 1: minor (deferred): MasterKey keeps caller's byte[] by reference (no defensive copy)
+- Task 1: minor (deferred): HashingStream/LengthEnforcingStream duplicate read-only Stream boilerplate
+- Task 2: minor (deferred): Base64UrlCursor.Decode throws raw FormatException on malformed cursor (carry to Task 5: Server must map bad cursor -> 400 Validation)
+- Task 2: minor (deferred): Settings/SchemaMeta repos bypass SaveChangesMappingUniqueViolationAsync
+- Task 2: minor (deferred): auto FK index IX_blobs_holder_node_id not lowercase-named; nodes.name has no explicit BINARY collation (default is BINARY)
+- Task 3: minor (deferred): BoundedReadStream sync Read is sync-over-async fallback; "localfs" literal duplicated in 5 files; OpenReadAsync does not clamp End>length or guard End<Start (Core validates ranges — Task 4 DownloadService must do so); ComputeUsedBytes walks whole tree per quota call
+- Task 3: minor (deferred): no contract test for content-stream fault on WritePartAsync (PutAsync has one)
+- Task 4: minor (deferred): ExpectedSha256 not forwarded to PutOptions; AddAsync leaves HealthOk/HealthCheckedAt unset; Redact returns ciphertext for unknown provider; FromHexString unguarded in ApiKeyService; repeated DeleteFolderIfEmptyAsync; non-live nodes orphaned by folder delete (revisit M6 trash/M8 rescan); float headroom math; InMemoryIndex.UpdateAsync uniqueness
+- Task 4: minor (deferred): no server-side-copy-branch failure test; no Index tests for GetByIdsAsync/StreamByPartitionAsync; ToNodeInfosAsync loads partitions even for folder-only pages
+- Task 5: minor (deferred): ApiKeyJson.Token null on non-create; Bearer compare ordinal; weak ETag not stripped; RangeHeader culture parse; 413 code; folders double stat; Sources.Clear() uncommented
+- Task 6: minor (deferred): AddLocalFsPartitionAsync returns JsonElement (defensible); 422 test guards temp-dir assertion; TransportAndRestartTests boots an unused class factory; no positive X-Psps-Partition override test to a second healthy partition
+- Task 7: minor (deferred): single-file sha mismatch leaves corrupt file; unquoted profile table names; cp resolves connection before direction check; missing key → 6 not 2; Ctrl-C prints trace; cat does not dispose OpenStdout stream; HttpClient per invocation undisposed; profile use <typo> creates empty profile; remote→remote cp -r untested; optional CopyStreams.cs split
+- Task 8: minor (deferred): perf memory growth reliable only when the Perf trait runs alone (CI does); SeededRandomStream ignores ct
+- Task 7: minor (deferred): Profiles.Save leaves a .tmp file if write/chmod/move throws midway; remote→remote cp passes source sha as expected hash (no client-side re-verify)
+
+## Final review
+
+- Whole-milestone review (opus) found 2 critical + 6 important cross-cutting items; all fixed in `M1.9` (455 tests) and verified by a scoped re-review (16/16 addressed). Container smoke: build, `--version`, `/healthz`, `/readyz` all pass.
+- Residuals for M2+: copy path stores `ProviderHash` fallback without a kind (fix when a second adapter lands); LocalFs containment is lexical (symlinks inside the root are trusted — document); relative `path` in LocalFs config is fail-closed after a CWD change (enforce absolute at add time); `Cache=Shared` revisit at M6.
