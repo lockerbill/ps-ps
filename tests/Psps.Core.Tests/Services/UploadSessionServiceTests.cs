@@ -550,6 +550,110 @@ public sealed class UploadSessionServiceTests
     }
 
     [Fact]
+    public async Task A_provider_that_is_merely_unavailable_leaves_the_session_resumable()
+    {
+        var inner = new InMemoryAdapter();
+        var flaky = new FlakyResumeAdapter(inner);
+        using var harness = new ServiceTestHarness(new FakeAdapterFactory("fake", flaky));
+        harness.Settings.Current.Upload.PartSize = 4;
+        var partition = harness.AddPartition("p1");
+        var content = RandomNumberGenerator.GetBytes(8);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+
+        flaky.ResumeFault = new StorageUnavailableException("fake", "provider is down");
+        var act = () => WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+
+        // A provider outage says nothing about the recorded state, so it must not destroy the session the
+        // way a genuine state mismatch does — the HTTP layer maps this to 503 and the client retries.
+        await act.Should().ThrowAsync<StorageUnavailableException>();
+
+        harness.Index.Uploads.Should().ContainKey(begun.UploadId);
+        harness.Index.Reservations.Values.Should().ContainSingle().Which.OwnerId.Should().Be(begun.UploadId);
+        partition.ReservedBytes.Should().Be(content.Length);
+        (await harness.Sessions.GetAsync(begun.UploadId, ct)).NextPart.Should().Be(2);
+
+        flaky.ResumeFault = null;
+        await WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+        var outcome = await harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+
+        outcome.Node.Blob!.Sha256.Should().Be(Convert.ToHexStringLower(SHA256.HashData(content)));
+        inner.Objects[ProviderFilePath].Should().Equal(content);
+    }
+
+    [Theory]
+    [InlineData("auth")]
+    [InlineData("rate-limited")]
+    [InlineData("quota")]
+    public async Task Transient_provider_faults_on_resume_never_abandon_the_session(string kind)
+    {
+        var inner = new InMemoryAdapter();
+        var flaky = new FlakyResumeAdapter(inner);
+        using var harness = new ServiceTestHarness(new FakeAdapterFactory("fake", flaky));
+        harness.Settings.Current.Upload.PartSize = 4;
+        harness.AddPartition("p1");
+        var content = RandomNumberGenerator.GetBytes(8);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+
+        flaky.ResumeFault = kind switch
+        {
+            "auth" => new StorageAuthException("fake", "token expired"),
+            "rate-limited" => new StorageRateLimitedException("fake", "slow down"),
+            _ => new StorageQuotaExceededException("fake", "account is full"),
+        };
+
+        var act = () => WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+
+        await act.Should().ThrowAsync<StorageException>();
+        harness.Index.Uploads.Should().ContainKey(begun.UploadId);
+        harness.Index.Reservations.Should().NotBeEmpty();
+    }
+
+    [Fact]
+    public async Task Tearing_down_a_corrupted_session_ignores_the_callers_cancellation()
+    {
+        using var harness = NewHarness(partSize: 4, out var partition);
+        var adapter = harness.AdapterFor(partition);
+        var content = RandomNumberGenerator.GetBytes(12);
+
+        using var cts = new CancellationTokenSource();
+        var ct = cts.Token;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+        await WriteAsync(harness.Sessions, begun.UploadId, 3, content[8..12]);
+        var bufferDirectory = System.IO.Path.Combine(harness.PartBuffer.Root, begun.UploadId);
+        Directory.Exists(bufferDirectory).Should().BeTrue();
+
+        // The client hangs up in the middle of the complete, just as the provider turns out to disagree
+        // about the size: the teardown still has to run.
+        adapter.CompletedSizeOverride = 11;
+        adapter.ThrowOn = (op, _) =>
+        {
+            if (string.Equals(op, "complete-upload", StringComparison.Ordinal))
+            {
+                cts.Cancel();
+            }
+
+            return null;
+        };
+
+        var act = () => harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+
+        await act.Should().ThrowAsync<UploadCorruptedException>();
+        harness.Index.Uploads.Should().BeEmpty();
+        harness.Index.Reservations.Should().BeEmpty();
+        partition.ReservedBytes.Should().Be(0);
+        Directory.Exists(bufferDirectory).Should().BeFalse();
+    }
+
+    [Fact]
     public async Task ListForKeyAsync_returns_only_that_keys_uploads_and_GetAsync_404s_on_an_unknown_id()
     {
         using var harness = NewHarness(partSize: 4, out _);
@@ -598,5 +702,47 @@ public sealed class UploadSessionServiceTests
         harness.Index.Reservations.Should().BeEmpty();
         harness.Index.Uploads.Should().BeEmpty();
         adapter.Objects.Keys.Should().ContainSingle().Which.Should().Be("vol/dir/original.bin");
+    }
+    /// <summary>An <see cref="InMemoryAdapter"/> whose <see cref="ResumeUploadAsync"/> can be made to fail
+    /// with a chosen provider error, so a test can tell a transient provider fault apart from the state
+    /// mismatch the fake itself raises.</summary>
+    private sealed class FlakyResumeAdapter(InMemoryAdapter inner) : IStorageAdapter
+    {
+        public Exception? ResumeFault { get; set; }
+
+        public AdapterCapabilities Capabilities => inner.Capabilities;
+
+        public Task<HealthResult> CheckHealthAsync(CancellationToken ct) => inner.CheckHealthAsync(ct);
+
+        public Task<QuotaInfo> GetQuotaAsync(CancellationToken ct) => inner.GetQuotaAsync(ct);
+
+        public Task<ObjectInfo?> StatAsync(ProviderPath path, CancellationToken ct) => inner.StatAsync(path, ct);
+
+        public IAsyncEnumerable<ObjectInfo> ListAsync(ProviderPath prefix, bool recursive, CancellationToken ct) =>
+            inner.ListAsync(prefix, recursive, ct);
+
+        public Task<Stream> OpenReadAsync(ProviderRef @ref, ByteRange? range, CancellationToken ct) =>
+            inner.OpenReadAsync(@ref, range, ct);
+
+        public Task<PutResult> PutAsync(ProviderPath path, Stream content, long length, PutOptions options, CancellationToken ct) =>
+            inner.PutAsync(path, content, length, options, ct);
+
+        public Task<IUploadSession> BeginUploadAsync(ProviderPath path, long? totalLength, PutOptions options, CancellationToken ct) =>
+            inner.BeginUploadAsync(path, totalLength, options, ct);
+
+        public Task<IUploadSession> ResumeUploadAsync(string serializedState, CancellationToken ct) =>
+            ResumeFault is null ? inner.ResumeUploadAsync(serializedState, ct) : throw ResumeFault;
+
+        public Task<ProviderRef> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct) => inner.MoveAsync(@ref, to, ct);
+
+        public Task<ProviderRef> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct) => inner.CopyAsync(@ref, to, ct);
+
+        public Task DeleteAsync(ProviderRef @ref, CancellationToken ct) => inner.DeleteAsync(@ref, ct);
+
+        public Task EnsureFolderAsync(ProviderPath folder, CancellationToken ct) => inner.EnsureFolderAsync(folder, ct);
+
+        public Task DeleteFolderIfEmptyAsync(ProviderPath folder, CancellationToken ct) => inner.DeleteFolderIfEmptyAsync(folder, ct);
+
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 }

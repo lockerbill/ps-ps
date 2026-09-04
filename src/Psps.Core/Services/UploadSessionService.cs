@@ -228,8 +228,7 @@ public sealed partial class UploadSessionService(
                 row,
                 adapter,
                 $"the provider reports {putResult.Size} bytes but {row.BytesReceived} were forwarded",
-                inner: null,
-                ct).ConfigureAwait(false);
+                inner: null).ConfigureAwait(false);
         }
 
         // DS §6.2: the object's SHA-256 is the one accumulated over the parts as they were forwarded, and is
@@ -277,8 +276,10 @@ public sealed partial class UploadSessionService(
         }
         catch (PreconditionFailedException)
         {
-            // Reported the same way BeginAsync reports it, so a client sees one error for "something is
-            // already there and you did not ask to overwrite it" whenever the node appeared.
+            // This is the FailIfExists: !row.Overwrite above coming back: the committer signals "a live node
+            // is already there" as PreconditionFailed, and BeginAsync reports the same situation as
+            // AlreadyExists, so the client sees one error whether the node was there at begin time or
+            // appeared while the upload was in flight.
             await AbandonAfterFailedCommitAsync(row).ConfigureAwait(false);
             throw new AlreadyExistsException($"'{row.Path}' already exists.");
         }
@@ -410,9 +411,16 @@ public sealed partial class UploadSessionService(
         {
             return await adapter.ResumeUploadAsync(row.ProviderSessionJson, ct).ConfigureAwait(false);
         }
-        catch (StorageException ex)
+        catch (StorageException ex) when (ex is not (StorageAuthException
+            or StorageRateLimitedException
+            or StorageUnavailableException
+            or StorageQuotaExceededException))
         {
-            throw await AbandonCorruptedAsync(row, adapter, "the provider no longer matches the recorded session state", ex, ct)
+            // Only a state mismatch destroys a session. The four subtypes excluded above say something about
+            // the PROVIDER (credentials, throttling, an outage, a full account), not about the recorded
+            // state: they propagate as themselves (the HTTP layer maps them to 502/503) and the client can
+            // resume the very same upload once the fault clears.
+            throw await AbandonCorruptedAsync(row, adapter, "the provider no longer matches the recorded session state", ex)
                 .ConfigureAwait(false);
         }
     }
@@ -424,11 +432,14 @@ public sealed partial class UploadSessionService(
         Upload row,
         IStorageAdapter? adapter,
         string reason,
-        Exception? inner,
-        CancellationToken ct)
+        Exception? inner)
     {
         log.LogError(inner, "Upload {UploadId} cannot be resumed: {Reason}", row.Id, reason);
-        await DiscardSessionAsync(row, adapter, abortProviderSession: false, ct).ConfigureAwait(false);
+
+        // CancellationToken.None, like AbandonAfterFailedCommitAsync: the caller's token may already be
+        // cancelled (a client that hung up mid-complete), and the row and its buffer files must go either
+        // way — an unusable session left behind would only fail again on every later call.
+        await DiscardSessionAsync(row, adapter, abortProviderSession: false, CancellationToken.None).ConfigureAwait(false);
 
         return new UploadCorruptedException(
             $"Upload '{row.Id}' can no longer be resumed ({reason}); start a new upload.");
