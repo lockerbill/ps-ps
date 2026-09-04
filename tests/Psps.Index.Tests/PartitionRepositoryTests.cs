@@ -267,6 +267,49 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
         after.HealthError.Should().BeNull();
     }
 
+    [Fact]
+    public async Task RecordQuotaAsync_writes_only_the_provider_reported_figures()
+    {
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"quota-{id}");
+        partition.CapacityBytes = 1000;
+        partition.CapacityOverrideBytes = 4242;
+        partition.Priority = 3;
+        // Timestamps are stored as unix-ms (DS §3.2), so the round-trip loses sub-millisecond precision.
+        var createdUpdatedAt = DateTimeOffset.FromUnixTimeMilliseconds(partition.UpdatedAt.ToUnixTimeMilliseconds());
+        await AddAsync(partition);
+        await AdjustUsedAsync(id, 250);
+
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        await repo.RecordQuotaAsync(id, 9000, 800, CancellationToken.None);
+
+        var after = await ReadAsync(id);
+        after.CapacityBytes.Should().Be(9000);
+        after.ProviderUsedBytes.Should().Be(800);
+        after.CapacityOverrideBytes.Should().Be(4242, "the user's override is never touched by a provider reading");
+        after.UsedBytes.Should().Be(250, "nor are the live counters");
+        after.Priority.Should().Be(3);
+        after.UpdatedAt.Should().Be(createdUpdatedAt, "a quota refresh must not re-key the adapter registry");
+    }
+
+    [Fact]
+    public async Task RecordQuotaAsync_can_clear_an_unknown_capacity()
+    {
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"quota-unknown-{id}");
+        partition.CapacityBytes = 1000;
+        await AddAsync(partition);
+
+        using var scope = fixture.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<IPartitionRepository>()
+            .RecordQuotaAsync(id, null, null, CancellationToken.None);
+
+        var after = await ReadAsync(id);
+        after.CapacityBytes.Should().BeNull();
+        after.ProviderUsedBytes.Should().BeNull();
+    }
+
     private static Reservation NewReservation(string partitionId, long bytes) => new()
     {
         Id = Id.New(Id.Reservation),

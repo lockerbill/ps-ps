@@ -32,4 +32,16 @@ public sealed record DownloadResult(NodeInfo Node, Stream Content, long Start, l
 
 public sealed record PartitionCreate(string Name, string Provider, string? Root, JsonObject Config, IReadOnlyList<string>? Tags, int? Priority);
 
+/// <summary>The mutable half of a partition (FS §4.1–4.2, <c>PATCH /v1/partitions/{id}</c>). Every field is
+/// optional and null means "leave alone" — except <see cref="CapacityOverrideBytes"/>, where "leave alone" and
+/// "clear the override" are different requests and so need <see cref="Optional{T}"/>.</summary>
+public sealed record PartitionPatch(
+    string? Name = null,
+    PartitionState? State = null,
+    int? Priority = null,
+    IReadOnlyList<string>? Tags = null,
+    long? HeadroomBytes = null,
+    double? HeadroomPercent = null,
+    Optional<long?> CapacityOverrideBytes = default);
+
 public sealed record CreatedApiKey(ApiKey Key, string Token);

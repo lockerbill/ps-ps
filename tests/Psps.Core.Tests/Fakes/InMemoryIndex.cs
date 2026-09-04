@@ -314,6 +314,17 @@ public sealed partial class InMemoryIndex :
     /// <see cref="IPartitionRepository.UpdateAsync"/> can restore them over a caller's stale copy.</summary>
     private void SyncPartitionCounters(Partition p) => _partitionCounters[p.Id] = (p.UsedBytes, p.ReservedBytes);
 
+    Task IPartitionRepository.RecordQuotaAsync(string id, long? capacityBytes, long? providerUsedBytes, CancellationToken ct)
+    {
+        if (_partitions.TryGetValue(id, out var partition))
+        {
+            partition.CapacityBytes = capacityBytes;
+            partition.ProviderUsedBytes = providerUsedBytes;
+        }
+
+        return Task.CompletedTask;
+    }
+
     Task<int> IPartitionRepository.CountBlobsAsync(string partitionId, CancellationToken ct) =>
         Task.FromResult(_blobs.Values.Count(b => string.Equals(b.PartitionId, partitionId, StringComparison.Ordinal)));
 
@@ -348,6 +359,12 @@ public sealed partial class InMemoryIndex :
     Task ISettingsRepository.SetAsync(string key, string valueJson, CancellationToken ct)
     {
         _settings[key] = valueJson;
+        return Task.CompletedTask;
+    }
+
+    Task ISettingsRepository.DeleteAsync(string key, CancellationToken ct)
+    {
+        _settings.Remove(key);
         return Task.CompletedTask;
     }
 

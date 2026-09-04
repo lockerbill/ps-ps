@@ -38,7 +38,10 @@ public static class IndexServiceCollectionExtensions
         return services;
     }
 
-    internal static string BuildConnectionString(string dataDir)
+    /// <summary>The one connection string every reader of <c>&lt;dataDir&gt;/psps.db</c> must use — EF's
+    /// pooled context and the raw connections opened by <see cref="IndexInitializer.OpenConnectionAsync"/> and
+    /// the server's settings configuration provider alike, so they share the same pool and cache mode.</summary>
+    public static string BuildConnectionString(string dataDir)
     {
         var normalized = dataDir.TrimEnd('/', '\\');
         return $"Data Source={normalized}/psps.db;Cache=Shared;Pooling=true";

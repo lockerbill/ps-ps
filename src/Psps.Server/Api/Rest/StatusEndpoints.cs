@@ -1,5 +1,6 @@
 using System.Reflection;
 using Psps.Core.Abstractions.Index;
+using Psps.Core.Services;
 using Psps.Server.Hosting;
 
 namespace Psps.Server.Api.Rest;
@@ -24,24 +25,35 @@ public static class StatusEndpoints
 
         long totalCapacity = 0;
         long totalUsed = 0;
+        long totalReserved = 0;
         long totalFree = 0;
+        var unknownCapacity = 0;
         var items = new List<StatusPartitionJson>(all.Count);
 
         foreach (var partition in all)
         {
-            // capacity/free per contracts.md "REST shapes": capacity = override ?? reported; free = capacity
-            // - used - reserved, null when capacity is unknown; totals sum only the partitions whose capacity
-            // is known.
+            // Same arithmetic placement uses (PartitionSnapshot.FreeBytes / ReservationService.HeadroomBytesFor):
+            // capacity = override ?? reported, free = capacity - used - reserved - headroom. Clamped at zero
+            // here because "free" on a status page is what could still be written, and a partition whose
+            // headroom currently exceeds its remaining space has none — not a negative amount of it.
             var capacity = partition.CapacityOverrideBytes ?? partition.CapacityBytes;
-            long? free = capacity is null ? null : capacity.Value - partition.UsedBytes - partition.ReservedBytes;
+            var headroom = ReservationService.HeadroomBytesFor(partition);
+            long? free = capacity is null
+                ? null
+                : Math.Max(0, capacity.Value - partition.UsedBytes - partition.ReservedBytes - headroom);
 
             if (capacity is not null)
             {
                 totalCapacity += capacity.Value;
                 totalFree += free!.Value;
             }
+            else
+            {
+                unknownCapacity++;
+            }
 
             totalUsed += partition.UsedBytes;
+            totalReserved += partition.ReservedBytes;
 
             items.Add(new StatusPartitionJson(
                 partition.Id,
@@ -50,11 +62,12 @@ public static class StatusEndpoints
                 PartitionJson.ToStateText(partition.State),
                 capacity,
                 partition.UsedBytes,
+                partition.ReservedBytes,
                 free,
                 new PartitionHealthJson(partition.HealthOk, partition.HealthCheckedAt, partition.HealthError, partition.AuthFailure)));
         }
 
-        var totals = new StatusTotalsJson(totalCapacity, totalUsed, totalFree, all.Count);
+        var totals = new StatusTotalsJson(totalCapacity, totalUsed, totalReserved, totalFree, all.Count, unknownCapacity);
         return Results.Ok(new StatusJson(GetVersion(), totals, items));
     }
 

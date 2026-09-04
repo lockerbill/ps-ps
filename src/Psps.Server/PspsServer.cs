@@ -34,7 +34,7 @@ public static class PspsServer
         ArgumentNullException.ThrowIfNull(args);
 
         var builder = WebApplication.CreateBuilder(args);
-        var dataDir = ConfigureConfiguration(builder, args);
+        var (dataDir, settingsSource) = ConfigureConfiguration(builder, args);
 
         builder.WebHost.ConfigureKestrel(kestrel =>
         {
@@ -50,7 +50,7 @@ public static class PspsServer
             .Enrich.With<LogRedactionEnricher>()
             .WriteTo.Console(new CompactJsonFormatter()));
 
-        var trustedProxies = ConfigureServices(builder, dataDir);
+        var trustedProxies = ConfigureServices(builder, dataDir, settingsSource);
 
         configure?.Invoke(builder);
 
@@ -86,9 +86,13 @@ public static class PspsServer
     /// <summary>Configuration precedence, low to high (FS §18): <see cref="PspsOptions"/>' own property
     /// defaults → <c>appsettings.json</c> inside the resolved data directory (optional, never reload-watched)
     /// → environment variables (<c>PSPS_</c> prefix, <c>__</c> for nesting) → command line (<c>--dataDir</c>,
-    /// <c>--urls</c>). The data directory itself has to be resolved from a first, cmd-line/env-only pass
-    /// before the <c>appsettings.json</c> source pointing at it can even be added.</summary>
-    private static string ConfigureConfiguration(WebApplicationBuilder builder, string[] args)
+    /// <c>--urls</c>) → the index's <c>settings</c> table (the runtime-tunables, DS §12). The data directory
+    /// itself has to be resolved from a first, cmd-line/env-only pass before the <c>appsettings.json</c> source
+    /// pointing at it can even be added.
+    ///
+    /// <para>Returns the settings source so <see cref="ConfigureServices"/> can register its provider as the
+    /// <see cref="ISettingsReloader"/> that <c>PATCH /v1/config</c> calls.</para></summary>
+    private static (string DataDir, SettingsConfigurationSource SettingsSource) ConfigureConfiguration(WebApplicationBuilder builder, string[] args)
     {
         var switchMappings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -118,7 +122,13 @@ public static class PspsServer
             .AddCommandLine(args, switchMappings);
         builder.Configuration["DataDir"] = dataDir;
 
-        return dataDir;
+        // Last, so a stored override beats appsettings.json and the environment (FS §18). Added after the
+        // DataDir write above so that write does not land in this provider's own dictionary, where the first
+        // PATCH-triggered reload would drop it again.
+        var settingsSource = new SettingsConfigurationSource(dataDir);
+        builder.Configuration.Sources.Add(settingsSource);
+
+        return (dataDir, settingsSource);
     }
 
     /// <summary>Kestrel binds what the <c>urls</c> configuration key says. An explicit <c>--urls</c> (which
@@ -140,9 +150,16 @@ public static class PspsServer
 
     /// <summary>Registers everything except the pipeline itself. Returns the configured trusted-proxy list so
     /// <see cref="ConfigurePipeline"/> knows whether to add <c>UseForwardedHeaders</c>.</summary>
-    private static IReadOnlyList<string> ConfigureServices(WebApplicationBuilder builder, string dataDir)
+    private static IReadOnlyList<string> ConfigureServices(
+        WebApplicationBuilder builder,
+        string dataDir,
+        SettingsConfigurationSource settingsSource)
     {
+        // The IConfiguration overload (not the Action<T> one): it also registers a change-token source, which
+        // is what makes IOptionsMonitor<PspsOptions> re-bind after PATCH /v1/config reloads the settings
+        // provider (DS §12). Swapping it for a lambda would silently freeze runtime settings at startup.
         builder.Services.Configure<PspsOptions>(builder.Configuration);
+        builder.Services.AddSingleton<ISettingsReloader>(settingsSource.Provider);
         builder.Services.ConfigureHttpJsonOptions(json =>
         {
             json.SerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase;
@@ -156,7 +173,7 @@ public static class PspsServer
         builder.Services.AddSingleton<IStorageAdapterFactory, LocalFsAdapterFactory>();
         builder.Services.AddSingleton<IAdapterRegistry, AdapterRegistry>();
         builder.Services.AddSingleton<ReadinessState>();
-        builder.Services.AddSingleton<IPspsSettings, OptionsPspsSettings>();
+        builder.Services.AddSingleton<IPspsSettings, MonitorPspsSettings>();
 
         // The engine is stateless (bar the process-wide glob regex cache) and the rule cache must outlive a
         // request; everything that reads a repository to feed them stays scoped.
@@ -173,6 +190,7 @@ public static class PspsServer
         builder.Services.AddScoped<IRuleStore, RuleStore>();
         builder.Services.AddScoped<PlacementService>();
         builder.Services.AddScoped<ReservationService>();
+        builder.Services.AddScoped<IHealthProbe, HealthProbe>();
 
         builder.Services.AddHostedService<StartupInitializer>();
 
@@ -255,6 +273,7 @@ public static class PspsServer
         app.MapPartitionsEndpoints();
         app.MapAuthKeysEndpoints();
         app.MapRulesEndpoints();
+        app.MapConfigEndpoints();
 
         app.MapOpenApi("/openapi/{documentName}.json").AllowAnonymous();
     }

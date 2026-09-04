@@ -15,6 +15,12 @@ public sealed record PartitionCreateRequest(string? Name, string? Provider, stri
 
 public sealed record ApiKeyCreateRequest(string? Name, string? Scope);
 
+// ---- Config (FS §18, DS §12) ----
+
+/// <summary>One entry of <c>GET/PATCH /v1/config</c>: the effective value and where it came from
+/// (<c>default</c> | <c>file</c> | <c>env</c> | <c>setting</c>).</summary>
+public sealed record ConfigEntryJson(JsonNode? Value, string Source);
+
 // ---- Rules (FS §5.3, §13, contracts.md "Rules API") ----
 
 public sealed record RuleMatchJson(string? PathPrefix, string? PathGlob, IReadOnlyList<string>? Extensions, long? MinSize, long? MaxSize);
@@ -52,6 +58,7 @@ public sealed record PartitionJson(
     string Root,
     string State,
     long? CapacityBytes,
+    long? CapacityOverrideBytes,
     long UsedBytes,
     long ReservedBytes,
     long? ProviderUsedBytes,
@@ -77,6 +84,7 @@ public sealed record PartitionJson(
             partition.Root,
             ToStateText(partition.State),
             partition.CapacityBytes,
+            partition.CapacityOverrideBytes,
             partition.UsedBytes,
             partition.ReservedBytes,
             partition.ProviderUsedBytes,
@@ -112,7 +120,16 @@ public sealed record ApiKeyJson(
     DateTimeOffset? RevokedAt,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Token = null);
 
-public sealed record StatusTotalsJson(long CapacityBytes, long UsedBytes, long? FreeBytes, int Partitions);
+/// <summary>Sums over the partitions whose capacity is known (a partition of unknown capacity contributes its
+/// used/reserved bytes but nothing to capacity or free, and is counted in
+/// <paramref name="UnknownCapacityPartitions"/> so the numbers can be read honestly).</summary>
+public sealed record StatusTotalsJson(
+    long CapacityBytes,
+    long UsedBytes,
+    long ReservedBytes,
+    long? FreeBytes,
+    int Partitions,
+    int UnknownCapacityPartitions);
 
 public sealed record StatusPartitionJson(
     string Id,
@@ -121,6 +138,7 @@ public sealed record StatusPartitionJson(
     string State,
     long? CapacityBytes,
     long UsedBytes,
+    long ReservedBytes,
     long? FreeBytes,
     PartitionHealthJson Health);
 

@@ -30,6 +30,9 @@ internal sealed class SettingsRepository(PspsDbContext db) : ISettingsRepository
         await db.SaveChangesAsync(ct).ConfigureAwait(false);
     }
 
+    public async Task DeleteAsync(string key, CancellationToken ct) =>
+        await db.Settings.Where(s => s.Key == key).ExecuteDeleteAsync(ct).ConfigureAwait(false);
+
     public async Task<IReadOnlyDictionary<string, string>> GetAllAsync(CancellationToken ct)
     {
         var settings = await db.Settings.AsNoTracking().ToListAsync(ct).ConfigureAwait(false);

@@ -1,4 +1,6 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
+using Psps.Core.Services;
 
 namespace Psps.Client;
 
@@ -38,6 +40,7 @@ public sealed record PartitionModel(
     string Root,
     string State,
     long? CapacityBytes,
+    long? CapacityOverrideBytes,
     long UsedBytes,
     long ReservedBytes,
     long? ProviderUsedBytes,
@@ -59,6 +62,21 @@ public sealed record PartitionCreateModel(
     JsonObject Config,
     IReadOnlyList<string>? Tags,
     int? Priority);
+
+/// <summary>Request body for <c>PATCH /v1/partitions/{id}</c> (FS §4.1–4.2). Null means "leave alone" for
+/// every field; <see cref="CapacityOverrideBytes"/> uses <see cref="Optional{T}"/> because clearing the
+/// override (sending JSON <c>null</c>) and not touching it (omitting the field) are different requests.</summary>
+public sealed record PartitionPatchModel(
+    string? Name = null,
+    string? State = null,
+    int? Priority = null,
+    IReadOnlyList<string>? Tags = null,
+    long? HeadroomBytes = null,
+    double? HeadroomPercent = null,
+    Optional<long?> CapacityOverrideBytes = default);
+
+/// <summary>Mirrors <c>ConfigEntryJson</c>: one entry of <c>GET/PATCH /v1/config</c>.</summary>
+public sealed record ConfigEntryModel(JsonElement Value, string Source);
 
 /// <summary>Mirrors <c>ApiKeyJson</c> without the one-time <c>token</c> field (never present after creation).</summary>
 public sealed record ApiKeyModel(
@@ -89,7 +107,13 @@ internal sealed record ApiKeyWireModel(
 }
 
 /// <summary>Mirrors <c>StatusTotalsJson</c>.</summary>
-public sealed record StatusTotalsModel(long CapacityBytes, long UsedBytes, long? FreeBytes, int Partitions);
+public sealed record StatusTotalsModel(
+    long CapacityBytes,
+    long UsedBytes,
+    long ReservedBytes,
+    long? FreeBytes,
+    int Partitions,
+    int UnknownCapacityPartitions);
 
 /// <summary>Mirrors <c>StatusPartitionJson</c>.</summary>
 public sealed record StatusPartitionModel(
@@ -99,6 +123,7 @@ public sealed record StatusPartitionModel(
     string State,
     long? CapacityBytes,
     long UsedBytes,
+    long ReservedBytes,
     long? FreeBytes,
     PartitionHealthModel Health);
 

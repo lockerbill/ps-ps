@@ -6,6 +6,7 @@ using Psps.Core.Adapters;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Ids;
+using Psps.Core.Options;
 using Psps.Core.Paths;
 using Psps.Core.Time;
 
@@ -18,6 +19,7 @@ public sealed class PartitionService(
     IAdapterRegistry adapters,
     ISecretProtector protector,
     IUnitOfWork uow,
+    IPspsSettings settings,
     IClock clock)
 {
     public async Task<IReadOnlyList<Partition>> ListAsync(CancellationToken ct) =>
@@ -49,6 +51,14 @@ public sealed class PartitionService(
             throw new ValidationException(string.Join(" ", problems));
         }
 
+        // Provider rules the schema cannot express (LocalFs: the path must be absolute — M1 residual (c)).
+        // Checked before the pre-flight adapter is built so the answer is a 400 naming the field.
+        var configProblems = factory.ValidateConfig(create.Config);
+        if (configProblems.Count > 0)
+        {
+            throw new ValidationException(string.Join(" ", configProblems));
+        }
+
         var root = string.IsNullOrEmpty(create.Root) ? "ps-ps" : create.Root;
         var now = clock.UtcNow;
         var partition = new Partition
@@ -60,6 +70,11 @@ public sealed class PartitionService(
             State = PartitionState.Active,
             Tags = create.Tags?.ToList() ?? [],
             Priority = create.Priority ?? 0,
+            // FS §4.1: a partition's headroom starts at the placement defaults and is tuned per partition
+            // afterwards (PATCH). Read at creation, so a PATCH /v1/config change applies to partitions added
+            // after it and leaves existing ones exactly as the user tuned them.
+            HeadroomBytes = settings.Placement.DefaultHeadroomBytes,
+            HeadroomPercent = settings.Placement.DefaultHeadroomPercent,
             ConfigJson = EncryptConfig(create.Config, factory.ConfigSchema).ToJsonString(),
             CreatedAt = now,
             UpdatedAt = now,
@@ -96,6 +111,113 @@ public sealed class PartitionService(
         }
 
         await partitions.AddAsync(partition, ct).ConfigureAwait(false);
+        return partition;
+    }
+
+    /// <summary>Applies the mutable half of a partition (FS §4.1–4.2). Absent fields are left alone; every
+    /// present one is validated before anything is written, so a rejected patch changes nothing.
+    ///
+    /// <para>Only <c>active</c>, <c>readonly</c> and <c>disabled</c> can be set here: <c>draining</c> needs
+    /// the migrate job that arrives in M8, and <c>unreachable</c> is health-check territory and never a user's
+    /// to set (FS §4.2). Setting a state by hand also drops any remembered
+    /// <see cref="Partition.PreviousState"/> — the user's choice is now the state to return to.</para>
+    ///
+    /// <para><see cref="Partition.UpdatedAt"/> always moves, which re-keys the adapter registry's cache entry
+    /// for this partition (a fresh adapter is built on the next call). That is wasteful for, say, a priority
+    /// change, but it is the one honest signal that the row changed, and rebuilding an adapter is cheap.</para></summary>
+    public async Task<Partition> UpdateAsync(string idOrName, PartitionPatch patch, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(patch);
+
+        var partition = await partitions.GetByIdOrNameAsync(idOrName, ct).ConfigureAwait(false)
+            ?? throw new NotFoundException($"Partition '{idOrName}' not found.");
+
+        if (patch.Name is { } name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                throw new ValidationException("'name' must not be empty.");
+            }
+
+            if (!string.Equals(name, partition.Name, StringComparison.Ordinal) &&
+                await partitions.GetByNameAsync(name, ct).ConfigureAwait(false) is not null)
+            {
+                throw new AlreadyExistsException($"Partition '{name}' already exists.");
+            }
+        }
+
+        if (patch.State is { } state && state is not (PartitionState.Active or PartitionState.ReadOnly or PartitionState.Disabled))
+        {
+            throw new ValidationException($"'state' must be one of active, readonly, disabled (got '{state.ToString().ToLowerInvariant()}').");
+        }
+
+        if (patch.Tags is { } tags)
+        {
+            foreach (var tag in tags)
+            {
+                if (!IsValidTag(tag))
+                {
+                    throw new ValidationException($"tag '{tag}' is invalid: use 1-32 characters of a-z, 0-9, '.', '_' or '-', starting with a letter or digit.");
+                }
+            }
+        }
+
+        if (patch.HeadroomBytes is { } headroomBytes && headroomBytes < 0)
+        {
+            throw new ValidationException("'headroomBytes' must not be negative.");
+        }
+
+        if (patch.HeadroomPercent is { } headroomPercent && (headroomPercent < 0 || headroomPercent > 50))
+        {
+            throw new ValidationException("'headroomPercent' must be between 0 and 50.");
+        }
+
+        if (patch.CapacityOverrideBytes is { HasValue: true, Value: { } capacityOverride } && capacityOverride < 0)
+        {
+            throw new ValidationException("'capacityOverrideBytes' must not be negative.");
+        }
+
+        if (patch.Name is { } newName)
+        {
+            partition.Name = newName;
+        }
+
+        if (patch.State is { } newState)
+        {
+            partition.State = newState;
+            partition.PreviousState = null;
+        }
+
+        if (patch.Priority is { } priority)
+        {
+            partition.Priority = priority;
+        }
+
+        if (patch.Tags is { } newTags)
+        {
+            partition.Tags = [.. newTags];
+        }
+
+        if (patch.HeadroomBytes is { } newHeadroomBytes)
+        {
+            partition.HeadroomBytes = newHeadroomBytes;
+        }
+
+        if (patch.HeadroomPercent is { } newHeadroomPercent)
+        {
+            partition.HeadroomPercent = newHeadroomPercent;
+        }
+
+        if (patch.CapacityOverrideBytes.HasValue)
+        {
+            partition.CapacityOverrideBytes = patch.CapacityOverrideBytes.Value;
+        }
+
+        partition.UpdatedAt = clock.UtcNow;
+
+        // UpdateAsync deliberately never writes used_bytes/reserved_bytes (see IPartitionRepository), so this
+        // cannot roll back a concurrent upload's accounting even though `partition` was read detached.
+        await partitions.UpdateAsync(partition, ct).ConfigureAwait(false);
         return partition;
     }
 
@@ -173,6 +295,27 @@ public sealed class PartitionService(
         }
 
         return config;
+    }
+
+    /// <summary>Placement-rule tag syntax (contracts.md): 1-32 characters, <c>[a-z0-9][a-z0-9._-]*</c>. Kept
+    /// deliberately narrow so a tag is safe to write unquoted in the rules YAML and in a CLI argument.</summary>
+    private static bool IsValidTag(string tag)
+    {
+        if (tag.Length is 0 or > 32 || !(char.IsAsciiLetterLower(tag[0]) || char.IsAsciiDigit(tag[0])))
+        {
+            return false;
+        }
+
+        for (var i = 1; i < tag.Length; i++)
+        {
+            var c = tag[i];
+            if (!char.IsAsciiLetterLower(c) && !char.IsAsciiDigit(c) && c is not ('.' or '_' or '-'))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>Reads a JSON integer field regardless of whether the node is JsonElement-backed (config

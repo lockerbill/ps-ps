@@ -62,6 +62,26 @@ public sealed class PartitionsApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Post_localfs_partition_with_a_relative_path_returns_400_validation()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var client = _factory.CreateClient();
+
+        // A relative path would resolve against whatever working directory the server process happens to
+        // have, so it is refused at add time (M1 final-review residual (c)) rather than silently pointing
+        // somewhere different on the next start.
+        using var response = await client.PostAsJsonAsync(
+            "/v1/partitions",
+            new { name = "relative-1", provider = "localfs", config = new { path = "some/relative/dir" } },
+            ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var envelope = await Envelope.ReadAsync(response, ct);
+        envelope.Code.Should().Be("Validation");
+        envelope.Message.Should().Contain("absolute");
+    }
+
+    [Fact]
     public async Task Post_partition_duplicate_name_returns_409()
     {
         var ct = TestContext.Current.CancellationToken;

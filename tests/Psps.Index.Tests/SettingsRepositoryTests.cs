@@ -58,6 +58,21 @@ public sealed class SettingsRepositoryTests(SqliteFixture fixture) : IClassFixtu
     }
 
     [Fact]
+    public async Task DeleteAsync_removes_an_override_and_is_idempotent()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<ISettingsRepository>();
+
+        await repo.SetAsync("health.interval", "\"00:05:00\"", CancellationToken.None);
+        await repo.DeleteAsync("health.interval", CancellationToken.None);
+
+        (await repo.GetAsync("health.interval", CancellationToken.None)).Should().BeNull();
+
+        // A second delete (PATCH /v1/config sending null twice) must not throw.
+        await repo.DeleteAsync("health.interval", CancellationToken.None);
+    }
+
+    [Fact]
     public async Task SchemaMeta_SetAsync_then_GetAsync_roundtrips()
     {
         using var scope = fixture.CreateScope();

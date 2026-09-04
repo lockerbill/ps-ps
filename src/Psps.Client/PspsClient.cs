@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Psps.Core.Abstractions.Storage;
 
 namespace Psps.Client;
@@ -213,6 +214,81 @@ public sealed class PspsClient(HttpClient http)
     {
         ArgumentNullException.ThrowIfNull(create);
         return SendJsonAsync<PartitionModel>(HttpMethod.Post, "v1/partitions", create, ct);
+    }
+
+    /// <summary><c>PATCH /v1/partitions/{id}</c>. The body is assembled by hand so an omitted field is
+    /// genuinely absent from the JSON — the server distinguishes "leave alone" from "set to null" by
+    /// property presence (FS §4.1).</summary>
+    public Task<PartitionModel> PatchPartitionAsync(string idOrName, PartitionPatchModel patch, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(idOrName);
+        ArgumentNullException.ThrowIfNull(patch);
+
+        var body = new JsonObject();
+        if (patch.Name is { } name)
+        {
+            body["name"] = name;
+        }
+
+        if (patch.State is { } state)
+        {
+            body["state"] = state;
+        }
+
+        if (patch.Priority is { } priority)
+        {
+            body["priority"] = priority;
+        }
+
+        if (patch.Tags is { } tags)
+        {
+            body["tags"] = new JsonArray([.. tags.Select(t => (JsonNode?)JsonValue.Create(t))]);
+        }
+
+        if (patch.HeadroomBytes is { } headroomBytes)
+        {
+            body["headroomBytes"] = headroomBytes;
+        }
+
+        if (patch.HeadroomPercent is { } headroomPercent)
+        {
+            body["headroomPercent"] = headroomPercent;
+        }
+
+        if (patch.CapacityOverrideBytes.HasValue)
+        {
+            body["capacityOverrideBytes"] = patch.CapacityOverrideBytes.Value is { } capacity ? JsonValue.Create(capacity) : null;
+        }
+
+        return SendJsonAsync<PartitionModel>(HttpMethod.Patch, $"v1/partitions/{Uri.EscapeDataString(idOrName)}", body, ct);
+    }
+
+    /// <summary><c>POST /v1/partitions/{id}/health</c>: runs a health check now (FS §4.3). A partition that
+    /// failed its check comes back with <c>health.ok == false</c>; this does not throw for that.</summary>
+    public Task<PartitionModel> CheckPartitionHealthAsync(string idOrName, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(idOrName);
+        return SendJsonAsync<PartitionModel>(HttpMethod.Post, $"v1/partitions/{Uri.EscapeDataString(idOrName)}/health", null, ct);
+    }
+
+    public Task<IReadOnlyDictionary<string, ConfigEntryModel>> GetConfigAsync(CancellationToken ct) =>
+        SendJsonAsync<IReadOnlyDictionary<string, ConfigEntryModel>>(HttpMethod.Get, "v1/config", null, ct);
+
+    /// <summary><c>PATCH /v1/config</c> (FS §18). A null value removes the stored override so the key falls
+    /// back to the file/environment/default value.</summary>
+    public Task<IReadOnlyDictionary<string, ConfigEntryModel>> PatchConfigAsync(
+        IReadOnlyDictionary<string, JsonNode?> values,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(values);
+
+        var body = new JsonObject();
+        foreach (var (key, value) in values)
+        {
+            body[key] = value?.DeepClone();
+        }
+
+        return SendJsonAsync<IReadOnlyDictionary<string, ConfigEntryModel>>(HttpMethod.Patch, "v1/config", body, ct);
     }
 
     public async Task RemovePartitionAsync(string idOrName, bool force, CancellationToken ct)

@@ -97,6 +97,18 @@ internal sealed class PartitionRepository(PspsDbContext db) : IPartitionReposito
             .ConfigureAwait(false);
     }
 
+    /// <summary>Two columns only — never <c>capacity_override_bytes</c> (the user's figure) and never
+    /// <c>updated_at</c>: a health check refreshing quota must not re-key the adapter registry's cache.</summary>
+    public async Task RecordQuotaAsync(string id, long? capacityBytes, long? providerUsedBytes, CancellationToken ct) =>
+        await db.Partitions
+            .Where(p => p.Id == id)
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(p => p.CapacityBytes, capacityBytes)
+                    .SetProperty(p => p.ProviderUsedBytes, providerUsedBytes),
+                ct)
+            .ConfigureAwait(false);
+
     public async Task<int> CountBlobsAsync(string partitionId, CancellationToken ct) =>
         await db.Blobs.AsNoTracking().CountAsync(b => b.PartitionId == partitionId, ct).ConfigureAwait(false);
 }

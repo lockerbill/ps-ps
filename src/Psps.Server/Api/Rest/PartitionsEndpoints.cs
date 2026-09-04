@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Psps.Core.Adapters;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
@@ -17,6 +19,8 @@ public static class PartitionsEndpoints
         group.MapGet("/", ListAsync).RequireAuthorization(ScopePolicies.ReadOnly).WithName("ListPartitions");
         group.MapGet("/{id}", GetAsync).RequireAuthorization(ScopePolicies.ReadOnly).WithName("GetPartition");
         group.MapPost("/", CreateAsync).RequireAuthorization(ScopePolicies.Admin).WithJsonBodySizeLimit().WithName("CreatePartition");
+        group.MapPatch("/{id}", PatchAsync).RequireAuthorization(ScopePolicies.Admin).WithJsonBodySizeLimit().WithName("PatchPartition");
+        group.MapPost("/{id}/health", CheckHealthAsync).RequireAuthorization(ScopePolicies.Admin).WithName("CheckPartitionHealth");
         group.MapDelete("/{id}", DeleteAsync).RequireAuthorization(ScopePolicies.Admin).WithName("DeletePartition");
 
         return app;
@@ -59,6 +63,48 @@ public static class PartitionsEndpoints
         return Results.Json(ToJson(partitionService, partition), statusCode: StatusCodes.Status201Created);
     }
 
+    /// <summary><c>PATCH /v1/partitions/{id}</c> (FS §4.1–4.2). The body is bound as a raw
+    /// <see cref="JsonObject"/> rather than a record because <c>capacityOverrideBytes</c> has three states —
+    /// absent (leave the override alone), <c>null</c> (clear it) and a number — and a record property of any
+    /// nullable type collapses the first two into the same value. Reading the object directly also makes
+    /// "unknown fields are ignored" the natural behaviour.</summary>
+    private static async Task<IResult> PatchAsync(
+        string id,
+        JsonObject? body,
+        PartitionService partitionService,
+        CancellationToken ct)
+    {
+        if (body is null)
+        {
+            throw new ValidationException("a JSON object body is required.");
+        }
+
+        var patch = new PartitionPatch(
+            ReadString(body, "name"),
+            ReadState(body),
+            ReadInt32(body, "priority"),
+            ReadTags(body),
+            ReadInteger(body, "headroomBytes"),
+            ReadNumber(body, "headroomPercent"),
+            ReadCapacityOverride(body));
+
+        var partition = await partitionService.UpdateAsync(id, patch, ct).ConfigureAwait(false);
+        return Results.Ok(ToJson(partitionService, partition));
+    }
+
+    /// <summary><c>POST /v1/partitions/{id}/health</c> (FS §4.3): runs one check now and returns the partition
+    /// as stored after it. A provider failure is a healthy 200 whose <c>health.ok</c> is false — the check
+    /// answering "no" is not the request failing.</summary>
+    private static async Task<IResult> CheckHealthAsync(
+        string id,
+        IHealthProbe healthProbe,
+        PartitionService partitionService,
+        CancellationToken ct)
+    {
+        var partition = await healthProbe.CheckAsync(id, ct).ConfigureAwait(false);
+        return Results.Ok(ToJson(partitionService, partition));
+    }
+
     private static async Task<IResult> DeleteAsync(string id, bool? force, PartitionService partitionService, CancellationToken ct)
     {
         await partitionService.RemoveAsync(id, force ?? false, ct).ConfigureAwait(false);
@@ -67,4 +113,119 @@ public static class PartitionsEndpoints
 
     private static PartitionJson ToJson(PartitionService partitionService, Partition partition) =>
         PartitionJson.From(partition, partitionService.Redact(partition));
+
+    // ---- PATCH body readers: absent stays absent, present-but-wrong-typed is a 400 ----
+
+    private static string? ReadString(JsonObject body, string name) =>
+        body.TryGetPropertyValue(name, out var node) && node is not null
+            ? node.GetValueKind() == JsonValueKind.String
+                ? node.GetValue<string>()
+                : throw new ValidationException($"'{name}' must be a string.")
+            : null;
+
+    private static long? ReadInteger(JsonObject body, string name)
+    {
+        if (!body.TryGetPropertyValue(name, out var node) || node is null)
+        {
+            return null;
+        }
+
+        if (node.GetValueKind() != JsonValueKind.Number || !node.AsValue().TryGetValue<long>(out var value))
+        {
+            throw new ValidationException($"'{name}' must be an integer.");
+        }
+
+        return value;
+    }
+
+    private static int? ReadInt32(JsonObject body, string name)
+    {
+        if (!body.TryGetPropertyValue(name, out var node) || node is null)
+        {
+            return null;
+        }
+
+        if (node.GetValueKind() != JsonValueKind.Number || !node.AsValue().TryGetValue<int>(out var value))
+        {
+            throw new ValidationException($"'{name}' must be a 32-bit integer.");
+        }
+
+        return value;
+    }
+
+    private static double? ReadNumber(JsonObject body, string name)
+    {
+        if (!body.TryGetPropertyValue(name, out var node) || node is null)
+        {
+            return null;
+        }
+
+        if (node.GetValueKind() != JsonValueKind.Number || !node.AsValue().TryGetValue<double>(out var value))
+        {
+            throw new ValidationException($"'{name}' must be a number.");
+        }
+
+        return value;
+    }
+
+    private static IReadOnlyList<string>? ReadTags(JsonObject body)
+    {
+        if (!body.TryGetPropertyValue("tags", out var node) || node is null)
+        {
+            return null;
+        }
+
+        if (node is not JsonArray array)
+        {
+            throw new ValidationException("'tags' must be an array of strings.");
+        }
+
+        var tags = new List<string>(array.Count);
+        foreach (var element in array)
+        {
+            if (element is null || element.GetValueKind() != JsonValueKind.String)
+            {
+                throw new ValidationException("'tags' must be an array of strings.");
+            }
+
+            tags.Add(element.GetValue<string>());
+        }
+
+        return tags;
+    }
+
+    private static PartitionState? ReadState(JsonObject body) => ReadString(body, "state") switch
+    {
+        null => null,
+        "active" => PartitionState.Active,
+        "readonly" => PartitionState.ReadOnly,
+        "disabled" => PartitionState.Disabled,
+        // Parsed but not accepted, so PartitionService gives the one "not settable" message for both:
+        // draining needs the M8 migrate job, unreachable is only ever set by health checks (FS §4.2).
+        "draining" => PartitionState.Draining,
+        "unreachable" => PartitionState.Unreachable,
+        var other => throw new ValidationException($"'state' must be one of active, readonly, disabled (got '{other}')."),
+    };
+
+    /// <summary>The three-state read: absent → <see cref="Optional{T}.None"/> (leave the stored override
+    /// alone), JSON <c>null</c> → present-with-null (clear it), a number → set it.</summary>
+    private static Optional<long?> ReadCapacityOverride(JsonObject body)
+    {
+        if (!body.TryGetPropertyValue("capacityOverrideBytes", out var node))
+        {
+            return Optional<long?>.None;
+        }
+
+        if (node is null)
+        {
+            return Optional<long?>.Some(null);
+        }
+
+        if (node.GetValueKind() != JsonValueKind.Number || !node.AsValue().TryGetValue<long>(out var value))
+        {
+            throw new ValidationException("'capacityOverrideBytes' must be an integer or null.");
+        }
+
+        return Optional<long?>.Some(value);
+    }
 }

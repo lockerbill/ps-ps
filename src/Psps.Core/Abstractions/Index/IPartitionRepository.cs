@@ -41,5 +41,12 @@ public interface IPartitionRepository
         bool shrinkCapacityToUsed,
         CancellationToken ct);
 
+    /// <summary>Records what the provider reports about the account in one UPDATE touching only
+    /// <c>capacity_bytes</c> and <c>provider_used_bytes</c> (FS §4.3: a health check refreshes both). Narrow
+    /// for the same reason as <see cref="RecordHealthAsync"/> — it runs while other requests may be mid-upload
+    /// on the partition — and deliberately separate from <see cref="Partition.CapacityOverrideBytes"/>, which
+    /// is the user's figure and is never touched by a provider reading.</summary>
+    Task RecordQuotaAsync(string id, long? capacityBytes, long? providerUsedBytes, CancellationToken ct);
+
     Task<int> CountBlobsAsync(string partitionId, CancellationToken ct);
 }
