@@ -209,6 +209,7 @@ public sealed class ConfigCliTests : IAsyncLifetime
                 errWriter,
                 (_, key) => factory.CreateClient(key),
                 _profilesPath,
+                _profilesPath + ".uploads.json",
                 new Dictionary<string, string?>(StringComparer.Ordinal),
                 IsInteractive: false,
                 () => stdout,

@@ -113,6 +113,21 @@ public sealed class PspsFactory : IAsyncDisposable
         return client;
     }
 
+    /// <summary>The message handler <see cref="CreateClient"/> sends through, so a test can put its own
+    /// <see cref="DelegatingHandler"/> in front of it (counting requests, injecting a failure). The caller
+    /// owns the returned handler and must set <c>BaseAddress</c> and the bearer token on whatever
+    /// <see cref="HttpClient"/> it builds — forwarding through a second <see cref="HttpClient"/> instead does
+    /// not work, because a request message can only be sent once.</summary>
+    public HttpMessageHandler CreateHandler()
+    {
+        if (_app is null)
+        {
+            throw new InvalidOperationException("The factory has not been started.");
+        }
+
+        return _options.UseKestrel ? new HttpClientHandler() : _app.GetTestServer().CreateHandler();
+    }
+
     /// <summary>The LocalFs partition's <c>config.path</c> directory (i.e. <c>&lt;PartitionDir&gt;/ps-ps/...</c>
     /// is the provider-side mirror of the virtual tree — FS §5.2, CLAUDE.md "files are stored as-is").</summary>
     public string PartitionDir(string name) =>

@@ -173,6 +173,23 @@ public sealed partial class UploadSessionService(
         return [.. rows.OrderBy(r => r.CreatedAt).Select(ToStatus)];
     }
 
+    /// <summary>Every session on the server, whoever owns it — <c>GET /v1/uploads?all=true</c> (admin only,
+    /// FS §6.2).</summary>
+    public async Task<IReadOnlyList<UploadStatus>> ListAllAsync(CancellationToken ct)
+    {
+        var rows = await uploads.ListAllAsync(ct).ConfigureAwait(false);
+        return [.. rows.OrderBy(r => r.CreatedAt).Select(ToStatus)];
+    }
+
+    /// <summary>The API key that began <paramref name="uploadId"/>, or null when there is no such session.
+    /// The REST layer needs it to enforce FS §6.2 ownership (another key must see 404, never the session).</summary>
+    public async Task<string?> GetOwnerApiKeyIdAsync(string uploadId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(uploadId);
+        var row = await uploads.GetByIdAsync(uploadId, ct).ConfigureAwait(false);
+        return row?.ApiKeyId;
+    }
+
     /// <summary>FS §6.2 <c>POST /v1/uploads/{id}/complete</c>: check every part is forwarded, finish the
     /// provider session, finalise the hash state, verify the expected SHA-256, then run DS §6.1 steps 7-10
     /// through the shared committer.</summary>

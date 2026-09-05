@@ -163,6 +163,96 @@ public sealed class PspsClient(HttpClient http)
         return new UploadResult(node, response.StatusCode == HttpStatusCode.Created);
     }
 
+    /// <summary><c>POST /v1/uploads</c> (FS §6.2): opens a resumable session. The returned
+    /// <see cref="UploadBeginModel.PartSize"/> is the server's, not a request — every part but the last must
+    /// be exactly that many bytes.</summary>
+    public Task<UploadBeginModel> BeginUploadAsync(BeginUploadModel begin, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(begin);
+
+        var body = new
+        {
+            path = begin.Path,
+            size = begin.Size,
+            sha256 = begin.Sha256,
+            contentType = begin.ContentType,
+            mtime = begin.Mtime?.ToString("O", CultureInfo.InvariantCulture),
+            partition = begin.Partition,
+            overwrite = begin.Overwrite,
+        };
+
+        return SendJsonAsync<UploadBeginModel>(HttpMethod.Post, "v1/uploads", body, ct);
+    }
+
+    /// <summary><c>PUT /v1/uploads/{id}/parts/{n}</c>: streams exactly <paramref name="length"/> bytes of
+    /// <paramref name="content"/> as one part. Parts must be sent in order unless the server has buffer budget
+    /// to spare; an out-of-order part that cannot be buffered comes back as <c>PartOutOfOrder</c> (409) whose
+    /// <c>details.nextPart</c> says where to resume.</summary>
+    public async Task<UploadPartModel> UploadPartAsync(string uploadId, int partNumber, Stream content, long length, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(uploadId);
+        ArgumentNullException.ThrowIfNull(content);
+
+        using var request = new HttpRequestMessage(HttpMethod.Put, PartUri(uploadId, partNumber));
+        var streamContent = new StreamContent(content);
+        streamContent.Headers.ContentLength = length;
+        request.Content = streamContent;
+
+        using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            await ThrowApiExceptionAsync(response, ct).ConfigureAwait(false);
+        }
+
+        return await ReadJsonAsync<UploadPartModel>(response, ct).ConfigureAwait(false);
+    }
+
+    public Task<UploadStatusModel> GetUploadAsync(string uploadId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(uploadId);
+        return SendJsonAsync<UploadStatusModel>(HttpMethod.Get, $"v1/uploads/{Uri.EscapeDataString(uploadId)}", null, ct);
+    }
+
+    /// <summary>The caller's own sessions; <paramref name="all"/> (admin only) lists every session.</summary>
+    public async Task<IReadOnlyList<UploadStatusModel>> ListUploadsAsync(bool all, CancellationToken ct)
+    {
+        var list = await SendJsonAsync<UploadListModel>(HttpMethod.Get, $"v1/uploads?all={(all ? "true" : "false")}", null, ct).ConfigureAwait(false);
+        return list.Items;
+    }
+
+    /// <summary><c>POST /v1/uploads/{id}/complete</c>: assembles the object and commits it.
+    /// <paramref name="sha256"/>, when given, must match what the forwarded bytes hashed to or the server
+    /// answers 422 <c>ChecksumMismatch</c> and destroys the session.</summary>
+    public async Task<UploadResult> CompleteUploadAsync(string uploadId, string? sha256, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(uploadId);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"v1/uploads/{Uri.EscapeDataString(uploadId)}/complete")
+        {
+            Content = JsonContent.Create(new { sha256 }, options: ClientJson.Options),
+        };
+
+        using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            await ThrowApiExceptionAsync(response, ct).ConfigureAwait(false);
+        }
+
+        var node = await ReadJsonAsync<NodeModel>(response, ct).ConfigureAwait(false);
+        return new UploadResult(node, response.StatusCode == HttpStatusCode.Created);
+    }
+
+    public async Task AbortUploadAsync(string uploadId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(uploadId);
+
+        using var response = await http.DeleteAsync($"v1/uploads/{Uri.EscapeDataString(uploadId)}", ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            await ThrowApiExceptionAsync(response, ct).ConfigureAwait(false);
+        }
+    }
+
     public Task<NodeModel> MoveAsync(string from, string to, bool overwrite, CancellationToken ct) =>
         SendJsonAsync<NodeModel>(HttpMethod.Post, "v1/files/move", new { from, to, overwrite }, ct);
 
@@ -410,6 +500,9 @@ public sealed class PspsClient(HttpClient http)
     private static string ContentUri(string path) => $"v1/files/content?path={Uri.EscapeDataString(path)}";
 
     private static string StatUri(string path) => $"v1/files/stat?path={Uri.EscapeDataString(path)}";
+
+    private static string PartUri(string uploadId, int partNumber) =>
+        $"v1/uploads/{Uri.EscapeDataString(uploadId)}/parts/{partNumber.ToString(CultureInfo.InvariantCulture)}";
 }
 
 /// <summary>Wraps an <see cref="HttpContent"/> stream so disposing it also disposes the owning

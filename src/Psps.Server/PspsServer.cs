@@ -317,6 +317,7 @@ public static class PspsServer
         app.MapStatusEndpoints();
         app.MapFilesEndpoints();
         app.MapFoldersEndpoints();
+        app.MapUploadsEndpoints();
         app.MapPartitionsEndpoints();
         app.MapAuthKeysEndpoints();
         app.MapRulesEndpoints();

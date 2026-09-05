@@ -19,6 +19,7 @@ public static class Program
             Console.Error,
             PspsClient.CreateHttpClient,
             Profiles.DefaultPath(),
+            ResumeState.DefaultPath(),
             envVars,
             !Console.IsErrorRedirected,
             Console.OpenStandardOutput,
@@ -27,7 +28,7 @@ public static class Program
         return await RunAsync(args, env).ConfigureAwait(false);
     }
 
-    public static async Task<int> RunAsync(string[] args, CliEnvironment env)
+    public static async Task<int> RunAsync(string[] args, CliEnvironment env, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(env);
@@ -56,6 +57,7 @@ public static class Program
         root.Subcommands.Add(MvCommand.Build(ctx));
         root.Subcommands.Add(RmCommand.Build(ctx));
         root.Subcommands.Add(CpCommand.Build(ctx));
+        root.Subcommands.Add(SyncCommand.Build(ctx));
         root.Subcommands.Add(PartitionCommands.Build(ctx));
         root.Subcommands.Add(ProfileCommands.Build(ctx));
         root.Subcommands.Add(AuthCommands.Build(ctx));
@@ -86,7 +88,7 @@ public static class Program
 
         try
         {
-            return await parseResult.InvokeAsync(invocationConfig).ConfigureAwait(false);
+            return await parseResult.InvokeAsync(invocationConfig, ct).ConfigureAwait(false);
         }
         catch (PspsApiException ex)
         {

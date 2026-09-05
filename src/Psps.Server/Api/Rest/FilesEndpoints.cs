@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Security.Claims;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
@@ -272,9 +271,9 @@ public static class FilesEndpoints
     {
         var vp = RequirePath(path);
 
-        if (permanent == true && !HasAdminScope(http.User))
+        if (permanent == true && !ScopeGuards.HasAdminScope(http.User))
         {
-            return ForbiddenScope(http, "admin");
+            return ScopeGuards.Forbidden(http, "admin");
         }
 
         // M1 interim (constraints.md; FS §7 trash arrives in M6): there is no trash yet, so a delete already
@@ -282,15 +281,6 @@ public static class FilesEndpoints
         // `permanent=true` — only the *scope requirement* for that flag is enforced here.
         await namespaceService.DeleteAsync(vp, recursive ?? false, ct).ConfigureAwait(false);
         return Results.NoContent();
-    }
-
-    private static bool HasAdminScope(ClaimsPrincipal user) =>
-        string.Equals(user.FindFirst(PspsClaimTypes.Scope)?.Value, "admin", StringComparison.Ordinal);
-
-    private static IResult ForbiddenScope(HttpContext http, string requiredScope)
-    {
-        var body = new ErrorEnvelopeJson(new ErrorBodyJson("Forbidden", $"scope {requiredScope} required", null, http.TraceIdentifier));
-        return Results.Json(body, Api.Json.PspsJsonOptions.Web, statusCode: StatusCodes.Status403Forbidden);
     }
 
     private static string? NonEmpty(string? value) => string.IsNullOrEmpty(value) ? null : value;

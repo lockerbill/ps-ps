@@ -18,6 +18,10 @@ public interface IUploadRepository
 
     Task<IReadOnlyList<Upload>> ListByApiKeyAsync(string apiKeyId, CancellationToken ct);
 
+    /// <summary>Every session, whoever started it. Only <c>GET /v1/uploads?all=true</c> (admin scope, FS §6.2)
+    /// uses this; every other listing is scoped to one API key.</summary>
+    Task<IReadOnlyList<Upload>> ListAllAsync(CancellationToken ct);
+
     /// <summary><c>expires_at &lt; now</c>.</summary>
     Task<IReadOnlyList<Upload>> ListExpiredAsync(DateTimeOffset now, CancellationToken ct);
 

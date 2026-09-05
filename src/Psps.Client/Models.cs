@@ -76,6 +76,40 @@ public sealed record PartitionPatchModel(
     double? HeadroomPercent = null,
     Optional<long?> CapacityOverrideBytes = default);
 
+// ---- Resumable uploads (FS §6.2) ----
+
+/// <summary>Request body for <c>POST /v1/uploads</c>. <see cref="Size"/> null means the length is not known
+/// up front (the server then reserves nothing — FS §5.5); <see cref="Sha256"/> is verified by the server at
+/// complete time.</summary>
+public sealed record BeginUploadModel(
+    string Path,
+    long? Size = null,
+    string? Sha256 = null,
+    string? ContentType = null,
+    DateTimeOffset? Mtime = null,
+    string? Partition = null,
+    bool Overwrite = false);
+
+/// <summary>Mirrors <c>UploadBeginJson</c>: the session the server opened.</summary>
+public sealed record UploadBeginModel(string UploadId, long PartSize, int NextPart, DateTimeOffset ExpiresAt);
+
+/// <summary>Mirrors <c>UploadPartJson</c>. <see cref="Buffered"/> true means the part arrived early and is
+/// waiting behind the one the session still expects, so <see cref="BytesReceived"/> excludes it.</summary>
+public sealed record UploadPartModel(int PartNumber, int NextPart, long BytesReceived, bool Buffered);
+
+/// <summary>Mirrors <c>UploadStatusJson</c>: where a session stands, and therefore where to resume it.</summary>
+public sealed record UploadStatusModel(
+    string UploadId,
+    string Path,
+    int NextPart,
+    long BytesReceived,
+    long PartSize,
+    DateTimeOffset ExpiresAt,
+    long? DeclaredSize);
+
+/// <summary>Mirrors <c>UploadListJson</c>.</summary>
+public sealed record UploadListModel(IReadOnlyList<UploadStatusModel> Items);
+
 /// <summary>Mirrors <c>ConfigEntryJson</c>: one entry of <c>GET/PATCH /v1/config</c>.</summary>
 public sealed record ConfigEntryModel(JsonElement Value, string Source);
 

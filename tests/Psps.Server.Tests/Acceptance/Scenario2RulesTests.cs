@@ -159,6 +159,7 @@ public sealed class Scenario2RulesTests : IAsyncLifetime
             errWriter,
             (_, key) => _factory.CreateClient(key),
             _profilesPath,
+            _profilesPath + ".uploads.json",
             new Dictionary<string, string?>(StringComparer.Ordinal),
             IsInteractive: false,
             () => stdout,

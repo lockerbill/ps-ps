@@ -15,6 +15,42 @@ public sealed record FolderCreateRequest(string? Path);
 /// already stores, identified by its SHA-256 and size.</summary>
 public sealed record LinkRequest(string? Path, string? Sha256, long? Size, bool? Overwrite);
 
+/// <summary>Request body for <c>POST /v1/uploads</c> (FS §6.2). <c>mtime</c> is RFC 3339 text rather than a
+/// bound <see cref="DateTimeOffset"/> so a malformed value is a 400 <c>Validation</c> from our own parse
+/// rather than a JSON binding failure.</summary>
+public sealed record UploadBeginRequest(
+    string? Path,
+    long? Size,
+    string? Sha256,
+    string? ContentType,
+    string? Mtime,
+    string? Partition,
+    bool? Overwrite);
+
+/// <summary>Request body for <c>POST /v1/uploads/{id}/complete</c>: the expected whole-object SHA-256, when
+/// the client did not already declare one at begin time.</summary>
+public sealed record UploadCompleteRequest(string? Sha256);
+
+/// <summary>Response of <c>POST /v1/uploads</c>.</summary>
+public sealed record UploadBeginJson(string UploadId, long PartSize, int NextPart, DateTimeOffset ExpiresAt);
+
+/// <summary>Response of <c>PUT /v1/uploads/{id}/parts/{n}</c>. <c>buffered</c> true means the part arrived
+/// ahead of its turn and is waiting on disk (DS §6.3), so <c>bytesReceived</c> does not include it yet.</summary>
+public sealed record UploadPartJson(int PartNumber, int NextPart, long BytesReceived, bool Buffered);
+
+/// <summary>Response of <c>GET /v1/uploads/{id}</c> and one item of <c>GET /v1/uploads</c>.</summary>
+public sealed record UploadStatusJson(
+    string UploadId,
+    string Path,
+    int NextPart,
+    long BytesReceived,
+    long PartSize,
+    DateTimeOffset ExpiresAt,
+    long? DeclaredSize);
+
+/// <summary>Response of <c>GET /v1/uploads</c>.</summary>
+public sealed record UploadListJson(IReadOnlyList<UploadStatusJson> Items);
+
 public sealed record PartitionCreateRequest(string? Name, string? Provider, string? Root, JsonObject? Config, List<string>? Tags, int? Priority);
 
 public sealed record ApiKeyCreateRequest(string? Name, string? Scope);
@@ -157,6 +193,25 @@ public sealed record ErrorBodyJson(string Code, string Message, IReadOnlyDiction
 public sealed record ErrorEnvelopeJson(ErrorBodyJson Error);
 
 // ---- Shared endpoint plumbing ----
+
+/// <summary>The admin-scope checks endpoints make for themselves, for the flags that need a stronger scope
+/// than the route's own policy (<c>DELETE /v1/files?permanent=true</c>, <c>GET /v1/uploads?all=true</c>).</summary>
+internal static class ScopeGuards
+{
+    public static bool HasAdminScope(System.Security.Claims.ClaimsPrincipal user)
+    {
+        ArgumentNullException.ThrowIfNull(user);
+        return string.Equals(user.FindFirst(Psps.Server.Hosting.PspsClaimTypes.Scope)?.Value, "admin", StringComparison.Ordinal);
+    }
+
+    public static IResult Forbidden(HttpContext http, string requiredScope)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+
+        var body = new ErrorEnvelopeJson(new ErrorBodyJson("Forbidden", $"scope {requiredScope} required", null, http.TraceIdentifier));
+        return Results.Json(body, Api.Json.PspsJsonOptions.Web, statusCode: StatusCodes.Status403Forbidden);
+    }
+}
 
 internal static class EndpointFilterExtensions
 {

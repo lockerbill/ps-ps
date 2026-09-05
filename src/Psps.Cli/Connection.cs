@@ -21,13 +21,19 @@ public sealed class CliContext(CliEnvironment env, GlobalOptions globals)
 
     /// <summary>Resolves the connection (per <see cref="Connection.Resolve"/>) and builds a client via
     /// <see cref="CliEnvironment.HttpClientFactory"/>.</summary>
-    public PspsClient CreateClient(ParseResult parseResult)
+    public PspsClient CreateClient(ParseResult parseResult) => CreateClientForServer(parseResult).Client;
+
+    /// <summary>The client plus the server URL it resolved to. <c>cp</c>/<c>sync</c> need the URL itself: a
+    /// resume-state entry is only valid for the server whose session id it holds (DS §11).</summary>
+    public (PspsClient Client, string Server) CreateClientForServer(ParseResult parseResult)
     {
+        ArgumentNullException.ThrowIfNull(parseResult);
+
         var server = parseResult.GetValue(Globals.Server);
         var key = parseResult.GetValue(Globals.Key);
         var profile = parseResult.GetValue(Globals.Profile);
         var (resolvedServer, resolvedKey) = Connection.Resolve(Env, server, key, profile);
-        return new PspsClient(Env.HttpClientFactory(resolvedServer, resolvedKey));
+        return (new PspsClient(Env.HttpClientFactory(resolvedServer, resolvedKey)), resolvedServer);
     }
 }
 

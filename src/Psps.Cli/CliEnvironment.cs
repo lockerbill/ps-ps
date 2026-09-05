@@ -6,12 +6,16 @@ namespace Psps.Cli;
 /// <see cref="In"/> and <see cref="EditorLauncher"/> back <c>psps rules edit</c> (M2 task 4): <see cref="In"/>
 /// is read for the interactive "edit again?" prompt, and <see cref="EditorLauncher"/> — given the temp file
 /// path, returning the child process's exit code — is null in production (the command falls back to launching
-/// <c>$EDITOR</c>/<c>%EDITOR%</c> itself) but a fake in tests that rewrites the file without spawning anything.</summary>
+/// <c>$EDITOR</c>/<c>%EDITOR%</c> itself) but a fake in tests that rewrites the file without spawning anything.
+/// <see cref="ResumeStatePath"/> is the <c>uploads.json</c> file where <c>cp</c> records in-flight resumable
+/// uploads (DS §11) — a real per-user cache path in production (<see cref="Psps.Cli.ResumeState.DefaultPath"/>),
+/// a temp file in tests.</summary>
 public sealed record CliEnvironment(
     TextWriter Out,
     TextWriter Err,
     Func<string, string?, HttpClient> HttpClientFactory,
     string ProfilesPath,
+    string ResumeStatePath,
     IReadOnlyDictionary<string, string?> EnvironmentVariables,
     bool IsInteractive,
     Func<Stream> OpenStdout,

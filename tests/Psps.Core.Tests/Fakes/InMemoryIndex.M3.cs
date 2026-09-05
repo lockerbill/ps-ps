@@ -73,6 +73,9 @@ public sealed partial class InMemoryIndex
         Task.FromResult<IReadOnlyList<Upload>>(
             [.. _uploads.Values.Where(u => string.Equals(u.ApiKeyId, apiKeyId, StringComparison.Ordinal))]);
 
+    Task<IReadOnlyList<Upload>> IUploadRepository.ListAllAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<Upload>>([.. _uploads.Values]);
+
     Task<IReadOnlyList<Upload>> IUploadRepository.ListExpiredAsync(DateTimeOffset now, CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<Upload>>([.. _uploads.Values.Where(u => u.ExpiresAt < now)]);
 

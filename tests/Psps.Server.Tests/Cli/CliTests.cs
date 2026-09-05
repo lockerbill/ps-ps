@@ -495,6 +495,7 @@ public sealed class CliTests : IAsyncLifetime
                 errWriter,
                 _httpClientFactory,
                 _profilesPath,
+                _profilesPath + ".uploads.json",
                 new Dictionary<string, string?>(StringComparer.Ordinal),
                 IsInteractive: false,
                 () => stdout,
