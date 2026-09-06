@@ -38,7 +38,7 @@ public sealed partial class UploadSessionService(
     PartBufferService partBuffer,
     UploadLocks locks,
     IPspsSettings settings,
-    ILogger<UploadSessionService> log)
+    ILogger<UploadSessionService> log) : IUploadSessionAborter
 {
     internal const string StatusForwarded = "forwarded";
     internal const string StatusBuffered = "buffered";

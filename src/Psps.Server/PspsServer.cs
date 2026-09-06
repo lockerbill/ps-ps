@@ -217,6 +217,7 @@ public static class PspsServer
         builder.Services.AddScoped<UploadCommitter>();
         builder.Services.AddScoped<UploadService>();
         builder.Services.AddScoped<UploadSessionService>();
+        builder.Services.AddScoped<IUploadSessionAborter>(sp => sp.GetRequiredService<UploadSessionService>());
 
         // The reuse decision only: BlobService when dedup.mode is "reference", NoDedupPolicy otherwise, read
         // per call because the mode is runtime-tunable (FS §18). Reference REMOVAL is not behind this seam —

@@ -21,7 +21,9 @@ public sealed class PartitionService(
     IUnitOfWork uow,
     IPspsSettings settings,
     IClock clock,
-    HealthState healthState)
+    HealthState healthState,
+    IUploadRepository uploads,
+    IUploadSessionAborter uploadAborter)
 {
     public async Task<IReadOnlyList<Partition>> ListAsync(CancellationToken ct) =>
         await partitions.GetAllAsync(ct).ConfigureAwait(false);
@@ -227,9 +229,12 @@ public sealed class PartitionService(
         return partition;
     }
 
-    /// <summary>Refuses when the partition still holds blobs unless <paramref name="force"/> is set. M1
-    /// interim (FS §4.2): forcing does not delete provider objects — it abandons the index entries for
-    /// this partition's blobs, so the files they backed show as missing.</summary>
+    /// <summary>Refuses when the partition still holds blobs — or an in-flight resumable upload session —
+    /// unless <paramref name="force"/> is set. M1 interim (FS §4.2): forcing does not delete provider objects
+    /// — it abandons the index entries for this partition's blobs, so the files they backed show as missing.
+    /// Live sessions ARE torn down properly first, because their <c>uploads</c> row holds a non-deferrable
+    /// RESTRICT FK on the partition (DS §3.2) and their temp object and reservation would otherwise be
+    /// stranded.</summary>
     public async Task RemoveAsync(string idOrName, bool force, CancellationToken ct)
     {
         var partition = await partitions.GetByIdOrNameAsync(idOrName, ct).ConfigureAwait(false)
@@ -239,6 +244,20 @@ public sealed class PartitionService(
         if (blobCount > 0 && !force)
         {
             throw new ConflictException($"Partition '{partition.Name}' still holds {blobCount} blob(s); pass force to remove anyway.");
+        }
+
+        var sessions = await uploads.ListByPartitionAsync(partition.Id, ct).ConfigureAwait(false);
+        if (sessions.Count > 0 && !force)
+        {
+            throw new ConflictException(
+                $"Partition '{partition.Name}' has {sessions.Count} in-flight upload session(s); pass force to remove anyway.");
+        }
+
+        foreach (var session in sessions)
+        {
+            // The full abort path, not a row delete: the provider session, its temporary object, its buffer
+            // files and its `upload` reservation all have to go, and only UploadSessionService knows how.
+            await uploadAborter.AbortAsync(session.Id, ct).ConfigureAwait(false);
         }
 
         if (blobCount > 0)

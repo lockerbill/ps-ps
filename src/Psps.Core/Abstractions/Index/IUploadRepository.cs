@@ -22,6 +22,12 @@ public interface IUploadRepository
     /// uses this; every other listing is scoped to one API key.</summary>
     Task<IReadOnlyList<Upload>> ListAllAsync(CancellationToken ct);
 
+    /// <summary>Every session whose temp object lives on <paramref name="partitionId"/>. Removing a partition
+    /// has to know about them: <c>uploads.partition_id</c> is a non-deferrable RESTRICT FK (DS §3.2), so a
+    /// live session is a hard reason to refuse the removal (FS §4.2) or, with force, something to abort
+    /// first.</summary>
+    Task<IReadOnlyList<Upload>> ListByPartitionAsync(string partitionId, CancellationToken ct);
+
     /// <summary><c>expires_at &lt; now</c>.</summary>
     Task<IReadOnlyList<Upload>> ListExpiredAsync(DateTimeOffset now, CancellationToken ct);
 

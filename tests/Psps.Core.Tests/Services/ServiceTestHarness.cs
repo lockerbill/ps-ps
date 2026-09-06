@@ -92,7 +92,7 @@ internal sealed class ServiceTestHarness : IDisposable
             PartBuffer, Locks, Settings, NullLogger<UploadSessionService>.Instance);
         Upload = new UploadService(Index, Namespace, Preparer, Committer, NullLogger<UploadService>.Instance);
         Download = new DownloadService(Index, Index, Index, Registry, Clock, NullLogger<DownloadService>.Instance);
-        Partitions = new PartitionService(Index, Index, Index, Registry, Protector, Index, Settings, Clock, HealthState);
+        Partitions = new PartitionService(Index, Index, Index, Registry, Protector, Index, Settings, Clock, HealthState, Index, Sessions);
         ApiKeys = new ApiKeyService(Index, Clock);
         Health = new HealthService(Index, Registry, Clock, HealthState, NullLogger<HealthService>.Instance);
     }
