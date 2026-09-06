@@ -20,15 +20,26 @@ public sealed partial class NamespaceService
     ///
     /// <para><c>Created</c> is false when an existing node was replaced, and also when the path already
     /// referenced this exact blob — that case is a no-op rather than a remove-and-re-add, which for a blob's
-    /// last reference would delete the very object the new reference needs.</para></summary>
-    public async Task<(NodeInfo Node, bool Created)> LinkAsync(VirtualPath path, string sha256, long size, bool overwrite, CancellationToken ct)
+    /// last reference would delete the very object the new reference needs.</para>
+    ///
+    /// <para>The reuse lookup goes through <see cref="IDedupPolicy"/>, so <c>dedup.mode: off</c> (ADR-0013)
+    /// makes this a <c>404 BlobNotFound</c> — the answer a client already treats as "upload it instead" —
+    /// rather than quietly creating the rescan-unrecoverable references that mode exists to avoid.</para></summary>
+    public async Task<(NodeInfo Node, bool Created)> LinkAsync(
+        VirtualPath path,
+        string sha256,
+        long size,
+        bool overwrite,
+        DateTimeOffset? mtime,
+        string? contentType,
+        CancellationToken ct)
     {
         if (path.IsRoot || path.IsVolume)
         {
             throw new InvalidPathException(path.IsRoot ? "Root" : "FileAtRoot", "Files need a parent folder (depth >= 2).");
         }
 
-        var blob = await blobService.FindReusableAsync(sha256, size, ct).ConfigureAwait(false)
+        var blob = await dedupPolicy.FindReusableAsync(sha256, size, ct).ConfigureAwait(false)
             ?? throw new BlobNotFoundException($"No stored content matches sha256 '{sha256}' and size {size}.");
 
         var existing = await nodes.GetLiveByPathAsync(path, ct).ConfigureAwait(false);
@@ -53,11 +64,14 @@ public sealed partial class NamespaceService
 
         await EnsureFolderAsync(path.Parent, ct).ConfigureAwait(false);
 
-        // A link carries no metadata of its own, so the new node inherits the canonical node's content type
-        // and mtime rather than inventing "now" and application/octet-stream for content that already has
-        // both. The holder is where those live (DS §3.3).
-        var holder = await nodes.GetByIdAsync(blob.HolderNodeId, ct).ConfigureAwait(false);
-        var meta = new NodeMeta(holder?.ContentType, holder?.Mtime, null);
+        // The caller's own metadata wins: `psps sync` links a local file whose mtime is the thing the next
+        // run compares against (FS §20 scenario 3), and inheriting the holder's would make every later run
+        // re-hash it. What the caller does not supply falls back to the canonical node's, rather than
+        // inventing "now" and application/octet-stream for content that already has both (DS §3.3).
+        var holder = mtime is null || contentType is null
+            ? await nodes.GetByIdAsync(blob.HolderNodeId, ct).ConfigureAwait(false)
+            : null;
+        var meta = new NodeMeta(contentType ?? holder?.ContentType, mtime ?? holder?.Mtime, null);
 
         var node = await ReplaceWithReferenceAsync(existing, blob, path, meta, ct).ConfigureAwait(false);
         var partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);

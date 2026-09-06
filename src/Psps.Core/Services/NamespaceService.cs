@@ -26,6 +26,7 @@ public sealed partial class NamespaceService(
     IUnitOfWork uow,
     IClock clock,
     BlobService blobService,
+    IDedupPolicy dedupPolicy,
     IPspsSettings settings,
     ILogger<NamespaceService> log)
 {

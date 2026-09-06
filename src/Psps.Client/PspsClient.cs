@@ -261,9 +261,25 @@ public sealed class PspsClient(HttpClient http)
 
     /// <summary>Creates a node at <paramref name="path"/> referencing content the server already stores
     /// (FS §8.1) — no bytes are transferred. Throws <c>PspsApiException</c> with code <c>BlobNotFound</c>
-    /// (404) when nothing stored matches, which is the caller's cue to upload normally.</summary>
-    public Task<NodeModel> LinkAsync(string path, string sha256, long size, bool overwrite, CancellationToken ct) =>
-        SendJsonAsync<NodeModel>(HttpMethod.Post, "v1/files/link", new { path, sha256, size, overwrite }, ct);
+    /// (404) when nothing stored matches, which is the caller's cue to upload normally — including when the
+    /// server has <c>dedup.mode: off</c>.
+    ///
+    /// <para><paramref name="mtime"/> and <paramref name="contentType"/> are the new node's metadata; leaving
+    /// them null inherits the stored content's, which makes a later mtime comparison (<c>psps sync</c>) see a
+    /// difference and re-hash the file.</para></summary>
+    public Task<NodeModel> LinkAsync(
+        string path,
+        string sha256,
+        long size,
+        bool overwrite,
+        DateTimeOffset? mtime,
+        string? contentType,
+        CancellationToken ct) =>
+        SendJsonAsync<NodeModel>(
+            HttpMethod.Post,
+            "v1/files/link",
+            new { path, sha256, size, overwrite, mtime = mtime?.ToString("O", CultureInfo.InvariantCulture), contentType },
+            ct);
 
     /// <summary>mkdir -p (idempotent): <c>Created</c> is false when the folder already existed.</summary>
     public async Task<(NodeModel Node, bool Created)> MkdirAsync(string path, CancellationToken ct)

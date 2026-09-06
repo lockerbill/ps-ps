@@ -309,8 +309,10 @@ public sealed partial class UploadSessionService(
             throw;
         }
 
-        await uploads.DeleteAsync(row.Id, ct).ConfigureAwait(false);
-        await partBuffer.DeleteUploadFilesAsync(row.Id, ct).ConfigureAwait(false);
+        // CancellationToken.None, like AbandonAfterFailedCommitAsync: the commit has already succeeded, so a
+        // client that hangs up right here must not leave a zombie row and its buffer files behind.
+        await uploads.DeleteAsync(row.Id, CancellationToken.None).ConfigureAwait(false);
+        await partBuffer.DeleteUploadFilesAsync(row.Id, CancellationToken.None).ConfigureAwait(false);
 
         return outcome;
     }

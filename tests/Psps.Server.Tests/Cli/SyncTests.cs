@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using FluentAssertions;
 using Psps.Cli;
 using Psps.Core.Ids;
@@ -98,6 +99,38 @@ public sealed class SyncTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_linked_file_keeps_the_local_mtime_so_the_next_run_never_re_hashes_it()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var local = NewLocalTree("link-mtime");
+        var payload = TestData.RandomBytes(3072, seed: 60);
+        WriteFile(local, "a-copy.bin", payload);
+        WriteFile(local, "b-copy.bin", payload);
+
+        // A clearly different mtime on the duplicate: inheriting the holder's would otherwise be
+        // indistinguishable from keeping the local one, since both files were just written.
+        var duplicateMtime = new DateTime(2021, 3, 4, 5, 6, 7, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(Path.Combine(local, "b-copy.bin"), duplicateMtime);
+
+        var first = await _cli.RunAsync(ct, "sync", local, "ps:/sync-link-mtime");
+        first.Exit.Should().Be(ExitCodes.Ok, first.Err);
+        first.Out.Should().Contain("link b-copy.bin");
+
+        // The linked node carries the LOCAL file's mtime, not the mtime of the node that holds the blob.
+        // SyncPlanner keys "skip" versus "compare the hash" on size + mtime-to-the-second, so without this
+        // every later run would stream the whole file through SHA-256 only to conclude "skip".
+        using var raw = _factory.CreateClient();
+        using var stat = await raw.GetAsync(HttpExtensions.StatUri("/sync-link-mtime/b-copy.bin"), ct);
+        var modifiedAt = (await stat.JsonAsync(ct)).GetProperty("modifiedAt").GetDateTimeOffset();
+        var localMtime = new DateTimeOffset(File.GetLastWriteTimeUtc(Path.Combine(local, "b-copy.bin")), TimeSpan.Zero);
+        modifiedAt.ToUnixTimeSeconds().Should().Be(localMtime.ToUnixTimeSeconds());
+
+        var second = await _cli.RunAsync(ct, "sync", local, "ps:/sync-link-mtime");
+        second.Exit.Should().Be(ExitCodes.Ok, second.Err);
+        second.Out.Should().Contain("0 uploaded, 0 downloaded, 0 linked, 2 skipped, 0 deleted");
+    }
+
+    [Fact]
     public async Task Delete_removes_a_remote_file_that_is_gone_locally_and_warns_once()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -133,7 +166,10 @@ public sealed class SyncTests : IAsyncLifetime
 
         var result = await _cli.RunAsync(ct, "sync", "--dry-run", local, "ps:/sync-dry");
         result.Exit.Should().Be(ExitCodes.Ok, result.Err);
-        result.Out.Should().Contain("upload planned.bin");
+
+        // "upload?" — a real run tries link first, and only the server knows whether the content is already
+        // stored. Probing would cost a full local hash per file, which is what --dry-run avoids.
+        result.Out.Should().Contain("upload? planned.bin");
 
         using var raw = _factory.CreateClient();
         using var stat = await raw.GetAsync(HttpExtensions.StatUri("/sync-dry/planned.bin"), ct);
@@ -205,4 +241,74 @@ public sealed class SyncTests : IAsyncLifetime
 
     private static byte[] ReadFile(string root, string relativePath) =>
         File.ReadAllBytes(Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar)));
+}
+
+/// <summary><c>psps sync</c> against a server with <c>dedup.mode: off</c> (FS §8.1, ADR-0013). The mode's
+/// whole point is that no reference nodes exist, so <c>POST /v1/files/link</c> must refuse — and <c>sync</c>,
+/// which tries link on every file, must fall back to a real upload rather than creating the
+/// rescan-unrecoverable references the user opted out of.</summary>
+public sealed class SyncWithDedupOffTests : IAsyncLifetime
+{
+    private PspsFactory _factory = null!;
+    private CliRunner _cli = null!;
+    private string _workDir = null!;
+
+    public async ValueTask InitializeAsync()
+    {
+        _factory = await PspsFactory.CreateAsync(o => o.ExtraConfig["Dedup:Mode"] = "off");
+        _cli = new CliRunner(_factory);
+        _workDir = Path.Combine(Path.GetTempPath(), "psps-tests", "sync-off-" + Ulid.NewString());
+        Directory.CreateDirectory(_workDir);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _factory.DisposeAsync();
+        try
+        {
+            Directory.Delete(_workDir, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+    }
+
+    [Fact]
+    public async Task Duplicate_content_is_uploaded_twice_and_link_is_refused()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var payload = TestData.RandomBytes(2048, seed: 61);
+        WriteFile(_workDir, "a-copy.bin", payload);
+        WriteFile(_workDir, "b-copy.bin", payload);
+
+        var result = await _cli.RunAsync(ct, "sync", _workDir, "ps:/sync-off");
+        result.Exit.Should().Be(ExitCodes.Ok, result.Err);
+        result.Out.Should().Contain("upload a-copy.bin").And.Contain("upload b-copy.bin");
+        result.Out.Should().Contain("2 uploaded, 0 downloaded, 0 linked, 0 skipped, 0 deleted");
+
+        using var raw = _factory.CreateClient();
+        (await raw.GetBytesAsync("/sync-off/b-copy.bin", ct)).Should().Equal(payload);
+
+        // Both nodes own their content: nothing was turned into a reference.
+        using var stat = await raw.GetAsync(HttpExtensions.StatUri("/sync-off/b-copy.bin"), ct);
+        var node = await stat.JsonAsync(ct);
+        node.GetProperty("canonical").GetBoolean().Should().BeTrue();
+        node.GetProperty("refCount").GetInt32().Should().Be(1);
+
+        // And an explicit link request is the documented 404, the client's cue to upload instead.
+        var sha = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(payload));
+        using var link = await raw.PostAsJsonAsync(
+            "/v1/files/link",
+            new { path = "/sync-off/c-copy.bin", sha256 = sha, size = payload.Length },
+            ct);
+        link.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await Envelope.ReadAsync(link, ct)).Code.Should().Be("BlobNotFound");
+    }
+
+    private static void WriteFile(string root, string relativePath, byte[] bytes)
+    {
+        var full = Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        File.WriteAllBytes(full, bytes);
+    }
 }

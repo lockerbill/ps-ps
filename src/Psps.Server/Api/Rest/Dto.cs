@@ -12,8 +12,11 @@ public sealed record MoveCopyRequest(string? From, string? To, bool? Overwrite);
 public sealed record FolderCreateRequest(string? Path);
 
 /// <summary>Request body for <c>POST /v1/files/link</c> (FS §8.1): point a new node at content the server
-/// already stores, identified by its SHA-256 and size.</summary>
-public sealed record LinkRequest(string? Path, string? Sha256, long? Size, bool? Overwrite);
+/// already stores, identified by its SHA-256 and size. <c>mtime</c> and <c>contentType</c> are the metadata
+/// the NEW node gets; without them it inherits the blob holder's, which for <c>psps sync</c> would make every
+/// later run re-hash the linked file. <c>mtime</c> is RFC 3339 text for the same reason as
+/// <see cref="UploadBeginRequest"/>'s.</summary>
+public sealed record LinkRequest(string? Path, string? Sha256, long? Size, bool? Overwrite, string? Mtime, string? ContentType);
 
 /// <summary>Request body for <c>POST /v1/uploads</c> (FS §6.2). <c>mtime</c> is RFC 3339 text rather than a
 /// bound <see cref="DateTimeOffset"/> so a malformed value is a 400 <c>Validation</c> from our own parse

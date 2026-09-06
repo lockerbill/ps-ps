@@ -78,7 +78,9 @@ internal sealed class ServiceTestHarness : IDisposable
         Factories = [.. (factories.Length > 0 ? factories : [new FakeAdapterFactory()])];
         Registry = new AdapterRegistry(Factories, Protector, NullLogger<AdapterRegistry>.Instance);
         Blobs = new BlobService(Index, Index, Index, Registry, Index, Clock, NullLogger<BlobService>.Instance);
-        Namespace = new NamespaceService(Index, Index, Index, Registry, Index, Clock, Blobs, Settings, NullLogger<NamespaceService>.Instance);
+        Namespace = new NamespaceService(
+            Index, Index, Index, Registry, Index, Clock, Blobs, new ForwardingDedupPolicy(this), Settings,
+            NullLogger<NamespaceService>.Instance);
         Rules = new RuleStore(Index, Index, new RuleCache());
         Placement = new PlacementService(Index, Rules, new PlacementEngine());
         Reservations = new ReservationService(Index, Index, Settings, Clock, NullLogger<ReservationService>.Instance);

@@ -200,6 +200,12 @@ public sealed class BlobService(
             },
             ct).ConfigureAwait(false);
 
+        // What actually happened to the object, so a log read during an incident is not misleading: the
+        // partition row may be gone (nothing to delete through), and a post-commit delete is best effort.
+        var objectOutcome = adapter is null
+            ? "its partition is gone, so the object was left in place"
+            : "the object was deleted";
+
         if (adapter is not null && alsoInTransaction is not null)
         {
             try
@@ -209,10 +215,11 @@ public sealed class BlobService(
             catch (Exception ex)
             {
                 log.LogWarning(ex, "Failed to delete the replaced object for blob {BlobId} at {Path} after its replacement committed", blob.Id, node.Path);
+                objectOutcome = "the object could not be deleted and needs the M8 scrub";
             }
         }
 
-        log.LogInformation("Removed the last reference to blob {BlobId} at {Path}; the object was deleted", blob.Id, node.Path);
+        log.LogInformation("Removed the last reference to blob {BlobId} at {Path}; {ObjectOutcome}", blob.Id, node.Path, objectOutcome);
     }
 
     private async Task DropPlainReferenceAsync(Blob blob, Node node, Func<CancellationToken, Task>? alsoInTransaction, CancellationToken ct)

@@ -109,7 +109,11 @@ public static class SyncCommand
 
                     if (dryRun)
                     {
-                        Report("upload", item.Source.RelativePath, ref _uploaded);
+                        // "upload?" — link-or-upload. A real run tries POST /v1/files/link first, and only
+                        // the server can say whether the content is already stored (and whether dedup.mode
+                        // even allows reusing it). Probing would cost a full local hash per file, which is
+                        // exactly what --dry-run is meant to avoid.
+                        Report("upload?", item.Source.RelativePath, ref _uploaded);
                         continue;
                     }
 
@@ -208,7 +212,10 @@ public static class SyncCommand
         {
             try
             {
-                await client.LinkAsync(target.Value, sha, source.Size, overwrite: true, ct).ConfigureAwait(false);
+                // The LOCAL file's mtime, not the stored content's: SyncPlanner compares size then mtime, so
+                // a link that inherited the blob holder's mtime would make every later run re-hash this file
+                // to conclude "skip". The CLI derives no content type for an upload, so none is sent here.
+                await client.LinkAsync(target.Value, sha, source.Size, overwrite: true, source.Mtime, contentType: null, ct).ConfigureAwait(false);
                 Report("link", source.RelativePath, ref _linked);
                 return;
             }

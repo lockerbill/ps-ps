@@ -550,6 +550,43 @@ public sealed class UploadSessionServiceTests
     }
 
     [Fact]
+    public async Task A_crash_between_a_part_reaching_the_provider_and_its_row_commit_makes_the_session_unresumable()
+    {
+        using var harness = NewHarness(partSize: 4, out var partition);
+        var adapter = harness.AdapterFor(partition);
+        var content = RandomNumberGenerator.GetBytes(12);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+
+        // The real DS §6.2 crash window, driven rather than injected: part 2 reaches the provider (the
+        // adapter call is deliberately outside the transaction) and the process then dies before the
+        // upload_parts / uploads transaction commits.
+        harness.Index.ThrowOnNextTransaction = new InvalidOperationException("the process died here");
+        var crashed = () => WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+        await crashed.Should().ThrowAsync<InvalidOperationException>();
+
+        var row = harness.Index.Uploads[begun.UploadId];
+        row.NextPart.Should().Be(2, "the row never learned about part 2");
+        row.BytesReceived.Should().Be(4);
+        adapter.Objects[row.TempPath].Should().HaveCount(8, "but the provider did");
+
+        // Restart: a fresh service over the same index and adapters, i.e. what the next process sees. The
+        // recorded state can no longer describe the object, so the session is torn down and the client is
+        // told to start again. M4 closes this window with a rewind-to-recorded-bytes affordance on
+        // IUploadSession (ADR-0017).
+        var restarted = harness.NewSessionService();
+        var act = () => WriteAsync(restarted, begun.UploadId, 2, content[4..8]);
+
+        (await act.Should().ThrowAsync<UploadCorruptedException>()).Which.Code.Should().Be("UploadCorrupted");
+        harness.Index.Uploads.Should().BeEmpty();
+        harness.Index.Reservations.Should().BeEmpty();
+        partition.ReservedBytes.Should().Be(0);
+        adapter.Objects.Should().BeEmpty("the temp object goes with the session");
+    }
+
+    [Fact]
     public async Task A_completed_object_whose_size_disagrees_with_the_forwarded_bytes_abandons_the_upload()
     {
         using var harness = NewHarness(partSize: 4, out var partition);

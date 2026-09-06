@@ -185,17 +185,7 @@ public static class FilesEndpoints
         var partitionOverride = NonEmpty(http.Request.Headers["X-Psps-Partition"]);
         var failIfExists = http.Request.Headers.IfNoneMatch.Any(v => v == "*");
 
-        DateTimeOffset? mtime = null;
-        var mtimeHeader = NonEmpty(http.Request.Headers["X-Psps-Mtime"]);
-        if (mtimeHeader is not null)
-        {
-            if (!DateTimeOffset.TryParse(mtimeHeader, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
-            {
-                throw new ValidationException("X-Psps-Mtime is not a valid RFC 3339 timestamp.");
-            }
-
-            mtime = parsed;
-        }
+        var mtime = ParseMtime(NonEmpty(http.Request.Headers["X-Psps-Mtime"]), "X-Psps-Mtime");
 
         var request = new PutRequest(vp, http.Request.Body, length, contentType, mtime, sha, partitionOverride, failIfExists);
         var outcome = await upload.PutAsync(request, ct).ConfigureAwait(false);
@@ -240,7 +230,14 @@ public static class FilesEndpoints
 
         var path = VirtualPath.Parse(body.Path);
         var (info, created) = await namespaceService
-            .LinkAsync(path, body.Sha256, body.Size.Value, body.Overwrite ?? false, ct)
+            .LinkAsync(
+                path,
+                body.Sha256,
+                body.Size.Value,
+                body.Overwrite ?? false,
+                ParseMtime(body.Mtime, "mtime"),
+                NonEmpty(body.ContentType),
+                ct)
             .ConfigureAwait(false);
 
         // 200 when an existing node was replaced, or when the path already referenced this exact blob and
@@ -284,6 +281,23 @@ public static class FilesEndpoints
     }
 
     private static string? NonEmpty(string? value) => string.IsNullOrEmpty(value) ? null : value;
+
+    /// <summary>RFC 3339 text to <see cref="DateTimeOffset"/>, as a 400 <c>Validation</c> naming the field
+    /// rather than a JSON/header binding failure.</summary>
+    private static DateTimeOffset? ParseMtime(string? value, string field)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return null;
+        }
+
+        if (!DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
+        {
+            throw new ValidationException($"{field} is not a valid RFC 3339 timestamp.");
+        }
+
+        return parsed;
+    }
 
     private static bool IsNotModified(HttpRequest request, string etag, DateTimeOffset lastModified)
     {

@@ -283,7 +283,7 @@ public sealed class BlobServiceTests
         var original = await TestSupport.UploadAsync(harness, "/vol/a.bin", content);
         var sha = original.Node.Blob!.Sha256;
 
-        var (linked, created) = await harness.Namespace.LinkAsync(VirtualPath.Parse("/vol/sub/c.bin"), sha, content.Length, overwrite: false, ct);
+        var (linked, created) = await harness.Namespace.LinkAsync(VirtualPath.Parse("/vol/sub/c.bin"), sha, content.Length, overwrite: false, mtime: null, contentType: null, ct);
 
         created.Should().BeTrue();
         linked.Blob!.Id.Should().Be(original.Node.Blob.Id);
@@ -296,8 +296,56 @@ public sealed class BlobServiceTests
         adapter.Objects.Keys.Should().ContainSingle().Which.Should().Be("vol/a.bin");
 
         var unknown = () => harness.Namespace.LinkAsync(
-            VirtualPath.Parse("/vol/d.bin"), new string('0', 64), content.Length, overwrite: false, ct);
+            VirtualPath.Parse("/vol/d.bin"), new string('0', 64), content.Length, overwrite: false, mtime: null, contentType: null, ct);
         await unknown.Should().ThrowAsync<BlobNotFoundException>();
+    }
+
+    [Fact]
+    public async Task LinkAsync_under_dedup_mode_off_reports_BlobNotFound_and_creates_nothing()
+    {
+        using var harness = NewDedupHarness(out _, out _);
+        var content = "do not link me"u8.ToArray();
+        var ct = TestContext.Current.CancellationToken;
+
+        var original = await TestSupport.UploadAsync(harness, "/vol/a.bin", content);
+        var sha = original.Node.Blob!.Sha256;
+
+        // ADR-0013: with dedup off, references are not created at all — not even the ones a client asks for
+        // explicitly, since they are exactly the rescan-unrecoverable rows the mode exists to avoid.
+        harness.DisableDedup();
+
+        var act = () => harness.Namespace.LinkAsync(
+            VirtualPath.Parse("/vol/c.bin"), sha, content.Length, overwrite: false, mtime: null, contentType: null, ct);
+
+        await act.Should().ThrowAsync<BlobNotFoundException>();
+        harness.Index.Nodes.Values.Should().NotContain(n => n.Path == "/vol/c.bin");
+        original.Node.Blob.RefCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task LinkAsync_stores_the_mtime_and_content_type_it_is_given()
+    {
+        using var harness = NewDedupHarness(out _, out _);
+        var content = "link with metadata"u8.ToArray();
+        var ct = TestContext.Current.CancellationToken;
+
+        var original = await TestSupport.UploadAsync(harness, "/vol/a.bin", content);
+        var sha = original.Node.Blob!.Sha256;
+        var mtime = new DateTimeOffset(2021, 3, 4, 5, 6, 7, TimeSpan.Zero);
+
+        var (linked, _) = await harness.Namespace.LinkAsync(
+            VirtualPath.Parse("/vol/c.bin"), sha, content.Length, overwrite: false, mtime, "text/plain", ct);
+
+        linked.Node.Mtime.Should().Be(mtime);
+        linked.Node.ContentType.Should().Be("text/plain");
+        linked.Node.Mtime.Should().NotBe(original.Node.Node.Mtime, "the caller's mtime wins over the holder's");
+
+        // Omitting both still falls back to the holder's, so a caller with nothing to say gets the old shape.
+        var (inherited, _) = await harness.Namespace.LinkAsync(
+            VirtualPath.Parse("/vol/d.bin"), sha, content.Length, overwrite: false, mtime: null, contentType: null, ct);
+
+        inherited.Node.Mtime.Should().Be(original.Node.Node.Mtime);
+        inherited.Node.ContentType.Should().Be(original.Node.Node.ContentType);
     }
 
     [Fact]
@@ -312,10 +360,10 @@ public sealed class BlobServiceTests
         await TestSupport.UploadAsync(harness, "/vol/b.bin", other);
         var sha = original.Node.Blob!.Sha256;
 
-        var refused = () => harness.Namespace.LinkAsync(VirtualPath.Parse("/vol/b.bin"), sha, content.Length, overwrite: false, ct);
+        var refused = () => harness.Namespace.LinkAsync(VirtualPath.Parse("/vol/b.bin"), sha, content.Length, overwrite: false, mtime: null, contentType: null, ct);
         await refused.Should().ThrowAsync<AlreadyExistsException>();
 
-        var (linked, created) = await harness.Namespace.LinkAsync(VirtualPath.Parse("/vol/b.bin"), sha, content.Length, overwrite: true, ct);
+        var (linked, created) = await harness.Namespace.LinkAsync(VirtualPath.Parse("/vol/b.bin"), sha, content.Length, overwrite: true, mtime: null, contentType: null, ct);
 
         created.Should().BeFalse("an existing node was replaced");
         linked.Blob!.Id.Should().Be(original.Node.Blob.Id);
@@ -335,7 +383,7 @@ public sealed class BlobServiceTests
         var reference = await TestSupport.UploadAsync(harness, "/vol/b.bin", content);
 
         var (linked, created) = await harness.Namespace.LinkAsync(
-            VirtualPath.Parse("/vol/b.bin"), original.Node.Blob!.Sha256, content.Length, overwrite: true, ct);
+            VirtualPath.Parse("/vol/b.bin"), original.Node.Blob!.Sha256, content.Length, overwrite: true, mtime: null, contentType: null, ct);
 
         created.Should().BeFalse("nothing was created");
         linked.Node.Id.Should().Be(reference.Node.Node.Id);
@@ -465,7 +513,7 @@ public sealed class BlobServiceTests
         var nodesAtDelete = ObserveNodesWhenDeleting(harness, adapter, "vol/b.bin", "/vol/b.bin");
 
         var (linked, _) = await harness.Namespace.LinkAsync(
-            VirtualPath.Parse("/vol/b.bin"), original.Node.Blob!.Sha256, content.Length, overwrite: true, ct);
+            VirtualPath.Parse("/vol/b.bin"), original.Node.Blob!.Sha256, content.Length, overwrite: true, mtime: null, contentType: null, ct);
 
         nodesAtDelete.Should().ContainSingle().Which.BlobId.Should().Be(original.Node.Blob.Id);
         linked.Blob!.RefCount.Should().Be(2);
@@ -488,7 +536,7 @@ public sealed class BlobServiceTests
         harness.Index.TransactionsToSkipBeforeThrow = 1;
 
         var act = () => harness.Namespace.LinkAsync(
-            VirtualPath.Parse("/vol/b.bin"), original.Node.Blob!.Sha256, content.Length, overwrite: true, ct);
+            VirtualPath.Parse("/vol/b.bin"), original.Node.Blob!.Sha256, content.Length, overwrite: true, mtime: null, contentType: null, ct);
 
         await act.Should().ThrowAsync<InvalidOperationException>();
 

@@ -91,14 +91,6 @@ public static class ResumeState
         }
     }
 
-    /// <summary>The recorded session for this exact local file / destination pair, or null. Local paths are
-    /// compared the way the running OS compares them (case-insensitively on Windows).</summary>
-    public static ResumeEntry? Find(string path, string localPath, string remotePath, string server, long size, long mtimeUnixMs)
-    {
-        var entry = FindByTarget(path, localPath, remotePath, server);
-        return entry is not null && entry.Size == size && entry.MtimeUnixMs == mtimeUnixMs ? entry : null;
-    }
-
     /// <summary>The recorded session for this local file / destination pair regardless of the local file's
     /// current size or mtime, so a caller can tell a genuinely resumable session (matching content) apart
     /// from a stale one left over from content that has since changed — the latter still needs aborting on
