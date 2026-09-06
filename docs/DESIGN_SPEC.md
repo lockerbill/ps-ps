@@ -292,6 +292,8 @@ Sequence in `UploadService.PutAsync`:
 9. **Dedup**: if `dedup.mode == reference` and a blob with `(sha256, size)` exists whose partition is `active|readonly` → delete the temp object, release, create the node as a reference (`is_canonical = false`, `ref_count++`), return `201` (`200` if step 8 trashed a previous node).
 10. `MoveAsync(temp → final path)`; tx: create blob (`holder_node_id` = new node) + node (`is_canonical = true`), `used_bytes += size`, release reservation. Return `201` (`200` if step 8 trashed a previous node).
 
+The committer runs these checks in the order **7 → 9 → 8**, not the numbering above: the dedup decision (9) has to be made before the destination is overwritten (8), because when the destination shares its blob with the new content the overwrite is a reference removal rather than a trash, and running 8 first would drop the very reference 9 is about to reuse. The steps are otherwise independent, so the reordering changes nothing else.
+
 Steps 8–10 happen after the bytes are safely on the provider, so the only inconsistency window is: object at a temporary name with no index row. The `upload-cleanup` job (enqueued at startup, on schedule, and by rescan) deletes `.psps-upload-*` objects older than `upload.sessionTtl` that no `uploads` row references.
 
 Renames of the temporary object: native on LocalFs/Drive/OneDrive/Dropbox; on S3 the adapter's `MoveAsync` is `CopyObject` + `DeleteObject` up to 5 GiB and a multipart copy (`CreateMultipartUpload` + `UploadPartCopy` with 1 GiB ranges + `CompleteMultipartUpload`) above 5 GiB, so objects of any size can be renamed, trashed and promoted on S3 partitions.
@@ -316,6 +318,8 @@ Part sizes: REST fixed `part_size` per session. S3 clients choose their own size
 ### 6.3 Part buffer
 
 Directory `<dataDir>/partbuf/`. A `PartBufferService` tracks total bytes (persisted in `upload_parts` so it is correct after restart). Cleanup: on upload complete/abort, and on startup for sessions that no longer exist. Config `upload.partBufferBytes` (default 1 GiB); if the VPS disk is tiny set to 0 → strict ordering only (S3 clients then need concurrency 1). Sizing guidance: rclone's default is 4 concurrent 5 MiB parts per transfer and 4 transfers (80 MiB); the AWS CLI uses 10 × 8 MiB (80 MiB); 1 GiB comfortably covers several tools running at once with larger chunk sizes.
+
+When the budget is full, `PartOutOfOrder(nextPart)` names the head of the gap even though later parts are safely buffered, so a client obeying it literally resends from there. That is what FS §6.2 and ADR-0014 specify for REST, but S3's `SlowDown` means "retry *this* part" — a different contract. M5 must decide the S3 mapping deliberately rather than reusing the REST one.
 
 ### 6.4 Download
 

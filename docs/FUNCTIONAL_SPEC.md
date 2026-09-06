@@ -189,13 +189,13 @@ A REST resumable upload MAY omit `size`; single-shot uploads MUST send `Content-
 
 ### 6.2 Resumable upload (REST)
 
-1. `POST /v1/uploads` `{ "path": "...", "size": 123456789 | null, "sha256": "…"?, "contentType": "…"?, "mtime": "…"?, "partition": "…"?, "overwrite": true }` → `201` `{ "uploadId", "partSize", "nextPart": 1, "expiresAt" }`. `partSize` (default 32 MiB) is fixed for the session; every part except the last MUST be exactly `partSize` bytes.
+1. `POST /v1/uploads` `{ "path": "...", "size": 123456789 | null, "sha256": "…"?, "contentType": "…"?, "mtime": "…"?, "partition": "…"?, "overwrite": true }` → `201` `{ "uploadId", "partSize", "nextPart": 1, "expiresAt" }`. `partSize` (default 32 MiB) is fixed for the session; every part except the last MUST be exactly `partSize` bytes. `overwrite` defaults to **`false`**: beginning a resumable upload is a deliberate create, mirroring S3 `CreateMultipartUpload`. Single-shot `PUT /v1/files/content` (§6.1) overwrites by default unless `If-None-Match: *` is sent.
 2. `PUT /v1/uploads/{uploadId}/parts/{n}` with the part body (`Content-Length` required). Parts SHOULD be sent in order. A part that is not the next expected part is accepted only if the proxy has buffer budget (see DESIGN §6.3) — otherwise `409 PartOutOfOrder` with `nextPart`. Re-sending an already-received part with the same size and MD5 is idempotent (`200`); different content for an already-received part number is rejected with `400 InvalidPart`.
 3. `GET /v1/uploads/{uploadId}` → `{ nextPart, bytesReceived, partSize, expiresAt }` — used to resume after a client crash or network loss.
 4. `POST /v1/uploads/{uploadId}/complete` `{ "sha256": "…"? }` → `201` with the node JSON. Verifies the full-content SHA-256 against the one supplied at start or here; on mismatch the object is deleted from the provider and `422 ChecksumMismatch` is returned.
 5. `DELETE /v1/uploads/{uploadId}` aborts and releases provider resources.
 
-Sessions expire after `upload.sessionTtl` (default 24 h) of inactivity and are cleaned up by a job. Uploads survive proxy restarts.
+Sessions expire after `upload.sessionTtl` (default 24 h) of inactivity and are cleaned up by a job. Uploads survive proxy restarts, with one exception: if the proxy dies after a part reached the provider but before that part was recorded, the session can no longer be resumed and the next request returns `409 UploadCorrupted` (the session is torn down; the client starts a new upload). See DESIGN §6.2 and ADR-0017.
 
 ### 6.3 Download
 
@@ -209,13 +209,13 @@ The proxy computes SHA-256 and MD5 of every blob while streaming it in. `sha256`
 
 ## 7. Trash
 
-- Deleting a file, or overwriting it, moves the *previous* content to the trash rather than deleting it from the provider. Physically the object is moved to `<root>/.psps-trash/<nodeId>/<original name>` on the same partition, next to a small sidecar `<root>/.psps-trash/<nodeId>/.psps-meta.json` (`originalPath`, `reason`, `trashedAt`), so the provider UI shows it and a rescan can rebuild the trash entry with its original path.
+- Deleting a file, or overwriting it, moves the *previous* content to the trash rather than deleting it from the provider. Overwrite is therefore crash-safe: the previous content is in the trash **before** the new object is committed, so a failure at the commit seam can never destroy it. (Until trash lands in M6 this does not hold — see IMPLEMENTATION_PLAN M6.) Physically the object is moved to `<root>/.psps-trash/<nodeId>/<original name>` on the same partition, next to a small sidecar `<root>/.psps-trash/<nodeId>/.psps-meta.json` (`originalPath`, `reason`, `trashedAt`), so the provider UI shows it and a rescan can rebuild the trash entry with its original path.
 - A trash entry records `originalPath`, `trashedAt`, `reason` (`delete` | `overwrite` | `import-conflict`), size and partition. Trashed bytes still count against the partition's `usedBytes`.
 - With dedup (§8) a blob may be referenced by several trashed and live nodes; the physical object is deleted only when its **last** reference is purged. Until then, purging one trashed node just drops that reference (moving the object to another trashed node's slot if the purged one was holding it).
 - **Restore** — `POST /v1/trash/{id}/restore` `{ "toPath"?: "…" }` moves the content back to `originalPath` (or `toPath`). If the destination exists, restore fails with `409 Conflict` unless `overwrite: true` is sent, in which case the current content is trashed in turn.
 - **Purge** — `DELETE /v1/trash/{id}` deletes immediately; `POST /v1/trash/purge` `{ "olderThan": "P30D" }` bulk-purges. A scheduled job purges entries older than `trash.retention` (default 30 days).
 - **Permanent delete** — `DELETE /v1/files?path=&permanent=true` skips the trash. It requires `admin` scope.
-- **The complete list of code paths that delete an object from a provider** (everything else only moves or copies): trash purge and permanent delete of a last reference; discarding an upload temporary (`.psps-upload-*`) on abort, checksum mismatch, dedup hit, or expiry via the `upload-cleanup` job; deleting the source after a successful migration; deleting the source half of a copy+delete move on providers without native rename; and index snapshot retention. Rescan and scrub never delete anything (they may *enqueue* `upload-cleanup`).
+- **The complete list of code paths that delete an object from a provider** (everything else only moves or copies): trash purge and permanent delete of a last reference; discarding an upload temporary (`.psps-upload-*`) on abort, checksum mismatch, dedup hit, or expiry via the `upload-cleanup` job; cleaning up a brand-new object whose index commit failed after it had already been moved to its final path (`UploadCommitter.CommitNewObjectAsync`) — it is at its final name, not a `.psps-upload-*` one, so the previous bullet does not cover it; deleting the source after a successful migration; deleting the source half of a copy+delete move on providers without native rename; and index snapshot retention. Rescan and scrub never delete anything (they may *enqueue* `upload-cleanup`).
 - Listing: `GET /v1/trash?cursor=&limit=&pathPrefix=`.
 
 ---
@@ -224,7 +224,7 @@ The proxy computes SHA-256 and MD5 of every blob while streaming it in. `sha256`
 
 ### 8.1 Dedup (mode `reference`, default; `off` available)
 
-- When an upload completes and a live blob with the same `sha256` and `size` already exists on any *active or readonly* partition, the new node **references the existing blob** and the just-uploaded object is deleted from the provider. (The bytes still travel through the proxy once; dedup saves storage, not bandwidth.) Clients that know the hash up-front can avoid the transfer: `POST /v1/files/link` `{ "path", "sha256", "size" }` creates a node referencing an existing blob and returns `404 BlobNotFound` if there is none.
+- When an upload completes and a live blob with the same `sha256` and `size` already exists on any *active or readonly* partition, the new node **references the existing blob** and the just-uploaded object is deleted from the provider. (The bytes still travel through the proxy once; dedup saves storage, not bandwidth.) Clients that know the hash up-front can avoid the transfer: `POST /v1/files/link` `{ "path", "sha256", "size", "overwrite"?, "mtime"?, "contentType"? }` creates a node referencing an existing blob and returns `404 BlobNotFound` if there is none. `overwrite` (default `false`) is required to replace a live node at `path`. `mtime` and `contentType` are the new node's metadata; omitted, it inherits the canonical node's — clients that mirror a local file (`psps sync`) SHOULD send the local `mtime`, or every later run will see a mismatch and re-hash the file. Under `dedup.mode: off` no blob is ever reused, so `link` always returns `404 BlobNotFound` and the client uploads normally.
 - Each blob has exactly one **canonical node**: the node whose path is where the object physically lives on the provider. Additional nodes referencing the blob are *references*. `GET /v1/files/stat` reports `canonical: true|false` and `refCount`.
 - If the canonical node is deleted or trashed while other live references exist, ps-ps promotes another live reference to canonical by **moving the physical object to that reference's path** (a provider move, or copy+delete). Moving or renaming the canonical node moves the object with it and needs no promotion. If no live reference remains, the object goes to the trash normally and stays there until the last (trashed) reference is purged (§7).
 - Because references exist only in the index, a rescan-based rebuild recovers canonical files but not references. Index snapshots (§11) preserve them. This trade-off is recorded in ADR-0013; `dedup.mode: off` avoids it at the cost of duplicate storage.
@@ -301,7 +301,7 @@ Base path `/v1`. JSON request/response bodies, `application/json; charset=utf-8`
 | `GET /v1/files/stat?path=` | ro | Node metadata incl. partition, blob, `canonical`, `refCount`, `integrity`. |
 | `HEAD/GET /v1/files/content?path=` | ro | Download (§6.3). |
 | `PUT /v1/files/content?path=` | rw | Single-shot upload (§6.1). |
-| `POST /v1/files/link` | rw | Create node from an existing blob by hash (§8.1). |
+| `POST /v1/files/link` | rw | Create node from an existing blob by hash: `{ path, sha256, size, overwrite?, mtime?, contentType? }` (§8.1). `404 BlobNotFound` when nothing matches, including whenever `dedup.mode` is `off`. |
 | `POST /v1/files/move` `{from,to,overwrite?}` | rw | Move/rename file or folder. Returns node, or `202` + job for subtrees. |
 | `POST /v1/files/copy` `{from,to,overwrite?}` | rw | Copy file (dedup-aware) or folder subtree (`202` + job). |
 | `DELETE /v1/files?path=&recursive=&permanent=` | rw (`permanent` needs admin) | Delete to trash. |
@@ -387,7 +387,7 @@ REST errors return the appropriate HTTP status with:
 { "error": { "code": "InsufficientStorage", "message": "No partition can accept 5.2 GiB", "details": { "rejected": [ { "partition": "gdrive-bill", "reason": "free 1.1 GiB < 5.2 GiB" } ] }, "requestId": "01J…" } }
 ```
 
-Codes (non-exhaustive): `InvalidPath`, `NotFound`, `BlobNotFound`, `AlreadyExists`, `Conflict`, `PreconditionFailed`, `ChecksumMismatch`, `LengthRequired`, `PartOutOfOrder`, `InvalidPart`, `UploadExpired`, `InsufficientStorage`, `PartitionUnavailable`, `PartitionReadOnly`, `RuleValidation`, `Unauthorized`, `Forbidden`, `RateLimited`, `ProviderError` (with `provider`, `providerStatus`, `retryable`), `JobConflict` (e.g. draining a partition that is already draining), `Internal`.
+Codes (non-exhaustive): `InvalidPath`, `NotFound`, `BlobNotFound`, `AlreadyExists`, `Conflict`, `PreconditionFailed`, `ChecksumMismatch`, `LengthRequired`, `PartOutOfOrder`, `InvalidPart`, `UploadExpired`, `UploadCorrupted`, `InsufficientStorage`, `PartitionUnavailable`, `PartitionReadOnly`, `RuleValidation`, `Unauthorized`, `Forbidden`, `RateLimited`, `ProviderError` (with `provider`, `providerStatus`, `retryable`), `JobConflict` (e.g. draining a partition that is already draining), `Internal`.
 
 Every response carries `X-Request-Id`; every log line for that request carries the same id.
 
@@ -408,8 +408,8 @@ Jobs are visible via the API and CLI with `id`, `kind`, `status` (`queued` · `r
 | `psps serve [--data-dir] [--listen]` | Run server. |
 | `psps status [--integrity] [--jobs]` | Totals and partitions. |
 | `psps ls [-l] [-R] ps:/path` · `stat` · `cat` · `mkdir [-p]` · `mv` · `rm [-r] [--permanent]` | Namespace ops. |
-| `psps cp [-r] <src> <dst>` | Local⇄remote, remote⇄remote. Shows progress; uses resumable uploads above `singleShotMaxBytes`; `--partition` override; `--sha256` verify; resumes an interrupted upload if the same path/size is retried within the session TTL. |
-| `psps sync <src> <dst> [--delete] [--dry-run]` | One-way, hash+size+mtime based, local⇄remote. |
+| `psps cp [-r] <src> <dst>` | Local⇄remote, remote⇄remote. Shows progress; uses resumable uploads above `singleShotMaxBytes`; `--partition` override; `--sha256` verify; `--single-shot-max <bytes>` (or `PSPS_SINGLE_SHOT_MAX`) overrides the resumable threshold for this run; resumes an interrupted upload if the same path/size is retried within the session TTL. |
+| `psps sync <src> <dst> [--delete] [--dry-run]` | One-way, hash+size+mtime based, local⇄remote. `--delete` removes **files** only: an empty destination folder left behind by a deleted subtree is not removed. `--dry-run` prints `upload?` for a file that would be uploaded *or* linked, because only the server can tell the two apart. |
 | `psps partition add gdrive|s3|onedrive|dropbox|localfs --name <n> [...]` | OAuth providers: opens a browser (loopback redirect) or prints a device code. `s3`: `--endpoint --bucket --access-key --secret-key --capacity [--region --path-style]` (`--capacity` is required because buckets report no quota). `localfs`: `--path [--capacity]`. |
 | `psps partition list|show|set-state|drain|remove [--force]|rescan [--adopt-missing-as-deleted]|health|reauth|tag` | §4, §11. |
 | `psps rules list|edit|import <file>|export|test <path> [--size]` | `edit` opens `$EDITOR` on YAML and validates before saving. |
@@ -442,7 +442,7 @@ Sources in precedence order: runtime overrides stored in the index `settings` ta
 | `server.trustedProxies` | `[]` | Addresses allowed to set `X-Forwarded-*`. |
 | `s3.virtualHostBase` | unset | e.g. `s3.example.com` to enable `bucket.s3.example.com`. |
 | `upload.partSize` | 32 MiB | REST resumable part size. |
-| `upload.singleShotMaxBytes` | 256 MiB | CLI threshold. |
+| `upload.singleShotMaxBytes` | 256 MiB | CLI threshold. The CLI overrides it per run with `psps cp --single-shot-max <bytes>` or `PSPS_SINGLE_SHOT_MAX` (client-side env var, not a server setting). |
 | `upload.partBufferBytes` | 1 GiB | Disk budget for out-of-order parts. |
 | `upload.sessionTtl` | 24 h | |
 | `placement.defaultHeadroomPercent` / `defaultHeadroomBytes` | 2 / 512 MiB | |

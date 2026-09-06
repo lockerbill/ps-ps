@@ -88,7 +88,7 @@ Steps:
 3. Dedup ↔ trash interaction tests covering every case in DS §8.3 (holder promotion, restore as reference, restore as new canonical, purge of a holder with remaining references, last-reference purge deletes the object).
 4. CLI `trash list|restore|purge|delete`.
 
-Acceptance: FS §20 scenario 5 (with retention set to seconds in test config); trashed bytes counted in `used_bytes`; a folder delete of 5 000 files runs as a job that resumes correctly after a server restart mid-way (integration test disposes and recreates the factory).
+Acceptance: FS §20 scenario 5 (with retention set to seconds in test config); trashed bytes counted in `used_bytes`; **overwrite is crash-safe: the previous content is in the trash before the new object is committed**, so a failed index commit after the temp object has been moved into place can no longer destroy it (the M3 interim behaviour — carried from the M3 review, finding I6 — logs "object and index are inconsistent" and the old content is already gone); a folder delete of 5 000 files runs as a job that resumes correctly after a server restart mid-way (integration test disposes and recreates the factory).
 
 ## M7 — Google Drive adapter
 
