@@ -164,6 +164,53 @@ public sealed class UploadSessionServiceTests
     }
 
     [Fact]
+    public async Task Re_sending_a_buffered_part_identically_is_idempotent_and_does_not_double_count_the_budget()
+    {
+        using var harness = NewHarness(partSize: 4, out _);
+
+        // Exactly one part fits in the buffer: a resend that re-reserved the budget would be refused.
+        harness.Settings.Current.Upload.PartBufferBytes = 4;
+        var content = RandomNumberGenerator.GetBytes(8);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        (await WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8])).Buffered.Should().BeTrue();
+
+        var resend = await WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+        resend.Buffered.Should().BeTrue();
+        resend.PartNumber.Should().Be(2);
+        resend.NextPart.Should().Be(1, "the identical resend changed nothing");
+        resend.BytesReceived.Should().Be(0);
+        harness.PartBuffer.InflightBytes.Should().Be(0);
+
+        // And the buffered part still drains behind part 1 exactly once.
+        var first = await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
+        first.NextPart.Should().Be(3);
+        first.BytesReceived.Should().Be(8);
+
+        var outcome = await harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+        outcome.Node.Blob!.Sha256.Should().Be(Convert.ToHexStringLower(SHA256.HashData(content)));
+    }
+
+    [Fact]
+    public async Task Re_sending_a_buffered_part_with_different_content_is_rejected()
+    {
+        using var harness = NewHarness(partSize: 4, out _);
+        var content = RandomNumberGenerator.GetBytes(8);
+        var ct = TestContext.Current.CancellationToken;
+
+        var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
+        (await WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8])).Buffered.Should().BeTrue();
+
+        var act = () => WriteAsync(harness.Sessions, begun.UploadId, 2, "nope"u8.ToArray());
+        (await act.Should().ThrowAsync<InvalidPartException>()).Which.Code.Should().Be("InvalidPart");
+
+        // The buffer file still holds the bytes that were accepted first.
+        var buffered = await File.ReadAllBytesAsync(harness.PartBuffer.PathFor(begun.UploadId, 2), ct);
+        buffered.Should().Equal(content[4..8]);
+    }
+
+    [Fact]
     public async Task Completing_with_a_part_still_missing_asks_the_client_for_it()
     {
         using var harness = NewHarness(partSize: 4, out _);

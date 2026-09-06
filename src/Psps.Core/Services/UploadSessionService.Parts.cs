@@ -35,21 +35,39 @@ public sealed partial class UploadSessionService
 
         if (partNumber > row.NextPart)
         {
+            // A part ahead of next_part may ALREADY be buffered, and FS §6.2's "already received" rule covers
+            // a buffered part just as much as a forwarded one: it is in upload_parts, it counts against the
+            // budget and it will be forwarded verbatim. So an identical resend is idempotent (and must not
+            // rewrite the file or re-reserve the budget, which the persisted sum already counts) and different
+            // bytes are rejected — the same comparison the below-next_part arm makes.
+            var buffered = await FindPartAsync(row, partNumber, ct).ConfigureAwait(false);
+            if (buffered is not null)
+            {
+                return await ResendOutcomeAsync(row, buffered, content, ct).ConfigureAwait(false);
+            }
+
             return await BufferAsync(row, partNumber, content, length, ct).ConfigureAwait(false);
         }
 
-        return await ResendOutcomeAsync(row, partNumber, content, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>DS §6.2: a part number below <c>next_part</c> has already been received. An identical resend
-    /// (same size and MD5) is idempotent — clients retry after a dropped response — but different bytes are a
-    /// client bug we cannot honour, because the earlier ones are already forwarded and hashed.</summary>
-    private async Task<PartOutcome> ResendOutcomeAsync(Upload row, int partNumber, Stream content, CancellationToken ct)
-    {
-        var parts = await uploads.GetPartsAsync(row.Id, ct).ConfigureAwait(false);
-        var stored = parts.FirstOrDefault(p => p.PartNumber == partNumber)
+        var stored = await FindPartAsync(row, partNumber, ct).ConfigureAwait(false)
             ?? throw new InvalidPartException($"Part {partNumber} is not part of upload '{row.Id}'.");
 
+        return await ResendOutcomeAsync(row, stored, content, ct).ConfigureAwait(false);
+    }
+
+    private async Task<UploadPart?> FindPartAsync(Upload row, int partNumber, CancellationToken ct)
+    {
+        var parts = await uploads.GetPartsAsync(row.Id, ct).ConfigureAwait(false);
+        return parts.FirstOrDefault(p => p.PartNumber == partNumber);
+    }
+
+    /// <summary>DS §6.2: a part number that is already in <c>upload_parts</c> — forwarded, or buffered ahead of
+    /// the gap — has already been received. An identical resend (same size and MD5) is idempotent — clients
+    /// retry after a dropped response — but different bytes are a client bug we cannot honour, because a
+    /// forwarded part is already hashed and a buffered one is already accounted for.</summary>
+    private async Task<PartOutcome> ResendOutcomeAsync(Upload row, UploadPart stored, Stream content, CancellationToken ct)
+    {
+        var partNumber = stored.PartNumber;
         var (size, md5) = await DrainAndHashAsync(content, ct).ConfigureAwait(false);
 
         if (size != stored.Size || !string.Equals(md5, stored.Md5, StringComparison.OrdinalIgnoreCase))
