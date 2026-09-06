@@ -498,7 +498,8 @@ public abstract class StorageAdapterContractTests
 
     /// <summary>ADR-0017's crash window, at the adapter level: the provider holds one part more than the
     /// serialised state records. Resuming must survive that, and <see cref="IUploadSession.RewindAsync"/>
-    /// must discard the unrecorded part so the same part number can be re-sent with different bytes.</summary>
+    /// must discard the unrecorded part so the same part number can be re-sent with different bytes — really
+    /// discard them, which is why the re-sent part here is SHORTER than the one it replaces.</summary>
     [Fact]
     public async Task RewindAsync_to_an_earlier_part_boundary_drops_the_trailing_part()
     {
@@ -512,26 +513,50 @@ public abstract class StorageAdapterContractTests
             await session.WritePartAsync(i + 1, c, parts[i].Length, CancellationToken.None);
         }
 
+        var recorded = parts[0].Length + parts[1].Length;
         var serialized = session.Serialize();                       // index position: 2 parts
-        using (var c = new MemoryStream(parts[2]))
+
+        // The unrecorded part is deliberately the LONGER of the two candidates, and the part re-sent after
+        // the rewind is the shorter one: only a rewind that really shrinks the object — rather than one that
+        // merely moves a write cursor and lets the resend overwrite in place — can produce the expected
+        // bytes, because the resend is too short to cover what the discarded part left behind.
+        using (var c = new MemoryStream(parts[3]))
         {
-            await session.WritePartAsync(3, c, parts[2].Length, CancellationToken.None);   // "unrecorded" part
+            await session.WritePartAsync(3, c, parts[3].Length, CancellationToken.None);   // "unrecorded" part
         }
 
         await session.DisposeAsync();
 
-        await using var resumed = await adapter.ResumeUploadAsync(serialized, CancellationToken.None);
-        await resumed.RewindAsync(parts[0].Length + parts[1].Length, 3, CancellationToken.None);
-        resumed.BytesAccepted.Should().Be(parts[0].Length + parts[1].Length);
-        resumed.NextPartNumber.Should().Be(3);
-        using (var c = new MemoryStream(parts[3]))
+        var rewound = await adapter.ResumeUploadAsync(serialized, CancellationToken.None);
+        await rewound.RewindAsync(recorded, 3, CancellationToken.None);
+        rewound.BytesAccepted.Should().Be(recorded);
+        rewound.NextPartNumber.Should().Be(3);
+
+        // Released so the raw read below can observe the object: a session may hold the provider handle
+        // exclusively (LocalFs does).
+        await rewound.DisposeAsync();
+
+        // What the provider still holds must be exactly the recorded prefix — the rewind has to discard the
+        // trailing bytes, not just rewind a write position. Providers whose in-progress multipart object is
+        // not readable at the path yet (S3) return null and are covered by the resend below instead.
+        var afterRewind = await ReadRawAsync(path);
+        if (afterRewind is not null)
         {
-            await resumed.WritePartAsync(3, c, parts[3].Length, CancellationToken.None);
+            afterRewind.Length.Should().Be(recorded, "the rewind must shrink the object, not just move a cursor");
+        }
+
+        // Resuming the same recorded state again puts the session back where the rewind left it, and the
+        // second rewind is the idempotent no-op case (the provider already holds exactly that many bytes).
+        await using var resumed = await adapter.ResumeUploadAsync(serialized, CancellationToken.None);
+        await resumed.RewindAsync(recorded, 3, CancellationToken.None);
+        using (var c = new MemoryStream(parts[2]))
+        {
+            await resumed.WritePartAsync(3, c, parts[2].Length, CancellationToken.None);
         }
 
         var result = await resumed.CompleteAsync(new CompleteOptions(), CancellationToken.None);
 
-        var expected = parts[0].Concat(parts[1]).Concat(parts[3]).ToArray();
+        var expected = parts[0].Concat(parts[1]).Concat(parts[2]).ToArray();
         result.Size.Should().Be(expected.Length);
         result.Md5.Should().Be(Convert.ToHexStringLower(MD5.HashData(expected)));
         (await ReadRawAsync(path)).Should().Equal(expected);
