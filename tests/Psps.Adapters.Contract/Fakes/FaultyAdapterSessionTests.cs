@@ -58,6 +58,7 @@ public sealed class FaultyAdapterSessionTests
 
     [Theory]
     [InlineData(FaultyAdapter.OpWritePart)]
+    [InlineData(FaultyAdapter.OpRewind)]
     [InlineData(FaultyAdapter.OpComplete)]
     [InlineData(FaultyAdapter.OpAbort)]
     [InlineData(FaultyAdapter.OpSerialize)]
@@ -82,6 +83,9 @@ public sealed class FaultyAdapterSessionTests
                 case FaultyAdapter.OpWritePart:
                     await session.WritePartAsync(1, new MemoryStream([1, 2, 3]), 3, Ct);
                     break;
+                case FaultyAdapter.OpRewind:
+                    await session.RewindAsync(0, 1, Ct);
+                    break;
                 case FaultyAdapter.OpComplete:
                     await session.CompleteAsync(new CompleteOptions(), Ct);
                     break;
@@ -99,6 +103,7 @@ public sealed class FaultyAdapterSessionTests
 
         // The fault must look like a provider that never did the work, not one that did it and then failed.
         await inner.DidNotReceive().WritePartAsync(Arg.Any<int>(), Arg.Any<Stream>(), Arg.Any<long>(), Arg.Any<CancellationToken>());
+        await inner.DidNotReceive().RewindAsync(Arg.Any<long>(), Arg.Any<int>(), Arg.Any<CancellationToken>());
         await inner.DidNotReceive().CompleteAsync(Arg.Any<CompleteOptions>(), Arg.Any<CancellationToken>());
         await inner.DidNotReceive().AbortAsync(Arg.Any<CancellationToken>());
         inner.DidNotReceive().Serialize();

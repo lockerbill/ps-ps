@@ -45,17 +45,18 @@ internal sealed class LocalFsUploadSession : IUploadSession
         return new LocalFsUploadSession(osPath, path, fileStream, 0, 1, new IncrementalMd5());
     }
 
-    /// <summary>Re-opens the file for append and validates the resumed state against it:
-    /// <paramref name="bytesAccepted"/> must equal the file's actual length (a mismatch means the
-    /// on-disk object and the persisted session state disagree — e.g. a partial write that never
-    /// completed — and resuming would corrupt the hash), and the exported MD5 state must import
-    /// cleanly.</summary>
+    /// <summary>Re-opens the file for append and validates the resumed state against it. The file may be
+    /// LONGER than <paramref name="bytesAccepted"/> — that is ADR-0017's crash window, a part that reached
+    /// the provider before the transaction recording it committed — and the caller straightens it out with
+    /// <see cref="RewindAsync"/>. A file SHORTER than the recorded state is unrecoverable: the running MD5
+    /// already covers bytes the file no longer has, so resuming would corrupt the hash. The exported MD5
+    /// state must also import cleanly.</summary>
     public static LocalFsUploadSession Resume(string osPath, ProviderPath path, long bytesAccepted, int nextPartNumber, string md5Base64)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(osPath) ?? Path.GetPathRoot(osPath) ?? osPath);
         var fileStream = new FileStream(osPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
 
-        if (fileStream.Length != bytesAccepted)
+        if (fileStream.Length < bytesAccepted)
         {
             fileStream.Dispose();
             throw new StorageException("localfs", "upload state does not match the file");
@@ -152,6 +153,33 @@ internal sealed class LocalFsUploadSession : IUploadSession
         BytesAccepted += written;
         NextPartNumber++;
         return new PartResult(partNumber, written, null);
+    }
+
+    /// <summary>Truncates the file back to <paramref name="bytesAccepted"/> (ADR-0017). The MD5 state is
+    /// never rewound and never needs to be: the serialised state carries the digest as of the last
+    /// <see cref="Serialize"/>, and Core serialises in the same transaction that records the part, so the
+    /// imported MD5 is exactly at <paramref name="bytesAccepted"/> — this only drops bytes written after
+    /// that point.</summary>
+    public Task RewindAsync(long bytesAccepted, int nextPartNumber, CancellationToken ct)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(bytesAccepted);
+        EnsureOpen();
+        ct.ThrowIfCancellationRequested();
+
+        if (bytesAccepted > _fileStream!.Length)
+        {
+            throw new StorageException("localfs", "upload state is ahead of the file");
+        }
+
+        LocalFsErrors.Wrap(() =>
+        {
+            _fileStream!.SetLength(bytesAccepted);
+            _fileStream.Position = bytesAccepted;
+        });
+
+        BytesAccepted = bytesAccepted;
+        NextPartNumber = nextPartNumber;
+        return Task.CompletedTask;
     }
 
     public Task<PutResult> CompleteAsync(CompleteOptions options, CancellationToken ct)

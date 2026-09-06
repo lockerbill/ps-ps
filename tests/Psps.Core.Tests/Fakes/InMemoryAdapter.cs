@@ -196,7 +196,9 @@ public sealed class InMemoryAdapter : IStorageAdapter
         var path = ProviderPath.Parse(state.Path);
         Record($"resume-upload {path}");
 
-        if (!_objects.TryGetValue(path.Value, out var data) || data.Length != state.Bytes)
+        // The object may hold MORE than the state records — ADR-0017's crash window, straightened out by the
+        // caller with RewindAsync. Fewer bytes than the state records is unrecoverable.
+        if (!_objects.TryGetValue(path.Value, out var data) || data.Length < state.Bytes)
         {
             throw new StorageException("fake", "upload state does not match the object.");
         }
@@ -374,6 +376,26 @@ public sealed class InMemoryAdapter : IStorageAdapter
             BytesAccepted += data.Length;
             NextPartNumber++;
             return new PartResult(partNumber, data.Length, null);
+        }
+
+        /// <summary>Drops everything the object holds past <paramref name="bytesAccepted"/> (ADR-0017). The MD5
+        /// state needs no rewind: it was imported from the serialised state, which is exactly the position
+        /// being rewound to.</summary>
+        public Task RewindAsync(long bytesAccepted, int nextPartNumber, CancellationToken ct)
+        {
+            EnsureOpen();
+            adapter.Record($"rewind {path}@{bytesAccepted}");
+
+            var existing = adapter._objects.GetValueOrDefault(path.Value, []);
+            if (bytesAccepted > existing.Length)
+            {
+                throw new StorageException("fake", "upload state is ahead of the object.");
+            }
+
+            adapter._objects[path.Value] = existing[..(int)bytesAccepted];
+            BytesAccepted = bytesAccepted;
+            NextPartNumber = nextPartNumber;
+            return Task.CompletedTask;
         }
 
         public Task<PutResult> CompleteAsync(CompleteOptions options, CancellationToken ct)

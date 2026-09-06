@@ -195,7 +195,7 @@ A REST resumable upload MAY omit `size`; single-shot uploads MUST send `Content-
 4. `POST /v1/uploads/{uploadId}/complete` `{ "sha256": "…"? }` → `201` with the node JSON. Verifies the full-content SHA-256 against the one supplied at start or here; on mismatch the object is deleted from the provider and `422 ChecksumMismatch` is returned.
 5. `DELETE /v1/uploads/{uploadId}` aborts and releases provider resources.
 
-Sessions expire after `upload.sessionTtl` (default 24 h) of inactivity and are cleaned up by a job. Uploads survive proxy restarts, with one exception: if the proxy dies after a part reached the provider but before that part was recorded, the session can no longer be resumed and the next request returns `409 UploadCorrupted` (the session is torn down; the client starts a new upload). See DESIGN §6.2 and ADR-0017.
+Sessions expire after `upload.sessionTtl` (default 24 h) of inactivity and are cleaned up by a job. Uploads survive proxy restarts: if the proxy dies after a part reached the provider but before that part was recorded, resuming rewinds the provider session back to the last recorded part and the client simply re-sends that one part. Only a provider object that has lost bytes the proxy already hashed is unrecoverable — then the session is torn down and the next request returns `409 UploadCorrupted` (the client starts a new upload). See DESIGN §6.2 and ADR-0017.
 
 ### 6.3 Download
 

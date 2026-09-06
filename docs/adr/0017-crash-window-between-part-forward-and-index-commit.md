@@ -1,6 +1,9 @@
 # ADR-0017: A crash between forwarding a part and committing its row ends the upload session
 
-Date: 2026-09-06 · Status: accepted
+Date: 2026-09-06 · Status: Superseded (M4) — closed by `IUploadSession.RewindAsync`
+
+> M4.1 added `IUploadSession.RewindAsync(bytesAccepted, nextPartNumber, ct)` and `UploadSessionService.ResumeAsync` now calls it with `bytes_received`/`next_part` right after `ResumeUploadAsync`, so a resumed session is put back on the recorded boundary instead of being abandoned.
+> The fail-closed decision below still stands for the case a rewind cannot fix — a provider object *shorter* than the row — which is still `409 UploadCorrupted`; a crash in the forward/commit window now costs one resent part.
 
 ## Context
 
@@ -22,5 +25,5 @@ The limitation is written into DS §6.2, and DS §4.1's "resumable until it expi
 
 - No silent corruption: a hash is never committed over bytes it did not observe. That property is preserved unconditionally, which is why fail-closed is the right default even though it is expensive.
 - The cost of a crash in the window is the whole transfer, not one part. Until M4 that is a known, documented limitation rather than an accident.
-- `UploadSessionServiceTests.A_crash_between_a_part_reaching_the_provider_and_its_row_commit_makes_the_session_unresumable` drives the real sequence, so the behaviour cannot change without a test saying so.
-- M4 replaces this with `ResumeUploadAsync` rewinding to `bytes_received`, after which the session survives the window and only the unrecorded part is resent.
+- `UploadSessionServiceTests.A_crash_between_a_part_reaching_the_provider_and_its_row_commit_costs_only_that_part` drives the real sequence (in M3 it asserted the teardown; since M4.1 it asserts the resume), so the behaviour cannot change without a test saying so.
+- M4 replaced this with a rewind to `bytes_received` on resume, after which the session survives the window and only the unrecorded part is resent. The adapter contract suite covers it with `RewindAsync_to_an_earlier_part_boundary_drops_the_trailing_part` and `RewindAsync_beyond_what_the_provider_holds_throws_StorageException`.

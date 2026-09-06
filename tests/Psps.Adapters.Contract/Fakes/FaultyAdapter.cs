@@ -38,6 +38,7 @@ public sealed class FaultyAdapter(IStorageAdapter inner, FaultyAdapterSettings? 
     public const string OpBeginUpload = "beginUpload";
     public const string OpResumeUpload = "resumeUpload";
     public const string OpWritePart = "writePart";
+    public const string OpRewind = "rewind";
     public const string OpComplete = "complete";
     public const string OpAbort = "abort";
     public const string OpSerialize = "serialize";
@@ -119,7 +120,7 @@ public sealed class FaultyAdapter(IStorageAdapter inner, FaultyAdapterSettings? 
 
     /// <summary>The session is wrapped too, so a multipart upload can be broken part-way through and not
     /// only at the moment it is opened: every call on the returned <see cref="IUploadSession"/> goes through
-    /// the same injector under the <c>writePart</c>/<c>complete</c>/<c>abort</c>/<c>serialize</c> ops.</summary>
+    /// the same injector under the <c>writePart</c>/<c>rewind</c>/<c>complete</c>/<c>abort</c>/<c>serialize</c> ops.</summary>
     public async Task<IUploadSession> BeginUploadAsync(ProviderPath path, long? totalLength, PutOptions options, CancellationToken ct)
     {
         await GateAsync(OpBeginUpload, path, ct).ConfigureAwait(false);
@@ -185,7 +186,7 @@ public sealed class FaultyAdapter(IStorageAdapter inner, FaultyAdapterSettings? 
     /// <summary>Decorator over the <see cref="IUploadSession"/> the inner adapter hands back, sharing the
     /// adapter's <see cref="FaultyAdapterSettings"/> so a test breaks a session with the same
     /// <see cref="FaultyAdapterControl"/> handle it uses for everything else. Ops: <c>writePart</c>,
-    /// <c>complete</c>, <c>abort</c>, <c>serialize</c>; the path is always null (a session has no path of its
+    /// <c>rewind</c>, <c>complete</c>, <c>abort</c>, <c>serialize</c>; the path is always null (a session has no path of its
     /// own — the one it was opened on went through <c>beginUpload</c>).</summary>
     private sealed class FaultySession(IUploadSession inner, FaultyAdapterSettings settings) : IUploadSession
     {
@@ -199,6 +200,12 @@ public sealed class FaultyAdapter(IStorageAdapter inner, FaultyAdapterSettings? 
         {
             await GateAsync(settings, OpWritePart, null, ct).ConfigureAwait(false);
             return await inner.WritePartAsync(partNumber, content, length, ct).ConfigureAwait(false);
+        }
+
+        public async Task RewindAsync(long bytesAccepted, int nextPartNumber, CancellationToken ct)
+        {
+            await GateAsync(settings, OpRewind, null, ct).ConfigureAwait(false);
+            await inner.RewindAsync(bytesAccepted, nextPartNumber, ct).ConfigureAwait(false);
         }
 
         public async Task<PutResult> CompleteAsync(CompleteOptions options, CancellationToken ct)

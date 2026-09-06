@@ -434,11 +434,33 @@ public abstract class StorageAdapterContractTests
         Encoding.UTF8.GetBytes("the fourth and final part, written after resume"),
     ];
 
+    /// <summary>Providers that reject small non-final multipart parts (S3: 5 MiB) override this; the resumable round-trip
+    /// pads parts 1–3 to at least this size. 0 = no padding.</summary>
+    protected virtual int MinNonFinalPartSize => 0;
+
+    /// <summary><see cref="ResumableParts"/> grown to whatever the provider's minimum non-final part size demands.
+    /// The odd tail is kept at the end of every padded part, so the block-boundary property above survives.</summary>
+    protected byte[][] ResumablePartsForProvider() => MinNonFinalPartSize == 0
+        ? ResumableParts
+        : [.. ResumableParts.Select((p, i) => i < 3 ? Pad(p, MinNonFinalPartSize) : p)];
+
+    private static byte[] Pad(byte[] tail, int min)
+    {
+        var filler = new byte[min];
+        for (var i = 0; i < min; i++)
+        {
+            filler[i] = (byte)((i * 31) + 7);
+        }
+
+        return [.. filler, .. tail];
+    }
+
     [Fact]
     public async Task Resumable_upload_round_trips_through_serialize_and_resume_with_correct_md5_and_size()
     {
+        var parts = ResumablePartsForProvider();
         var path = UniquePath("resumable.bin");
-        var totalLength = ResumableParts.Sum(p => p.Length);
+        var totalLength = parts.Sum(p => (long)p.Length);
         string serialized;
 
         await using (var adapter = await CreateAdapterAsync())
@@ -446,8 +468,8 @@ public abstract class StorageAdapterContractTests
             var session = await adapter.BeginUploadAsync(path, totalLength, new PutOptions(), CancellationToken.None);
             for (var i = 0; i < 3; i++)
             {
-                using var content = new MemoryStream(ResumableParts[i]);
-                await session.WritePartAsync(i + 1, content, ResumableParts[i].Length, CancellationToken.None);
+                using var content = new MemoryStream(parts[i]);
+                await session.WritePartAsync(i + 1, content, parts[i].Length, CancellationToken.None);
             }
 
             serialized = session.Serialize();
@@ -458,20 +480,81 @@ public abstract class StorageAdapterContractTests
         await using var resumedSession = await resumedAdapter.ResumeUploadAsync(serialized, CancellationToken.None);
         resumedSession.NextPartNumber.Should().Be(4);
 
-        using (var content = new MemoryStream(ResumableParts[3]))
+        using (var content = new MemoryStream(parts[3]))
         {
-            await resumedSession.WritePartAsync(4, content, ResumableParts[3].Length, CancellationToken.None);
+            await resumedSession.WritePartAsync(4, content, parts[3].Length, CancellationToken.None);
         }
 
         var result = await resumedSession.CompleteAsync(new CompleteOptions(), CancellationToken.None);
 
-        var expectedMd5 = Convert.ToHexStringLower(MD5.HashData(ResumableParts.SelectMany(p => p).ToArray()));
+        var expectedMd5 = Convert.ToHexStringLower(MD5.HashData(parts.SelectMany(p => p).ToArray()));
         result.Md5.Should().Be(expectedMd5);
         result.Size.Should().Be(totalLength);
 
         var stat = await resumedAdapter.StatAsync(path, CancellationToken.None);
         stat.Should().NotBeNull();
         stat!.Size.Should().Be(totalLength);
+    }
+
+    /// <summary>ADR-0017's crash window, at the adapter level: the provider holds one part more than the
+    /// serialised state records. Resuming must survive that, and <see cref="IUploadSession.RewindAsync"/>
+    /// must discard the unrecorded part so the same part number can be re-sent with different bytes.</summary>
+    [Fact]
+    public async Task RewindAsync_to_an_earlier_part_boundary_drops_the_trailing_part()
+    {
+        var parts = ResumablePartsForProvider();
+        var path = UniquePath("rewind.bin");
+        await using var adapter = await CreateAdapterAsync();
+        var session = await adapter.BeginUploadAsync(path, parts.Sum(p => (long)p.Length), new PutOptions(), CancellationToken.None);
+        for (var i = 0; i < 2; i++)
+        {
+            using var c = new MemoryStream(parts[i]);
+            await session.WritePartAsync(i + 1, c, parts[i].Length, CancellationToken.None);
+        }
+
+        var serialized = session.Serialize();                       // index position: 2 parts
+        using (var c = new MemoryStream(parts[2]))
+        {
+            await session.WritePartAsync(3, c, parts[2].Length, CancellationToken.None);   // "unrecorded" part
+        }
+
+        await session.DisposeAsync();
+
+        await using var resumed = await adapter.ResumeUploadAsync(serialized, CancellationToken.None);
+        await resumed.RewindAsync(parts[0].Length + parts[1].Length, 3, CancellationToken.None);
+        resumed.BytesAccepted.Should().Be(parts[0].Length + parts[1].Length);
+        resumed.NextPartNumber.Should().Be(3);
+        using (var c = new MemoryStream(parts[3]))
+        {
+            await resumed.WritePartAsync(3, c, parts[3].Length, CancellationToken.None);
+        }
+
+        var result = await resumed.CompleteAsync(new CompleteOptions(), CancellationToken.None);
+
+        var expected = parts[0].Concat(parts[1]).Concat(parts[3]).ToArray();
+        result.Size.Should().Be(expected.Length);
+        result.Md5.Should().Be(Convert.ToHexStringLower(MD5.HashData(expected)));
+        (await ReadRawAsync(path)).Should().Equal(expected);
+    }
+
+    [Fact]
+    public async Task RewindAsync_beyond_what_the_provider_holds_throws_StorageException()
+    {
+        var parts = ResumablePartsForProvider();
+        var path = UniquePath("rewind-short.bin");
+        await using var adapter = await CreateAdapterAsync();
+        var session = await adapter.BeginUploadAsync(path, parts.Sum(p => (long)p.Length), new PutOptions(), CancellationToken.None);
+        using (var c = new MemoryStream(parts[0]))
+        {
+            await session.WritePartAsync(1, c, parts[0].Length, CancellationToken.None);
+        }
+
+        var serialized = session.Serialize();
+        await session.DisposeAsync();
+        await using var resumed = await adapter.ResumeUploadAsync(serialized, CancellationToken.None);
+        var act = async () => await resumed.RewindAsync(parts[0].Length + 1, 2, CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageException>();
     }
 
     [Fact]
@@ -494,21 +577,22 @@ public abstract class StorageAdapterContractTests
     [Fact]
     public async Task ResumeUploadAsync_with_tampered_bytes_value_throws_StorageException()
     {
+        var parts = ResumablePartsForProvider();
         await using var adapter = await CreateAdapterAsync();
         var path = UniquePath("resumable-tampered.bin");
 
-        var session = await adapter.BeginUploadAsync(path, ResumableParts[0].Length, new PutOptions(), CancellationToken.None);
-        using (var content = new MemoryStream(ResumableParts[0]))
+        var session = await adapter.BeginUploadAsync(path, parts[0].Length, new PutOptions(), CancellationToken.None);
+        using (var content = new MemoryStream(parts[0]))
         {
-            await session.WritePartAsync(1, content, ResumableParts[0].Length, CancellationToken.None);
+            await session.WritePartAsync(1, content, parts[0].Length, CancellationToken.None);
         }
 
         var serialized = session.Serialize();
         await session.DisposeAsync();
 
         var tampered = serialized.Replace(
-            $"\"bytes\":{ResumableParts[0].Length}",
-            $"\"bytes\":{ResumableParts[0].Length + 1}",
+            $"\"bytes\":{parts[0].Length}",
+            $"\"bytes\":{parts[0].Length + 1}",
             StringComparison.Ordinal);
         tampered.Should().NotBe(serialized, "the test fixture must actually change the bytes field");
 

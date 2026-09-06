@@ -536,8 +536,9 @@ public sealed class UploadSessionServiceTests
         var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
         await WriteAsync(harness.Sessions, begun.UploadId, 1, content[0..4]);
 
-        // The crash window of DS §6.2: the provider has fewer (or more) bytes than the row says were
-        // forwarded, so the running hash could never match the object.
+        // The provider holds FEWER bytes than the row says were forwarded. Unlike the crash window of DS §6.2
+        // (provider ahead of the row, rewound on resume) this is unrecoverable: the running hash already
+        // covers bytes the object no longer has, and nothing can put them back.
         adapter.OverwriteObjectBytes(ProviderPath.Parse(harness.Index.Uploads[begun.UploadId].TempPath), [1, 2, 3]);
 
         var act = () => WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
@@ -550,11 +551,14 @@ public sealed class UploadSessionServiceTests
     }
 
     [Fact]
-    public async Task A_crash_between_a_part_reaching_the_provider_and_its_row_commit_makes_the_session_unresumable()
+    public async Task A_crash_between_a_part_reaching_the_provider_and_its_row_commit_costs_only_that_part()
     {
         using var harness = NewHarness(partSize: 4, out var partition);
         var adapter = harness.AdapterFor(partition);
         var content = RandomNumberGenerator.GetBytes(12);
+        // Deliberately different bytes for the part that never got recorded, so the resend below can only
+        // pass if it really replaced what the provider already held.
+        var unrecorded = content[4..8].Select(b => (byte)~b).ToArray();
         var ct = TestContext.Current.CancellationToken;
 
         var begun = await harness.Sessions.BeginAsync(BeginRequest(content.Length), ct);
@@ -564,7 +568,7 @@ public sealed class UploadSessionServiceTests
         // adapter call is deliberately outside the transaction) and the process then dies before the
         // upload_parts / uploads transaction commits.
         harness.Index.ThrowOnNextTransaction = new InvalidOperationException("the process died here");
-        var crashed = () => WriteAsync(harness.Sessions, begun.UploadId, 2, content[4..8]);
+        var crashed = () => WriteAsync(harness.Sessions, begun.UploadId, 2, unrecorded);
         await crashed.Should().ThrowAsync<InvalidOperationException>();
 
         var row = harness.Index.Uploads[begun.UploadId];
@@ -572,18 +576,23 @@ public sealed class UploadSessionServiceTests
         row.BytesReceived.Should().Be(4);
         adapter.Objects[row.TempPath].Should().HaveCount(8, "but the provider did");
 
-        // Restart: a fresh service over the same index and adapters, i.e. what the next process sees. The
-        // recorded state can no longer describe the object, so the session is torn down and the client is
-        // told to start again. M4 closes this window with a rewind-to-recorded-bytes affordance on
-        // IUploadSession (ADR-0017).
+        // Restart: a fresh service over the same index and adapters, i.e. what the next process sees. ADR-0017
+        // is closed by IUploadSession.RewindAsync: ResumeAsync rewinds the provider session back to the row's
+        // bytes_received, the unrecorded part is discarded, and the client simply re-sends part 2.
         var restarted = harness.NewSessionService();
-        var act = () => WriteAsync(restarted, begun.UploadId, 2, content[4..8]);
+        (await WriteAsync(restarted, begun.UploadId, 2, content[4..8])).NextPart.Should().Be(3);
+        (await WriteAsync(restarted, begun.UploadId, 3, content[8..12])).BytesReceived.Should().Be(12);
 
-        (await act.Should().ThrowAsync<UploadCorruptedException>()).Which.Code.Should().Be("UploadCorrupted");
+        var outcome = await restarted.CompleteAsync(begun.UploadId, null, ct);
+
+        // The running hash never saw the discarded bytes, so it is the hash of the content the client sent.
+        outcome.Node.Blob!.Sha256.Should().Be(Convert.ToHexStringLower(SHA256.HashData(content)));
+        outcome.Node.Node.Size.Should().Be(12);
+        adapter.Objects[ProviderFilePath].Should().Equal(content);
         harness.Index.Uploads.Should().BeEmpty();
         harness.Index.Reservations.Should().BeEmpty();
         partition.ReservedBytes.Should().Be(0);
-        adapter.Objects.Should().BeEmpty("the temp object goes with the session");
+        partition.UsedBytes.Should().Be(12);
     }
 
     [Fact]

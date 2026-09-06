@@ -18,4 +18,4 @@ Decisions from the design interview of 2026-09-03. Add new ADRs with the next nu
 - [ADR-0014: Bounded disk buffer for out-of-order multipart parts](0014-bounded-part-buffer-for-out-of-order-multipart.md)
 - [ADR-0015: ICU globalization is required because NFC normalisation needs it](0015-icu-required-for-nfc-normalisation.md)
 - [ADR-0016: Adapters report which hash a provider hash is](0016-provider-hash-kind-on-adapter-results.md)
-- [ADR-0017: A crash between forwarding a part and committing its row ends the upload session](0017-crash-window-between-part-forward-and-index-commit.md)
+- [ADR-0017: A crash between forwarding a part and committing its row ends the upload session](0017-crash-window-between-part-forward-and-index-commit.md) — superseded in M4 by `IUploadSession.RewindAsync`

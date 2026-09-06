@@ -420,15 +420,28 @@ public sealed partial class UploadSessionService(
         await partitions.GetByIdAsync(row.PartitionId, ct).ConfigureAwait(false)
         ?? throw new NotFoundException($"Partition '{row.PartitionId}' for upload '{row.Id}' no longer exists.");
 
-    /// <summary>Re-hydrates the provider session for <paramref name="row"/>. An adapter that refuses the
-    /// persisted state (the object it names is gone, or its length no longer matches the bytes the row says
-    /// were forwarded — the crash window between a forwarded part and its committed row) means this upload
-    /// can never be finished: it is torn down and the client is told to start again.</summary>
+    /// <summary>Re-hydrates the provider session for <paramref name="row"/> and rewinds it to the position the
+    /// index records. The rewind is what closes ADR-0017's crash window: a part that reached the provider
+    /// before the transaction recording it committed leaves the object ahead of the row, and
+    /// <see cref="IUploadSession.RewindAsync"/> discards it so only that one part is re-sent. An adapter that
+    /// refuses the persisted state, or cannot reach the recorded position (the object is gone, or holds fewer
+    /// bytes than the row says were forwarded), means this upload can never be finished: it is torn down and
+    /// the client is told to start again.</summary>
     private async Task<IUploadSession> ResumeAsync(Upload row, IStorageAdapter adapter, CancellationToken ct)
     {
         try
         {
-            return await adapter.ResumeUploadAsync(row.ProviderSessionJson, ct).ConfigureAwait(false);
+            var session = await adapter.ResumeUploadAsync(row.ProviderSessionJson, ct).ConfigureAwait(false);
+            try
+            {
+                await session.RewindAsync(row.BytesReceived, row.NextPart, ct).ConfigureAwait(false);
+                return session;
+            }
+            catch
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
         }
         catch (StorageException ex) when (ex is not (StorageAuthException
             or StorageRateLimitedException
