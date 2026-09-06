@@ -54,7 +54,7 @@ public sealed class PartitionsApiTests : IAsyncLifetime
         using var client = _factory.CreateClient();
 
         using var response = await client
-            .PostAsJsonAsync("/v1/partitions", new { name = "s3-partition", provider = "s3", config = new { } }, ct);
+            .PostAsJsonAsync("/v1/partitions", new { name = "od-partition", provider = "onedrive", config = new { } }, ct);
 
         response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
         var envelope = await Envelope.ReadAsync(response, ct);
