@@ -95,14 +95,23 @@ public static class ResumeState
     /// compared the way the running OS compares them (case-insensitively on Windows).</summary>
     public static ResumeEntry? Find(string path, string localPath, string remotePath, string server, long size, long mtimeUnixMs)
     {
+        var entry = FindByTarget(path, localPath, remotePath, server);
+        return entry is not null && entry.Size == size && entry.MtimeUnixMs == mtimeUnixMs ? entry : null;
+    }
+
+    /// <summary>The recorded session for this local file / destination pair regardless of the local file's
+    /// current size or mtime, so a caller can tell a genuinely resumable session (matching content) apart
+    /// from a stale one left over from content that has since changed — the latter still needs aborting on
+    /// the server before it is replaced (FS §6.2: an abandoned session must not sit on its reservation and
+    /// provider temp object until the 24 h TTL reaps it).</summary>
+    public static ResumeEntry? FindByTarget(string path, string localPath, string remotePath, string server)
+    {
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
         return Load(path).FirstOrDefault(e =>
             string.Equals(e.LocalPath, localPath, comparison) &&
             string.Equals(e.RemotePath, remotePath, StringComparison.Ordinal) &&
-            string.Equals(e.Server, server, StringComparison.Ordinal) &&
-            e.Size == size &&
-            e.MtimeUnixMs == mtimeUnixMs);
+            string.Equals(e.Server, server, StringComparison.Ordinal));
     }
 
     /// <summary>Adds <paramref name="entry"/>, replacing any entry for the same local file / destination pair.</summary>

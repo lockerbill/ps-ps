@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using FluentAssertions;
@@ -133,6 +134,8 @@ public sealed class ResumableCpTests : IAsyncLifetime
         await runner.RunAsync(interrupt.Token, "cp", "--single-shot-max", "1MiB", localFile, "ps:/vol/changed.bin");
         firstRecorder.Parts.Should().Equal([1, 2]);
 
+        var abandonedEntry = ResumeState.Load(runner.ResumeStatePath).Should().ContainSingle().Subject;
+
         // Same name, different content and length: the recorded session describes bytes that no longer exist,
         // so it must be dropped rather than resumed on top of the old ones.
         var payload = TestData.RandomBytes(FileSize + 4096, seed: 35);
@@ -149,6 +152,22 @@ public sealed class ResumableCpTests : IAsyncLifetime
 
         using var raw = _factory.CreateClient();
         (await raw.GetBytesAsync("/vol/changed.bin", ct)).Should().Equal(payload);
+
+        // The abandoned session must be aborted, not merely forgotten client-side: its reservation and
+        // provider temp object would otherwise sit until the 24 h TTL reaps them (task-6-report.md fix
+        // round 1, Finding 1).
+        using var listResponse = await raw.GetAsync("/v1/uploads?all=true", ct);
+        listResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        var items = (await listResponse.JsonAsync(ct)).GetProperty("items").EnumerateArray()
+            .Select(i => i.GetProperty("uploadId").GetString())
+            .ToList();
+        items.Should().NotContain(abandonedEntry.UploadId, "the abandoned session should have been aborted, not left to expire");
+
+        using var partitionResponse = await raw.GetAsync("/v1/partitions/local-1", ct);
+        partitionResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await partitionResponse.JsonAsync(ct)).GetProperty("reservedBytes").GetInt64().Should().Be(
+            0,
+            "the second (completed) upload released its own reservation and the first (aborted) one should not still hold its reservation either");
     }
 
     private CliRunner NewRunner(PartRecorder recorder, string? resumeStatePath = null) =>

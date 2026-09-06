@@ -1,6 +1,7 @@
 using System.CommandLine;
 using System.Globalization;
 using System.Security.Cryptography;
+using Psps.Cli;
 using Psps.Client;
 using Psps.Core.Paths;
 using Psps.Core.Placement;
@@ -19,12 +20,12 @@ internal sealed record UploadTarget(string? Partition, long SingleShotMaxBytes, 
 /// temp file: the download response stream is passed straight into the upload as its content.</summary>
 public static class CpCommand
 {
-    private const int BufferSize = 81920;
+    /// <summary>Shared with <see cref="ResumableUpload"/>, which opens the same local file to stream parts
+    /// off it.</summary>
+    internal const int BufferSize = 81920;
 
     /// <summary>FS §17 / <c>upload.singleShotMaxBytes</c>: 256 MiB, applied client-side.</summary>
     private const long DefaultSingleShotMaxBytes = 256L * 1024 * 1024;
-
-    private static readonly TimeSpan ProgressInterval = TimeSpan.FromMilliseconds(200);
 
     public static Command Build(CliContext ctx)
     {
@@ -141,7 +142,7 @@ public static class CpCommand
         var length = new FileInfo(localPath).Length;
 
         return length > options.SingleShotMaxBytes
-            ? await UploadResumableAsync(ctx, client, localPath, target, options, sha256, length, ct).ConfigureAwait(false)
+            ? await ResumableUpload.UploadResumableAsync(ctx, client, localPath, target, options, sha256, length, ct).ConfigureAwait(false)
             : await UploadSingleShotAsync(ctx, client, localPath, target, options, sha256, length, ct).ConfigureAwait(false);
     }
 
@@ -166,120 +167,6 @@ public static class CpCommand
         progress?.Finish();
 
         return result.Node;
-    }
-
-    /// <summary>FS §6.2/§17: begin a session (or pick up the one recorded in <c>uploads.json</c> for this
-    /// exact local file and destination), send the parts the server still wants in order, then complete.
-    /// The state entry is written as soon as the session exists and removed once it is committed, so an
-    /// interrupted run resumes where it stopped instead of re-sending everything.</summary>
-    private static async Task<NodeModel> UploadResumableAsync(
-        CliContext ctx,
-        PspsClient client,
-        string localPath,
-        VirtualPath target,
-        UploadTarget options,
-        string? sha256,
-        long length,
-        CancellationToken ct)
-    {
-        var statePath = ctx.Env.ResumeStatePath;
-        var localFull = Path.GetFullPath(localPath);
-        var mtimeMs = ResumeState.MtimeUnixMs(localPath);
-        var remote = target.Value;
-
-        var session = await ResumeSessionAsync(client, statePath, localFull, remote, options.Server, length, mtimeMs, ct).ConfigureAwait(false);
-
-        if (session is null)
-        {
-            var begun = await client.BeginUploadAsync(
-                new BeginUploadModel(
-                    remote,
-                    length,
-                    sha256,
-                    ContentType: null,
-                    DateTimeOffset.FromUnixTimeMilliseconds(mtimeMs),
-                    options.Partition,
-                    Overwrite: true),
-                ct).ConfigureAwait(false);
-
-            session = (begun.UploadId, begun.PartSize, begun.NextPart);
-            ResumeState.Add(statePath, new ResumeEntry(localFull, length, mtimeMs, remote, options.Server, begun.UploadId, begun.PartSize));
-        }
-
-        var (uploadId, partSize, nextPart) = session.Value;
-        var lastPart = (int)((length + partSize - 1) / partSize);
-
-        var progressWriter = ctx.Env.IsInteractive ? ctx.Env.Err : null;
-        var label = $"upload {remote}";
-
-        var file = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize, useAsync: true);
-        await using (file.ConfigureAwait(false))
-        {
-            for (var part = nextPart; part <= lastPart; part++)
-            {
-                var offset = (long)(part - 1) * partSize;
-                var count = Math.Min(partSize, length - offset);
-                file.Position = offset;
-
-                // A slice of the open file, not a copy: the part's bytes are read straight off disk as the
-                // request body is written, so nothing is ever held in memory or spooled to a temp file.
-                var slice = new BoundedStream(file, count);
-                var outcome = await client.UploadPartAsync(uploadId, part, slice, count, ct).ConfigureAwait(false);
-
-                if (progressWriter is not null)
-                {
-                    ReportProgress(progressWriter, label, outcome.BytesReceived, length);
-                }
-            }
-        }
-
-        progressWriter?.WriteLine();
-
-        var result = await client.CompleteUploadAsync(uploadId, sha256, ct).ConfigureAwait(false);
-        ResumeState.Remove(statePath, localFull, remote, options.Server);
-
-        if (sha256 is not null && !string.Equals(result.Node.Sha256, sha256, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException($"sha256 mismatch for '{localPath}': the server stored '{result.Node.Sha256}'.");
-        }
-
-        return result.Node;
-    }
-
-    /// <summary>The session recorded for this local file and destination, if the server still has it and it
-    /// still describes the same content. A session the server has forgotten (404), let expire (410) or torn
-    /// down as unresumable (409 <c>UploadCorrupted</c>) drops out of the state file and the caller starts a
-    /// fresh one.</summary>
-    private static async Task<(string UploadId, long PartSize, int NextPart)?> ResumeSessionAsync(
-        PspsClient client,
-        string statePath,
-        string localFull,
-        string remote,
-        string server,
-        long length,
-        long mtimeMs,
-        CancellationToken ct)
-    {
-        var entry = ResumeState.Find(statePath, localFull, remote, server, length, mtimeMs);
-        if (entry is null)
-        {
-            return null;
-        }
-
-        try
-        {
-            var status = await client.GetUploadAsync(entry.UploadId, ct).ConfigureAwait(false);
-            if (status.DeclaredSize == length && string.Equals(status.Path, remote, StringComparison.Ordinal))
-            {
-                return (status.UploadId, status.PartSize, status.NextPart);
-            }
-        }
-        catch (PspsApiException ex) when (ex.Code is "NotFound" or "UploadExpired" or "UploadCorrupted")
-        {
-        }
-
-        ResumeState.Remove(statePath, localFull, remote, server);
-        return null;
     }
 
     /// <summary>The file's SHA-256, streamed in one pass — never loaded into memory.</summary>
@@ -561,172 +448,19 @@ public static class CpCommand
             hash.AppendData(buffer, 0, read);
             copied += read;
 
-            if (progressWriter is not null && DateTime.UtcNow - lastReport >= ProgressInterval)
+            if (progressWriter is not null && DateTime.UtcNow - lastReport >= ProgressReporting.Interval)
             {
-                ReportProgress(progressWriter, label, copied, total);
+                ProgressReporting.ReportProgress(progressWriter, label, copied, total);
                 lastReport = DateTime.UtcNow;
             }
         }
 
         if (progressWriter is not null)
         {
-            ReportProgress(progressWriter, label, copied, total);
+            ProgressReporting.ReportProgress(progressWriter, label, copied, total);
             progressWriter.WriteLine();
         }
 
         return Convert.ToHexStringLower(hash.GetHashAndReset());
-    }
-
-    private static void ReportProgress(TextWriter writer, string label, long copied, long total)
-    {
-        if (total > 0)
-        {
-            var pct = (int)(copied * 100 / total);
-            writer.Write(string.Create(CultureInfo.InvariantCulture, $"\r{label}: {copied}/{total} ({pct}%)   "));
-        }
-        else
-        {
-            writer.Write(string.Create(CultureInfo.InvariantCulture, $"\r{label}: {copied} bytes   "));
-        }
-    }
-
-    /// <summary>Exposes exactly <paramref name="length"/> bytes from the current position of
-    /// <paramref name="inner"/> and never disposes it — one part of a resumable upload, read straight off the
-    /// open file. Reads past the bound return 0, so the HTTP layer stops where the part ends.</summary>
-    private sealed class BoundedStream(Stream inner, long length) : Stream
-    {
-        private readonly long _length = length;
-        private long _remaining = length;
-
-        public override bool CanRead => true;
-
-        public override bool CanSeek => false;
-
-        public override bool CanWrite => false;
-
-        public override long Length => _length;
-
-        public override long Position
-        {
-            get => _length - _remaining;
-            set => throw new NotSupportedException();
-        }
-
-        public override void Flush() => inner.Flush();
-
-        public override int Read(byte[] buffer, int offset, int count)
-        {
-            ArgumentNullException.ThrowIfNull(buffer);
-            return Read(buffer.AsSpan(offset, count));
-        }
-
-        public override int Read(Span<byte> buffer)
-        {
-            var allowed = Clamp(buffer.Length);
-            if (allowed == 0)
-            {
-                return 0;
-            }
-
-            var read = inner.Read(buffer[..allowed]);
-            _remaining -= read;
-            return read;
-        }
-
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            var allowed = Clamp(buffer.Length);
-            if (allowed == 0)
-            {
-                return 0;
-            }
-
-            var read = await inner.ReadAsync(buffer[..allowed], cancellationToken).ConfigureAwait(false);
-            _remaining -= read;
-            return read;
-        }
-
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-        {
-            ArgumentNullException.ThrowIfNull(buffer);
-            return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
-        }
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-
-        private int Clamp(int requested) => (int)Math.Min(requested, _remaining);
-    }
-
-    /// <summary>Wraps a read-only source stream to report progress to stderr every &gt;= 200 ms (contracts.md
-    /// "CLI shapes"), for the cases where the copy loop is driven indirectly — an upload's HTTP content reads
-    /// from this stream rather than the command driving an explicit copy loop.</summary>
-    private sealed class ProgressStream(Stream inner, long total, TextWriter writer, string label) : Stream
-    {
-        private long _copied;
-        private DateTime _lastReport = DateTime.MinValue;
-        private bool _finished;
-
-        public override bool CanRead => true;
-
-        public override bool CanSeek => false;
-
-        public override bool CanWrite => false;
-
-        public override long Length => throw new NotSupportedException();
-
-        public override long Position
-        {
-            get => throw new NotSupportedException();
-            set => throw new NotSupportedException();
-        }
-
-        public override void Flush() => inner.Flush();
-
-        public override int Read(byte[] buffer, int offset, int count)
-        {
-            var read = inner.Read(buffer, offset, count);
-            Track(read);
-            return read;
-        }
-
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            var read = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-            Track(read);
-            return read;
-        }
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-
-        public void Finish()
-        {
-            if (_finished)
-            {
-                return;
-            }
-
-            _finished = true;
-            ReportProgress(writer, label, _copied, total);
-            writer.WriteLine();
-        }
-
-        private void Track(int read)
-        {
-            _copied += read;
-            var now = DateTime.UtcNow;
-            if (now - _lastReport >= ProgressInterval)
-            {
-                ReportProgress(writer, label, _copied, total);
-                _lastReport = now;
-            }
-        }
     }
 }
