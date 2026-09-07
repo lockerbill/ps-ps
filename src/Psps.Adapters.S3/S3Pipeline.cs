@@ -35,7 +35,7 @@ internal sealed class S3Pipeline
             })
             .AddCircuitBreaker(new CircuitBreakerStrategyOptions
             {
-                ShouldHandle = new PredicateBuilder().Handle<Exception>(S3Errors.IsRetryable),
+                ShouldHandle = args => ValueTask.FromResult(IsProviderFailure(args.Outcome.Exception, args.Context.CancellationToken)),
                 FailureRatio = 1.0,
                 MinimumThroughput = Math.Max(2, options.BreakerFailures),
                 SamplingDuration = TimeSpan.FromSeconds(30),
@@ -50,7 +50,7 @@ internal sealed class S3Pipeline
             : new ResiliencePipelineBuilder()
                 .AddRetry(new RetryStrategyOptions
                 {
-                    ShouldHandle = new PredicateBuilder().Handle<Exception>(S3Errors.IsRetryable),
+                    ShouldHandle = args => ValueTask.FromResult(IsProviderFailure(args.Outcome.Exception, args.Context.CancellationToken)),
                     MaxRetryAttempts = options.MaxAttempts - 1,
                     BackoffType = DelayBackoffType.Exponential,
                     UseJitter = true,
@@ -59,6 +59,17 @@ internal sealed class S3Pipeline
                 })
                 .Build();
     }
+
+    /// <summary>What the retry and the breaker both count as a provider failure. The caller's own
+    /// cancellation is not one: a client hanging up says nothing about the provider, and counting it would
+    /// let a handful of cancelled requests open the circuit on a healthy bucket for the whole break
+    /// duration. A cancellation the caller did not ask for is the SDK's request timeout and still counts
+    /// (DS §5.4). The caller's token comes from the resilience context, which carries the token passed to
+    /// <see cref="ExecuteAsync"/>.</summary>
+    private static bool IsProviderFailure(Exception? ex, CancellationToken callerToken) =>
+        ex is not null
+        && !(ex is OperationCanceledException && callerToken.IsCancellationRequested)
+        && S3Errors.IsRetryable(ex);
 
     public async ValueTask<T> ExecuteAsync<T>(Func<CancellationToken, Task<T>> action, bool retry, string operation, CancellationToken ct)
     {

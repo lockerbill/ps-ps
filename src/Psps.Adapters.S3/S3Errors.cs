@@ -37,9 +37,17 @@ internal static class S3Errors
         "QuotaExceeded", "InsufficientStorage", "ServiceQuotaExceeded", "ServiceQuotaExceededException", "storage_cap_exceeded",
     };
 
+    /// <summary>Failures a retry cannot fix even though they look transient. Clock skew
+    /// (<c>RequestTimeTooSkewed</c>) is the case that matters: the signature is rejected because this host's
+    /// clock is wrong, and every retry re-signs with the same wrong clock.</summary>
+    private static readonly HashSet<string> PermanentCodes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "RequestTimeTooSkewed",
+    };
+
     private static readonly HashSet<string> UnavailableCodes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "RequestTimeout", "RequestTimeTooSkewed", "InternalError", "ServiceUnavailable",
+        "RequestTimeout", "InternalError", "ServiceUnavailable",
     };
 
     /// <summary>Fragments that mark a provider body as an echo of the signed request. AWS answers a
@@ -71,6 +79,10 @@ internal static class S3Errors
     /// <summary>Whether the pipeline may retry a failure. Only ever applied to requests without a body: the
     /// body stream is not seekable, so a <c>PutObject</c>/<c>UploadPart</c> can never be replayed (DS §5.3,
     /// plan ruling). An already-open circuit is not a retry candidate — retrying it just burns attempts.</summary>
+    /// <para>Says nothing about the caller's own cancellation, which is not a failure of anything:
+    /// <see cref="S3Pipeline"/> screens that out before asking, because it — unlike this method — knows the
+    /// caller's token. A cancellation the caller did NOT ask for is the SDK's request timeout and stays
+    /// retryable.</para>
     public static bool IsRetryable(Exception ex) =>
         ex is not BrokenCircuitException && Map(ex, "probe") is StorageRateLimitedException or StorageUnavailableException;
 
@@ -88,7 +100,7 @@ internal static class S3Errors
 
         if (code is not null && AuthCodes.Contains(code))
         {
-            return new StorageAuthException(Provider, $"{operation} failed: {code}.", providerStatus, providerMessage: null, inner);
+            return AuthFailure(operation, code, providerStatus);
         }
 
         if (code is not null && NotFoundCodes.Contains(code))
@@ -106,6 +118,11 @@ internal static class S3Errors
             return new StorageQuotaExceededException(Provider, $"{operation} failed: {code}.", providerStatus, message, inner);
         }
 
+        if (code is not null && PermanentCodes.Contains(code))
+        {
+            return new StorageException(Provider, $"{operation} failed: {code}.", providerStatus, message, inner);
+        }
+
         if (code is not null && UnavailableCodes.Contains(code))
         {
             return new StorageUnavailableException(Provider, $"{operation} failed: {code}.", providerStatus, message, inner);
@@ -113,7 +130,7 @@ internal static class S3Errors
 
         return statusCode switch
         {
-            401 or 403 => new StorageAuthException(Provider, $"{operation} failed: HTTP {statusCode}.", providerStatus, providerMessage: null, inner),
+            401 or 403 => AuthFailure(operation, $"HTTP {statusCode}", providerStatus),
             404 => new StorageNotFoundException(Provider, $"{operation} failed: HTTP 404.", providerStatus, message, inner),
             429 or 503 => new StorageRateLimitedException(Provider, $"{operation} failed: HTTP {statusCode}.", providerStatus, message, inner),
             507 => new StorageQuotaExceededException(Provider, $"{operation} failed: HTTP 507.", providerStatus, message, inner),
@@ -123,6 +140,17 @@ internal static class S3Errors
             _ => new StorageException(Provider, $"{operation} failed{(code is null ? "" : $": {code}")}.", providerStatus, message, inner),
         };
     }
+
+    /// <summary>An authentication failure names the provider's error code and the status, and nothing else
+    /// — no provider message and, deliberately, no inner exception. AWS answers <c>SignatureDoesNotMatch</c>
+    /// (and sometimes <c>AccessDenied</c>) by quoting the canonical request and the <c>Authorization</c>
+    /// header back at the caller, both of which contain the access key id, a secret config field.
+    /// <see cref="Exception.ToString"/> prints the inner exception and <c>ToString</c> is what
+    /// <c>PspsExceptionHandler</c> logs, so carrying the SDK exception here would put that echo in the log
+    /// even though the API response never shows it. The status and code are enough to diagnose a credential
+    /// problem; the body never is.</summary>
+    private static StorageAuthException AuthFailure(string operation, string code, int? providerStatus) =>
+        new(Provider, $"{operation} failed: {code}.", providerStatus, providerMessage: null, inner: null);
 
     private static bool EchoesTheSignedRequest(string? message) =>
         message is not null && Array.Exists(CredentialMarkers, marker => message.Contains(marker, StringComparison.OrdinalIgnoreCase));

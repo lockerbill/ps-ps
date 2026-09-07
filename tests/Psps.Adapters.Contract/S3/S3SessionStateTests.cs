@@ -214,6 +214,43 @@ public sealed class S3SessionStateTests
         await act.Should().NotThrowAsync();
     }
 
+    /// <summary>An abort that did not reach the provider must not be remembered as done: the multipart
+    /// upload would stay open (billed, holding its parts) while every retry returned silently.</summary>
+    [Fact]
+    public async Task A_failed_abort_leaves_the_session_abortable()
+    {
+        var fake = new FakeS3 { AbortFailure = S3ErrorMappingTests.S3Failure("SlowDown", 503) };
+        await using var adapter = Adapter(fake);
+
+        await using var session = await adapter.BeginUploadAsync(Path, totalLength: null, new PutOptions(), CancellationToken.None);
+        await WriteAsync(session, Payloads(64));
+
+        var failing = async () => await session.AbortAsync(CancellationToken.None);
+        await failing.Should().ThrowAsync<StorageRateLimitedException>();
+
+        fake.AbortFailure = null;
+        await session.AbortAsync(CancellationToken.None);
+
+        await fake.Client.Received(2).AbortMultipartUploadAsync(Arg.Any<AbortMultipartUploadRequest>(), Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>Serialising a finished session would hand Core a row pointing at an upload id the provider
+    /// has already dropped.</summary>
+    [Fact]
+    public async Task Serialize_after_CompleteAsync_throws_like_every_other_member()
+    {
+        var fake = new FakeS3();
+        await using var adapter = Adapter(fake);
+
+        await using var session = await adapter.BeginUploadAsync(Path, totalLength: null, new PutOptions(), CancellationToken.None);
+        await WriteAsync(session, Payloads(64));
+        await session.CompleteAsync(new CompleteOptions(), CancellationToken.None);
+
+        var act = session.Serialize;
+
+        act.Should().Throw<StorageException>().WithMessage("*completed or aborted*");
+    }
+
     private static S3Adapter Adapter(FakeS3 fake) =>
         new(fake.Client, "bucket", "ps-ps/", 1L << 40, storageClass: null, SmallLimits, NoResilience);
 
@@ -316,7 +353,7 @@ public sealed class S3SessionStateTests
 
         public Exception? ListPartsFailure { get; init; }
 
-        public Exception? AbortFailure { get; init; }
+        public Exception? AbortFailure { get; set; }
 
         public string? CompositeETagOverride { get; init; }
 

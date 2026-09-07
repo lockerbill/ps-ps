@@ -330,8 +330,6 @@ internal sealed class S3UploadSession : IUploadSession
             return;
         }
 
-        _finished = true;
-
         try
         {
             await _pipeline.ExecuteAsync(
@@ -344,10 +342,21 @@ internal sealed class S3UploadSession : IUploadSession
         {
             // Already gone: aborting is idempotent.
         }
+
+        // Only once the provider has actually dropped the upload. Marking the session finished first would
+        // turn a transient abort failure into a silent leak: the multipart upload would stay open at the
+        // provider (billed, and holding its parts) while every retry of the abort returned immediately.
+        _finished = true;
     }
 
-    public string Serialize() =>
-        JsonSerializer.Serialize(new SessionState(
+    /// <summary>Only meaningful while the session is open: after a complete or an abort there is no provider
+    /// state left for the returned JSON to point at, and persisting it would give Core a session row it
+    /// could later "resume" into an upload id the provider has already dropped.</summary>
+    public string Serialize()
+    {
+        EnsureOpen();
+
+        return JsonSerializer.Serialize(new SessionState(
             StateVersion,
             _key,
             _uploadId,
@@ -356,6 +365,7 @@ internal sealed class S3UploadSession : IUploadSession
             [.. _parts.Select(p => new PartJson(p.N, p.ETag, p.Size))],
             Convert.ToBase64String(_md5.Export()),
             _contentType));
+    }
 
     public ValueTask DisposeAsync()
     {

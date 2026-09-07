@@ -407,9 +407,17 @@ internal sealed partial class S3Adapter : IStorageAdapter
                 remaining -= partSize;
             }
 
-            var result = await session.CompleteAsync(new CompleteOptions(), ct).ConfigureAwait(false);
+            // Drained before the complete, not after: the zero-length read is where Core's hashing stream
+            // finalises the blob hash and where a caller holding more than it declared gives itself away,
+            // and that has to be known while the upload can still be aborted — otherwise the key would be
+            // left holding a completed object the call reports as failed.
+            // Drained before the complete, not after: the zero-length read is where Core's hashing stream
+            // finalises the blob hash and where a caller holding more than it declared gives itself away,
+            // and that has to be known while the upload can still be aborted — otherwise the key would be
+            // left holding a completed object the call reports as failed.
             await new S3BodyStream(content, 0).DrainAsync("content", ct).ConfigureAwait(false);
-            return result;
+
+            return await session.CompleteAsync(new CompleteOptions(), ct).ConfigureAwait(false);
         }
         catch
         {

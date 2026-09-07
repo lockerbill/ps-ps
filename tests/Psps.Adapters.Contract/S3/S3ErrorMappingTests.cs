@@ -51,6 +51,9 @@ public sealed class S3ErrorMappingTests
     [InlineData("NoSuchBucket", 404, typeof(StorageUnavailableException), "bucket")]
     [InlineData("InternalError", 500, typeof(StorageUnavailableException), "InternalError")]
     [InlineData("RequestTimeout", 400, typeof(StorageUnavailableException), "RequestTimeout")]
+    // Clock skew is not transient: every retry re-signs with the same wrong clock, so it is a plain
+    // StorageException (not retryable) rather than "unavailable".
+    [InlineData("RequestTimeTooSkewed", 403, typeof(StorageException), "RequestTimeTooSkewed")]
     [InlineData("QuotaExceeded", 403, typeof(StorageQuotaExceededException), "QuotaExceeded")]
     [InlineData("EntityTooSmall", 400, typeof(StorageException), "EntityTooSmall")]
     public async Task Maps_a_provider_failure_to_the_documented_exception_type(
@@ -76,6 +79,12 @@ public sealed class S3ErrorMappingTests
         thrown.Message.Should().Contain(messageFragment);
         thrown.ProviderStatus.Should().Be(statusCode);
         AssertNoCredentialsLeaked(thrown);
+
+        if (thrown is StorageAuthException)
+        {
+            thrown.InnerException.Should().BeNull(
+                "an auth failure drops the SDK exception whole: ToString() prints the inner exception, and PspsExceptionHandler logs ToString()");
+        }
     }
 
     [Fact]
@@ -168,6 +177,11 @@ public sealed class S3ErrorMappingTests
         var thrown = (await act.Should().ThrowAsync<StorageAuthException>()).Which;
         thrown.ProviderMessage.Should().BeNull();
         thrown.Message.Should().Be("stat object failed: AccessDenied.");
+        thrown.ProviderStatus.Should().Be(403, "the status and the code are what diagnoses a credential problem");
+
+        // Even for this benign-looking body: the SDK exception is dropped unconditionally on the auth path,
+        // because ToString() prints the inner exception and that is what the server's exception handler logs.
+        thrown.InnerException.Should().BeNull();
     }
 
     /// <summary>The hygiene rule on its own, in the one place it actually bites: a body that echoes the

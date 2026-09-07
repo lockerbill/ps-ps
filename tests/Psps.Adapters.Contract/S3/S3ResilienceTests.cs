@@ -167,6 +167,52 @@ public sealed class S3ResilienceTests
         info!.Size.Should().Be(7);
     }
 
+    /// <summary>A client hanging up says nothing about the provider. If cancelled calls counted towards the
+    /// breaker, a handful of them in a quiet window would open the circuit on a perfectly healthy bucket and
+    /// keep every other caller out for the whole break duration.</summary>
+    [Fact]
+    public async Task Caller_cancellations_never_open_the_circuit()
+    {
+        var healthy = false;
+        var reached = 0;
+        CancellationTokenSource? caller = null;
+        var client = Substitute.For<IAmazonS3>();
+        client.GetObjectMetadataAsync(Arg.Any<GetObjectMetadataRequest>(), Arg.Any<CancellationToken>())
+            .Returns<Task<GetObjectMetadataResponse>>(_ =>
+            {
+                reached++;
+                if (healthy)
+                {
+                    return Task.FromResult(Head(size: 11));
+                }
+
+                // The request is in flight when the caller hangs up — the case the breaker must ignore.
+                caller!.Cancel();
+                throw new OperationCanceledException(caller.Token);
+            });
+
+        await using var adapter = S3ErrorMappingTests.Adapter(client, BreakerOnly);
+
+        // One more than the breaker's threshold, every one of them the caller's own cancellation.
+        for (var i = 0; i < BreakerOnly.BreakerFailures + 1; i++)
+        {
+            using var cts = new CancellationTokenSource();
+            caller = cts;
+
+            var cancelled = async () => await adapter.StatAsync(Path, cts.Token);
+
+            var thrown = (await cancelled.Should().ThrowAsync<OperationCanceledException>()).Which;
+            thrown.Should().NotBeAssignableTo<StorageException>();
+        }
+
+        healthy = true;
+        var info = await adapter.StatAsync(Path, CancellationToken.None);
+
+        info.Should().NotBeNull();
+        info!.Size.Should().Be(11, "the circuit stayed closed, so the call reached the provider");
+        reached.Should().Be(BreakerOnly.BreakerFailures + 2, "every call, cancelled or not, reached the fake");
+    }
+
     [Fact]
     public async Task The_concurrency_limiter_caps_the_requests_in_flight()
     {
