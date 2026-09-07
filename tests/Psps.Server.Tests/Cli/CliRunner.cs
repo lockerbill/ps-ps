@@ -28,6 +28,11 @@ internal sealed class CliRunner
 
     public string ResumeStatePath { get; }
 
+    /// <summary>The process environment the CLI sees. Empty by default; a test that exercises an env-var
+    /// fallback (<c>PSPS_S3_SECRET_KEY</c>) writes into it rather than touching the real process
+    /// environment, which xUnit would share with every other test running in parallel.</summary>
+    public Dictionary<string, string?> EnvironmentVariables { get; } = new(StringComparer.OrdinalIgnoreCase);
+
     public Task<CliRun> RunAsync(params string[] args) => RunAsync(CancellationToken.None, args);
 
     public async Task<CliRun> RunAsync(CancellationToken ct, params string[] args)
@@ -42,7 +47,7 @@ internal sealed class CliRunner
             _httpClientFactory,
             _profilesPath,
             ResumeStatePath,
-            new Dictionary<string, string?>(StringComparer.Ordinal),
+            EnvironmentVariables,
             IsInteractive: false,
             () => stdout,
             TextReader.Null);

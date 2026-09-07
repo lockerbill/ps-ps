@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Psps.Adapters.LocalFs;
+using Psps.Adapters.S3;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Security;
 using Psps.Core.Abstractions.Storage;
@@ -182,6 +183,7 @@ public static class PspsServer
         builder.Services.AddSingleton<ISecretProtector>(new AesGcmSecretProtector(masterKey));
         builder.Services.AddSingleton<IClock, Psps.Core.Time.SystemClock>();
         builder.Services.AddSingleton<IStorageAdapterFactory, LocalFsAdapterFactory>();
+        builder.Services.AddSingleton<IStorageAdapterFactory, S3AdapterFactory>();
         builder.Services.AddSingleton<IAdapterRegistry, AdapterRegistry>();
         builder.Services.AddSingleton<ReadinessState>();
         builder.Services.AddSingleton<IPspsSettings, MonitorPspsSettings>();

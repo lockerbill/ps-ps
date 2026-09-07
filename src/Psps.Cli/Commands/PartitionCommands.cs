@@ -7,9 +7,9 @@ using Psps.Core.Services;
 
 namespace Psps.Cli.Commands;
 
-/// <summary><c>psps partition add localfs|list|show|set-state|tag|set|health|remove</c> (FS §17, §4). Only
-/// the LocalFs adapter ships so far (CLAUDE.md hard constraints), so <c>add</c> has a single provider
-/// subcommand; <c>drain</c>, <c>rescan</c> and <c>reauth</c> arrive with the milestones that implement them.</summary>
+/// <summary><c>psps partition add localfs|s3|list|show|set-state|tag|set|health|remove</c> (FS §17, §4).
+/// <c>add</c> has one subcommand per provider that ships; the OAuth providers (Drive, OneDrive, Dropbox) and
+/// <c>drain</c>, <c>rescan</c> and <c>reauth</c> arrive with the milestones that implement them.</summary>
 public static class PartitionCommands
 {
     public static Command Build(CliContext ctx)
@@ -20,6 +20,7 @@ public static class PartitionCommands
 
         var add = new Command("add", "Add a partition.");
         add.Subcommands.Add(BuildAddLocalFs(ctx));
+        add.Subcommands.Add(BuildAddS3(ctx));
         root.Subcommands.Add(add);
 
         root.Subcommands.Add(BuildList(ctx));
@@ -205,6 +206,100 @@ public static class PartitionCommands
             }
 
             var create = new PartitionCreateModel(parseResult.GetValue(nameOpt)!, "localfs", null, config, null, null);
+            var client = ctx.CreateClient(parseResult);
+            var partition = await client.AddPartitionAsync(create, ct).ConfigureAwait(false);
+
+            if (ctx.IsJson(parseResult))
+            {
+                Output.WriteJson(ctx.Env.Out, partition);
+            }
+            else
+            {
+                ctx.Env.Out.WriteLine($"added partition '{partition.Name}' ({partition.Id}).");
+            }
+
+            return ExitCodes.Ok;
+        });
+
+        return cmd;
+    }
+
+    /// <summary><c>psps partition add s3</c> (FS §17): any S3-compatible bucket — AWS, Cloudflare R2,
+    /// Backblaze B2, MinIO. <c>--capacity</c> is required because a bucket reports no quota of its own
+    /// (DS §7.2), and the secret may arrive in <c>PSPS_S3_SECRET_KEY</c> instead of on the command line so it
+    /// never lands in shell history. Neither key is ever echoed: the server redacts both on the way back
+    /// out.</summary>
+    private static Command BuildAddS3(CliContext ctx)
+    {
+        var cmd = new Command("s3", "Add an S3-compatible partition (AWS S3, Cloudflare R2, Backblaze B2, MinIO, ...).");
+        var nameOpt = new Option<string>("--name") { Description = "Partition name.", Required = true };
+        var endpointOpt = new Option<string>("--endpoint") { Description = "Bucket endpoint URL, e.g. https://s3.eu-central-1.amazonaws.com.", Required = true };
+        var bucketOpt = new Option<string>("--bucket") { Description = "Bucket name.", Required = true };
+        var accessKeyOpt = new Option<string>("--access-key") { Description = "Access key id.", Required = true };
+        var secretKeyOpt = new Option<string?>("--secret-key") { Description = "Secret access key; defaults to the PSPS_S3_SECRET_KEY environment variable." };
+        var capacityOpt = new Option<string>("--capacity") { Description = "Reported capacity: bytes, or an IEC size like 10GiB. Required — buckets report no quota.", Required = true };
+        var regionOpt = new Option<string?>("--region") { Description = "Signing region (default us-east-1; Cloudflare R2 uses 'auto')." };
+        var pathStyleOpt = new Option<bool?>("--path-style") { Description = "Path-style addressing (default true; AWS S3 wants false)." };
+        var storageClassOpt = new Option<string?>("--storage-class") { Description = "Storage class for new objects, e.g. STANDARD." };
+        var priorityOpt = new Option<int?>("--priority") { Description = "Placement tie-breaker; higher wins." };
+        var tagOpt = new Option<string[]>("--tag") { Description = "Placement tag (repeatable).", Arity = ArgumentArity.ZeroOrMore };
+
+        cmd.Options.Add(nameOpt);
+        cmd.Options.Add(endpointOpt);
+        cmd.Options.Add(bucketOpt);
+        cmd.Options.Add(accessKeyOpt);
+        cmd.Options.Add(secretKeyOpt);
+        cmd.Options.Add(capacityOpt);
+        cmd.Options.Add(regionOpt);
+        cmd.Options.Add(pathStyleOpt);
+        cmd.Options.Add(storageClassOpt);
+        cmd.Options.Add(priorityOpt);
+        cmd.Options.Add(tagOpt);
+
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var secretKey = parseResult.GetValue(secretKeyOpt);
+            if (string.IsNullOrEmpty(secretKey)
+                && ctx.Env.EnvironmentVariables.TryGetValue("PSPS_S3_SECRET_KEY", out var fromEnv)
+                && !string.IsNullOrEmpty(fromEnv))
+            {
+                secretKey = fromEnv;
+            }
+
+            if (string.IsNullOrEmpty(secretKey))
+            {
+                throw new CliUsageException("--secret-key or PSPS_S3_SECRET_KEY is required.");
+            }
+
+            var config = new JsonObject
+            {
+                ["endpoint"] = parseResult.GetValue(endpointOpt),
+                ["bucket"] = parseResult.GetValue(bucketOpt),
+                ["accessKeyId"] = parseResult.GetValue(accessKeyOpt),
+                ["secretAccessKey"] = secretKey,
+                ["capacityBytes"] = ParseCapacity(parseResult.GetValue(capacityOpt)!),
+                ["forcePathStyle"] = parseResult.GetValue(pathStyleOpt) ?? true,
+            };
+
+            if (parseResult.GetValue(regionOpt) is { Length: > 0 } region)
+            {
+                config["region"] = region;
+            }
+
+            if (parseResult.GetValue(storageClassOpt) is { Length: > 0 } storageClass)
+            {
+                config["storageClass"] = storageClass;
+            }
+
+            var tags = parseResult.GetValue(tagOpt) ?? [];
+            var create = new PartitionCreateModel(
+                parseResult.GetValue(nameOpt)!,
+                "s3",
+                null,
+                config,
+                tags.Length == 0 ? null : tags,
+                parseResult.GetValue(priorityOpt));
+
             var client = ctx.CreateClient(parseResult);
             var partition = await client.AddPartitionAsync(create, ct).ConfigureAwait(false);
 

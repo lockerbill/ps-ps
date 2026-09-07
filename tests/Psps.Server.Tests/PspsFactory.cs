@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
@@ -170,6 +171,29 @@ public sealed class PspsFactory : IAsyncDisposable
         var json = await response.Content.ReadFromJsonAsync<JsonElement>().ConfigureAwait(false);
         _partitionDirs[name] = partitionPath;
         return json;
+    }
+
+    /// <summary>Creates an S3 partition from a ready-made adapter config (typically
+    /// <c>MinioFixture.Config(capacityBytes)</c>) via <c>POST /v1/partitions</c> as admin. Unlike
+    /// <see cref="AddPartitionAsync"/> there is no directory to make: the bucket is the caller's, and the
+    /// config is passed through verbatim so a test can also submit a deliberately broken one and assert the
+    /// 400. Returns the created <c>PartitionJson</c>, whose <c>config</c> is already redacted (FS §4.1).</summary>
+    public async Task<JsonElement> AddS3PartitionAsync(string name, JsonObject config, int? priority = null)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        using var client = CreateClient();
+        using var response = await client
+            .PostAsJsonAsync("/v1/partitions", new { name, provider = "s3", config, priority }, PspsJsonOptions.Web)
+            .ConfigureAwait(false);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            throw new InvalidOperationException($"Failed to create S3 partition '{name}': {response.StatusCode} {body}");
+        }
+
+        return await response.Content.ReadFromJsonAsync<JsonElement>().ConfigureAwait(false);
     }
 
     /// <summary>Creates an API key of the given <see cref="ApiScope"/> via <c>POST /v1/auth/keys</c> as admin

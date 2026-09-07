@@ -1,12 +1,18 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using FluentAssertions;
+using Psps.Adapters.Contract.S3;
 using Psps.Server.Tests.Support;
 
 namespace Psps.Server.Tests;
 
-/// <summary><c>/v1/partitions</c> CRUD and placement (task-6-brief.md "Partitions"; FS §4, §13).</summary>
-public sealed class PartitionsApiTests : IAsyncLifetime
+/// <summary><c>/v1/partitions</c> CRUD and placement (task-6-brief.md "Partitions"; FS §4, §13), plus the
+/// S3 provider's add-time behaviour (M4 task 5). The class joins the "minio" collection so the one fact that
+/// needs a real bucket can share the suite's single MinIO container; every other fact ignores it.</summary>
+[Collection("minio")]
+public sealed class PartitionsApiTests(MinioFixture minio) : IAsyncLifetime
 {
     private PspsFactory _factory = null!;
 
@@ -173,5 +179,103 @@ public sealed class PartitionsApiTests : IAsyncLifetime
 
         var osPath = Path.Combine(_factory.PartitionDir("local-2"), "ps-ps", "vol", "on-local-2.bin");
         File.ReadAllBytes(osPath).Should().Equal(payload);
+    }
+
+    [Fact]
+    public async Task Post_s3_partition_with_a_bad_bucket_name_returns_400_naming_the_field()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var client = _factory.CreateClient();
+
+        // Upper case and an underscore: rejected by S3AdapterFactory.ValidateConfig before any adapter is
+        // built, so the answer names the field instead of surfacing as a failed pre-flight against a
+        // bucket that could never have existed.
+        using var response = await client.PostAsJsonAsync(
+            "/v1/partitions",
+            new
+            {
+                name = "s3-bad-bucket",
+                provider = "s3",
+                config = new
+                {
+                    endpoint = "https://s3.example.invalid",
+                    bucket = "Not_A_Bucket",
+                    accessKeyId = "AKIA",
+                    secretAccessKey = "shhh",
+                    capacityBytes = 1L << 30,
+                },
+            },
+            ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var envelope = await Envelope.ReadAsync(response, ct);
+        envelope.Code.Should().Be("Validation");
+        envelope.Message.Should().Contain("'bucket'");
+        envelope.Message.Should().NotContain("shhh");
+    }
+
+    [Fact]
+    public async Task Post_s3_partition_with_unreachable_endpoint_returns_503()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var client = _factory.CreateClient();
+
+        // Port 1 refuses the connection immediately: the config is valid, so the request gets as far as
+        // PartitionService.AddAsync's pre-flight CheckHealthAsync, which fails and becomes a
+        // PartitionUnavailableException — 503, not a 400.
+        using var response = await client.PostAsJsonAsync(
+            "/v1/partitions",
+            new
+            {
+                name = "s3-unreachable",
+                provider = "s3",
+                config = new
+                {
+                    endpoint = "http://127.0.0.1:1",
+                    bucket = "psps-test",
+                    accessKeyId = "AKIA",
+                    secretAccessKey = "shhh",
+                    capacityBytes = 1L << 30,
+                },
+            },
+            ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+        var envelope = await Envelope.ReadAsync(response, ct);
+        envelope.Code.Should().Be("PartitionUnavailable");
+        envelope.Message.Should().NotContain("shhh");
+    }
+
+    [Fact]
+    public async Task Get_s3_partition_redacts_both_secret_fields()
+    {
+        if (minio.SkipReason is { } reason)
+        {
+            Assert.Skip(reason);
+        }
+
+        var ct = TestContext.Current.CancellationToken;
+        JsonObject config = minio.Config(10L << 30);
+        var created = await _factory.AddS3PartitionAsync("s3-redact", config);
+
+        created.GetProperty("provider").GetString().Should().Be("s3");
+        created.GetProperty("config").GetProperty("accessKeyId").GetString().Should().Be("***");
+        created.GetProperty("config").GetProperty("secretAccessKey").GetString().Should().Be("***");
+
+        using var client = _factory.CreateClient();
+        using var response = await client.GetAsync("/v1/partitions/s3-redact", ct);
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        // Read the raw body once and parse it here, so the same bytes back both the field assertions and
+        // the "no secret anywhere in the payload" assertion.
+        var body = await response.Content.ReadAsStringAsync(ct);
+        using var document = JsonDocument.Parse(body);
+        var fetched = document.RootElement.GetProperty("config");
+        fetched.GetProperty("accessKeyId").GetString().Should().Be("***");
+        fetched.GetProperty("secretAccessKey").GetString().Should().Be("***");
+        fetched.GetProperty("bucket").GetString().Should().Be(MinioFixture.Bucket);
+
+        body.Should().NotContain(config["secretAccessKey"]!.GetValue<string>());
+        body.Should().NotContain(config["accessKeyId"]!.GetValue<string>());
     }
 }
