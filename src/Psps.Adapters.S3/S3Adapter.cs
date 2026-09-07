@@ -411,18 +411,31 @@ internal sealed partial class S3Adapter : IStorageAdapter
             // finalises the blob hash and where a caller holding more than it declared gives itself away,
             // and that has to be known while the upload can still be aborted — otherwise the key would be
             // left holding a completed object the call reports as failed.
-            // Drained before the complete, not after: the zero-length read is where Core's hashing stream
-            // finalises the blob hash and where a caller holding more than it declared gives itself away,
-            // and that has to be known while the upload can still be aborted — otherwise the key would be
-            // left holding a completed object the call reports as failed.
             await new S3BodyStream(content, 0).DrainAsync("content", ct).ConfigureAwait(false);
 
             return await session.CompleteAsync(new CompleteOptions(), ct).ConfigureAwait(false);
         }
         catch
         {
-            await session.AbortAsync(CancellationToken.None).ConfigureAwait(false);
+            await AbortQuietlyAsync(session.AbortAsync).ConfigureAwait(false);
             throw;
+        }
+    }
+
+    /// <summary>Undoes a multipart upload that a failure left in progress, without ever standing in for the
+    /// failure that caused it: the abort is best effort, runs on <see cref="CancellationToken.None"/> so a
+    /// cancelled call still cleans up after itself, and a provider failure of its own is swallowed. What is
+    /// left behind then is an incomplete multipart upload, which the bucket's lifecycle rules collect — a far
+    /// smaller problem than a caller told its content stream was rate-limited.</summary>
+    private static async Task AbortQuietlyAsync(Func<CancellationToken, Task> abort)
+    {
+        try
+        {
+            await abort(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (StorageException)
+        {
+            // Never mask the original failure with this one.
         }
     }
 }

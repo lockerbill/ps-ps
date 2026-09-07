@@ -124,25 +124,17 @@ internal sealed partial class S3Adapter
         }
         catch
         {
-            await AbortQuietlyAsync(destinationKey, initiate.UploadId).ConfigureAwait(false);
+            await AbortQuietlyAsync(token => AbortCopyAsync(destinationKey, initiate.UploadId, token)).ConfigureAwait(false);
             throw;
         }
     }
 
-    private async Task AbortQuietlyAsync(string key, string uploadId)
+    private async Task AbortCopyAsync(string key, string uploadId, CancellationToken ct)
     {
-        try
-        {
-            await _pipeline.ExecuteAsync(
-                token => _client.AbortMultipartUploadAsync(new AbortMultipartUploadRequest { BucketName = _bucket, Key = key, UploadId = uploadId }, token),
-                retry: false,
-                "abort copy",
-                CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (StorageException)
-        {
-            // The failed copy leaves at most an incomplete multipart upload, which the bucket's lifecycle
-            // rules clean up; never mask the original failure with this one.
-        }
+        await _pipeline.ExecuteAsync(
+            token => _client.AbortMultipartUploadAsync(new AbortMultipartUploadRequest { BucketName = _bucket, Key = key, UploadId = uploadId }, token),
+            retry: false,
+            "abort copy",
+            ct).ConfigureAwait(false);
     }
 }
