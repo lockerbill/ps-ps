@@ -438,6 +438,31 @@ public sealed class PspsClient(HttpClient http)
         }
     }
 
+    public Task<IReadOnlyList<S3CredentialModel>> ListS3CredentialsAsync(CancellationToken ct) =>
+        SendJsonAsync<IReadOnlyList<S3CredentialModel>>(HttpMethod.Get, "v1/auth/s3", null, ct);
+
+    public async Task<CreatedS3CredentialModel> CreateS3CredentialAsync(string name, string scope, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(scope);
+
+        var wire = await SendJsonAsync<S3CredentialWireModel>(HttpMethod.Post, "v1/auth/s3", new { name, scope }, ct).ConfigureAwait(false);
+        return new CreatedS3CredentialModel(
+            wire.ToModel(),
+            wire.SecretAccessKey ?? throw new PspsApiException(HttpStatusCode.OK, "Internal", "create-s3-credential response had no secret", null, null));
+    }
+
+    public async Task RevokeS3CredentialAsync(string id, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+
+        using var response = await http.DeleteAsync($"v1/auth/s3/{Uri.EscapeDataString(id)}", ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            await ThrowApiExceptionAsync(response, ct).ConfigureAwait(false);
+        }
+    }
+
     public Task<RuleSetModel> GetRulesAsync(CancellationToken ct) =>
         SendJsonAsync<RuleSetModel>(HttpMethod.Get, "v1/rules", null, ct);
 

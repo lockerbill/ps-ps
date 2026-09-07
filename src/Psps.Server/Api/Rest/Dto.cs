@@ -58,6 +58,8 @@ public sealed record PartitionCreateRequest(string? Name, string? Provider, stri
 
 public sealed record ApiKeyCreateRequest(string? Name, string? Scope);
 
+public sealed record S3CredentialCreateRequest(string? Name, string? Scope);
+
 // ---- Config (FS §18, DS §12) ----
 
 /// <summary>One entry of <c>GET/PATCH /v1/config</c>: the effective value and where it came from
@@ -164,6 +166,18 @@ public sealed record ApiKeyJson(
     DateTimeOffset? LastUsedAt,
     DateTimeOffset? RevokedAt,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Token = null);
+
+/// <summary>One item of <c>GET /v1/auth/s3</c>, and — with <c>secretAccessKey</c> set — the 201 body of
+/// <c>POST /v1/auth/s3</c>. The secret is returned exactly once, at creation (FS §12.2).</summary>
+public sealed record S3CredentialJson(
+    string Id,
+    string Name,
+    string AccessKeyId,
+    string Scope,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? LastUsedAt,
+    DateTimeOffset? RevokedAt,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SecretAccessKey = null);
 
 /// <summary>Sums over the partitions whose capacity is known (a partition of unknown capacity contributes its
 /// used/reserved bytes but nothing to capacity or free, and is counted in

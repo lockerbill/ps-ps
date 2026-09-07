@@ -8,6 +8,7 @@ public static class Id
     public const string Upload = "u";
     public const string Rule = "r";
     public const string ApiKey = "k";
+    public const string S3Credential = "sc";
     public const string Share = "sh";
     public const string Job = "j";
     public const string RebalancePlan = "rp";

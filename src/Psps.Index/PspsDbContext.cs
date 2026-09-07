@@ -15,6 +15,8 @@ public sealed class PspsDbContext(DbContextOptions<PspsDbContext> options) : DbC
 
     public DbSet<ApiKey> ApiKeys => Set<ApiKey>();
 
+    public DbSet<S3Credential> S3Credentials => Set<S3Credential>();
+
     public DbSet<Setting> Settings => Set<Setting>();
 
     public DbSet<SchemaMeta> SchemaMetas => Set<SchemaMeta>();

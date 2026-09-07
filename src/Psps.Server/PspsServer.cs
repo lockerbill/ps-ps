@@ -229,6 +229,7 @@ public static class PspsServer
         builder.Services.AddScoped<DownloadService>();
         builder.Services.AddScoped<PartitionService>();
         builder.Services.AddScoped<ApiKeyService>();
+        builder.Services.AddScoped<S3CredentialService>();
         builder.Services.AddScoped<IRuleStore, RuleStore>();
         builder.Services.AddScoped<PlacementService>();
         builder.Services.AddScoped<ReservationService>();
@@ -323,6 +324,7 @@ public static class PspsServer
         app.MapUploadsEndpoints();
         app.MapPartitionsEndpoints();
         app.MapAuthKeysEndpoints();
+        app.MapAuthS3Endpoints();
         app.MapRulesEndpoints();
         app.MapConfigEndpoints();
 

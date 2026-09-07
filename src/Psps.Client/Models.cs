@@ -141,6 +141,36 @@ internal sealed record ApiKeyWireModel(
     public ApiKeyModel ToModel() => new(Id, Name, Prefix, Scope, CreatedAt, LastUsedAt, RevokedAt);
 }
 
+/// <summary>Mirrors <c>S3CredentialJson</c> without the one-time <c>secretAccessKey</c> field (never present
+/// after creation).</summary>
+public sealed record S3CredentialModel(
+    string Id,
+    string Name,
+    string AccessKeyId,
+    string Scope,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? LastUsedAt,
+    DateTimeOffset? RevokedAt);
+
+/// <summary>Result of <c>POST /v1/auth/s3</c>: the credential row plus the one-time secret access key.</summary>
+public sealed record CreatedS3CredentialModel(S3CredentialModel Credential, string SecretAccessKey);
+
+/// <summary>Wire shape for the create-credential response only, which additionally carries
+/// <c>secretAccessKey</c> — kept internal so callers can never accidentally hold onto a model type that might
+/// carry a secret.</summary>
+internal sealed record S3CredentialWireModel(
+    string Id,
+    string Name,
+    string AccessKeyId,
+    string Scope,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? LastUsedAt,
+    DateTimeOffset? RevokedAt,
+    string? SecretAccessKey)
+{
+    public S3CredentialModel ToModel() => new(Id, Name, AccessKeyId, Scope, CreatedAt, LastUsedAt, RevokedAt);
+}
+
 /// <summary>Mirrors <c>StatusTotalsJson</c>.</summary>
 public sealed record StatusTotalsModel(
     long CapacityBytes,

@@ -219,6 +219,28 @@ public sealed class PspsFactory : IAsyncDisposable
         return json.GetProperty("token").GetString()!;
     }
 
+    /// <summary>Creates an S3 credential of the given <see cref="ApiScope"/> via <c>POST /v1/auth/s3</c> as
+    /// admin and returns the access key id together with the one-time secret access key (FS §12.2), ready to
+    /// sign a SigV4 request with. <c>admin</c> is not an S3 scope, so only <c>ro</c>/<c>rw</c> are accepted.</summary>
+    public async Task<(string AccessKeyId, string Secret)> CreateS3CredentialAsync(ApiScope scope, string? name = null)
+    {
+        var scopeText = ScopeText.ToText(scope);
+
+        using var client = CreateClient();
+        using var response = await client
+            .PostAsJsonAsync("/v1/auth/s3", new { name = name ?? $"test-s3-{scopeText}-{Ulid.NewString()}", scope = scopeText }, PspsJsonOptions.Web)
+            .ConfigureAwait(false);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            throw new InvalidOperationException($"Failed to create a '{scopeText}' S3 credential: {response.StatusCode} {body}");
+        }
+
+        var json = await response.Content.ReadFromJsonAsync<JsonElement>().ConfigureAwait(false);
+        return (json.GetProperty("accessKeyId").GetString()!, json.GetProperty("secretAccessKey").GetString()!);
+    }
+
     public async ValueTask DisposeAsync()
     {
         await StopAppAsync().ConfigureAwait(false);
