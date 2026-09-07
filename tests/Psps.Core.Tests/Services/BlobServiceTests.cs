@@ -593,6 +593,81 @@ public sealed class BlobServiceTests
         adapter.Objects["vol/b.txt"].Should().Equal(other);
     }
 
+    /// <summary>Ruling (i) / I3: a transfer can leave a DIFFERENT provider hash behind — S3's
+    /// <c>CopyObject</c> rewrites a multipart object as a single part whose ETag is a plain MD5 — so an
+    /// adapter that reports one has its value written to the blob row in the same transaction that repoints
+    /// <c>provider_ref</c>. Without this the scrub would compare M8's live hash against a value the move
+    /// itself invalidated (DS §7.2).</summary>
+    [Fact]
+    public async Task A_rename_records_the_provider_hash_the_move_reports()
+    {
+        using var harness = NewDedupHarness(out _, out var adapter);
+        var content = "rename me"u8.ToArray();
+        var ct = TestContext.Current.CancellationToken;
+
+        adapter.ProviderHash = "0123abcd";
+        adapter.ProviderHashKindOnPut = "composite-etag";
+        var uploaded = await TestSupport.UploadAsync(harness, "/vol/a.bin", content);
+        var etagAtCompletion = harness.Index.Blobs[uploaded.Node.Blob!.Id].ETag;
+
+        adapter.TransferProviderHash = "deadbeef";
+        adapter.TransferProviderHashKind = "md5";
+
+        await harness.Namespace.MoveAsync(
+            VirtualPath.Parse("/vol/a.bin"), VirtualPath.Parse("/vol/z.bin"), overwrite: false, ct);
+
+        var blob = harness.Index.Blobs[uploaded.Node.Blob!.Id];
+        blob.ProviderRef.Should().Be("vol/z.bin");
+        blob.ProviderHash.Should().Be("deadbeef");
+        blob.ProviderHashKind.Should().Be("md5", "both fields move together or neither does (ADR-0016)");
+        blob.ETag.Should().Be(etagAtCompletion, "a move never changes the client-visible ETag (FS §6.4)");
+    }
+
+    /// <summary>The other half of the contract: null means "unchanged", not "wipe it". LocalFs's rename
+    /// never touches the bytes and reports nothing, so the hash recorded at completion survives.</summary>
+    [Fact]
+    public async Task A_rename_keeps_the_provider_hash_when_the_move_reports_none()
+    {
+        using var harness = NewDedupHarness(out _, out var adapter);
+        var ct = TestContext.Current.CancellationToken;
+
+        adapter.ProviderHash = "0123abcd";
+        adapter.ProviderHashKindOnPut = "composite-etag";
+        var uploaded = await TestSupport.UploadAsync(harness, "/vol/a.bin", "rename me"u8.ToArray());
+
+        await harness.Namespace.MoveAsync(
+            VirtualPath.Parse("/vol/a.bin"), VirtualPath.Parse("/vol/z.bin"), overwrite: false, ct);
+
+        var blob = harness.Index.Blobs[uploaded.Node.Blob!.Id];
+        blob.ProviderHash.Should().Be("0123abcd");
+        blob.ProviderHashKind.Should().Be("composite-etag");
+    }
+
+    /// <summary>A promotion's move is the same transfer and takes the same rule — and it is the one that
+    /// runs behind the caller's back, on a delete, so a stale hash here would never be noticed.</summary>
+    [Fact]
+    public async Task A_promotion_records_the_provider_hash_the_move_reports()
+    {
+        using var harness = NewDedupHarness(out _, out var adapter);
+        var content = "shared bytes"u8.ToArray();
+        var ct = TestContext.Current.CancellationToken;
+
+        adapter.ProviderHash = "0123abcd";
+        adapter.ProviderHashKindOnPut = "composite-etag";
+        var canonical = await TestSupport.UploadAsync(harness, "/vol/a.bin", content);
+        await TestSupport.UploadAsync(harness, "/vol/b.bin", content);
+
+        adapter.TransferProviderHash = "deadbeef";
+        adapter.TransferProviderHashKind = "md5";
+
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.bin"), recursive: false, ct);
+
+        var blob = harness.Index.Blobs[canonical.Node.Blob!.Id];
+        blob.ProviderRef.Should().Be("vol/b.bin");
+        blob.ProviderHash.Should().Be("deadbeef");
+        blob.ProviderHashKind.Should().Be("md5");
+    }
+
     /// <summary>Records the live nodes sitting at <paramref name="virtualPath"/> at the exact moment the
     /// adapter is asked to delete <paramref name="providerPath"/>. Replace-then-remove means the list must
     /// hold the REPLACEMENT node: the delete only ever happens after the new node has committed.</summary>

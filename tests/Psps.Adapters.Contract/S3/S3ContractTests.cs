@@ -53,6 +53,27 @@ public sealed class S3ContractTests(MinioFixture fixture) : StorageAdapterContra
         }
     }
 
+    /// <summary>Ruling (i): a single-request <c>CopyObject</c> writes the destination afresh, so the copy
+    /// reports the ETag its OWN response carried — no second HEAD — and Core records it. Here the source is
+    /// already single-part, so the value simply matches; the multipart case in
+    /// <c>S3LargeObjectTests</c> is the one where it genuinely diverges.</summary>
+    [Fact]
+    public async Task CopyAsync_reports_the_destinations_own_etag_as_an_md5_provider_hash()
+    {
+        await using var adapter = await CreateAdapterAsync();
+        var from = UniquePath("copy-hash-src.txt");
+        var to = UniquePath("copy-hash-dst.txt");
+        var bytes = "copy reports its hash"u8.ToArray();
+        using var content = new MemoryStream(bytes);
+        var put = await adapter.PutAsync(from, content, bytes.Length, new PutOptions(), CancellationToken.None);
+
+        var copied = await adapter.CopyAsync(put.Ref, to, CancellationToken.None);
+
+        copied.ProviderHashKind.Should().Be("md5");
+        copied.ProviderHash.Should().Be(Convert.ToHexStringLower(MD5.HashData(bytes)));
+        copied.ProviderHash.Should().Be((await adapter.StatAsync(to, CancellationToken.None))!.ProviderHash);
+    }
+
     [Fact]
     public async Task PutAsync_reports_kind_md5_and_ETag_equals_md5()
     {
@@ -173,7 +194,8 @@ public sealed class S3ContractTests(MinioFixture fixture) : StorageAdapterContra
 
         var moved = await adapter.MoveAsync(put.Ref, path, CancellationToken.None);
 
-        moved.Should().Be(put.Ref);
+        moved.Ref.Should().Be(put.Ref);
+        moved.ProviderHash.Should().BeNull("nothing was rewritten, so there is no new provider hash to report");
         (await ReadRawAsync(path)).Should().Equal(bytes);
     }
 }

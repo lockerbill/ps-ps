@@ -213,7 +213,9 @@ internal sealed class LocalFsAdapter : IStorageAdapter
         return Task.FromResult(session);
     }
 
-    public Task<ProviderRef> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
+    /// <summary>A rename never touches the bytes, so the provider hash is unchanged and the result
+    /// reports none (see <see cref="IStorageAdapter.MoveAsync"/>).</summary>
+    public Task<TransferResult> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         var from = LocalFsProviderRef.FromRef(@ref);
@@ -228,10 +230,11 @@ internal sealed class LocalFsAdapter : IStorageAdapter
         Directory.CreateDirectory(Path.GetDirectoryName(toOsPath) ?? _root);
         LocalFsErrors.Wrap(() => File.Move(fromOsPath, toOsPath, overwrite: true));
 
-        return Task.FromResult(LocalFsProviderRef.ToRef(to));
+        return Task.FromResult(new TransferResult(LocalFsProviderRef.ToRef(to)));
     }
 
-    public Task<ProviderRef> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
+    /// <inheritdoc cref="MoveAsync"/>
+    public Task<TransferResult> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         var from = LocalFsProviderRef.FromRef(@ref);
@@ -246,7 +249,7 @@ internal sealed class LocalFsAdapter : IStorageAdapter
         Directory.CreateDirectory(Path.GetDirectoryName(toOsPath) ?? _root);
         LocalFsErrors.Wrap(() => File.Copy(fromOsPath, toOsPath, overwrite: true));
 
-        return Task.FromResult(LocalFsProviderRef.ToRef(to));
+        return Task.FromResult(new TransferResult(LocalFsProviderRef.ToRef(to)));
     }
 
     public Task DeleteAsync(ProviderRef @ref, CancellationToken ct)

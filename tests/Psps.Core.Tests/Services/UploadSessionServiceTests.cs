@@ -826,9 +826,9 @@ public sealed class UploadSessionServiceTests
         public Task<IUploadSession> ResumeUploadAsync(string serializedState, CancellationToken ct) =>
             ResumeFault is null ? inner.ResumeUploadAsync(serializedState, ct) : throw ResumeFault;
 
-        public Task<ProviderRef> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct) => inner.MoveAsync(@ref, to, ct);
+        public Task<TransferResult> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct) => inner.MoveAsync(@ref, to, ct);
 
-        public Task<ProviderRef> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct) => inner.CopyAsync(@ref, to, ct);
+        public Task<TransferResult> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct) => inner.CopyAsync(@ref, to, ct);
 
         public Task DeleteAsync(ProviderRef @ref, CancellationToken ct) => inner.DeleteAsync(@ref, ct);
 

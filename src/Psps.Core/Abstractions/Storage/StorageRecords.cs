@@ -27,6 +27,14 @@ public sealed record PutResult(
     string? ETag,
     string? ProviderHashKind = null);
 
+/// <summary>Result of <c>MoveAsync</c>/<c>CopyAsync</c>. <paramref name="ProviderHash"/> and
+/// <paramref name="ProviderHashKind"/> are non-null only when the transfer changed the object's provider
+/// hash (S3's <c>CopyObject</c> collapses a multipart object into a single-part one whose ETag is a plain
+/// MD5; <c>UploadPartCopy</c> yields a new composite). Null means "unchanged — keep what you had", which is
+/// what every adapter whose move preserves the object's identity returns. Set both or neither
+/// (ADR-0016).</summary>
+public sealed record TransferResult(ProviderRef Ref, string? ProviderHash = null, string? ProviderHashKind = null);
+
 public sealed record PartResult(int PartNumber, long Size, string? ETag);
 
 /// <summary>Null fields mean "unknown".</summary>

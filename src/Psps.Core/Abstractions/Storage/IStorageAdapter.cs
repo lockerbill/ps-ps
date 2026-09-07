@@ -39,11 +39,21 @@ public interface IStorageAdapter : IAsyncDisposable
 
     /// <summary>Rename/move within the account. Overwrites an existing object at <paramref name="to"/>
     /// atomically (e.g. LocalFs uses <c>File.Move(overwrite: true)</c>) — callers never need to delete the
-    /// destination first.</summary>
-    Task<ProviderRef> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct);
+    /// destination first.
+    ///
+    /// <para>The returned <see cref="TransferResult"/> reports a provider hash ONLY when the transfer
+    /// changed it — an S3 move is <c>CopyObject</c> + <c>DeleteObject</c>, and a <c>CopyObject</c> rewrites
+    /// a multipart object as a single part whose ETag is a plain MD5. An adapter whose move preserves the
+    /// object returns nulls and the caller keeps the hash it had. Whenever it sets
+    /// <see cref="TransferResult.ProviderHash"/> it must set
+    /// <see cref="TransferResult.ProviderHashKind"/> too (ADR-0016), and it must never spend an extra
+    /// request to find out: the value has to fall out of the transfer's own response.</para></summary>
+    Task<TransferResult> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct);
 
-    /// <summary>Server-side if supported, else throws <see cref="StorageNotSupportedException"/> and Core streams.</summary>
-    Task<ProviderRef> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct);
+    /// <summary>Server-side if supported, else throws <see cref="StorageNotSupportedException"/> and Core
+    /// streams. The <see cref="TransferResult"/> follows the same rule as
+    /// <see cref="MoveAsync"/>'s.</summary>
+    Task<TransferResult> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct);
 
     /// <summary>Idempotent: not-found is success.</summary>
     Task DeleteAsync(ProviderRef @ref, CancellationToken ct);

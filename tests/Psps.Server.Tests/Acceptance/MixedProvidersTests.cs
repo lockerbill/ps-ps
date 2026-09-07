@@ -5,10 +5,12 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Amazon.S3.Model;
 using FluentAssertions;
+using Microsoft.Data.Sqlite;
 using Psps.Adapters.Contract.S3;
 using Psps.Cli;
 using Psps.Core.Hashing;
 using Psps.Core.Ids;
+using Psps.Index;
 using Psps.Server.Tests.Cli;
 using Psps.Server.Tests.Support;
 
@@ -237,14 +239,54 @@ public sealed class MixedProvidersTests(MinioFixture fixture) : IAsyncLifetime
         // On the bucket itself the object is 12 MiB at the mirrored key, but its ETag is the plain MD5 of
         // the whole content, not the composite: the commit seam moves the temp object into place and a
         // 12 MiB move is a single server-side CopyObject (S3Adapter.CopyAsync only splits above
-        // S3Limits.SingleRequestMax = 5 GiB), which rewrites the object as one part. That is the very
-        // divergence the M4 plan rules on — Core does not refresh provider_hash after a copy, and M8's
-        // scrub reconciles a composite-etag that no longer matches StatAsync.
+        // S3Limits.SingleRequestMax = 5 GiB), which rewrites the object as one part.
         var head = await fixture.RawClient.GetObjectMetadataAsync(MinioFixture.Bucket, RootPrefix + "vol/multipart.bin", ct);
         head.ContentLength.Should().Be(MultipartFileSize);
         head.ETag.Trim('"').Should().Be(
             expectedMd5,
             "the commit-seam CopyObject collapses the multipart object into a single part, so the live ETag is the whole content's MD5");
+
+        // And that rewrite is exactly what `provider_hash` has to follow (ruling (i)): the adapter reports
+        // the CopyObject response's own ETag back as a TransferResult and the committer writes it to the
+        // blob row, so the value M8's scrub will compare against StatAsync already matches the live object.
+        // `etag` is the client-visible value from completion (FS §6.4) and the move does not touch it — the
+        // two deliberately disagree, and this is what pins that split down.
+        var (providerHash, providerHashKind, storedETag) = await ReadBlobHashesAsync("/vol/multipart.bin", ct);
+        providerHashKind.Should().Be("md5", "the commit-seam CopyObject left a single-part object behind");
+        providerHash.Should().Be(head.ETag.Trim('"'));
+        storedETag!.Trim('"').Should().EndWith("-3", "the client-visible ETag stays what completion recorded");
+    }
+
+    /// <summary>Reads the blob row behind a path straight out of the index: `provider_hash` and
+    /// `provider_hash_kind` are internal scrub state and no API surface returns them (secrets aside, the
+    /// REST stat is the client's view, not the scrub's). WAL mode makes a second reader safe.</summary>
+    private async Task<(string? ProviderHash, string? ProviderHashKind, string? ETag)> ReadBlobHashesAsync(
+        string path,
+        CancellationToken ct)
+    {
+        var connection = new SqliteConnection(IndexServiceCollectionExtensions.BuildConnectionString(_factory.DataDir));
+        await using (connection.ConfigureAwait(false))
+        {
+            await connection.OpenAsync(ct).ConfigureAwait(false);
+            var command = connection.CreateCommand();
+            await using (command.ConfigureAwait(false))
+            {
+                command.CommandText =
+                    "SELECT b.provider_hash, b.provider_hash_kind, b.etag FROM blobs b " +
+                    "JOIN nodes n ON n.blob_id = b.id WHERE n.path = $path";
+                command.Parameters.AddWithValue("$path", path);
+
+                var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                await using (reader.ConfigureAwait(false))
+                {
+                    (await reader.ReadAsync(ct).ConfigureAwait(false)).Should().BeTrue($"'{path}' must have a blob row");
+                    return (
+                        reader.IsDBNull(0) ? null : reader.GetString(0),
+                        reader.IsDBNull(1) ? null : reader.GetString(1),
+                        reader.IsDBNull(2) ? null : reader.GetString(2));
+                }
+            }
+        }
     }
 
     /// <summary>One S3 partition and two LocalFs ones. Placement's default policy orders candidates by free

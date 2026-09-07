@@ -134,13 +134,13 @@ public sealed class FaultyAdapter(IStorageAdapter inner, FaultyAdapterSettings? 
         return new FaultySession(await inner.ResumeUploadAsync(serializedState, ct).ConfigureAwait(false), _settings);
     }
 
-    public async Task<ProviderRef> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
+    public async Task<TransferResult> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
     {
         await GateAsync(OpMove, to, ct).ConfigureAwait(false);
         return await inner.MoveAsync(@ref, to, ct).ConfigureAwait(false);
     }
 
-    public async Task<ProviderRef> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
+    public async Task<TransferResult> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
     {
         await GateAsync(OpCopy, to, ct).ConfigureAwait(false);
         return await inner.CopyAsync(@ref, to, ct).ConfigureAwait(false);

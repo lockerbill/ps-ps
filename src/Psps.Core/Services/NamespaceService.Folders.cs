@@ -184,8 +184,9 @@ public sealed partial class NamespaceService
                 }
 
                 var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
-                var newRef = await adapter.MoveAsync(new ProviderRef(blob.ProviderRef), filePath.ToProviderPath(), ct).ConfigureAwait(false);
-                blob.ProviderRef = newRef.Json;
+                var moved = await adapter.MoveAsync(new ProviderRef(blob.ProviderRef), filePath.ToProviderPath(), ct).ConfigureAwait(false);
+                blob.ProviderRef = moved.Ref.Json;
+                moved.ApplyTo(blob);
                 await blobs.UpdateAsync(blob, ct).ConfigureAwait(false);
             }
         }

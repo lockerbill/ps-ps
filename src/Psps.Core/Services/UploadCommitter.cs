@@ -214,10 +214,10 @@ public sealed class UploadCommitter(
         var partition = input.Partition;
         var adapter = input.Adapter;
 
-        ProviderRef movedRef;
+        TransferResult moved;
         try
         {
-            movedRef = await adapter.MoveAsync(input.TempResult.Ref, path.ToProviderPath(), ct).ConfigureAwait(false);
+            moved = await adapter.MoveAsync(input.TempResult.Ref, path.ToProviderPath(), ct).ConfigureAwait(false);
         }
         catch (StorageException ex)
         {
@@ -249,14 +249,19 @@ public sealed class UploadCommitter(
             Size = input.Size,
             ETag = input.ETag,
             // Verbatim from the adapter (ADR-0016) — never inferred from which hash fields are populated.
+            // The put's values are only the FALLBACK: the move above may have rewritten the object (S3's
+            // CopyObject collapses the multipart temp object into a single part), and TransferHash.ApplyTo
+            // below overwrites them with what that move reported.
             ProviderHashKind = input.TempResult.ProviderHashKind,
             ProviderHash = input.TempResult.ProviderHash,
             PartitionId = partition.Id,
-            ProviderRef = movedRef.Json,
+            ProviderRef = moved.Ref.Json,
             HolderNodeId = nodeId,
             RefCount = 1,
             CreatedAt = now,
         };
+
+        moved.ApplyTo(newBlob);
 
         Node? createdNode = null;
 
@@ -347,7 +352,7 @@ public sealed class UploadCommitter(
             {
                 try
                 {
-                    await adapter.DeleteAsync(movedRef, CancellationToken.None).ConfigureAwait(false);
+                    await adapter.DeleteAsync(moved.Ref, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception cleanupEx)
                 {

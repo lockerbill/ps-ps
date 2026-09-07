@@ -41,6 +41,13 @@ public sealed class InMemoryAdapter : IStorageAdapter
 
     public string? ProviderHashKindOnPut { get; set; }
 
+    /// <summary>What <see cref="MoveAsync"/>/<see cref="CopyAsync"/> report as the transfer's new provider
+    /// hash. Null by default — the fake's move preserves the object, so it reports "unchanged" the way
+    /// LocalFs does; a test that wants to model S3's rewrite-on-copy sets both.</summary>
+    public string? TransferProviderHash { get; set; }
+
+    public string? TransferProviderHashKind { get; set; }
+
     /// <summary>The <see cref="PutOptions"/> of every <see cref="PutAsync"/> call, in order — lets a test
     /// prove what Core forwarded to the adapter (content type, mtime, expected SHA-256).</summary>
     public List<PutOptions> PutOptionsSeen { get; } = [];
@@ -207,7 +214,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
             new FakeUploadSession(this, path, IncrementalMd5.Import(Convert.FromBase64String(state.Md5)), state.Bytes, state.NextPart));
     }
 
-    public Task<ProviderRef> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
+    public Task<TransferResult> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
     {
         var from = PathFromRef(@ref);
         Record($"move {from} -> {to}");
@@ -221,10 +228,10 @@ public sealed class InMemoryAdapter : IStorageAdapter
         _objects[to.Value] = data;
         MoveMeta(from.Value, to.Value);
 
-        return Task.FromResult(MakeRef(to));
+        return Task.FromResult(new TransferResult(MakeRef(to), TransferProviderHash, TransferProviderHashKind));
     }
 
-    public Task<ProviderRef> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
+    public Task<TransferResult> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
     {
         var from = PathFromRef(@ref);
         Record($"copy {from} -> {to}");
@@ -240,7 +247,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
         _md5[to.Value] = _md5.GetValueOrDefault(from.Value);
         _contentType[to.Value] = _contentType.GetValueOrDefault(from.Value);
 
-        return Task.FromResult(MakeRef(to));
+        return Task.FromResult(new TransferResult(MakeRef(to), TransferProviderHash, TransferProviderHashKind));
     }
 
     public Task DeleteAsync(ProviderRef @ref, CancellationToken ct)

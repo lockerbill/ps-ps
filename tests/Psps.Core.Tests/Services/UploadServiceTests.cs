@@ -278,6 +278,26 @@ public sealed class UploadServiceTests
         outcome.Node.Blob.ProviderHashKind.Should().Be("quickxor");
     }
 
+    /// <summary>The commit seam moves the temp object into place, and on S3 that move is a
+    /// <c>CopyObject</c> that rewrites the object — so the hash the PUT reported is already stale by the
+    /// time the blob row is written. The move's own report wins; the put's is only the fallback.</summary>
+    [Fact]
+    public async Task PutAsync_prefers_the_provider_hash_the_commit_move_reports()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        adapter.ProviderHash = "0123abcd";
+        adapter.ProviderHashKindOnPut = "composite-etag";
+        adapter.TransferProviderHash = "deadbeef";
+        adapter.TransferProviderHashKind = "md5";
+
+        var outcome = await TestSupport.UploadAsync(harness, "/vol/file.txt", "hello"u8.ToArray());
+
+        outcome.Node.Blob!.ProviderHash.Should().Be("deadbeef");
+        outcome.Node.Blob.ProviderHashKind.Should().Be("md5");
+    }
+
     [Fact]
     public async Task PutAsync_stores_no_provider_hash_kind_when_the_adapter_reports_none()
     {

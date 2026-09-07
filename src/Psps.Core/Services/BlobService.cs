@@ -257,10 +257,12 @@ public sealed class BlobService(
         // Outside every transaction, and BEFORE any index write: if the provider refuses, nothing has
         // changed and the caller's delete/overwrite fails as a whole (FS §8.1 — better a failed delete than
         // a dangling reference).
-        var movedRef = await adapter.MoveAsync(new ProviderRef(blob.ProviderRef), target, ct).ConfigureAwait(false);
+        var moved = await adapter.MoveAsync(new ProviderRef(blob.ProviderRef), target, ct).ConfigureAwait(false);
 
         var now = clock.UtcNow;
         var originalRef = blob.ProviderRef;
+        var originalHash = blob.ProviderHash;
+        var originalHashKind = blob.ProviderHashKind;
 
         // Where the object came from, as a PATH the adapter can move back to: `provider_ref` is
         // adapter-specific JSON (a Drive file id, say), not necessarily a location. The holder rule says the
@@ -277,7 +279,10 @@ public sealed class BlobService(
                     node.BlobId = null;
                     await nodes.UpdateAsync(node, innerCt).ConfigureAwait(false);
 
-                    blob.ProviderRef = movedRef.Json;
+                    blob.ProviderRef = moved.Ref.Json;
+                    // The promotion's move can rewrite the object on the provider, so the scrub's comparison
+                    // value follows it into the same transaction that repoints provider_ref.
+                    moved.ApplyTo(blob);
                     blob.HolderNodeId = newCanonical.Id;
                     await blobs.UpdateAsync(blob, innerCt).ConfigureAwait(false);
 
@@ -304,12 +309,14 @@ public sealed class BlobService(
             // must be logged, but the caller still needs the ORIGINAL exception, not a secondary one.
             blob.HolderNodeId = node.Id;
             blob.ProviderRef = originalRef;
+            blob.ProviderHash = originalHash;
+            blob.ProviderHashKind = originalHashKind;
             node.BlobId = blob.Id;
             newCanonical.IsCanonical = false;
 
             try
             {
-                await adapter.MoveAsync(movedRef, originalPath, CancellationToken.None).ConfigureAwait(false);
+                await adapter.MoveAsync(moved.Ref, originalPath, CancellationToken.None).ConfigureAwait(false);
                 log.LogError(ex, "Promoting {NewCanonical} for blob {BlobId} failed at the index commit; the object was moved back to {OriginalPath}", newCanonical.Path, blob.Id, originalPath);
             }
             catch (Exception compensationEx)

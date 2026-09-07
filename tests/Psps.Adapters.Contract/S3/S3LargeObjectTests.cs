@@ -101,7 +101,7 @@ public sealed class S3LargeObjectTests(MinioFixture fixture)
 
         var copied = await adapter.CopyAsync(put.Ref, copyTo, CancellationToken.None);
 
-        copied.Should().Be(S3Keys.ToRef(Key(copyTo)));
+        copied.Ref.Should().Be(S3Keys.ToRef(Key(copyTo)));
         (await ReadRawAsync(copyTo))!.AsSpan().SequenceEqual(payload).Should().BeTrue();
         (await ReadRawAsync(source))!.AsSpan().SequenceEqual(payload).Should().BeTrue("a copy leaves the source alone");
 
@@ -110,9 +110,18 @@ public sealed class S3LargeObjectTests(MinioFixture fixture)
         copyStat.ProviderHashKind.Should().Be("composite-etag");
         copyStat.ETag!.Trim('"').Should().EndWith("-3", "the copy is stitched from three UploadPartCopy ranges");
 
+        // Ruling (i): the destination is a NEW composite, so the copy reports it back rather than leaving
+        // Core with the source's hash — and it comes out of the CompleteMultipartUpload response the copy
+        // already made, never a second HEAD.
+        copied.ProviderHashKind.Should().Be("composite-etag");
+        copied.ProviderHash.Should().Be(copyStat.ProviderHash);
+
         var moved = await adapter.MoveAsync(put.Ref, moveTo, CancellationToken.None);
 
-        moved.Should().Be(S3Keys.ToRef(Key(moveTo)));
+        moved.Ref.Should().Be(S3Keys.ToRef(Key(moveTo)));
+        moved.ProviderHashKind.Should().Be("composite-etag", "a move reports exactly what its copy reported");
+        moved.ProviderHash.Should().Be(
+            (await adapter.StatAsync(moveTo, CancellationToken.None))!.ProviderHash);
         (await ReadRawAsync(moveTo))!.AsSpan().SequenceEqual(payload).Should().BeTrue();
         (await ReadRawAsync(source)).Should().BeNull("a move deletes the source");
     }

@@ -11,14 +11,20 @@ namespace Psps.Adapters.S3;
 /// travel through this process.</summary>
 internal sealed partial class S3Adapter
 {
-    public async Task<ProviderRef> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
+    /// <summary>A move is the copy below plus a delete of the source, so it reports exactly what the copy
+    /// reported: the destination object is the one the copy wrote, and its ETag is the copy's
+    /// (<see cref="IStorageAdapter.MoveAsync"/>). No extra HEAD — the hash falls out of the response the
+    /// transfer already got back.</summary>
+    public async Task<TransferResult> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
     {
         var sourceKey = S3Keys.FromRef(@ref);
         var destinationKey = Key(to);
 
         if (string.Equals(sourceKey, destinationKey, StringComparison.Ordinal))
         {
-            return @ref; // moving an object onto itself: a copy+delete here would destroy it.
+            // Moving an object onto itself: a copy+delete here would destroy it, and nothing was rewritten,
+            // so there is no new provider hash to report either.
+            return new TransferResult(@ref);
         }
 
         var moved = await CopyAsync(@ref, to, ct).ConfigureAwait(false);
@@ -32,7 +38,12 @@ internal sealed partial class S3Adapter
         return moved;
     }
 
-    public async Task<ProviderRef> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
+    /// <summary>The destination object is written afresh by S3, so its ETag — and therefore its provider
+    /// hash — is not necessarily the source's: a <c>CopyObject</c> of a multipart object produces a
+    /// single-part object whose ETag is a plain MD5, and a multipart copy produces a new composite. The
+    /// response of the copy itself carries that ETag, so it is reported back to Core without a second
+    /// request.</summary>
+    public async Task<TransferResult> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
     {
         var sourceKey = S3Keys.FromRef(@ref);
         var destinationKey = Key(to);
@@ -57,15 +68,25 @@ internal sealed partial class S3Adapter
                 StorageClass = ToStorageClass(_storageClass),
             };
 
-            await _pipeline
+            var copied = await _pipeline
                 .ExecuteAsync(token => _client.CopyObjectAsync(request, token), retry: true, "copy object", ct)
                 .ConfigureAwait(false);
 
-            return S3Keys.ToRef(destinationKey);
+            return Transfer(destinationKey, copied.ETag);
         }
 
-        await CopyMultipartAsync(sourceKey, destinationKey, head, ct).ConfigureAwait(false);
-        return S3Keys.ToRef(destinationKey);
+        var completed = await CopyMultipartAsync(sourceKey, destinationKey, head, ct).ConfigureAwait(false);
+        return Transfer(destinationKey, completed.ETag);
+    }
+
+    /// <summary>Classifies the ETag the copy answered with, exactly as <see cref="StatAsync"/> classifies
+    /// the one <c>HeadObject</c> answers with: an ETag of an unrecognised shape (SSE-KMS, a provider that
+    /// does not use MD5) is reported as no hash at all rather than a hash of unknown kind
+    /// (ADR-0016).</summary>
+    private static TransferResult Transfer(string destinationKey, string? etag)
+    {
+        var (hash, kind) = etag is null ? (null, null) : ClassifyETag(S3UploadSession.Unquote(etag));
+        return new TransferResult(S3Keys.ToRef(destinationKey), hash, kind);
     }
 
     /// <summary><c>UploadPartCopy</c> copies bytes and nothing else, so the destination's content type and
@@ -73,7 +94,7 @@ internal sealed partial class S3Adapter
     /// single-request branch, where <c>MetadataDirective = COPY</c> carries them across. They are taken
     /// from the source's HEAD, which <see cref="CopyAsync"/> already has in hand: without this the copy
     /// would silently drop them and leave an object no other S3 tool reads correctly (ADR-0002).</summary>
-    private async Task CopyMultipartAsync(string sourceKey, string destinationKey, GetObjectMetadataResponse source, CancellationToken ct)
+    private async Task<CompleteMultipartUploadResponse> CopyMultipartAsync(string sourceKey, string destinationKey, GetObjectMetadataResponse source, CancellationToken ct)
     {
         var size = source.ContentLength;
 
@@ -126,7 +147,7 @@ internal sealed partial class S3Adapter
                 position = lastByte + 1;
             }
 
-            await _pipeline.ExecuteAsync(
+            return await _pipeline.ExecuteAsync(
                 token => _client.CompleteMultipartUploadAsync(
                     new CompleteMultipartUploadRequest
                     {

@@ -283,13 +283,15 @@ public sealed partial class NamespaceService(
 
         // Write the copy to a temp object FIRST — before touching the destination at all — so a failed copy
         // never disturbs whatever currently occupies `to`.
+        TransferResult? copiedTemp = null;
         ProviderRef tempRef;
         PutResult? streamedTempResult = null;
         try
         {
             if (adapter.Capabilities.HasFlag(AdapterCapabilities.ServerSideCopy))
             {
-                tempRef = await adapter.CopyAsync(new ProviderRef(sourceBlob.ProviderRef), tempPath, ct).ConfigureAwait(false);
+                copiedTemp = await adapter.CopyAsync(new ProviderRef(sourceBlob.ProviderRef), tempPath, ct).ConfigureAwait(false);
+                tempRef = copiedTemp.Ref;
             }
             else
             {
@@ -315,10 +317,10 @@ public sealed partial class NamespaceService(
         var samePartitionOverwrite = destinationPartition is not null &&
             string.Equals(sourcePartition.Id, destinationPartition.Id, StringComparison.Ordinal);
 
-        ProviderRef finalRef;
+        TransferResult movedFinal;
         try
         {
-            finalRef = await adapter.MoveAsync(tempRef, toProviderPath, ct).ConfigureAwait(false);
+            movedFinal = await adapter.MoveAsync(tempRef, toProviderPath, ct).ConfigureAwait(false);
         }
         catch
         {
@@ -329,8 +331,8 @@ public sealed partial class NamespaceService(
         }
 
         var putResult = streamedTempResult is null
-            ? new PutResult(finalRef, sourceBlob.Size, sourceBlob.Md5, sourceBlob.Sha256, sourceBlob.ProviderHash, sourceBlob.ETag, sourceBlob.ProviderHashKind)
-            : streamedTempResult with { Ref = finalRef };
+            ? new PutResult(movedFinal.Ref, sourceBlob.Size, sourceBlob.Md5, sourceBlob.Sha256, sourceBlob.ProviderHash, sourceBlob.ETag, sourceBlob.ProviderHashKind)
+            : streamedTempResult with { Ref = movedFinal.Ref };
 
         var now = clock.UtcNow;
         var newNodeId = Id.New(Id.Node);
@@ -351,6 +353,12 @@ public sealed partial class NamespaceService(
             RefCount = 1,
             CreatedAt = now,
         };
+
+        // ... unless one of the two transfers that built this object rewrote it on the provider. Oldest
+        // applied first so the newest wins: the source -> temp copy touched the bytes, then the temp ->
+        // final move touched them again, and only the last one describes what is at `to` now (TransferHash).
+        copiedTemp?.ApplyTo(newBlob);
+        movedFinal.ApplyTo(newBlob);
 
         var parentNode = to.Parent.IsRoot ? null : await nodes.GetLiveByPathAsync(to.Parent, ct).ConfigureAwait(false);
 
@@ -488,8 +496,9 @@ public sealed partial class NamespaceService(
         try
         {
             var adapter = await adapters.GetAsync(sourcePartition!, ct).ConfigureAwait(false);
-            var newRef = await adapter.MoveAsync(new ProviderRef(sourceBlob!.ProviderRef), to.ToProviderPath(), ct).ConfigureAwait(false);
-            sourceBlob.ProviderRef = newRef.Json;
+            var renamed = await adapter.MoveAsync(new ProviderRef(sourceBlob!.ProviderRef), to.ToProviderPath(), ct).ConfigureAwait(false);
+            sourceBlob.ProviderRef = renamed.Ref.Json;
+            renamed.ApplyTo(sourceBlob);
             await blobs.UpdateAsync(sourceBlob, ct).ConfigureAwait(false);
         }
         catch
