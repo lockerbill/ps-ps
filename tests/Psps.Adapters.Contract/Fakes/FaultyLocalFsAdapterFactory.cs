@@ -17,8 +17,20 @@ public static class FaultyAdapterControl
     public static FaultyAdapterSettings For(string partitionName) =>
         Settings.GetOrAdd(partitionName, _ => new FaultyAdapterSettings());
 
-    /// <summary>Clears one partition's settings (so a later test with the same name starts clean).</summary>
-    public static void Reset(string partitionName) => Settings.TryRemove(partitionName, out _);
+    /// <summary>Clears one partition's settings (so a later test with the same name starts clean).
+    ///
+    /// <para>Cleared IN PLACE, keeping the dictionary entry: a <see cref="FaultyAdapter"/> captures its
+    /// <see cref="FaultyAdapterSettings"/> when it is built, and the server caches adapters
+    /// (<c>AdapterRegistry</c>) until a config edit re-keys them. Removing the entry would leave an
+    /// already-cached adapter holding — and still obeying — the settings this call is supposed to have
+    /// cleared, so the reset would only take effect for an adapter built afterwards.</para></summary>
+    public static void Reset(string partitionName)
+    {
+        var settings = For(partitionName);
+        settings.FaultInjector = null;
+        settings.Latency = TimeSpan.Zero;
+        settings.TruncateReadsAt = null;
+    }
 }
 
 /// <summary>A LocalFs partition that can be made to fail on demand: provider kind <c>localfs-faulty</c>,

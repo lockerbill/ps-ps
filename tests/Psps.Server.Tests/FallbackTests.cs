@@ -23,6 +23,12 @@ public sealed class FallbackTests : IAsyncLifetime
         {
             options.RegisterFaultyLocalFs = true;
             options.PartitionCapacityBytes = Local1Capacity;
+
+            // Pin the scheduled health sweep well past the life of this class. Every fact here depends on
+            // no check running except the ones it asks for by name: a sweep landing mid-fact would clear a
+            // capacity shrink (FS §5.4 step 6) or lift a fault a fact is still relying on. That was true
+            // of the five-minute default too, but only by luck — this makes it the test's own decision.
+            options.ExtraConfig["Health:Interval"] = "12:00:00";
         });
 
     public async ValueTask DisposeAsync()
@@ -137,6 +143,45 @@ public sealed class FallbackTests : IAsyncLifetime
 
         using var stat = await client.GetAsync(HttpExtensions.StatUri("/vol/mid-body.bin"), ct);
         stat.StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    /// <summary>M2 carry-forward: <see cref="FaultyAdapterControl.Reset"/> has to clear the settings object
+    /// itself, not just unregister it. The server builds its adapters lazily and caches them
+    /// (<c>AdapterRegistry</c>), and a <see cref="FaultyAdapter"/> captures its
+    /// <see cref="FaultyAdapterSettings"/> at construction time — so dropping the dictionary entry left the
+    /// already-cached adapter happily faulting with the settings it still held, and the only way back was a
+    /// config edit to re-key the cache. Nothing here touches the partition row between the two uploads.</summary>
+    [Fact]
+    public async Task Reset_clears_an_injected_fault_for_an_adapter_the_server_has_already_cached()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var created = await AddFaultyPartitionAsync("faulty-reset");
+        created.GetProperty("capacityBytes").GetInt64()
+            .Should().BeGreaterThan(Local1Capacity, "the faulty partition must be the first candidate both times");
+
+        // An availability failure rather than a quota one: a quota failure would record a capacity shrink
+        // that keeps this partition out of the running afterwards, and this fact is about the fault switch
+        // alone.
+        FaultyAdapterControl.For("faulty-reset").FaultInjector = (op, _) =>
+            string.Equals(op, FaultyAdapter.OpEnsureFolder, StringComparison.Ordinal)
+                ? new StorageUnavailableException("localfs-faulty", "provider is down")
+                : null;
+
+        using var client = _factory.CreateClient();
+        using (var faulted = await client.PutContentAsync("/vol/reset-1.bin", TestData.RandomBytes(4096, seed: 5101), ct: ct))
+        {
+            faulted.StatusCode.Should().Be(HttpStatusCode.Created);
+            faulted.Headers.GetValues("X-Psps-Partition").Should().ContainSingle().Which
+                .Should().Be("local-1", "the fault must really be live — and the server has now cached this partition's adapter");
+        }
+
+        FaultyAdapterControl.Reset("faulty-reset");
+
+        // A different payload: identical bytes would be a dedup hit, which skips placement entirely.
+        using var recovered = await client.PutContentAsync("/vol/reset-2.bin", TestData.RandomBytes(4096, seed: 5102), ct: ct);
+        recovered.StatusCode.Should().Be(HttpStatusCode.Created);
+        recovered.Headers.GetValues("X-Psps-Partition").Should().ContainSingle().Which
+            .Should().Be("faulty-reset", "Reset must clear the settings the cached adapter is holding, with no config change to re-key the cache");
     }
 
     private async Task<System.Text.Json.JsonElement> AddFaultyPartitionAsync(string name, long? capacityBytes = null)
