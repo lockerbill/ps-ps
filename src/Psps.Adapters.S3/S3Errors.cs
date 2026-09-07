@@ -60,6 +60,13 @@ internal static class S3Errors
 
     private const string WithheldMessage = "(provider message withheld: it echoed the signed request)";
 
+    /// <summary>Marks a mapped <see cref="StorageUnavailableException"/> that a retry can never fix, set in
+    /// <see cref="Exception.Data"/> so it survives the exception being rethrown and re-inspected. Only
+    /// <c>NoSuchBucket</c> carries it today: the bucket is gone, the object is unreachable, and Core has to
+    /// treat that as a provider outage (so the upload falls back and the health row records it) — but there
+    /// is nothing about it a second attempt could change.</summary>
+    private const string PermanentUnavailableKey = "psps.s3.permanentlyUnavailable";
+
     public static StorageException Map(Exception ex, string operation)
     {
         ArgumentNullException.ThrowIfNull(ex);
@@ -78,13 +85,30 @@ internal static class S3Errors
 
     /// <summary>Whether the pipeline may retry a failure. Only ever applied to requests without a body: the
     /// body stream is not seekable, so a <c>PutObject</c>/<c>UploadPart</c> can never be replayed (DS §5.3,
-    /// plan ruling). An already-open circuit is not a retry candidate — retrying it just burns attempts.</summary>
+    /// plan ruling). An already-open circuit is not a retry candidate — retrying it just burns attempts.
+    ///
     /// <para>Says nothing about the caller's own cancellation, which is not a failure of anything:
     /// <see cref="S3Pipeline"/> screens that out before asking, because it — unlike this method — knows the
     /// caller's token. A cancellation the caller did NOT ask for is the SDK's request timeout and stays
     /// retryable.</para>
-    public static bool IsRetryable(Exception ex) =>
-        ex is not BrokenCircuitException && Map(ex, "probe") is StorageRateLimitedException or StorageUnavailableException;
+    ///
+    /// <para><see cref="S3Pipeline"/> asks this same question for the CIRCUIT BREAKER as well as the retry,
+    /// so a "no" here also keeps the failure out of the breaker's window — and for a missing bucket that is
+    /// deliberate. Every call against a bucket that does not exist would fail, so counting them would trip
+    /// the breaker and then answer <c>BrokenCircuitException</c> for the whole break duration, hiding the
+    /// real reason behind a generic one. The partition is marked unreachable by FS §4.3's three-strikes
+    /// health rule instead, which says what actually happened.</para></summary>
+    public static bool IsRetryable(Exception ex)
+    {
+        if (ex is BrokenCircuitException)
+        {
+            return false;
+        }
+
+        var mapped = Map(ex, "probe");
+        return mapped is StorageRateLimitedException or StorageUnavailableException
+            && !mapped.Data.Contains(PermanentUnavailableKey);
+    }
 
     private static StorageException MapService(string? code, HttpStatusCode status, string? rawMessage, string operation, Exception sdkException)
     {
@@ -95,7 +119,9 @@ internal static class S3Errors
 
         if (string.Equals(code, "NoSuchBucket", StringComparison.OrdinalIgnoreCase))
         {
-            return new StorageUnavailableException(Provider, $"{operation} failed: bucket does not exist.", providerStatus, message, inner);
+            var missing = new StorageUnavailableException(Provider, $"{operation} failed: bucket does not exist.", providerStatus, message, inner);
+            missing.Data[PermanentUnavailableKey] = true;
+            return missing;
         }
 
         if (code is not null && AuthCodes.Contains(code))

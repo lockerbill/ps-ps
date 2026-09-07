@@ -68,6 +68,37 @@ public sealed class S3ResilienceTests
         calls.Should().Be(RetryOnly.MaxAttempts);
     }
 
+    /// <summary>Ruling (ii): a missing bucket is reported as a provider outage — Core has to fall back and
+    /// record the health failure — but it is not something a second attempt could fix, so it is retried zero
+    /// times AND kept out of the breaker's window. Counting it would trip the circuit on the very first
+    /// upload and then answer "the provider circuit is open" for the whole break duration, hiding the real
+    /// reason. FS §4.3's three-strikes health rule is what marks the partition unreachable.</summary>
+    [Fact]
+    public async Task A_missing_bucket_is_never_retried_and_never_opens_the_circuit()
+    {
+        var calls = 0;
+        var client = Substitute.For<IAmazonS3>();
+        client.GetObjectMetadataAsync(Arg.Any<GetObjectMetadataRequest>(), Arg.Any<CancellationToken>())
+            .Returns<Task<GetObjectMetadataResponse>>(_ =>
+            {
+                calls++;
+                throw S3ErrorMappingTests.S3Failure("NoSuchBucket", 404);
+            });
+
+        // Retries AND a breaker that would trip after two whole calls: both are under test at once.
+        var options = new S3ResilienceOptions(
+            MaxAttempts: 6, TimeSpan.Zero, TimeSpan.Zero, ConcurrencyLimit: 16, BreakerFailures: 2, S3ErrorMappingTests.MinBreakDuration);
+        await using var adapter = S3ErrorMappingTests.Adapter(client, options);
+
+        for (var i = 1; i <= 4; i++)
+        {
+            var act = async () => await adapter.StatAsync(Path, CancellationToken.None);
+            var thrown = (await act.Should().ThrowAsync<StorageUnavailableException>()).Which;
+            thrown.Message.Should().Contain("bucket does not exist", "the circuit must never take over the message");
+            calls.Should().Be(i, "one call per attempt: a missing bucket is not retried");
+        }
+    }
+
     /// <summary>The rule the whole pipeline is shaped around (DS §5.3): the caller's content stream is
     /// forward-only, so a request that carries a body can never be replayed. A transient failure on a put
     /// surfaces immediately, and the caller re-sends (FS §6.2).</summary>

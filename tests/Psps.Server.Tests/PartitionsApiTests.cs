@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using FluentAssertions;
 using Psps.Adapters.Contract.S3;
+using Psps.Server.Api.Json;
 using Psps.Server.Tests.Support;
 
 namespace Psps.Server.Tests;
@@ -244,6 +245,36 @@ public sealed class PartitionsApiTests(MinioFixture minio) : IAsyncLifetime
         var envelope = await Envelope.ReadAsync(response, ct);
         envelope.Code.Should().Be("PartitionUnavailable");
         envelope.Message.Should().NotContain("shhh");
+    }
+
+    /// <summary>Ruling (ii): a bucket that does not exist is a real endpoint answering <c>NoSuchBucket</c>,
+    /// not a dead socket — so the add's pre-flight health check has to say what is actually wrong. The
+    /// missing bucket is deliberately kept out of the breaker, which is what keeps this answer specific
+    /// instead of a generic "the provider circuit is open" once a few probes have gone by.</summary>
+    [Fact]
+    public async Task Post_s3_partition_against_a_bucket_that_does_not_exist_returns_503_naming_the_bucket()
+    {
+        if (minio.SkipReason is { } reason)
+        {
+            Assert.Skip(reason);
+        }
+
+        var ct = TestContext.Current.CancellationToken;
+        var config = minio.Config(10L << 30);
+        config["bucket"] = "psps-no-such-bucket";
+
+        using var client = _factory.CreateClient();
+        using var response = await client.PostAsJsonAsync(
+            "/v1/partitions",
+            new { name = "s3-missing-bucket", provider = "s3", config },
+            PspsJsonOptions.Web,
+            ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+        var envelope = await Envelope.ReadAsync(response, ct);
+        envelope.Code.Should().Be("PartitionUnavailable");
+        envelope.Message.Should().Contain("bucket", "the operator has to be told what to fix");
+        envelope.Message.Should().NotContain(config["secretAccessKey"]!.GetValue<string>());
     }
 
     [Fact]
