@@ -3,4 +3,7 @@
     <!-- Psps.Core is pure: no ASP.NET, EF Core or provider SDK references (DS section 1). -->
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Psps.Core.Tests" />
+  </ItemGroup>
 </Project>

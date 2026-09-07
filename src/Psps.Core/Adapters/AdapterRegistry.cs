@@ -12,14 +12,20 @@ namespace Psps.Core.Adapters;
 /// <c>UpdatedAt</c> changes (a config edit). Secret config fields are decrypted here so adapters never see
 /// ciphertext (DS §9.1). The cache is registry-owned: builds run with <see cref="CancellationToken.None"/>
 /// (one caller cancelling never poisons the shared instance for everyone else), and a failed build is
-/// evicted so the next caller retries rather than replaying the same failure forever. Callers must not cache
-/// the returned <see cref="IStorageAdapter"/> across requests — a config edit or <see cref="InvalidateAsync"/>
-/// can dispose it out from under a stale reference; always call <see cref="GetAsync"/> again.</summary>
+/// evicted so the next caller retries rather than replaying the same failure forever.
+///
+/// <para>What <see cref="GetAsync"/> returns is a <see cref="LeasedAdapter"/> wrapper, not the instance the
+/// factory built. Retiring an instance — because a config edit superseded it, or because
+/// <see cref="InvalidateAsync"/> dropped it — takes it out of the cache immediately but disposes it only
+/// once the last operation running on it has finished: the in-flight calls, the download streams still being
+/// read, and the upload sessions still open all hold a lease (M4 review I2). Callers still must not cache
+/// the returned adapter across requests — a retired one answers no new work — but a reference held for the
+/// length of one operation is safe.</para></summary>
 public sealed class AdapterRegistry : IAdapterRegistry
 {
     private readonly ISecretProtector _protector;
     private readonly ILogger<AdapterRegistry> _log;
-    private readonly ConcurrentDictionary<string, Lazy<Task<IStorageAdapter>>> _cache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Lazy<Task<LeasedAdapter>>> _cache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _currentKeyByPartitionId = new(StringComparer.Ordinal);
 
     public AdapterRegistry(IEnumerable<IStorageAdapterFactory> factories, ISecretProtector protector, ILogger<AdapterRegistry> log)
@@ -37,9 +43,9 @@ public sealed class AdapterRegistry : IAdapterRegistry
         ArgumentNullException.ThrowIfNull(partition);
 
         var key = CacheKey(partition);
-        var lazy = _cache.GetOrAdd(key, _ => new Lazy<Task<IStorageAdapter>>(() => BuildAsync(partition)));
+        var lazy = _cache.GetOrAdd(key, _ => new Lazy<Task<LeasedAdapter>>(() => BuildAsync(partition)));
 
-        IStorageAdapter adapter;
+        LeasedAdapter adapter;
         try
         {
             adapter = await lazy.Value.ConfigureAwait(false);
@@ -48,7 +54,7 @@ public sealed class AdapterRegistry : IAdapterRegistry
         {
             // Don't poison the cache forever, but only remove the FAULTED entry: an unconditional
             // TryRemove(key) could evict a good Lazy a concurrently retrying caller already installed.
-            _cache.TryRemove(new KeyValuePair<string, Lazy<Task<IStorageAdapter>>>(key, lazy));
+            _cache.TryRemove(new KeyValuePair<string, Lazy<Task<LeasedAdapter>>>(key, lazy));
             throw;
         }
 
@@ -59,7 +65,7 @@ public sealed class AdapterRegistry : IAdapterRegistry
             !string.Equals(previousKey, key, StringComparison.Ordinal) &&
             _cache.TryRemove(previousKey, out var stale))
         {
-            await DisposeQuietlyAsync(stale).ConfigureAwait(false);
+            await RetireQuietlyAsync(stale).ConfigureAwait(false);
         }
 
         _currentKeyByPartitionId[partition.Id] = key;
@@ -73,13 +79,13 @@ public sealed class AdapterRegistry : IAdapterRegistry
 
         if (_currentKeyByPartitionId.TryRemove(partitionId, out var key) && _cache.TryRemove(key, out var lazy))
         {
-            await DisposeQuietlyAsync(lazy).ConfigureAwait(false);
+            await RetireQuietlyAsync(lazy).ConfigureAwait(false);
         }
     }
 
     /// <summary>Always builds with <see cref="CancellationToken.None"/>: this Task is shared by every caller
     /// racing for the same partition key, so it must not be tied to any one of their cancellation tokens.</summary>
-    private async Task<IStorageAdapter> BuildAsync(Partition partition)
+    private async Task<LeasedAdapter> BuildAsync(Partition partition)
     {
         if (!Factories.TryGetValue(partition.Provider, out var factory))
         {
@@ -88,7 +94,7 @@ public sealed class AdapterRegistry : IAdapterRegistry
 
         var config = DecryptConfig(partition.ConfigJson, factory.ConfigSchema);
         var partitionConfig = new PartitionConfig(partition.Id, partition.Name, partition.Root, config);
-        return await factory.CreateAsync(partitionConfig, CancellationToken.None).ConfigureAwait(false);
+        return new LeasedAdapter(await factory.CreateAsync(partitionConfig, CancellationToken.None).ConfigureAwait(false));
     }
 
     private JsonObject DecryptConfig(string configJson, ConfigSchema schema)
@@ -117,12 +123,14 @@ public sealed class AdapterRegistry : IAdapterRegistry
         return config;
     }
 
-    private async Task DisposeQuietlyAsync(Lazy<Task<IStorageAdapter>> lazy)
+    /// <summary>Retires the instance rather than disposing it outright: it leaves the cache now, and the
+    /// wrapper tears the real adapter down once nothing is using it any more.</summary>
+    private async Task RetireQuietlyAsync(Lazy<Task<LeasedAdapter>> lazy)
     {
         try
         {
             var adapter = await lazy.Value.ConfigureAwait(false);
-            await adapter.DisposeAsync().ConfigureAwait(false);
+            await adapter.Retire().ConfigureAwait(false);
         }
         catch (Exception ex)
         {

@@ -1,0 +1,365 @@
+using System.Runtime.CompilerServices;
+using Psps.Core.Abstractions.Storage;
+using Psps.Core.Paths;
+
+namespace Psps.Core.Adapters;
+
+/// <summary>What <see cref="AdapterRegistry"/> hands out: a pass-through decorator that counts the work in
+/// flight on the adapter underneath it, so a retired instance is disposed only once nothing is using it any
+/// more (M4 review I2).
+///
+/// <para>Retiring is not disposing. A config edit or an <see cref="AdapterRegistry.InvalidateAsync"/> takes
+/// the instance out of the cache — <see cref="Retire"/> — but a request that is already running on it holds
+/// the real adapter until it finishes. Disposing an S3 adapter closes the shared <c>AmazonS3Client</c>,
+/// which would fail every in-flight request and kill open download streams mid-body; that is exactly what
+/// this wrapper prevents.</para>
+///
+/// <para>A lease spans the work, not the call: the lease an <see cref="OpenReadAsync"/> takes is released
+/// when the caller disposes the STREAM it returned, and the lease a <see cref="BeginUploadAsync"/> takes is
+/// released by the first of the session's <c>CompleteAsync</c> / <c>AbortAsync</c> / <c>DisposeAsync</c>
+/// (once, whichever comes first). The inner adapter is disposed when the wrapper has been retired AND the
+/// count has reached zero, whichever of the two happens last.</para></summary>
+internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
+{
+    private int _leases;
+    private bool _retired;
+    private int _disposed;
+
+    /// <summary>The adapter the factory actually built. For tests, which assert on the instance rather than
+    /// on the wrapper the registry hands out.</summary>
+    public IStorageAdapter Inner { get; } = inner;
+
+    public AdapterCapabilities Capabilities => Inner.Capabilities;
+
+    /// <summary>Takes the instance out of service. It is disposed here if nothing is using it, and otherwise
+    /// by whichever operation happens to release the last lease.</summary>
+    public ValueTask Retire()
+    {
+        Volatile.Write(ref _retired, true);
+        return Volatile.Read(ref _leases) == 0 ? DisposeInnerOnceAsync() : ValueTask.CompletedTask;
+    }
+
+    /// <summary>A caller must not dispose an adapter the registry owns, but if one does it retires the
+    /// instance rather than tearing it down under everyone else's requests.</summary>
+    public ValueTask DisposeAsync() => Retire();
+
+    public async Task<HealthResult> CheckHealthAsync(CancellationToken ct)
+    {
+        Enter();
+        try
+        {
+            return await Inner.CheckHealthAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            await ExitAsync().ConfigureAwait(false);
+        }
+    }
+
+    public async Task<QuotaInfo> GetQuotaAsync(CancellationToken ct)
+    {
+        Enter();
+        try
+        {
+            return await Inner.GetQuotaAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            await ExitAsync().ConfigureAwait(false);
+        }
+    }
+
+    public async Task<ObjectInfo?> StatAsync(ProviderPath path, CancellationToken ct)
+    {
+        Enter();
+        try
+        {
+            return await Inner.StatAsync(path, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            await ExitAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The lease covers the whole enumeration, not just the call that started it: a listing keeps
+    /// making provider requests for as long as the caller keeps pulling pages.</summary>
+    public async IAsyncEnumerable<ObjectInfo> ListAsync(
+        ProviderPath prefix,
+        bool recursive,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        Enter();
+        try
+        {
+            await foreach (var item in Inner.ListAsync(prefix, recursive, ct).ConfigureAwait(false))
+            {
+                yield return item;
+            }
+        }
+        finally
+        {
+            await ExitAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The lease passes to the returned stream — a download reads from the provider long after
+    /// <c>OpenReadAsync</c> returned.</summary>
+    public async Task<Stream> OpenReadAsync(ProviderRef @ref, ByteRange? range, CancellationToken ct)
+    {
+        Enter();
+        try
+        {
+            var stream = await Inner.OpenReadAsync(@ref, range, ct).ConfigureAwait(false);
+            return new LeasedStream(stream, this);
+        }
+        catch
+        {
+            await ExitAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    public async Task<PutResult> PutAsync(ProviderPath path, Stream content, long length, PutOptions options, CancellationToken ct)
+    {
+        Enter();
+        try
+        {
+            return await Inner.PutAsync(path, content, length, options, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            await ExitAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The lease passes to the returned session, which lives across many requests.</summary>
+    public async Task<IUploadSession> BeginUploadAsync(ProviderPath path, long? totalLength, PutOptions options, CancellationToken ct)
+    {
+        Enter();
+        try
+        {
+            var session = await Inner.BeginUploadAsync(path, totalLength, options, ct).ConfigureAwait(false);
+            return new LeasedSession(session, this);
+        }
+        catch
+        {
+            await ExitAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <inheritdoc cref="BeginUploadAsync"/>
+    public async Task<IUploadSession> ResumeUploadAsync(string serializedState, CancellationToken ct)
+    {
+        Enter();
+        try
+        {
+            var session = await Inner.ResumeUploadAsync(serializedState, ct).ConfigureAwait(false);
+            return new LeasedSession(session, this);
+        }
+        catch
+        {
+            await ExitAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    public async Task<TransferResult> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
+    {
+        Enter();
+        try
+        {
+            return await Inner.MoveAsync(@ref, to, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            await ExitAsync().ConfigureAwait(false);
+        }
+    }
+
+    public async Task<TransferResult> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
+    {
+        Enter();
+        try
+        {
+            return await Inner.CopyAsync(@ref, to, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            await ExitAsync().ConfigureAwait(false);
+        }
+    }
+
+    public async Task DeleteAsync(ProviderRef @ref, CancellationToken ct)
+    {
+        Enter();
+        try
+        {
+            await Inner.DeleteAsync(@ref, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            await ExitAsync().ConfigureAwait(false);
+        }
+    }
+
+    public async Task EnsureFolderAsync(ProviderPath folder, CancellationToken ct)
+    {
+        Enter();
+        try
+        {
+            await Inner.EnsureFolderAsync(folder, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            await ExitAsync().ConfigureAwait(false);
+        }
+    }
+
+    public async Task DeleteFolderIfEmptyAsync(ProviderPath folder, CancellationToken ct)
+    {
+        Enter();
+        try
+        {
+            await Inner.DeleteFolderIfEmptyAsync(folder, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            await ExitAsync().ConfigureAwait(false);
+        }
+    }
+
+    private void Enter() => Interlocked.Increment(ref _leases);
+
+    /// <summary>Releases one lease, disposing the instance if that was the last one and it has already been
+    /// retired. The <see cref="Volatile"/> read is ordered after the decrement, so a <see cref="Retire"/>
+    /// racing this exit is seen by one of the two: either <c>Retire</c> observes a non-zero count and leaves
+    /// the disposal to this exit, or this exit observes the flag. <see cref="DisposeInnerOnceAsync"/> makes
+    /// the case where both do harmless.</summary>
+    private ValueTask ExitAsync() =>
+        Interlocked.Decrement(ref _leases) == 0 && Volatile.Read(ref _retired)
+            ? DisposeInnerOnceAsync()
+            : ValueTask.CompletedTask;
+
+    private ValueTask DisposeInnerOnceAsync() =>
+        Interlocked.Exchange(ref _disposed, 1) == 0 ? Inner.DisposeAsync() : ValueTask.CompletedTask;
+
+    /// <summary>Holds its adapter's lease for as long as the download is open, and releases it exactly once
+    /// when the caller closes the stream (synchronously or asynchronously).</summary>
+    private sealed class LeasedStream(Stream inner, LeasedAdapter owner) : Stream
+    {
+        private int _released;
+
+        public override bool CanRead => inner.CanRead;
+
+        public override bool CanSeek => inner.CanSeek;
+
+        public override bool CanWrite => false;
+
+        public override long Length => inner.Length;
+
+        public override long Position
+        {
+            get => inner.Position;
+            set => inner.Position = value;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+
+        public override int Read(Span<byte> buffer) => inner.Read(buffer);
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            inner.ReadAsync(buffer, offset, count, cancellationToken);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            inner.ReadAsync(buffer, cancellationToken);
+
+        public override void Flush() => inner.Flush();
+
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask DisposeAsync()
+        {
+            await inner.DisposeAsync().ConfigureAwait(false);
+            await ReleaseAsync().ConfigureAwait(false);
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                inner.Dispose();
+
+                // A synchronous Dispose cannot await the adapter's teardown; the wrapper's own bookkeeping
+                // is synchronous, and only the (rare) last-lease disposal is left to run unobserved.
+                _ = ReleaseAsync();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        private ValueTask ReleaseAsync() =>
+            Interlocked.Exchange(ref _released, 1) == 0 ? owner.ExitAsync() : ValueTask.CompletedTask;
+    }
+
+    /// <summary>Holds its adapter's lease for the life of the upload session, releasing it exactly once on
+    /// the first of <c>CompleteAsync</c>, <c>AbortAsync</c> and <c>DisposeAsync</c> — a session that
+    /// completed is still disposed by its caller, and that second call must not release a lease twice.</summary>
+    private sealed class LeasedSession(IUploadSession inner, LeasedAdapter owner) : IUploadSession
+    {
+        private int _released;
+
+        public long BytesAccepted => inner.BytesAccepted;
+
+        public int NextPartNumber => inner.NextPartNumber;
+
+        public bool SupportsUnorderedParts => inner.SupportsUnorderedParts;
+
+        public Task<PartResult> WritePartAsync(int partNumber, Stream content, long length, CancellationToken ct) =>
+            inner.WritePartAsync(partNumber, content, length, ct);
+
+        public Task RewindAsync(long bytesAccepted, int nextPartNumber, CancellationToken ct) =>
+            inner.RewindAsync(bytesAccepted, nextPartNumber, ct);
+
+        public string Serialize() => inner.Serialize();
+
+        public async Task<PutResult> CompleteAsync(CompleteOptions options, CancellationToken ct)
+        {
+            try
+            {
+                return await inner.CompleteAsync(options, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                await ReleaseAsync().ConfigureAwait(false);
+            }
+        }
+
+        public async Task AbortAsync(CancellationToken ct)
+        {
+            try
+            {
+                await inner.AbortAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                await ReleaseAsync().ConfigureAwait(false);
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await inner.DisposeAsync().ConfigureAwait(false);
+            await ReleaseAsync().ConfigureAwait(false);
+        }
+
+        private ValueTask ReleaseAsync() =>
+            Interlocked.Exchange(ref _released, 1) == 0 ? owner.ExitAsync() : ValueTask.CompletedTask;
+    }
+}
