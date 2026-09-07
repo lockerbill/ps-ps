@@ -1,14 +1,27 @@
 using System.Threading.RateLimiting;
 using Polly;
 using Polly.CircuitBreaker;
+using Polly.RateLimiting;
 using Polly.Retry;
 using Psps.Core.Abstractions.Storage;
 
 namespace Psps.Adapters.S3;
 
-/// <summary>The per-adapter Polly pipeline every S3 request goes through (DS §5.3): a concurrency limiter
-/// on the outside, then a circuit breaker, then — only for requests that carry no body — a retry with
-/// exponential jittered backoff.
+/// <summary>The per-adapter Polly pipeline every S3 request goes through (DS §5.3). For a request that
+/// carries no body the retry is the OUTER pipeline and the concurrency limiter + circuit breaker the inner
+/// one: <c>retry( limit( break( call ) ) )</c>. A request with a body skips the retry and enters the inner
+/// pipeline directly.
+///
+/// <para>That order is the point. A call waiting out its backoff is not talking to the provider, so it must
+/// not be holding one of the partition's permits either — with the retry inside, a single throttled request
+/// would keep a permit for its whole retry ladder and stall every other request on the partition, including
+/// the long-lived <c>GetObject</c> streams the S3 surface serves. Each attempt takes a permit, gives it back
+/// when it fails, and queues again for the next one.</para>
+///
+/// <para>The limiter's queue is finite (<see cref="S3ResilienceOptions.QueueLimit"/>). Overflow is local
+/// backpressure rather than a provider failure: it surfaces as
+/// <see cref="StorageRateLimitedException"/> ("S3 request queue is full"), which callers may come back from,
+/// but the adapter never retries it itself — retrying a full queue only makes it fuller.</para>
 ///
 /// <para>A request with a body (<c>PutObject</c>, <c>UploadPart</c>) is never retried: the caller's content
 /// stream is forward-only, so a second attempt would send a truncated body. Those failures surface to the
@@ -31,7 +44,7 @@ internal sealed class S3Pipeline
             .AddConcurrencyLimiter(new ConcurrencyLimiterOptions
             {
                 PermitLimit = options.ConcurrencyLimit,
-                QueueLimit = int.MaxValue,
+                QueueLimit = options.QueueLimit,
             })
             .AddCircuitBreaker(new CircuitBreakerStrategyOptions
             {
@@ -65,10 +78,16 @@ internal sealed class S3Pipeline
     /// let a handful of cancelled requests open the circuit on a healthy bucket for the whole break
     /// duration. A cancellation the caller did not ask for is the SDK's request timeout and still counts
     /// (DS §5.4). The caller's token comes from the resilience context, which carries the token passed to
-    /// <see cref="ExecuteAsync"/>.</summary>
+    /// <see cref="ExecuteAsync"/>.
+    ///
+    /// <para>A limiter rejection is not one either, even though the exception it maps to is retryable for
+    /// the CALLER: it says this process already has more S3 work queued than it agreed to hold, and the
+    /// provider was never asked. Retrying it inside the adapter would spend the attempts on a queue that is
+    /// still full.</para></summary>
     private static bool IsProviderFailure(Exception? ex, CancellationToken callerToken) =>
         ex is not null
         && !(ex is OperationCanceledException && callerToken.IsCancellationRequested)
+        && ex is not RateLimiterRejectedException
         && S3Errors.IsRetryable(ex);
 
     public async ValueTask<T> ExecuteAsync<T>(Func<CancellationToken, Task<T>> action, bool retry, string operation, CancellationToken ct)
@@ -77,11 +96,13 @@ internal sealed class S3Pipeline
 
         try
         {
-            return await _limitAndBreak.ExecuteAsync(
-                async outerToken => retry
-                    ? await _retry.ExecuteAsync(async token => await action(token).ConfigureAwait(false), outerToken).ConfigureAwait(false)
-                    : await action(outerToken).ConfigureAwait(false),
-                ct).ConfigureAwait(false);
+            return retry
+                ? await _retry.ExecuteAsync(
+                    async outerToken => await _limitAndBreak.ExecuteAsync(
+                        async token => await action(token).ConfigureAwait(false), outerToken).ConfigureAwait(false),
+                    ct).ConfigureAwait(false)
+                : await _limitAndBreak.ExecuteAsync(
+                    async token => await action(token).ConfigureAwait(false), ct).ConfigureAwait(false);
         }
         catch (StorageException)
         {

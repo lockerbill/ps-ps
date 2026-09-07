@@ -232,6 +232,8 @@ public sealed record QuotaInfo(long? CapacityBytes, long? UsedBytes);           
 public sealed record ProviderRef(string Json);                                       // opaque to Core
 ```
 
+`AdapterRegistry` caches one adapter per partition, keyed by partition id + `UpdatedAt`, and hands out a lease-counting wrapper rather than the instance itself. Retiring an instance — a config edit superseded it, or `InvalidateAsync` dropped it — removes it from the cache at once but disposes it only when the last operation running on it has finished: in-flight calls, download streams still being read, and open upload sessions all hold a lease. Disposing an adapter under its own in-flight work would fail those requests and cut open downloads mid-body (S3 shares one `AmazonS3Client` across them).
+
 ### 5.1 Capability-driven behaviour in Core
 
 | Need | If capability present | Otherwise |
@@ -249,7 +251,9 @@ Adapters MUST implement `EnsureFolderAsync` idempotently and thread-safely (conc
 
 ### 5.3 Rate limiting and retries
 
-Each adapter wraps its SDK/HttpClient with a Polly pipeline: retry with decorrelated jitter backoff on `429`, `5xx`, timeouts, and provider-specific "rate limit exceeded" reasons (Drive `userRateLimitExceeded`, `rateLimitExceeded`; Dropbox `too_many_requests` honouring `Retry-After`); max 6 attempts, cap 60 s. A per-partition concurrency limiter (Drive: 4 concurrent requests; S3: 16; OneDrive: 4; Dropbox: 4; LocalFs: unlimited) sits outside the retry. A circuit breaker (5 consecutive failures → open 60 s) is observed by Core's health service to flip `state` to `unreachable`.
+Each adapter wraps its SDK/HttpClient with a Polly pipeline: retry with decorrelated jitter backoff on `429`, `5xx`, timeouts, and provider-specific "rate limit exceeded" reasons (Drive `userRateLimitExceeded`, `rateLimitExceeded`; Dropbox `too_many_requests` honouring `Retry-After`); max 6 attempts, cap 60 s. A per-partition concurrency limiter (Drive: 4 concurrent requests; S3: 16; OneDrive: 4; Dropbox: 4; LocalFs: unlimited) and a circuit breaker (5 consecutive failures → open 60 s, observed by Core's health service to flip `state` to `unreachable`) sit **inside** the retry: `retry( limit( break( call ) ) )`. Each attempt takes a permit and gives it back when it fails, so a call waiting out its backoff — which is not talking to the provider — never holds one; with the retry inside, a single throttled request would stall every other request on the partition for its whole retry ladder, including long-lived downloads.
+
+The queue in front of the limiter is finite (S3: 64 waiting requests). Overflow is local backpressure, not a provider failure: it surfaces as `StorageRateLimitedException` ("S3 request queue is full"), which is retryable for the CALLER (§5.4 → `503 ProviderError retryable=true`) but is never retried inside the adapter — a queue that is full stays full for as long as the call would sit in the ladder.
 
 ### 5.4 Error mapping
 

@@ -2,6 +2,7 @@ using System.Net;
 using Amazon.Runtime;
 using Amazon.S3;
 using Polly.CircuitBreaker;
+using Polly.RateLimiting;
 using Psps.Core.Abstractions.Storage;
 
 namespace Psps.Adapters.S3;
@@ -76,6 +77,11 @@ internal static class S3Errors
             StorageException storage => storage,
             AmazonS3Exception s3 => MapService(s3.ErrorCode, s3.StatusCode, s3.Message, operation, s3),
             BrokenCircuitException => new StorageUnavailableException(Provider, $"{operation} failed: the provider circuit is open.", inner: ex),
+            // Local backpressure, not a provider failure: this process already has more S3 work queued than
+            // the adapter agreed to hold (DS §5.3). Rate-limited is the honest answer — the caller may come
+            // back — and the operation is deliberately left out of the message: nothing about the request
+            // was wrong.
+            RateLimiterRejectedException => new StorageRateLimitedException(Provider, "S3 request queue is full", inner: ex),
             AmazonServiceException service => MapService(service.ErrorCode, service.StatusCode, service.Message, operation, service),
             HttpRequestException or IOException or TaskCanceledException or OperationCanceledException =>
                 new StorageUnavailableException(Provider, $"{operation} failed: {ex.GetType().Name}.", inner: SafeInner(ex)),
@@ -86,6 +92,11 @@ internal static class S3Errors
     /// <summary>Whether the pipeline may retry a failure. Only ever applied to requests without a body: the
     /// body stream is not seekable, so a <c>PutObject</c>/<c>UploadPart</c> can never be replayed (DS §5.3,
     /// plan ruling). An already-open circuit is not a retry candidate — retrying it just burns attempts.
+    ///
+    /// <para>A full request queue maps to <see cref="StorageRateLimitedException"/> and so answers "yes"
+    /// here, which is right for Core and for the S3 surface (both treat it as a <c>SlowDown</c> the client
+    /// may come back from). <see cref="S3Pipeline"/> still never retries it INSIDE the adapter, because a
+    /// queue that is full stays full for as long as this call would sit in the ladder.</para>
     ///
     /// <para>Says nothing about the caller's own cancellation, which is not a failure of anything:
     /// <see cref="S3Pipeline"/> screens that out before asking, because it — unlike this method — knows the

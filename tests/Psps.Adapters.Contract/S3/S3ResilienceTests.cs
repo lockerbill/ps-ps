@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Amazon.S3;
 using Amazon.S3.Model;
 using FluentAssertions;
@@ -291,6 +292,119 @@ public sealed class S3ResilienceTests
             {
                 Interlocked.Decrement(ref inFlight);
             }
+        }
+    }
+
+    /// <summary>M4 review I5, the reason the retry sits OUTSIDE the limiter: a call that is waiting out its
+    /// backoff is not using the provider, so it must not be holding a permit either. With one permit, a
+    /// second caller queued behind a retrying call has to be admitted the moment the failed attempt returns
+    /// the permit — otherwise a single throttled request would stall every other request on the partition for
+    /// the whole retry ladder, which is exactly what M5's long-lived GetObject streams cannot afford.
+    ///
+    /// <para>Proved with gates rather than a stopwatch: the retrying call's SECOND attempt blocks until the
+    /// test lets it go, so it cannot finish first, and the limiter's queue is FIFO — so "the second caller
+    /// completed while the first is still unfinished" is a fact about the pipeline's shape, not about how
+    /// long Polly's jittered backoff happened to be.</para></summary>
+    [Fact]
+    public async Task A_retrying_call_releases_the_concurrency_permit_between_attempts()
+    {
+        var retriedPath = ProviderPath.Parse("dir/retried.bin");
+        var firstAttemptReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstAttempt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondAttempt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempts = 0;
+
+        var client = Substitute.For<IAmazonS3>();
+        client.GetObjectMetadataAsync(Arg.Any<GetObjectMetadataRequest>(), Arg.Any<CancellationToken>())
+            .Returns<Task<GetObjectMetadataResponse>>(call =>
+                call.Arg<GetObjectMetadataRequest>().Key.EndsWith("retried.bin", StringComparison.Ordinal)
+                    ? RetriedAsync()
+                    : Task.FromResult(Head(size: 3)));
+
+        // One permit, so the second caller can only run if the first one gave its permit up.
+        var options = new S3ResilienceOptions(
+            MaxAttempts: 3, TimeSpan.Zero, TimeSpan.Zero, ConcurrencyLimit: 1, BreakerFailures: 1000, S3ErrorMappingTests.MinBreakDuration);
+        await using var adapter = S3ErrorMappingTests.Adapter(client, options);
+
+        var retrying = Task.Run(() => adapter.StatAsync(retriedPath, CancellationToken.None));
+        await firstAttemptReached.Task;
+
+        // Queued behind the permit the first attempt is holding, so the pipeline — not the test's timing —
+        // decides when it gets in.
+        var other = Task.Run(() => adapter.StatAsync(Path, CancellationToken.None));
+        releaseFirstAttempt.SetResult();
+
+        var admitted = await Task.WhenAny(other, Task.Delay(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        admitted.Should().BeSameAs(other, "the retrying call released its permit when its attempt failed");
+        (await other)!.Size.Should().Be(3);
+        retrying.IsCompleted.Should().BeFalse("the retrying call is still held inside its second attempt");
+
+        releaseSecondAttempt.SetResult();
+        (await retrying)!.Size.Should().Be(9);
+        attempts.Should().Be(2);
+
+        async Task<GetObjectMetadataResponse> RetriedAsync()
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                firstAttemptReached.SetResult();
+                await releaseFirstAttempt.Task.ConfigureAwait(false);
+                throw S3ErrorMappingTests.S3Failure("SlowDown", 503);
+            }
+
+            await releaseSecondAttempt.Task.ConfigureAwait(false);
+            return Head(size: 9);
+        }
+    }
+
+    /// <summary>The queue in front of the limiter is finite (`QueueLimit`, 64 by default): an unbounded one
+    /// answers overload by growing until the process dies, while a bounded one answers it the way S3 itself
+    /// does — back off and come back. Overflow is local backpressure, not a provider failure, so it is
+    /// reported as <see cref="StorageRateLimitedException"/> (retryable, so Core's placement and the S3
+    /// surface treat it like a `SlowDown`) and is never itself retried inside the adapter: retrying a full
+    /// queue only makes it fuller.</summary>
+    [Fact]
+    public async Task A_full_request_queue_is_reported_as_rate_limited_and_is_not_retried()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var admitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var client = Substitute.For<IAmazonS3>();
+        client.GetObjectMetadataAsync(Arg.Any<GetObjectMetadataRequest>(), Arg.Any<CancellationToken>())
+            .Returns<Task<GetObjectMetadataResponse>>(_ => BlockedHeadAsync());
+
+        // One permit and no queue at all, and a backoff long enough that a retried rejection could not
+        // possibly surface inside the window this test measures.
+        var options = new S3ResilienceOptions(
+            MaxAttempts: 3, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10), ConcurrencyLimit: 1, BreakerFailures: 1000, S3ErrorMappingTests.MinBreakDuration)
+        {
+            QueueLimit = 0,
+        };
+        await using var adapter = S3ErrorMappingTests.Adapter(client, options);
+
+        var holding = Task.Run(() => adapter.StatAsync(Path, CancellationToken.None));
+        await admitted.Task;
+
+        // Bounded, so a pipeline that queues the call instead of rejecting it fails this test instead of
+        // hanging it. Nothing cancels it when the limiter behaves.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var stopwatch = Stopwatch.StartNew();
+        var rejected = async () => await adapter.StatAsync(Path, deadline.Token);
+        var thrown = (await rejected.Should().ThrowAsync<StorageRateLimitedException>()).Which;
+        stopwatch.Stop();
+
+        thrown.Message.Should().Be("S3 request queue is full");
+        S3Errors.IsRetryable(thrown).Should().BeTrue("the caller may come back — but not from inside the adapter");
+        stopwatch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(1), "a rejected request is answered at once, never retried through the backoff");
+
+        gate.SetResult();
+        (await holding)!.Size.Should().Be(42);
+
+        async Task<GetObjectMetadataResponse> BlockedHeadAsync()
+        {
+            admitted.TrySetResult();
+            await gate.Task.ConfigureAwait(false);
+            return Head(size: 42);
         }
     }
 

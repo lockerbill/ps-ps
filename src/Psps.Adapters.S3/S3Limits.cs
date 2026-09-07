@@ -26,4 +26,10 @@ internal sealed record S3ResilienceOptions(
 {
     public static readonly S3ResilienceOptions Default =
         new(6, TimeSpan.FromMilliseconds(500), TimeSpan.FromSeconds(60), 16, 5, TimeSpan.FromSeconds(60));
+
+    /// <summary>How many requests may WAIT for a permit before the limiter starts rejecting them. Finite on
+    /// purpose: an unbounded queue answers overload by growing until the process runs out of memory, and
+    /// every request in it is a caller already waiting. Overflow is reported as
+    /// <c>StorageRateLimitedException</c> — the same "back off and come back" S3 itself answers with.</summary>
+    public int QueueLimit { get; init; } = 64;
 }
