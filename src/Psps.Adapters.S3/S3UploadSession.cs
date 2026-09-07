@@ -30,6 +30,14 @@ internal sealed class S3UploadSession : IUploadSession
     private readonly string? _contentType;
     private readonly long? _totalLength;
     private readonly List<PartState> _parts;
+
+    /// <summary>The running MD5's exported state at every part boundary this session has reached — the
+    /// resume boundary it started from, plus one per part it has written. That is what makes
+    /// <see cref="RewindAsync"/> able to actually drop a part: MD5 cannot be run backwards, so a position it
+    /// has no snapshot for is unreachable. At most 88 bytes per part (<see cref="IncrementalMd5.Export"/>),
+    /// alongside the part list this session already keeps.</summary>
+    private readonly Dictionary<long, byte[]> _md5AtBoundary = [];
+
     private IncrementalMd5 _md5;
     private long _md5Position;
     private bool _finished;
@@ -59,6 +67,7 @@ internal sealed class S3UploadSession : IUploadSession
         BytesAccepted = parts.Sum(p => p.Size);
         NextPartNumber = parts.Count + 1;
         _md5Position = BytesAccepted;
+        _md5AtBoundary[BytesAccepted] = md5.Export();
     }
 
     public long BytesAccepted { get; private set; }
@@ -207,14 +216,20 @@ internal sealed class S3UploadSession : IUploadSession
         _md5Position += length;
         BytesAccepted += length;
         NextPartNumber = partNumber + 1;
+        _md5AtBoundary[BytesAccepted] = _md5.Export();
         return new PartResult(partNumber, length, etag);
     }
 
     /// <summary>Drops the recorded parts beyond <paramref name="bytesAccepted"/> so the session continues
     /// from the index's position (ADR-0017). No network call: the dropped part numbers are simply
     /// re-uploaded and S3 replaces them at <see cref="CompleteAsync"/>, which names only the recorded parts.
-    /// A position that is not the sum of a prefix of the recorded parts is unreachable, and one that is not
-    /// where the running MD5 stands cannot be hashed from — both are corruption, so both throw.</summary>
+    /// The running MD5 is rolled back to the boundary's snapshot, so the completed object's digest is over
+    /// the bytes that survive the rewind rather than the ones that were discarded.
+    ///
+    /// <para>Two positions are refused as corruption: one that is not the sum of a prefix of the recorded
+    /// parts (unreachable on S3, where a part is the smallest unit that exists), and one this session holds
+    /// no MD5 snapshot for — a boundary a resumed session never passed through, which cannot be hashed from
+    /// because MD5 does not run backwards.</para></summary>
     public Task RewindAsync(long bytesAccepted, int nextPartNumber, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(bytesAccepted);
@@ -244,7 +259,18 @@ internal sealed class S3UploadSession : IUploadSession
 
         if (bytesAccepted != _md5Position)
         {
-            throw new StorageException(Provider, "upload state is ahead of the running hash");
+            if (!_md5AtBoundary.TryGetValue(bytesAccepted, out var snapshot))
+            {
+                throw new StorageException(Provider, "upload state is ahead of the running hash");
+            }
+
+            _md5 = IncrementalMd5.Import(snapshot);
+            _md5Position = bytesAccepted;
+        }
+
+        foreach (var stale in _md5AtBoundary.Keys.Where(position => position > bytesAccepted).ToList())
+        {
+            _md5AtBoundary.Remove(stale);
         }
 
         _parts.RemoveRange(keep, _parts.Count - keep);

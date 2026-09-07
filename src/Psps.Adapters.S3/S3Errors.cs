@@ -42,6 +42,16 @@ internal static class S3Errors
         "RequestTimeout", "RequestTimeTooSkewed", "InternalError", "ServiceUnavailable",
     };
 
+    /// <summary>Fragments that mark a provider body as an echo of the signed request. AWS answers a
+    /// signature failure by quoting the canonical request and the <c>Authorization</c> header back at the
+    /// caller, both of which contain the access key id — a secret config field.</summary>
+    private static readonly string[] CredentialMarkers =
+    [
+        "Credential=", "Authorization", "AWS4-HMAC-SHA256", "X-Amz-Signature", "AWSAccessKeyId", "x-amz-security-token",
+    ];
+
+    private const string WithheldMessage = "(provider message withheld: it echoed the signed request)";
+
     public static StorageException Map(Exception ex, string operation)
     {
         ArgumentNullException.ThrowIfNull(ex);
@@ -53,8 +63,8 @@ internal static class S3Errors
             BrokenCircuitException => new StorageUnavailableException(Provider, $"{operation} failed: the provider circuit is open.", inner: ex),
             AmazonServiceException service => MapService(service.ErrorCode, service.StatusCode, service.Message, operation, service),
             HttpRequestException or IOException or TaskCanceledException or OperationCanceledException =>
-                new StorageUnavailableException(Provider, $"{operation} failed: {ex.GetType().Name}.", inner: ex),
-            _ => new StorageException(Provider, $"{operation} failed: {ex.GetType().Name}.", inner: ex),
+                new StorageUnavailableException(Provider, $"{operation} failed: {ex.GetType().Name}.", inner: SafeInner(ex)),
+            _ => new StorageException(Provider, $"{operation} failed: {ex.GetType().Name}.", inner: SafeInner(ex)),
         };
     }
 
@@ -64,10 +74,12 @@ internal static class S3Errors
     public static bool IsRetryable(Exception ex) =>
         ex is not BrokenCircuitException && Map(ex, "probe") is StorageRateLimitedException or StorageUnavailableException;
 
-    private static StorageException MapService(string? code, HttpStatusCode status, string? message, string operation, Exception inner)
+    private static StorageException MapService(string? code, HttpStatusCode status, string? rawMessage, string operation, Exception sdkException)
     {
         var statusCode = (int)status;
         var providerStatus = statusCode == 0 ? null : (int?)statusCode;
+        var message = Scrub(rawMessage);
+        var inner = SafeInner(sdkException);
 
         if (string.Equals(code, "NoSuchBucket", StringComparison.OrdinalIgnoreCase))
         {
@@ -107,8 +119,24 @@ internal static class S3Errors
             507 => new StorageQuotaExceededException(Provider, $"{operation} failed: HTTP 507.", providerStatus, message, inner),
             500 or 502 or 504 => new StorageUnavailableException(Provider, $"{operation} failed: HTTP {statusCode}.", providerStatus, message, inner),
             // A service exception without a status never reached the service (DNS, TLS, socket): transport.
-            0 => new StorageUnavailableException(Provider, $"{operation} failed: {inner.GetType().Name}.", providerStatus: null, message, inner),
+            0 => new StorageUnavailableException(Provider, $"{operation} failed: {sdkException.GetType().Name}.", providerStatus: null, message, inner),
             _ => new StorageException(Provider, $"{operation} failed{(code is null ? "" : $": {code}")}.", providerStatus, message, inner),
         };
     }
+
+    private static bool EchoesTheSignedRequest(string? message) =>
+        message is not null && Array.Exists(CredentialMarkers, marker => message.Contains(marker, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>A benign provider message is worth keeping — it is the only clue about what the provider
+    /// objected to — but one that quotes the signed request is dropped whole rather than pattern-edited: a
+    /// partial redaction is a guess, and the access key id is a secret.</summary>
+    private static string? Scrub(string? message) =>
+        EchoesTheSignedRequest(message) ? WithheldMessage : message;
+
+    /// <summary>The SDK exception is normally carried as the inner exception, but not when its message
+    /// echoes the signed request: <see cref="Exception.ToString"/> prints the inner exception, and
+    /// <c>ToString</c> is what a logger writes — so keeping it would put the access key id in the log the
+    /// scrubbed <see cref="StorageException.ProviderMessage"/> just kept out of the API.</summary>
+    private static Exception? SafeInner(Exception ex) =>
+        EchoesTheSignedRequest(ex.Message) ? null : ex;
 }

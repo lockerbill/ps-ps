@@ -1,0 +1,284 @@
+using Amazon.S3;
+using Amazon.S3.Model;
+using FluentAssertions;
+using NSubstitute;
+using Psps.Adapters.S3;
+using Psps.Core.Abstractions.Storage;
+using Psps.Core.Paths;
+
+namespace Psps.Adapters.Contract.S3;
+
+/// <summary>The Polly pipeline (DS §5.3) against a fake <see cref="IAmazonS3"/>: what gets retried, what
+/// never does, when the circuit opens and closes again, and that the concurrency limiter really caps
+/// requests in flight. No network, no Docker, and no fixed sleeps used as synchronisation — the one
+/// time-dependent fact (the circuit closing) is waited for by polling the outcome.</summary>
+public sealed class S3ResilienceTests
+{
+    private static readonly ProviderPath Path = ProviderPath.Parse("dir/file.bin");
+
+    /// <summary>Six attempts with no backoff at all, and a breaker that cannot trip: retry under test.</summary>
+    private static readonly S3ResilienceOptions RetryOnly =
+        new(MaxAttempts: 6, TimeSpan.Zero, TimeSpan.Zero, ConcurrencyLimit: 16, BreakerFailures: 1000, S3ErrorMappingTests.MinBreakDuration);
+
+    /// <summary>One attempt per call, so every failure the breaker sees is a whole exhausted call: breaker
+    /// under test.</summary>
+    private static readonly S3ResilienceOptions BreakerOnly =
+        new(MaxAttempts: 1, TimeSpan.Zero, TimeSpan.Zero, ConcurrencyLimit: 16, BreakerFailures: 5, S3ErrorMappingTests.MinBreakDuration);
+
+    [Fact]
+    public async Task A_retryable_failure_is_retried_until_it_succeeds()
+    {
+        var calls = 0;
+        var client = Substitute.For<IAmazonS3>();
+        client.GetObjectMetadataAsync(Arg.Any<GetObjectMetadataRequest>(), Arg.Any<CancellationToken>())
+            .Returns<Task<GetObjectMetadataResponse>>(_ =>
+            {
+                calls++;
+                return calls <= 2
+                    ? throw S3ErrorMappingTests.S3Failure("SlowDown", 503)
+                    : Task.FromResult(Head(size: 42));
+            });
+
+        await using var adapter = S3ErrorMappingTests.Adapter(client, RetryOnly);
+
+        var info = await adapter.StatAsync(Path, CancellationToken.None);
+
+        info.Should().NotBeNull();
+        info!.Size.Should().Be(42);
+        calls.Should().Be(3, "the two throttled attempts are retried and the third answers");
+    }
+
+    [Fact]
+    public async Task A_retryable_failure_gives_up_after_MaxAttempts()
+    {
+        var calls = 0;
+        var client = Substitute.For<IAmazonS3>();
+        client.GetObjectMetadataAsync(Arg.Any<GetObjectMetadataRequest>(), Arg.Any<CancellationToken>())
+            .Returns<Task<GetObjectMetadataResponse>>(_ =>
+            {
+                calls++;
+                throw S3ErrorMappingTests.S3Failure("SlowDown", 503);
+            });
+
+        await using var adapter = S3ErrorMappingTests.Adapter(client, RetryOnly);
+
+        var act = async () => await adapter.StatAsync(Path, CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageRateLimitedException>();
+        calls.Should().Be(RetryOnly.MaxAttempts);
+    }
+
+    /// <summary>The rule the whole pipeline is shaped around (DS §5.3): the caller's content stream is
+    /// forward-only, so a request that carries a body can never be replayed. A transient failure on a put
+    /// surfaces immediately, and the caller re-sends (FS §6.2).</summary>
+    [Theory]
+    [InlineData("InternalError", 500, typeof(StorageUnavailableException))]
+    [InlineData("SlowDown", 503, typeof(StorageRateLimitedException))]
+    public async Task A_failed_put_is_never_retried_because_the_body_cannot_be_replayed(string code, int status, Type expected)
+    {
+        var payload = new byte[4096];
+        Random.Shared.NextBytes(payload);
+
+        var calls = 0;
+        var client = Substitute.For<IAmazonS3>();
+        client.PutObjectAsync(Arg.Any<PutObjectRequest>(), Arg.Any<CancellationToken>())
+            .Returns<Task<PutObjectResponse>>(call =>
+            {
+                calls++;
+
+                // A real provider reads the body and only then answers with the failure, which is exactly
+                // the case a replay could not reproduce.
+                DrainToEnd(call.Arg<PutObjectRequest>().InputStream);
+                throw S3ErrorMappingTests.S3Failure(code, status);
+            });
+
+        await using var adapter = S3ErrorMappingTests.Adapter(client, RetryOnly);
+        using var content = new MemoryStream(payload);
+
+        var act = async () => await adapter.PutAsync(Path, content, payload.Length, new PutOptions(), CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageException>()).Which;
+        thrown.GetType().Should().Be(expected);
+        calls.Should().Be(1, "a body-carrying request is never retried");
+        content.Position.Should().Be(payload.Length, "the body was forwarded once, in full");
+    }
+
+    [Fact]
+    public async Task The_circuit_opens_after_consecutive_failures_and_health_reports_it()
+    {
+        var calls = 0;
+        var client = Substitute.For<IAmazonS3>();
+        client.GetObjectMetadataAsync(Arg.Any<GetObjectMetadataRequest>(), Arg.Any<CancellationToken>())
+            .Returns<Task<GetObjectMetadataResponse>>(_ =>
+            {
+                calls++;
+                throw S3ErrorMappingTests.S3Failure("InternalError", 500);
+            });
+        client.ListObjectsV2Async(Arg.Any<ListObjectsV2Request>(), Arg.Any<CancellationToken>())
+            .Returns<Task<ListObjectsV2Response>>(_ => Task.FromResult(new ListObjectsV2Response()));
+
+        await using var adapter = S3ErrorMappingTests.Adapter(client, BreakerOnly);
+
+        for (var i = 0; i < BreakerOnly.BreakerFailures; i++)
+        {
+            var failing = async () => await adapter.StatAsync(Path, CancellationToken.None);
+            await failing.Should().ThrowAsync<StorageUnavailableException>();
+        }
+
+        calls.Should().Be(BreakerOnly.BreakerFailures);
+
+        var rejected = async () => await adapter.StatAsync(Path, CancellationToken.None);
+        (await rejected.Should().ThrowAsync<StorageUnavailableException>()).Which.Message.Should().Contain("circuit");
+        calls.Should().Be(BreakerOnly.BreakerFailures, "an open circuit rejects without reaching the provider");
+
+        var health = await adapter.CheckHealthAsync(CancellationToken.None);
+        health.Ok.Should().BeFalse();
+        health.Error.Should().Contain("circuit");
+    }
+
+    /// <summary>The other half of the breaker's contract: it lets the provider back in. Waited for by
+    /// polling the outcome rather than by sleeping for the break duration, so a slow machine does not turn
+    /// this into a flake.</summary>
+    [Fact]
+    public async Task The_circuit_closes_again_once_the_provider_recovers()
+    {
+        var healthy = false;
+        var client = Substitute.For<IAmazonS3>();
+        client.GetObjectMetadataAsync(Arg.Any<GetObjectMetadataRequest>(), Arg.Any<CancellationToken>())
+            .Returns<Task<GetObjectMetadataResponse>>(_ => healthy
+                ? Task.FromResult(Head(size: 7))
+                : throw S3ErrorMappingTests.S3Failure("InternalError", 500));
+
+        await using var adapter = S3ErrorMappingTests.Adapter(client, BreakerOnly);
+
+        for (var i = 0; i < BreakerOnly.BreakerFailures; i++)
+        {
+            var failing = async () => await adapter.StatAsync(Path, CancellationToken.None);
+            await failing.Should().ThrowAsync<StorageUnavailableException>();
+        }
+
+        var open = async () => await adapter.StatAsync(Path, CancellationToken.None);
+        (await open.Should().ThrowAsync<StorageUnavailableException>()).Which.Message.Should().Contain("circuit");
+
+        healthy = true;
+        var info = await PollUntilStatSucceedsAsync(adapter);
+
+        info.Should().NotBeNull();
+        info!.Size.Should().Be(7);
+    }
+
+    [Fact]
+    public async Task The_concurrency_limiter_caps_the_requests_in_flight()
+    {
+        const int Limit = 2;
+        const int Callers = 6;
+
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inFlight = 0;
+        var peak = 0;
+        var started = 0;
+
+        var client = Substitute.For<IAmazonS3>();
+        client.GetObjectMetadataAsync(Arg.Any<GetObjectMetadataRequest>(), Arg.Any<CancellationToken>())
+            .Returns<Task<GetObjectMetadataResponse>>(_ => BlockedHeadAsync());
+
+        var options = new S3ResilienceOptions(
+            MaxAttempts: 1, TimeSpan.Zero, TimeSpan.Zero, ConcurrencyLimit: Limit, BreakerFailures: 1000, S3ErrorMappingTests.MinBreakDuration);
+        await using var adapter = S3ErrorMappingTests.Adapter(client, options);
+
+        var callers = Enumerable.Range(0, Callers)
+            .Select(_ => Task.Run(() => adapter.StatAsync(Path, CancellationToken.None)))
+            .ToArray();
+
+        await PollAsync(() => Volatile.Read(ref started) >= Limit, "two callers reach the provider");
+        Volatile.Read(ref peak).Should().Be(Limit, "the limiter admits no more than its permit count");
+
+        gate.SetResult();
+        var results = await Task.WhenAll(callers);
+
+        results.Should().OnlyContain(r => r != null && r.Size == 42);
+        Volatile.Read(ref started).Should().Be(Callers, "the queued callers run once the first ones finish");
+        Volatile.Read(ref peak).Should().BeLessThanOrEqualTo(Limit);
+
+        async Task<GetObjectMetadataResponse> BlockedHeadAsync()
+        {
+            Interlocked.Increment(ref started);
+            var current = Interlocked.Increment(ref inFlight);
+            RaisePeak(ref peak, current);
+            try
+            {
+                await gate.Task.ConfigureAwait(false);
+                return Head(size: 42);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref inFlight);
+            }
+        }
+    }
+
+    private static void RaisePeak(ref int peak, int candidate)
+    {
+        var observed = Volatile.Read(ref peak);
+        while (candidate > observed)
+        {
+            var previous = Interlocked.CompareExchange(ref peak, candidate, observed);
+            if (previous == observed)
+            {
+                return;
+            }
+
+            observed = previous;
+        }
+    }
+
+    private static GetObjectMetadataResponse Head(long size) => new()
+    {
+        ContentLength = size,
+        ETag = "\"0123456789abcdef0123456789abcdef\"",
+        LastModified = new DateTime(2026, 9, 7, 12, 0, 0, DateTimeKind.Utc),
+    };
+
+    private static void DrainToEnd(Stream stream)
+    {
+        var buffer = new byte[8192];
+        while (stream.Read(buffer, 0, buffer.Length) > 0)
+        {
+            // Counting is the S3BodyStream's job; this fake only has to consume what the SDK would.
+        }
+    }
+
+    private static async Task<ObjectInfo?> PollUntilStatSucceedsAsync(S3Adapter adapter)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (DateTime.UtcNow < deadline)
+        {
+            try
+            {
+                return await adapter.StatAsync(Path, CancellationToken.None);
+            }
+            catch (StorageUnavailableException)
+            {
+                await Task.Delay(25).ConfigureAwait(false);
+            }
+        }
+
+        throw new TimeoutException("The circuit never closed again.");
+    }
+
+    private static async Task PollAsync(Func<bool> condition, string what)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (condition())
+            {
+                return;
+            }
+
+            await Task.Delay(5).ConfigureAwait(false);
+        }
+
+        throw new TimeoutException($"Timed out waiting for {what}.");
+    }
+}
