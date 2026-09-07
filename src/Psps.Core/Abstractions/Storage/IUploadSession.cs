@@ -20,7 +20,9 @@ public interface IUploadSession : IAsyncDisposable
     /// index's recorded position (DS §6.2, ADR-0017). Idempotent when the provider already holds exactly that many bytes.
     /// Throws <see cref="StorageException"/> (base) when the provider holds fewer bytes than requested, or when the position
     /// is not reachable (S3: not on a recorded part boundary) — Core treats that as corruption. After it returns,
-    /// <see cref="BytesAccepted"/> == bytesAccepted and <see cref="NextPartNumber"/> == nextPartNumber.</summary>
+    /// <see cref="BytesAccepted"/> == bytesAccepted and <see cref="NextPartNumber"/> == nextPartNumber.
+    /// Adapters whose serialised state can never run ahead of the index (S3 multipart) may accept only the
+    /// serialised position after a resume; Core always passes exactly that.</summary>
     Task RewindAsync(long bytesAccepted, int nextPartNumber, CancellationToken ct);
 
     Task<PutResult> CompleteAsync(CompleteOptions options, CancellationToken ct);

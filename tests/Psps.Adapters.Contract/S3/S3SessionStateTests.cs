@@ -148,6 +148,42 @@ public sealed class S3SessionStateTests
         fake.Completions[0].PartETags[2].ETag.Should().Be(Convert.ToHexStringLower(MD5.HashData(replacement)));
     }
 
+    /// <summary>The deliberate narrowing on a resumed session, pinned so nobody widens it by accident: the
+    /// state JSON carries exactly one MD5 export — the one at <c>bytes</c> — so a resumed session can only
+    /// rewind to that position, even though an earlier boundary is a perfectly good prefix-sum of its
+    /// <c>parts</c>. Unreachable in practice: Core writes <c>provider_session_json</c>,
+    /// <c>bytes_received</c> and <c>next_part</c> in one transaction and rewinds to exactly the serialised
+    /// position, which is the no-op the second half of this test covers. Serialising an MD5 export per part
+    /// would cost ~120 bytes per part on every session row to reach a case S3 cannot produce.</summary>
+    [Fact]
+    public async Task A_resumed_session_can_only_rewind_to_its_serialised_position()
+    {
+        var fake = new FakeS3();
+        await using var adapter = Adapter(fake);
+        var parts = Payloads(64, 64, 64);
+
+        var live = await adapter.BeginUploadAsync(Path, totalLength: null, new PutOptions(), CancellationToken.None);
+        await WriteAsync(live, parts);
+        var serialized = live.Serialize();
+        await live.DisposeAsync();
+
+        await using var resumed = await adapter.ResumeUploadAsync(serialized, CancellationToken.None);
+
+        var earlier = async () => await resumed.RewindAsync(128, 3, CancellationToken.None);
+
+        var thrown = (await earlier.Should().ThrowAsync<StorageException>()).Which;
+        thrown.GetType().Should().Be(typeof(StorageException));
+        thrown.Message.Should().Contain("resumed upload can only rewind to its serialised position");
+        thrown.Message.Should().Contain("192");
+
+        // The position Core actually asks for is the serialised one, and there the rewind is a no-op.
+        await resumed.RewindAsync(resumed.BytesAccepted, resumed.NextPartNumber, CancellationToken.None);
+
+        resumed.BytesAccepted.Should().Be(192);
+        resumed.NextPartNumber.Should().Be(4);
+        resumed.Serialize().Should().Be(serialized);
+    }
+
     [Fact]
     public async Task RewindAsync_to_a_position_that_is_not_a_part_boundary_throws()
     {
