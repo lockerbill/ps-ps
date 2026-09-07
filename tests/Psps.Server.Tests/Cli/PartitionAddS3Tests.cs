@@ -1,3 +1,6 @@
+using System.Net;
+using System.Text;
+using System.Text.Json.Nodes;
 using FluentAssertions;
 using Psps.Adapters.Contract.S3;
 using Psps.Cli;
@@ -112,11 +115,70 @@ public sealed class PartitionAddS3Tests(MinioFixture fixture) : IAsyncLifetime
         show.Out.Should().Contain("\"secretAccessKey\":\"***\"");
     }
 
+    [Fact]
+    public async Task Add_s3_with_path_style_false_posts_forcePathStyle_false()
+    {
+        // AWS S3 is the endpoint that wants virtual-host addressing, and no MinIO container can stand in
+        // for it (path-style is exactly what MinIO needs), so the fact is proved where it actually lives:
+        // in the request body the CLI builds. Everything downstream of that is the server's business and is
+        // covered by the MinIO round trip above.
+        using var handler = new CapturingHandler();
+        using var httpClient = new HttpClient(handler) { BaseAddress = new Uri("http://test/") };
+        var cli = new CliRunner((_, _) => httpClient);
+
+        var result = await cli.RunAsync(
+            "partition", "add", "s3",
+            "--name", "aws-1",
+            "--endpoint", "https://s3.eu-central-1.amazonaws.com",
+            "--region", "eu-central-1",
+            "--bucket", "my-bucket",
+            "--access-key", "AKIA",
+            "--secret-key", "shhh",
+            "--capacity", "500GiB",
+            "--path-style", "false");
+
+        result.Exit.Should().Be(ExitCodes.Ok, result.Err);
+
+        var posted = JsonNode.Parse(handler.Body!)!.AsObject();
+        posted["provider"]!.GetValue<string>().Should().Be("s3");
+
+        var config = posted["config"]!.AsObject();
+        config["forcePathStyle"]!.GetValue<bool>().Should().BeFalse();
+        config["region"]!.GetValue<string>().Should().Be("eu-central-1");
+        config["capacityBytes"]!.GetValue<long>().Should().Be(500L << 30);
+    }
+
     private void SkipWithoutMinio()
     {
         if (fixture.SkipReason is { } reason)
         {
             Assert.Skip(reason);
+        }
+    }
+
+    /// <summary>Keeps the body of the one request it is sent and answers with a minimal, valid
+    /// <c>PartitionJson</c>, so a test can assert on exactly what the CLI put on the wire.</summary>
+    private sealed class CapturingHandler : HttpMessageHandler
+    {
+        public string? Body { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
+
+            const string partition = """
+                {"id":"p_01TEST","name":"aws-1","provider":"s3","root":"ps-ps","state":"active",
+                 "capacityBytes":536870912000,"capacityOverrideBytes":536870912000,"capacityShrunkBytes":null,
+                 "usedBytes":0,"reservedBytes":0,"providerUsedBytes":null,"headroomBytes":0,"headroomPercent":0,
+                 "priority":0,"tags":[],"config":{"accessKeyId":"***","secretAccessKey":"***"},
+                 "health":{"ok":true,"checkedAt":null,"error":null,"authFailure":false},"drained":false,
+                 "createdAt":"2026-09-07T00:00:00+00:00","updatedAt":"2026-09-07T00:00:00+00:00"}
+                """;
+
+            return new HttpResponseMessage(HttpStatusCode.Created)
+            {
+                Content = new StringContent(partition, Encoding.UTF8, "application/json"),
+            };
         }
     }
 }

@@ -278,6 +278,32 @@ public sealed class S3ResilienceTests
         }
     }
 
+    /// <summary>A health check is a cadence-driven sample, not a request a user waits on: it goes through
+    /// the pipeline with <c>retry: false</c>, so one dead endpoint costs one call rather than a full retry
+    /// ladder of backoff. <see cref="RetryOnly"/> would happily retry six times if the probe asked for it,
+    /// which is exactly what this fact rules out.</summary>
+    [Fact]
+    public async Task CheckHealthAsync_probes_once_and_reports_the_failure_without_retrying()
+    {
+        var calls = 0;
+        var client = Substitute.For<IAmazonS3>();
+        client.ListObjectsV2Async(Arg.Any<ListObjectsV2Request>(), Arg.Any<CancellationToken>())
+            .Returns<Task<ListObjectsV2Response>>(_ =>
+            {
+                calls++;
+                throw S3ErrorMappingTests.S3Failure("SlowDown", 503);
+            });
+
+        await using var adapter = S3ErrorMappingTests.Adapter(client, RetryOnly);
+
+        var health = await adapter.CheckHealthAsync(CancellationToken.None);
+
+        health.Ok.Should().BeFalse();
+        health.Error.Should().NotBeNullOrEmpty();
+        health.Quota.Should().BeNull();
+        calls.Should().Be(1, "a health probe samples once; the next check is the retry");
+    }
+
     private static GetObjectMetadataResponse Head(long size) => new()
     {
         ContentLength = size,

@@ -63,14 +63,22 @@ internal sealed partial class S3Adapter : IStorageAdapter
 
     /// <summary>One <c>ListObjectsV2</c> under the root prefix (plan ruling): it proves credentials,
     /// endpoint, bucket and the list permission the adapter needs anyway, and unlike <c>HeadBucket</c> it
-    /// behaves the same on every S3-compatible target. Never throws — health is a report, not a failure.</summary>
+    /// behaves the same on every S3-compatible target. Never throws — health is a report, not a failure.
+    ///
+    /// <para>The probe runs with <c>retry: false</c>. A health check is a cadence-driven sample, not a
+    /// request a user is waiting on: retrying it costs some twenty seconds of backoff against a dead
+    /// endpoint (measured: 25 s versus 4.5 s for one probe), which makes <c>partition add</c> crawl and
+    /// comes close to <c>HealthService</c>'s own timeout, while telling us nothing the next sample would
+    /// not. Three consecutive failed samples are what marks a partition unreachable (FS §4.3), so a single
+    /// blip is already tolerated at that level. The circuit breaker still observes the probe, so a bucket
+    /// that is failing everything keeps its circuit open.</para></summary>
     public async Task<HealthResult> CheckHealthAsync(CancellationToken ct)
     {
         try
         {
             await _pipeline.ExecuteAsync(
                 token => _client.ListObjectsV2Async(new ListObjectsV2Request { BucketName = _bucket, Prefix = _rootPrefix, MaxKeys = 1 }, token),
-                retry: true,
+                retry: false,
                 "check health",
                 ct).ConfigureAwait(false);
 
