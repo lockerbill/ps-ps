@@ -64,16 +64,34 @@ internal sealed partial class S3Adapter
             return S3Keys.ToRef(destinationKey);
         }
 
-        await CopyMultipartAsync(sourceKey, destinationKey, head.ContentLength, ct).ConfigureAwait(false);
+        await CopyMultipartAsync(sourceKey, destinationKey, head, ct).ConfigureAwait(false);
         return S3Keys.ToRef(destinationKey);
     }
 
-    private async Task CopyMultipartAsync(string sourceKey, string destinationKey, long size, CancellationToken ct)
+    /// <summary><c>UploadPartCopy</c> copies bytes and nothing else, so the destination's content type and
+    /// user metadata are whatever the <c>CreateMultipartUpload</c> that opened it declared — unlike the
+    /// single-request branch, where <c>MetadataDirective = COPY</c> carries them across. They are taken
+    /// from the source's HEAD, which <see cref="CopyAsync"/> already has in hand: without this the copy
+    /// would silently drop them and leave an object no other S3 tool reads correctly (ADR-0002).</summary>
+    private async Task CopyMultipartAsync(string sourceKey, string destinationKey, GetObjectMetadataResponse source, CancellationToken ct)
     {
+        var size = source.ContentLength;
+
+        var initiateRequest = new InitiateMultipartUploadRequest
+        {
+            BucketName = _bucket,
+            Key = destinationKey,
+            StorageClass = ToStorageClass(_storageClass),
+            ContentType = source.Headers.ContentType,
+        };
+
+        foreach (var name in source.Metadata.Keys)
+        {
+            initiateRequest.Metadata[name] = source.Metadata[name];
+        }
+
         var initiate = await _pipeline.ExecuteAsync(
-            token => _client.InitiateMultipartUploadAsync(
-                new InitiateMultipartUploadRequest { BucketName = _bucket, Key = destinationKey, StorageClass = ToStorageClass(_storageClass) },
-                token),
+            token => _client.InitiateMultipartUploadAsync(initiateRequest, token),
             retry: true,
             "initiate copy",
             ct).ConfigureAwait(false);

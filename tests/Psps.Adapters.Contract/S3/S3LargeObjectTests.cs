@@ -117,6 +117,60 @@ public sealed class S3LargeObjectTests(MinioFixture fixture)
         (await ReadRawAsync(source)).Should().BeNull("a move deletes the source");
     }
 
+    /// <summary>The gap that let the multipart-copy metadata loss through (review M9): nothing read
+    /// <c>Content-Type</c> or an <c>x-amz-meta-*</c> key back off the bucket. A plain put writes both, and
+    /// the raw client — never the adapter under test — must see them on the object.</summary>
+    [Fact]
+    public async Task PutAsync_round_trips_the_content_type_and_the_user_metadata()
+    {
+        await using var adapter = CreateAdapter();
+        var path = UniquePath("meta.bin");
+        var payload = Payload(2048);
+
+        using var source = new MemoryStream(payload);
+        using var content = new ForwardOnlyStream(source);
+        var options = new PutOptions(
+            ContentType: "application/x-psps-test",
+            UserMeta: new Dictionary<string, string>(StringComparer.Ordinal) { ["psps-tag"] = "put-meta" });
+
+        await adapter.PutAsync(path, content, payload.Length, options, CancellationToken.None);
+
+        var head = await fixture.RawClient.GetObjectMetadataAsync(MinioFixture.Bucket, Key(path), TestContext.Current.CancellationToken);
+        head.Headers.ContentType.Should().Be("application/x-psps-test");
+        head.Metadata["x-amz-meta-psps-tag"].Should().Be("put-meta");
+    }
+
+    /// <summary>A copy above <see cref="S3Limits.SingleRequestMax"/> is stitched from
+    /// <c>UploadPartCopy</c> ranges, which copy bytes only: the destination's content type and user
+    /// metadata come from the <c>CreateMultipartUpload</c> that opened it, so the adapter has to carry
+    /// them over from the source's HEAD (review I1). Without that the bucket stops being usable with any
+    /// other S3 tool (ADR-0002) and no ps-ps read would ever notice.</summary>
+    [Fact]
+    public async Task CopyAsync_above_the_limit_preserves_the_content_type_and_the_user_metadata()
+    {
+        await using var adapter = CreateAdapter();
+        var payload = Payload(PayloadSize);
+
+        var source = UniquePath("meta-copy-src.bin");
+        var destination = UniquePath("meta-copy-dst.bin");
+
+        using var body = new MemoryStream(payload);
+        using var content = new ForwardOnlyStream(body);
+        var options = new PutOptions(
+            ContentType: "application/x-psps-test",
+            UserMeta: new Dictionary<string, string>(StringComparer.Ordinal) { ["psps-tag"] = "copy-meta" });
+
+        var put = await adapter.PutAsync(source, content, payload.Length, options, CancellationToken.None);
+
+        await adapter.CopyAsync(put.Ref, destination, CancellationToken.None);
+
+        var head = await fixture.RawClient.GetObjectMetadataAsync(MinioFixture.Bucket, Key(destination), TestContext.Current.CancellationToken);
+        head.ContentLength.Should().Be(PayloadSize, "the copy really did go the multipart route");
+        head.ETag.Trim('"').Should().EndWith("-3", "12 MiB in 5 MiB UploadPartCopy ranges is three parts");
+        head.Headers.ContentType.Should().Be("application/x-psps-test");
+        head.Metadata["x-amz-meta-psps-tag"].Should().Be("copy-meta");
+    }
+
     [Fact]
     public async Task CopyAsync_below_the_limit_uses_a_single_CopyObject()
     {
