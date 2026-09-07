@@ -16,7 +16,12 @@ internal sealed class S3ResponseStream(GetObjectResponse response) : Stream
 
     public override bool CanWrite => false;
 
-    public override long Length => response.ContentLength;
+    /// <summary>Not supported, like <see cref="Position"/> and <see cref="Seek"/>: <see cref="CanSeek"/>
+    /// is false, and <see cref="Stream"/>'s contract says a non-seekable stream throws here. The SDK does
+    /// report a <c>ContentLength</c>, but answering with it would let a caller believe the stream is
+    /// measurable and then reposition-able; Core learns an object's length from <c>StatAsync</c>, and a
+    /// ranged read's length is the range the caller asked for.</summary>
+    public override long Length => throw new NotSupportedException();
 
     public override long Position
     {

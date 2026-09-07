@@ -180,6 +180,64 @@ public sealed class S3LargeObjectTests(MinioFixture fixture)
         head.Metadata["x-amz-meta-psps-tag"].Should().Be("copy-meta");
     }
 
+    /// <summary>The off-by-one the 12 MiB payload cannot see: 12 MiB in 5 MiB parts leaves a short final
+    /// part, so a loop that mis-handled an EXACT multiple would still pass. 10 MiB is exactly two parts and
+    /// no remainder — the boundary where an extra empty part (which S3 rejects) or a dropped last part would
+    /// show up as an ETag that does not end in "-2".</summary>
+    [Fact]
+    public async Task PutAsync_of_an_exact_multiple_of_the_part_size_sends_exactly_that_many_parts()
+    {
+        await using var adapter = CreateAdapter();
+        var path = UniquePath("exact-parts.bin");
+        var payload = Payload(2 * PartSize);
+
+        using var source = new MemoryStream(payload);
+        using var content = new ForwardOnlyStream(source);
+
+        var result = await adapter.PutAsync(path, content, payload.Length, new PutOptions(), CancellationToken.None);
+
+        result.Size.Should().Be(2L * PartSize);
+        result.ProviderHashKind.Should().Be("composite-etag");
+        result.ProviderHash.Should().Be(CompositeETag.Compute(
+        [
+            MD5.HashData(payload.AsSpan(0, PartSize).ToArray()),
+            MD5.HashData(payload.AsSpan(PartSize, PartSize).ToArray()),
+        ]));
+
+        var head = await fixture.RawClient.GetObjectMetadataAsync(MinioFixture.Bucket, Key(path), TestContext.Current.CancellationToken);
+        head.ContentLength.Should().Be(2L * PartSize);
+        head.ETag.Trim('"').Should().EndWith("-2", "10 MiB in 5 MiB parts is two parts and no remainder");
+
+        (await ReadRawAsync(path))!.AsSpan().SequenceEqual(payload).Should().BeTrue();
+        content.TotalRead.Should().Be(2L * PartSize, "no part is read twice and none is skipped");
+    }
+
+    /// <summary>The same boundary on the copy side: <c>UploadPartCopy</c> ranges are inclusive, so an
+    /// exact multiple of <c>CopyPartSize</c> is where an off-by-one would either ask for a zero-length final
+    /// range or drop the last byte.</summary>
+    [Fact]
+    public async Task CopyAsync_of_an_exact_multiple_of_the_copy_part_size_stitches_exactly_that_many_ranges()
+    {
+        await using var adapter = CreateAdapter();
+        var payload = Payload(2 * PartSize);
+
+        var source = UniquePath("exact-copy-src.bin");
+        var destination = UniquePath("exact-copy-dst.bin");
+
+        using var body = new MemoryStream(payload);
+        using var content = new ForwardOnlyStream(body);
+        var put = await adapter.PutAsync(source, content, payload.Length, new PutOptions(), CancellationToken.None);
+
+        var copied = await adapter.CopyAsync(put.Ref, destination, CancellationToken.None);
+
+        var head = await fixture.RawClient.GetObjectMetadataAsync(MinioFixture.Bucket, Key(destination), TestContext.Current.CancellationToken);
+        head.ContentLength.Should().Be(2L * PartSize, "every byte of the source, and no more");
+        head.ETag.Trim('"').Should().EndWith("-2", "10 MiB in 5 MiB UploadPartCopy ranges is two ranges");
+        copied.ProviderHash.Should().Be(head.ETag.Trim('"'));
+
+        (await ReadRawAsync(destination))!.AsSpan().SequenceEqual(payload).Should().BeTrue();
+    }
+
     [Fact]
     public async Task CopyAsync_below_the_limit_uses_a_single_CopyObject()
     {

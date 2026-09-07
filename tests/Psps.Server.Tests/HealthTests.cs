@@ -25,6 +25,12 @@ public sealed class HealthTests : IAsyncLifetime
         {
             options.RegisterFaultyLocalFs = true;
             options.PartitionCapacityBytes = Local1Capacity;
+
+            // Pin the scheduled sweep past the life of this class, the way FallbackTests does: every fact
+            // sharing this factory asks for its checks by name, and a sweep landing mid-fact would clear or
+            // add a health failure the fact is asserting on. The facts below that DO want a sweep build
+            // their own factory with their own interval.
+            options.ExtraConfig["Health:Interval"] = "12:00:00";
         });
 
     public async ValueTask DisposeAsync()
@@ -164,6 +170,10 @@ public sealed class HealthTests : IAsyncLifetime
         {
             options.RegisterFaultyLocalFs = true;
             options.CreateDefaultPartition = false;
+
+            // Only the out-of-band check this fact triggers may run; a scheduled sweep would be a second,
+            // unaccounted failure against the three-strikes rule it is measuring.
+            options.ExtraConfig["Health:Interval"] = "12:00:00";
         });
 
         FaultyAdapterControl.Reset("health-trigger");

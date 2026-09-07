@@ -54,8 +54,10 @@ public sealed class MinioFixture : IAsyncLifetime
         }
         catch (Exception ex) when (Environment.GetEnvironmentVariable("PSPS_REQUIRE_DOCKER") != "1")
         {
+            // The reference is KEPT, not dropped: StartAsync can fail after the builder has already created
+            // a container, and only DisposeAsync removes it. Dropping it here would leak one per run on a
+            // machine where Docker is reachable but flaky.
             SkipReason = $"Docker/MinIO unavailable: {ex.GetType().Name}: {ex.Message.Split('\n')[0]}";
-            _container = null;
             return;
         }
 

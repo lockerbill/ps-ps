@@ -1,7 +1,13 @@
+using System.Net;
 using System.Text.Json.Nodes;
+using Amazon.Runtime;
+using Amazon.S3;
+using Amazon.S3.Model;
 using FluentAssertions;
+using NSubstitute;
 using Psps.Adapters.S3;
 using Psps.Core.Abstractions.Storage;
+using Psps.Core.Paths;
 
 namespace Psps.Adapters.Contract.S3;
 
@@ -133,6 +139,32 @@ public sealed class S3ConfigTests
         config["storageClass"] = "  ";
 
         new S3AdapterFactory().ValidateConfig(config).Should().ContainSingle().Which.Should().Contain("storageClass");
+    }
+
+    /// <summary>A partition whose root was stored with a trailing slash must not turn into the key prefix
+    /// <c>ps-ps//</c>: that is a real, different object path, and the bucket would stop mirroring the
+    /// virtual tree the way any other S3 tool shows it (ADR-0002). Both the factory and the adapter
+    /// constructor collapse it, so a root reaching either by itself is safe.</summary>
+    [Theory]
+    [InlineData("ps-ps")]
+    [InlineData("ps-ps/")]
+    [InlineData("ps-ps//")]
+    [InlineData("ps-ps///")]
+    public async Task A_root_with_trailing_slashes_still_yields_a_single_slash_prefix(string root)
+    {
+        var client = Substitute.For<IAmazonS3>();
+        client.GetObjectMetadataAsync(Arg.Any<GetObjectMetadataRequest>(), Arg.Any<CancellationToken>())
+            .Returns<Task<GetObjectMetadataResponse>>(_ => throw new AmazonS3Exception(
+                "not found", ErrorType.Sender, "NoSuchKey", "req-1", HttpStatusCode.NotFound));
+        client.ListObjectsV2Async(Arg.Any<ListObjectsV2Request>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new ListObjectsV2Response()));
+
+        await using var adapter = S3ErrorMappingTests.Adapter(client, rootPrefix: root + "/");
+
+        await adapter.StatAsync(ProviderPath.Parse("vol/a.bin"), CancellationToken.None);
+
+        await client.Received(1).GetObjectMetadataAsync(
+            Arg.Is<GetObjectMetadataRequest>(r => r.Key == "ps-ps/vol/a.bin"), Arg.Any<CancellationToken>());
     }
 
     [Fact]

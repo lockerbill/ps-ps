@@ -225,8 +225,12 @@ public sealed class S3ErrorMappingTests
         thrown.InnerException.Should().BeSameAs(failure);
     }
 
-    internal static S3Adapter Adapter(IAmazonS3 client, S3ResilienceOptions? resilience = null, S3Limits? limits = null) =>
-        new(client, "bucket", "ps-ps/", 1L << 40, storageClass: null, limits ?? S3Limits.Default, resilience ?? NoResilience);
+    internal static S3Adapter Adapter(
+        IAmazonS3 client,
+        S3ResilienceOptions? resilience = null,
+        S3Limits? limits = null,
+        string rootPrefix = "ps-ps/") =>
+        new(client, "bucket", rootPrefix, 1L << 40, storageClass: null, limits ?? S3Limits.Default, resilience ?? NoResilience);
 
     internal static AmazonS3Exception S3Failure(string errorCode, int statusCode) =>
         new(CredentialEcho, ErrorType.Sender, errorCode, "req-1", (HttpStatusCode)statusCode);

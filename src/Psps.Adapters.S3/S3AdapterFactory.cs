@@ -65,7 +65,9 @@ public sealed partial class S3AdapterFactory : IStorageAdapterFactory
         ct.ThrowIfCancellationRequested();
 
         var s3Config = S3Config.Parse(config.Config);
-        var rootName = string.IsNullOrEmpty(config.Root) ? "ps-ps" : config.Root;
+        // Trailing slashes are collapsed here as well as in the adapter: a partition whose root was stored
+        // as "ps-ps/" must not become the prefix "ps-ps//".
+        var rootName = (string.IsNullOrEmpty(config.Root) ? "ps-ps" : config.Root).TrimEnd('/');
         var useHttp = s3Config.Endpoint.StartsWith("http://", StringComparison.OrdinalIgnoreCase);
 
         var clientConfig = new AmazonS3Config

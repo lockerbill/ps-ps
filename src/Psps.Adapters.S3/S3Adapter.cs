@@ -43,7 +43,10 @@ internal sealed partial class S3Adapter : IStorageAdapter
 
         _client = client;
         _bucket = bucket;
-        _rootPrefix = rootPrefix.EndsWith('/') ? rootPrefix : rootPrefix + "/";
+        // Exactly one trailing slash, whatever the caller passed: "ps-ps", "ps-ps/" and "ps-ps//" are the
+        // same root, and a doubled slash would produce the key "ps-ps//vol/a.bin" — a real, different object
+        // that no other S3 tool would show under the folder the user expects (ADR-0002).
+        _rootPrefix = rootPrefix.TrimEnd('/') + "/";
         _capacityBytes = capacityBytes;
         _storageClass = storageClass;
         _limits = limits;
@@ -71,12 +74,12 @@ internal sealed partial class S3Adapter : IStorageAdapter
     /// behaves the same on every S3-compatible target. Never throws — health is a report, not a failure.
     ///
     /// <para>The probe runs with <c>retry: false</c>. A health check is a cadence-driven sample, not a
-    /// request a user is waiting on: retrying it costs some twenty seconds of backoff against a dead
-    /// endpoint (measured: 25 s versus 4.5 s for one probe), which makes <c>partition add</c> crawl and
-    /// comes close to <c>HealthService</c>'s own timeout, while telling us nothing the next sample would
-    /// not. Three consecutive failed samples are what marks a partition unreachable (FS §4.3), so a single
-    /// blip is already tolerated at that level. The circuit breaker still observes the probe, so a bucket
-    /// that is failing everything keeps its circuit open.</para></summary>
+    /// request a user is waiting on: against a dead endpoint the retry ladder's backoff dominates the whole
+    /// check by an order of magnitude, which makes <c>partition add</c> crawl and pushes the check towards
+    /// <c>HealthService</c>'s own timeout, while telling us nothing the next sample would not. Three
+    /// consecutive failed samples are what marks a partition unreachable (FS §4.3), so a single blip is
+    /// already tolerated at that level. The circuit breaker still observes the probe, so a bucket that is
+    /// failing everything keeps its circuit open.</para></summary>
     public async Task<HealthResult> CheckHealthAsync(CancellationToken ct)
     {
         try
