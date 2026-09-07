@@ -52,10 +52,15 @@ internal sealed partial class S3Adapter : IStorageAdapter
 
     /// <summary>No <see cref="AdapterCapabilities.ReportsQuota"/> (a bucket has no quota — capacity is
     /// configured) and no <see cref="AdapterCapabilities.PreservesMtime"/> (S3 owns <c>LastModified</c>).
-    /// Keys are byte strings, so the store is case-sensitive.</summary>
+    /// Keys are byte strings, so the store is case-sensitive.
+    ///
+    /// <para>No <see cref="AdapterCapabilities.UnorderedParts"/> either, even though S3 multipart genuinely
+    /// accepts parts in any order: Core's part buffer reorders for every adapter (ADR-0014) and the running
+    /// whole-object MD5 of DS §6.2 is only defined in order, so the session's
+    /// <c>SupportsUnorderedParts => false</c> is the authoritative answer. Advertising the flag here would
+    /// contradict it and invite a caller to skip the buffer.</para></summary>
     public AdapterCapabilities Capabilities =>
-        AdapterCapabilities.UnorderedParts
-        | AdapterCapabilities.ServerSideMove
+        AdapterCapabilities.ServerSideMove
         | AdapterCapabilities.ServerSideCopy
         | AdapterCapabilities.RangeRead
         | AdapterCapabilities.ProviderMd5

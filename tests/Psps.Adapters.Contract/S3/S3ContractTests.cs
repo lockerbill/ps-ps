@@ -53,6 +53,29 @@ public sealed class S3ContractTests(MinioFixture fixture) : StorageAdapterContra
         }
     }
 
+    /// <summary>I6: S3 multipart really does accept parts in any order, but the adapter must not advertise
+    /// it. Core's part buffer reorders for every adapter (ADR-0014) and the running whole-object MD5 of
+    /// DS §6.2 is only defined in order, so the session's <c>SupportsUnorderedParts => false</c> is the
+    /// authoritative answer and the capability flag would contradict it.</summary>
+    [Fact]
+    public async Task Does_not_advertise_UnorderedParts_and_its_session_agrees()
+    {
+        await using var adapter = await CreateAdapterAsync();
+
+        adapter.Capabilities.HasFlag(AdapterCapabilities.UnorderedParts).Should().BeFalse();
+
+        var session = await adapter.BeginUploadAsync(
+            UniquePath("ordered-parts.bin"), totalLength: null, new PutOptions(), CancellationToken.None);
+        try
+        {
+            session.SupportsUnorderedParts.Should().BeFalse();
+        }
+        finally
+        {
+            await session.AbortAsync(CancellationToken.None);
+        }
+    }
+
     /// <summary>Ruling (i): a single-request <c>CopyObject</c> writes the destination afresh, so the copy
     /// reports the ETag its OWN response carried — no second HEAD — and Core records it. Here the source is
     /// already single-part, so the value simply matches; the multipart case in
