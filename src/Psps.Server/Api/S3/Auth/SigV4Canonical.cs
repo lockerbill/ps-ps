@@ -10,18 +10,23 @@ public static class SigV4Canonical
 {
     private const string HexUpper = "0123456789ABCDEF";
 
-    /// <summary>URI-encodes one path segment S3-style: the unreserved set <c>A-Za-z0-9-_.~</c> is kept and
-    /// every other byte becomes <c>%XX</c> with uppercase hex. '/' is a separator, so a '/' inside a single
-    /// segment is encoded.</summary>
+    /// <summary>URI-encodes one <em>decoded</em> path segment S3-style: the unreserved set
+    /// <c>A-Za-z0-9-_.~</c> is kept and every other byte becomes <c>%XX</c> with uppercase hex. '/' is a
+    /// separator, so a '/' inside a single segment is encoded.
+    ///
+    /// This builds a canonical path; it is not what verification uses. A request's canonical URI is its raw
+    /// path taken verbatim (see <see cref="SigV4RequestView"/>).</summary>
     public static string EncodePathSegment(string segment) => Encode(segment);
 
     /// <summary>RFC 3986 encoding for a query key or value: '=' and '&amp;' are encoded, space becomes
     /// <c>%20</c>, and '+' is a literal plus so it becomes <c>%2B</c>.</summary>
     public static string EncodeQueryValue(string value) => Encode(value);
 
-    /// <summary>Builds the canonical URI from the request path as the host handed it to us. The host has
-    /// already percent-decoded the path, so a '%' here is a literal percent from the object key and is
-    /// encoded once more — that is the "never double-encode" rule of DS §9.3 seen from the server side.</summary>
+    /// <summary>Builds a canonical URI from a <em>decoded</em> path by encoding each segment once. This is
+    /// the signing-side helper — used by tests and tools, and as the caller's fallback when the host cannot
+    /// hand over the raw request target. Verification does not go through here: the canonical URI of an
+    /// incoming request is its raw path verbatim (see <see cref="SigV4RequestView"/>), because re-encoding a
+    /// path the client already encoded is exactly the double-encoding DS §9.3 forbids.</summary>
     public static string CanonicalUri(string path)
     {
         if (string.IsNullOrEmpty(path))

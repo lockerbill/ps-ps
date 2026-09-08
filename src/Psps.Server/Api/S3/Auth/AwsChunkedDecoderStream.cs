@@ -15,6 +15,12 @@ namespace Psps.Server.Api.S3.Auth;
 public sealed class AwsChunkedDecoderStream(Stream inner, AwsChunkedOptions options) : Stream
 {
     private const int MaxLineLength = 8192;
+
+    /// <summary>S3 sends a single checksum trailer; these caps stop a hostile client from streaming trailer
+    /// lines at us forever, since they are the one part of the body we do have to hold in memory.</summary>
+    private const int MaxTrailerLines = 4;
+    private const int MaxTrailerBytes = 16 * 1024;
+
     private const string ChunkSignatureParameter = "chunk-signature=";
     private const string TrailerSignatureName = "x-amz-trailer-signature";
     private const string ChunkStringToSignPrefix = "AWS4-HMAC-SHA256-PAYLOAD";
@@ -25,14 +31,13 @@ public sealed class AwsChunkedDecoderStream(Stream inner, AwsChunkedOptions opti
     private readonly Stream _inner = inner ?? throw new ArgumentNullException(nameof(inner));
     private readonly AwsChunkedOptions _options = Validate(options);
     private readonly Dictionary<string, string> _trailers = new(StringComparer.OrdinalIgnoreCase);
-    private readonly IS3ChecksumHasher? _checksum =
-        options?.TrailerHeaderName is null ? null : S3Checksums.CreateHasher(options.TrailerHeaderName);
+    private readonly IS3ChecksumHasher? _checksum = CreateChecksumHasher(options);
     private readonly IncrementalHash? _chunkHash =
-        options is { SignedChunks: true } ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
+        options.SignedChunks ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
     private readonly byte[] _lineBuffer = new byte[MaxLineLength];
     private readonly byte[] _scratch = new byte[2];
 
-    private string _previousSignature = options?.SeedSignature ?? string.Empty;
+    private string _previousSignature = options.SeedSignature ?? string.Empty;
     private string? _chunkSignature;
     private long _chunkRemaining;
     private long _decoded;
@@ -146,6 +151,21 @@ public sealed class AwsChunkedDecoderStream(Stream inner, AwsChunkedOptions opti
         return options;
     }
 
+    /// <summary>A declared <c>x-amz-trailer</c> we cannot verify is refused here rather than waved through at
+    /// the end of the body: an unknown algorithm must never look like a checksum that passed.</summary>
+    private static IS3ChecksumHasher? CreateChecksumHasher(AwsChunkedOptions options)
+    {
+        if (options.TrailerHeaderName is null)
+        {
+            return null;
+        }
+
+        return S3Checksums.CreateHasher(options.TrailerHeaderName)
+            ?? throw new S3ProtocolException(
+                "InvalidRequest",
+                $"The trailer '{options.TrailerHeaderName}' names an unsupported checksum algorithm.");
+    }
+
     private async ValueTask BeginChunkAsync(CancellationToken ct)
     {
         var header = await ReadLineAsync(ct).ConfigureAwait(false);
@@ -232,8 +252,24 @@ public sealed class AwsChunkedDecoderStream(Stream inner, AwsChunkedOptions opti
 
     private async ValueTask ReadTrailersAsync(CancellationToken ct)
     {
+        // Without ExpectTrailer the zero chunk is followed by nothing but the terminating CRLF. Anything else
+        // would be an unsigned trailer smuggled into a signed body, so refuse it rather than record it.
+        if (!_options.ExpectTrailer)
+        {
+            var terminator = await ReadLineAsync(ct).ConfigureAwait(false);
+            if (terminator.Length != 0)
+            {
+                throw new S3ProtocolException(
+                    "InvalidRequest",
+                    "The request body carries trailers that the request did not declare.");
+            }
+
+            return;
+        }
+
         var canonical = new StringBuilder();
         string? trailerSignature = null;
+        var lines = 0;
 
         while (true)
         {
@@ -241,6 +277,14 @@ public sealed class AwsChunkedDecoderStream(Stream inner, AwsChunkedOptions opti
             if (line.Length == 0)
             {
                 break;
+            }
+
+            if (++lines > MaxTrailerLines || canonical.Length + line.Length > MaxTrailerBytes)
+            {
+                throw new S3ProtocolException(
+                    "InvalidRequest",
+                    $"The request body carries more than {MaxTrailerLines} trailer lines or more than " +
+                    $"{MaxTrailerBytes} bytes of them.");
             }
 
             var colon = line.IndexOf(':', StringComparison.Ordinal);
@@ -262,7 +306,7 @@ public sealed class AwsChunkedDecoderStream(Stream inner, AwsChunkedOptions opti
             canonical.Append(name).Append(':').Append(value).Append('\n');
         }
 
-        if (!_options.SignedChunks || !_options.ExpectTrailer)
+        if (!_options.SignedChunks)
         {
             return;
         }

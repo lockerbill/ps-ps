@@ -25,21 +25,15 @@ public sealed class SigV4CanonicalTests
         SigV4Canonical.EncodePathSegment("a/b").Should().Be("a%2Fb");
     }
 
+    /// <summary><see cref="SigV4Canonical.CanonicalUri"/> is the signing-side helper that builds a canonical
+    /// path out of a decoded one. Verification never calls it: the canonical URI of an incoming request is
+    /// its raw path verbatim (see <c>SigV4VerifierTests</c>).</summary>
     [Fact]
     public void CanonicalUri_encodes_each_segment_and_keeps_the_separators()
     {
         SigV4Canonical.CanonicalUri("/photos/2025/a b.jpg").Should().Be("/photos/2025/a%20b.jpg");
         SigV4Canonical.CanonicalUri("/").Should().Be("/");
         SigV4Canonical.CanonicalUri("").Should().Be("/");
-    }
-
-    /// <summary>The path reaches us already decoded by the host, so a '%' in a segment is a literal percent
-    /// from the object key and is encoded once more: the "never double-encode" rule of DS §9.3 read the other
-    /// way round. A client that wants a literal '%2F' in a key sends '%252F', which arrives here as '%2F'.</summary>
-    [Fact]
-    public void CanonicalUri_encodes_a_literal_percent_once_more_because_the_segment_arrives_decoded()
-    {
-        SigV4Canonical.CanonicalUri("/photos/%2Fx").Should().Be("/photos/%252Fx");
     }
 
     [Fact]
@@ -216,7 +210,8 @@ public sealed class SigV4CanonicalTests
     [Fact]
     public void Hex_is_lowercase()
     {
-        SigV4Canonical.Hex(Encoding.ASCII.GetBytes("ÿ")).Should().NotBeNull();
-        SigV4Canonical.Hex(new byte[] { 0xAB, 0x0F }).Should().Be("ab0f");
+        SigV4Canonical.Hex(new byte[] { 0xAB, 0x0F, 0xDE, 0x00, 0xFF }).Should().Be("ab0fde00ff");
+        SigV4Canonical.Sha256Hex(Encoding.ASCII.GetBytes("123456789")).Should()
+            .Be("15e2b0d3c33891ebb0f1ef609ec419420c20e320ce94c65fbc8c3312448eb225");
     }
 }

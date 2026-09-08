@@ -15,7 +15,10 @@ namespace Psps.Server.Tests.S3.Auth;
 /// here under a psps-shaped id. That changes nothing for the header form — the access key id is not part of
 /// the canonical request — so the documented signature <c>f0e8bdb8…</c> is still asserted verbatim. The
 /// presigned example does carry the id inside <c>X-Amz-Credential</c>, so its documented signature is pinned
-/// in <see cref="SigV4CanonicalTests"/> instead and the case here re-signs with the psps id.</summary>
+/// in <see cref="SigV4CanonicalTests"/> instead and the case here re-signs with the psps id.
+///
+/// The canonical URI is the raw request path verbatim, so every case below signs exactly the path string it
+/// then sends.</summary>
 public sealed class SigV4VerifierTests
 {
     private const string ExampleAccessKeyId = "PSPSEXAMPLEKEYID1234";
@@ -118,7 +121,7 @@ public sealed class SigV4VerifierTests
         credential ??= ExampleCredential;
         var canonicalRequest = SigV4Signer.CanonicalRequest(
             method,
-            SigV4Canonical.CanonicalUri(path),
+            path,
             SigV4Canonical.CanonicalQuery(query ?? []),
             SigV4Canonical.CanonicalHeaders(signedHeaders, name => headers.GetValueOrDefault(name)),
             string.Join(';', signedHeaders),
@@ -152,7 +155,7 @@ public sealed class SigV4VerifierTests
         credential ??= ExampleCredential;
         var canonicalRequest = SigV4Signer.CanonicalRequest(
             "GET",
-            SigV4Canonical.CanonicalUri("/test.txt"),
+            "/test.txt",
             SigV4Canonical.CanonicalQuery(query, "X-Amz-Signature"),
             SigV4Canonical.CanonicalHeaders(["host"], _ => ExampleHost),
             "host",
@@ -181,7 +184,9 @@ public sealed class SigV4VerifierTests
         result.Failure.Should().Be(SigV4Failure.None);
         result.Parsed!.Credential.AccessKeyId.Should().Be(ExampleAccessKeyId);
         result.Parsed.PayloadHash.Should().Be(EmptySha256);
-        result.MatchedCredential!.Id.Should().Be("sc_test");
+        result.Principal!.CredentialId.Should().Be("sc_test");
+        result.Principal.AccessKeyId.Should().Be(ExampleAccessKeyId);
+        result.Principal.Scope.Should().Be(ApiScope.Rw);
     }
 
     [Fact]
@@ -452,5 +457,88 @@ public sealed class SigV4VerifierTests
             View("GET", "/", headers, [new("list-type", "2"), new("prefix", "b b")]),
             TestContext.Current.CancellationToken);
         tampered.Failure.Should().Be(SigV4Failure.SignatureDoesNotMatch);
+    }
+
+    /// <summary>A key whose name contains a '/' reaches us as the raw path the client encoded and signed;
+    /// verification must take that string as the canonical URI and neither decode nor re-encode it.</summary>
+    [Fact]
+    public async Task A_raw_path_with_a_percent_encoded_slash_verifies_against_the_path_as_sent()
+    {
+        var (verifier, _) = NewVerifier();
+        const string rawPath = "/photos/a%2Fb%20c.jpg";
+
+        var headers = ExampleHeaders();
+        headers["authorization"] = SignHeaderAuth(
+            "GET", rawPath, headers, ["host", "range", "x-amz-content-sha256", "x-amz-date"]);
+
+        var result = await verifier.VerifyAsync(
+            View("GET", rawPath, headers), TestContext.Current.CancellationToken);
+
+        result.Failure.Should().Be(SigV4Failure.None);
+        result.CanonicalRequest.Should().StartWith("GET\n" + rawPath + "\n");
+    }
+
+    /// <summary>The same bytes signed under the decoded path do not verify: re-encoding the client's path
+    /// would be the double-encoding DS §9.3 forbids.</summary>
+    [Fact]
+    public async Task A_signature_over_the_decoded_path_does_not_verify_against_the_raw_path()
+    {
+        var (verifier, _) = NewVerifier();
+
+        var headers = ExampleHeaders();
+        headers["authorization"] = SignHeaderAuth(
+            "GET", "/photos/a/b c.jpg", headers, ["host", "range", "x-amz-content-sha256", "x-amz-date"]);
+
+        var result = await verifier.VerifyAsync(
+            View("GET", "/photos/a%2Fb%20c.jpg", headers), TestContext.Current.CancellationToken);
+
+        result.Failure.Should().Be(SigV4Failure.SignatureDoesNotMatch);
+    }
+
+    /// <summary>DS §9.3: with no <c>x-amz-date</c>, the RFC 1123 <c>Date</c> header carries the timestamp,
+    /// and the string to sign still uses its ISO 8601 basic form.</summary>
+    [Fact]
+    public async Task The_Date_header_is_used_when_x_amz_date_is_absent()
+    {
+        var (verifier, _) = NewVerifier();
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["host"] = ExampleHost,
+            ["x-amz-content-sha256"] = EmptySha256,
+            ["x-amz-date"] = ExampleTimestamp,
+        };
+
+        // Sign with x-amz-date present, then send the same timestamp as an RFC 1123 Date header instead.
+        var authorization = SignHeaderAuth(
+            "GET", "/test.txt", headers, ["host", "x-amz-content-sha256"]);
+
+        var sent = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["host"] = ExampleHost,
+            ["x-amz-content-sha256"] = EmptySha256,
+            ["date"] = "Fri, 24 May 2013 00:00:00 GMT",
+            ["authorization"] = authorization,
+        };
+
+        var result = await verifier.VerifyAsync(
+            View("GET", "/test.txt", sent), TestContext.Current.CancellationToken);
+
+        result.Failure.Should().Be(SigV4Failure.None);
+        result.Parsed!.Timestamp.Should().Be(ExampleTime);
+    }
+
+    [Fact]
+    public async Task A_request_with_neither_x_amz_date_nor_Date_fails_with_MalformedAuth()
+    {
+        var (verifier, _) = NewVerifier();
+        var headers = ExampleHeaders();
+        headers["authorization"] = SignHeaderAuth(
+            "GET", "/test.txt", headers, ["host", "range", "x-amz-content-sha256", "x-amz-date"]);
+        headers.Remove("x-amz-date");
+
+        var result = await verifier.VerifyAsync(
+            View("GET", "/test.txt", headers), TestContext.Current.CancellationToken);
+
+        result.Failure.Should().Be(SigV4Failure.MalformedAuth);
     }
 }

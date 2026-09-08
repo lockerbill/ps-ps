@@ -134,6 +134,71 @@ public sealed class AwsChunkedDecoderStreamTests
         return Convert.ToBase64String(bytes);
     }
 
+    /// <summary>Hands out a few bytes per read, so every CRLF, chunk boundary and header line in the body is
+    /// split across reads at some point.</summary>
+    private sealed class DripStream(byte[] data, int[] sizes) : Stream
+    {
+        private int _next;
+
+        public int Consumed { get; private set; }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => data.Length;
+
+        public override long Position
+        {
+            get => Consumed;
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var take = Take(count);
+            if (take == 0)
+            {
+                return 0;
+            }
+
+            data.AsSpan(Consumed, take).CopyTo(buffer.AsSpan(offset, take));
+            Consumed += take;
+            return take;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            var take = Take(buffer.Length);
+            if (take == 0)
+            {
+                return ValueTask.FromResult(0);
+            }
+
+            data.AsSpan(Consumed, take).CopyTo(buffer.Span[..take]);
+            Consumed += take;
+            return ValueTask.FromResult(take);
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        private int Take(int wanted)
+        {
+            var remaining = data.Length - Consumed;
+            return remaining == 0 ? 0 : Math.Min(Math.Min(wanted, remaining), sizes[_next++ % sizes.Length]);
+        }
+    }
+
     private static byte[] Pattern(int length, byte seed)
     {
         var data = new byte[length];
@@ -354,5 +419,144 @@ public sealed class AwsChunkedDecoderStreamTests
         decoder.CanRead.Should().BeTrue();
         decoder.CanSeek.Should().BeFalse();
         decoder.CanWrite.Should().BeFalse();
+    }
+
+    /// <summary>Every framing byte arrives in dribs: CRLFs split across reads, chunk data split across reads,
+    /// and chunk boundaries landing mid-read. The decoder must still produce exactly the plaintext and stop on
+    /// the terminator.</summary>
+    [Fact]
+    public async Task Signed_chunks_decode_when_the_inner_stream_dribbles_one_to_three_bytes_at_a_time()
+    {
+        byte[][] chunks = [Pattern(1, 1), Pattern(17, 40), Pattern(64, 200)];
+        var plaintext = chunks.SelectMany(c => c).ToArray();
+
+        var encoder = new Encoder(signed: true);
+        foreach (var chunk in chunks)
+        {
+            encoder.WriteChunk(chunk);
+        }
+
+        encoder.Finish();
+        var body = encoder.ToArray();
+
+        var inner = new DripStream([.. body, .. Pattern(8, 77)], [1, 2, 3]);
+        await using var decoder = new AwsChunkedDecoderStream(inner, SignedOptions(plaintext.Length));
+
+        var decoded = await ReadAllAsync(decoder, 5, TestContext.Current.CancellationToken);
+
+        decoded.Should().Equal(plaintext);
+        inner.Consumed.Should().Be(body.Length);
+    }
+
+    /// <summary>A zero-size chunk is the terminator wherever it appears: bytes after it are not ours.</summary>
+    [Fact]
+    public async Task A_zero_size_chunk_terminates_the_body_and_leaves_what_follows_alone()
+    {
+        var data = Pattern(5, 1);
+        var encoder = new Encoder(signed: false);
+        encoder.WriteChunk(data);
+        encoder.Finish();
+        var body = encoder.ToArray();
+
+        var trailing = Encoding.ASCII.GetBytes("5\r\nnever\r\n0\r\n\r\n");
+        var inner = new DripStream([.. body, .. trailing], [1, 2, 3]);
+        await using var decoder = new AwsChunkedDecoderStream(
+            inner, UnsignedOptions(data.Length, trailerHeader: null));
+
+        var decoded = await ReadAllAsync(decoder, 3, TestContext.Current.CancellationToken);
+
+        decoded.Should().Equal(data);
+        inner.Consumed.Should().Be(body.Length);
+    }
+
+    [Fact]
+    public async Task A_chunk_shorter_than_its_declared_size_fails_with_IncompleteBody()
+    {
+        var body = Encoding.ASCII.GetBytes("10\r\n").Concat(Pattern(8, 1)).ToArray();
+
+        await using var decoder = new AwsChunkedDecoderStream(
+            new MemoryStream(body), UnsignedOptions(16, trailerHeader: null));
+
+        var act = async () => await ReadAllAsync(decoder, 4, TestContext.Current.CancellationToken);
+
+        (await act.Should().ThrowAsync<S3ProtocolException>()).Which.Code.Should().Be("IncompleteBody");
+    }
+
+    /// <summary>Without a declared trailer nothing may follow the zero chunk but the terminating CRLF —
+    /// otherwise a client could smuggle unsigned trailer lines into a signed body.</summary>
+    [Fact]
+    public async Task Trailers_that_the_request_did_not_declare_are_refused()
+    {
+        var data = Pattern(32, 4);
+        var encoder = new Encoder(signed: true);
+        encoder.WriteChunk(data);
+        encoder.Finish([new("x-amz-checksum-crc32", "y/Q5Jg==")]);
+
+        await using var decoder = new AwsChunkedDecoderStream(
+            new MemoryStream(encoder.ToArray()), SignedOptions(data.Length));
+
+        var act = async () => await ReadAllAsync(decoder, 16, TestContext.Current.CancellationToken);
+
+        (await act.Should().ThrowAsync<S3ProtocolException>()).Which.Code.Should().Be("InvalidRequest");
+        decoder.Trailers.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task More_than_four_trailer_lines_are_refused()
+    {
+        var data = Pattern(16, 4);
+        var encoder = new Encoder(signed: false);
+        encoder.WriteChunk(data);
+        encoder.Finish(
+        [
+            new("x-amz-checksum-crc32", "y/Q5Jg=="),
+            new("x-amz-meta-a", "1"),
+            new("x-amz-meta-b", "2"),
+            new("x-amz-meta-c", "3"),
+            new("x-amz-meta-d", "4"),
+        ]);
+
+        await using var decoder = new AwsChunkedDecoderStream(
+            new MemoryStream(encoder.ToArray()),
+            UnsignedOptions(data.Length, "x-amz-checksum-crc32"));
+
+        var act = async () => await ReadAllAsync(decoder, 16, TestContext.Current.CancellationToken);
+
+        (await act.Should().ThrowAsync<S3ProtocolException>()).Which.Code.Should().Be("InvalidRequest");
+    }
+
+    [Fact]
+    public async Task More_than_sixteen_kibibytes_of_trailer_lines_are_refused()
+    {
+        var data = Pattern(16, 4);
+        var filler = new string('a', 6000);
+
+        var encoder = new Encoder(signed: false);
+        encoder.WriteChunk(data);
+        encoder.Finish(
+        [
+            new("x-amz-meta-a", filler),
+            new("x-amz-meta-b", filler),
+            new("x-amz-meta-c", filler),
+        ]);
+
+        await using var decoder = new AwsChunkedDecoderStream(
+            new MemoryStream(encoder.ToArray()),
+            UnsignedOptions(data.Length, "x-amz-checksum-crc32"));
+
+        var act = async () => await ReadAllAsync(decoder, 16, TestContext.Current.CancellationToken);
+
+        (await act.Should().ThrowAsync<S3ProtocolException>()).Which.Code.Should().Be("InvalidRequest");
+    }
+
+    /// <summary>A checksum algorithm we cannot compute must be refused before a byte is read, never accepted
+    /// unverified at the end of the body.</summary>
+    [Fact]
+    public void A_declared_trailer_naming_an_unsupported_algorithm_is_refused_up_front()
+    {
+        var act = () => new AwsChunkedDecoderStream(
+            new MemoryStream(), UnsignedOptions(0, "x-amz-checksum-crc64nvme"));
+
+        act.Should().Throw<S3ProtocolException>().Which.Code.Should().Be("InvalidRequest");
     }
 }

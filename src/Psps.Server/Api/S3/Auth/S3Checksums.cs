@@ -30,13 +30,10 @@ public static class S3Checksums
 
     public static uint Crc32C(ReadOnlySpan<byte> data) => Finish(Update(Crc32CTable, 0xFFFFFFFFu, data));
 
-    public static bool IsChecksumHeader(string name) =>
-        name is Crc32Header or Crc32CHeader or Sha1Header or Sha256Header;
-
     /// <summary>A hasher for the named trailer, or null when the name is not one of the four checksum
-    /// trailers psps verifies (an unknown algorithm is recorded but not checked).</summary>
+    /// trailers psps verifies. Callers must refuse a request that declares an algorithm they cannot check.</summary>
     public static IS3ChecksumHasher? CreateHasher(string headerName) =>
-        headerName?.ToLowerInvariant() switch
+        headerName.ToLowerInvariant() switch
         {
             Crc32Header => new CrcHasher(Crc32Table),
             Crc32CHeader => new CrcHasher(Crc32CTable),

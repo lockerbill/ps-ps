@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
-using Psps.Core.Domain;
 using Psps.Core.Services;
 using Psps.Core.Time;
 
@@ -33,9 +32,10 @@ public sealed record SigV4Result(
     /// <summary>Human-readable detail for the S3 error body; never contains the secret.</summary>
     public string? Message { get; init; }
 
-    /// <summary>The credential row that signed the request, set only when <see cref="Failure"/> is
-    /// <see cref="SigV4Failure.None"/>, so the caller can build the principal without a second lookup.</summary>
-    public S3Credential? MatchedCredential { get; init; }
+    /// <summary>Who signed the request, set only when <see cref="Failure"/> is
+    /// <see cref="SigV4Failure.None"/>, so the caller can authorise the operation without a second lookup.
+    /// A projection, not the credential row: the encrypted secret never leaves the service.</summary>
+    public S3Principal? Principal { get; init; }
 }
 
 /// <summary>Verifies AWS Signature Version 4 in both the <c>Authorization</c> header form and the presigned
@@ -88,9 +88,11 @@ public sealed class SigV4Verifier(S3CredentialService credentials, IClock clock)
             };
         }
 
+        // The canonical URI is the path exactly as the client sent it — whatever the client encoded is what
+        // the client signed, so re-encoding it here could only ever break a signature that was correct.
         var canonicalRequest = SigV4Signer.CanonicalRequest(
             request.Method.ToUpperInvariant(),
-            SigV4Canonical.CanonicalUri(request.RawPath),
+            request.RawPath,
             SigV4Canonical.CanonicalQuery(request.Query, claim.IsPresigned ? "X-Amz-Signature" : null),
             SigV4Canonical.CanonicalHeaders(claim.SignedHeaders, request.Header),
             string.Join(';', claim.SignedHeaders),
@@ -114,7 +116,11 @@ public sealed class SigV4Verifier(S3CredentialService credentials, IClock clock)
 
         return new SigV4Result(SigV4Failure.None, claim, canonicalRequest, stringToSign)
         {
-            MatchedCredential = found.Value.Credential,
+            Principal = new S3Principal(
+                found.Value.Credential.Id,
+                found.Value.Credential.Name,
+                found.Value.Credential.Scope,
+                found.Value.Credential.AccessKeyId),
         };
     }
 

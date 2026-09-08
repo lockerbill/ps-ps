@@ -29,22 +29,38 @@ public sealed class S3ChecksumsTests
         S3Checksums.Crc32C(ReadOnlySpan<byte>.Empty).Should().Be(0u);
     }
 
+    /// <summary>Each hasher over "123456789" must produce the algorithm's published digest, base64 encoded
+    /// the way an <c>x-amz-checksum-*</c> trailer carries it.</summary>
     [Theory]
-    [InlineData("x-amz-checksum-crc32")]
-    [InlineData("x-amz-checksum-crc32c")]
-    [InlineData("x-amz-checksum-sha1")]
-    [InlineData("x-amz-checksum-sha256")]
-    public void CreateHasher_understands_the_four_s3_checksum_trailers(string header)
+    [InlineData("x-amz-checksum-crc32", "y/Q5Jg==")]
+    [InlineData("x-amz-checksum-crc32c", "4waSgw==")]
+    [InlineData("x-amz-checksum-sha1", "98O8HYCOBHMq32eZZczDTKeuNEE=")]
+    [InlineData("x-amz-checksum-sha256", "FeKw08M4keuw8e9gnsQZQgwg4yDOlMZfvIwzEkSOsiU=")]
+    public void CreateHasher_understands_the_four_s3_checksum_trailers(string header, string expected)
     {
         using var hasher = S3Checksums.CreateHasher(header);
 
         hasher.Should().NotBeNull();
+        hasher!.Append(CheckInput);
+        hasher.ToBase64().Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData("x-amz-checksum-CRC32", "y/Q5Jg==")]
+    [InlineData("x-amz-checksum-SHA256", "FeKw08M4keuw8e9gnsQZQgwg4yDOlMZfvIwzEkSOsiU=")]
+    public void CreateHasher_matches_the_trailer_name_case_insensitively(string header, string expected)
+    {
+        using var hasher = S3Checksums.CreateHasher(header);
+
+        hasher!.Append(CheckInput);
+        hasher.ToBase64().Should().Be(expected);
     }
 
     [Fact]
-    public void CreateHasher_returns_null_for_a_header_that_is_not_a_checksum()
+    public void CreateHasher_returns_null_for_an_algorithm_we_cannot_verify()
     {
         S3Checksums.CreateHasher("x-amz-trailer-signature").Should().BeNull();
+        S3Checksums.CreateHasher("x-amz-checksum-crc64nvme").Should().BeNull();
     }
 
     [Fact]
@@ -55,8 +71,6 @@ public sealed class S3ChecksumsTests
         incremental.Append(CheckInput.AsSpan(4));
 
         // The digest travels as its four big-endian bytes, base64 encoded.
-        var expected = Convert.ToBase64String([0xCB, 0xF4, 0x39, 0x26]);
-
-        incremental.ToBase64().Should().Be(expected);
+        incremental.ToBase64().Should().Be("y/Q5Jg==").And.Be(Convert.ToBase64String([0xCB, 0xF4, 0x39, 0x26]));
     }
 }
