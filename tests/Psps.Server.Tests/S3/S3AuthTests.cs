@@ -1,6 +1,7 @@
 using System.Net;
 using System.Xml.Linq;
 using Amazon.S3;
+using Amazon.S3.Model;
 using FluentAssertions;
 using Psps.Core.Domain;
 
@@ -145,8 +146,9 @@ public sealed class S3AuthTests : IAsyncLifetime
     }
 
     /// <summary>The canonical URI is the raw request target, not Kestrel's decoded path (DS §9.3): a key
-    /// with a space or a literal percent must still verify. Reaching <c>NotImplemented</c> — the answer
-    /// every object operation gives until Task 5 — proves the signature was accepted.</summary>
+    /// with a space, a literal percent or a non-ASCII character must still verify. Writing it and reading it
+    /// back proves both halves — the signature was accepted, and the key the server resolved is the key the
+    /// client meant.</summary>
     [Theory]
     [InlineData("a file.txt")]
     [InlineData("100%-done.txt")]
@@ -156,12 +158,17 @@ public sealed class S3AuthTests : IAsyncLifetime
         var ct = TestContext.Current.CancellationToken;
         using var s3 = S3TestClient.Create(_factory, _accessKeyId, _secret);
         await s3.PutBucketAsync("encoded", ct);
+        var body = "encoded content"u8.ToArray();
 
-        var error = await Assert.ThrowsAsync<AmazonS3Exception>(
-            () => s3.GetObjectAsync("encoded", key, ct));
+        var put = await s3.PutObjectAsync(
+            new PutObjectRequest { BucketName = "encoded", Key = key, InputStream = new MemoryStream(body) },
+            ct);
+        put.HttpStatusCode.Should().Be(HttpStatusCode.OK);
 
-        error.ErrorCode.Should().Be("NotImplemented");
-        error.StatusCode.Should().Be(HttpStatusCode.NotImplemented);
+        using var got = await s3.GetObjectAsync("encoded", key, ct);
+        using var buffer = new MemoryStream();
+        await got.ResponseStream.CopyToAsync(buffer, ct);
+        buffer.ToArray().Should().Equal(body);
     }
 
     private static string Code(XElement error) => error.Element("Code")!.Value;

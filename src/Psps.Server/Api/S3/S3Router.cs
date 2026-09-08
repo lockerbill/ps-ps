@@ -31,6 +31,10 @@ public enum S3Operation
     GetObject,
     HeadObject,
     PutObject,
+
+    /// <summary>A <c>PUT</c> that carries <c>x-amz-copy-source</c>: same method and route as
+    /// <see cref="PutObject"/>, but it never reads a body.</summary>
+    CopyObject,
     DeleteObject,
     GetObjectAcl,
     PutObjectAcl,
@@ -56,6 +60,7 @@ public sealed class S3Router(
     SigV4Verifier verifier,
     BucketHandlers buckets,
     ListHandlers lists,
+    ObjectHandlers objects,
     IPspsSettings settings,
     IDiagnosticContext diagnostics,
     ILogger<S3Router> log)
@@ -318,7 +323,10 @@ public sealed class S3Router(
 
             if (HttpMethods.IsPut(method))
             {
-                return S3Operation.PutObject;
+                // A copy and a put are the same request line; only the header tells them apart.
+                return request.Headers.ContainsKey("x-amz-copy-source")
+                    ? S3Operation.CopyObject
+                    : S3Operation.PutObject;
             }
 
             if (HttpMethods.IsDelete(method))
@@ -388,6 +396,12 @@ public sealed class S3Router(
         S3Operation.GetBucketLocation => buckets.GetBucketLocationAsync(ctx),
         S3Operation.ListObjects => lists.ListObjectsAsync(ctx),
         S3Operation.ListObjectsV2 => lists.ListObjectsV2Async(ctx),
+        S3Operation.PutObject => objects.PutObjectAsync(ctx),
+        S3Operation.GetObject => objects.GetObjectAsync(ctx),
+        S3Operation.HeadObject => objects.HeadObjectAsync(ctx),
+        S3Operation.CopyObject => objects.CopyObjectAsync(ctx),
+        S3Operation.DeleteObject => objects.DeleteObjectAsync(ctx),
+        S3Operation.DeleteObjects => objects.DeleteObjectsAsync(ctx),
         _ => throw new S3Exception(
             501,
             "NotImplemented",

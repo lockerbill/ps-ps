@@ -1,0 +1,731 @@
+using System.Globalization;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Amazon.S3;
+using Amazon.S3.Model;
+using FluentAssertions;
+using Psps.Core.Domain;
+using Psps.Server.Tests.Support;
+
+namespace Psps.Server.Tests.S3;
+
+/// <summary>The S3 object surface (FS §14.1–14.3) through the AWS SDK for .NET: put, get, head, copy and
+/// delete, with metadata, ranges, conditionals and checksums. Everything written here is visible through
+/// <c>GET /v1/files</c> as an ordinary file, which is the whole point — the S3 API is a second door onto the
+/// same namespace, not a store of its own.</summary>
+public sealed class S3ObjectTests : IAsyncLifetime
+{
+    private const string Bucket = "objects";
+
+    private PspsFactory _factory = null!;
+    private AmazonS3Client _s3 = null!;
+    private string _accessKeyId = "";
+    private string _secret = "";
+
+    public async ValueTask InitializeAsync()
+    {
+        _factory = await PspsFactory.CreateAsync(o => o.UseKestrel = true);
+        (_accessKeyId, _secret) = await _factory.CreateS3CredentialAsync(ApiScope.Rw);
+        _s3 = S3TestClient.Create(_factory, _accessKeyId, _secret);
+        await _s3.PutBucketAsync(Bucket, TestContext.Current.CancellationToken);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _s3.Dispose();
+        await _factory.DisposeAsync();
+    }
+
+    // ---------------------------------------------------------------- PutObject / HeadObject
+
+    /// <summary>The headline case: a real-sized body, a content type, user metadata and rclone's mtime, all
+    /// of it readable again through HEAD and through the REST stat of the very same node.</summary>
+    [Fact]
+    public async Task PutObject_stores_the_bytes_the_metadata_and_the_mtime()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var body = RandomBytes(5 * 1024 * 1024);
+
+        var put = await PutAsync("big.bin", body, request =>
+        {
+            request.ContentType = "image/jpeg";
+            request.Metadata.Add("foo", "bar");
+            request.Metadata.Add("mtime", "1700000000");
+        });
+
+        put.HttpStatusCode.Should().Be(HttpStatusCode.OK);
+        put.ETag.Should().Be($"\"{Md5Hex(body)}\"");
+
+        var head = await _s3.GetObjectMetadataAsync(Bucket, "big.bin", ct);
+        head.ETag.Should().Be($"\"{Md5Hex(body)}\"");
+        head.ContentLength.Should().Be(body.Length);
+        head.Headers.ContentType.Should().Be("image/jpeg");
+        head.Metadata["x-amz-meta-foo"].Should().Be("bar");
+        head.Metadata["x-amz-meta-mtime"].Should().Be("1700000000");
+        head.LastModified!.Value.ToUniversalTime()
+            .Should().Be(new DateTime(2023, 11, 14, 22, 13, 20, DateTimeKind.Utc));
+
+        var stat = await StatAsync("/objects/big.bin", ct);
+        stat.GetProperty("kind").GetString().Should().Be("file");
+        stat.GetProperty("size").GetInt64().Should().Be(body.Length);
+        stat.GetProperty("modifiedAt").GetDateTimeOffset()
+            .Should().Be(new DateTimeOffset(2023, 11, 14, 22, 13, 20, TimeSpan.Zero));
+    }
+
+    /// <summary>The SDK's own default: <c>STREAMING-UNSIGNED-PAYLOAD-TRAILER</c> with a CRC-32 trailer. The
+    /// assertion that matters is that the stored bytes are the payload and not the chunk framing.</summary>
+    [Fact]
+    public async Task PutObject_with_the_sdk_default_checksum_behaviour_stores_the_payload_not_the_framing()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var trailing = S3TestClient.Create(_factory, _accessKeyId, _secret, trailers: true);
+        var body = RandomBytes(200 * 1024);
+
+        var put = await trailing.PutObjectAsync(
+            new PutObjectRequest { BucketName = Bucket, Key = "trailered.bin", InputStream = new MemoryStream(body) },
+            ct);
+        put.HttpStatusCode.Should().Be(HttpStatusCode.OK);
+
+        using var rest = _factory.CreateClient();
+        (await rest.GetBytesAsync("/objects/trailered.bin", ct)).Should().Equal(body);
+    }
+
+    [Fact]
+    public async Task PutObject_with_a_sha256_checksum_is_verified_and_reflected()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var body = "checksummed"u8.ToArray();
+
+        var put = await _s3.PutObjectAsync(
+            new PutObjectRequest
+            {
+                BucketName = Bucket,
+                Key = "summed.bin",
+                InputStream = new MemoryStream(body),
+                ChecksumAlgorithm = ChecksumAlgorithm.SHA256,
+            },
+            ct);
+        put.HttpStatusCode.Should().Be(HttpStatusCode.OK);
+
+        var head = await _s3.GetObjectMetadataAsync(
+            new GetObjectMetadataRequest { BucketName = Bucket, Key = "summed.bin", ChecksumMode = ChecksumMode.ENABLED },
+            ct);
+
+        var stat = await StatAsync("/objects/summed.bin", ct);
+        var sha256 = stat.GetProperty("sha256").GetString()!;
+        head.ChecksumSHA256.Should().Be(Convert.ToBase64String(Convert.FromHexString(sha256)));
+    }
+
+    [Fact]
+    public async Task PutObject_with_a_wrong_sha256_checksum_is_BadDigest()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var body = "wrong-sha"u8.ToArray();
+        var wrong = Convert.ToBase64String(SHA256.HashData("something else"u8.ToArray()));
+
+        using var raw = _factory.CreateClient(token: "");
+        using var request = SignedPut("/objects/badsha.bin", body, ("x-amz-checksum-sha256", wrong));
+        using var response = await raw.SendAsync(request, ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await ErrorCodeAsync(response, ct)).Should().Be("BadDigest");
+        await AssertAbsentAsync("/objects/badsha.bin", ct);
+    }
+
+    /// <summary>The MD5 is checked against the blob the commit produced, so a mismatch has to undo the write
+    /// it has already made — the object must not be left behind under a key the client was told failed.</summary>
+    [Fact]
+    public async Task PutObject_with_a_wrong_content_md5_is_BadDigest_and_leaves_no_object()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var body = "wrong-md5"u8.ToArray();
+        var wrong = Convert.ToBase64String(MD5.HashData("something else"u8.ToArray()));
+
+        using var raw = _factory.CreateClient(token: "");
+        using var request = SignedPut("/objects/badmd5.bin", body, ("Content-MD5", wrong));
+        using var response = await raw.SendAsync(request, ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await ErrorCodeAsync(response, ct)).Should().Be("BadDigest");
+        await AssertAbsentAsync("/objects/badmd5.bin", ct);
+    }
+
+    [Fact]
+    public async Task PutObject_with_a_matching_content_md5_is_accepted()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var body = "right-md5"u8.ToArray();
+
+        using var raw = _factory.CreateClient(token: "");
+        using var request = SignedPut(
+            "/objects/goodmd5.bin", body, ("Content-MD5", Convert.ToBase64String(MD5.HashData(body))));
+        using var response = await raw.SendAsync(request, ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    /// <summary>S3's default content type is <c>binary/octet-stream</c>, not the <c>application/</c> spelling
+    /// the REST surface uses — a client comparing what it uploaded with what it reads back would see the
+    /// difference. The SDK always sends a type of its own, so this needs a hand-signed request.</summary>
+    [Fact]
+    public async Task An_object_written_with_no_content_type_reads_back_as_binary_octet_stream()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        using var raw = _factory.CreateClient(token: "");
+        using var request = SignedPut("/objects/untyped.bin", "no type"u8.ToArray());
+        using var written = await raw.SendAsync(request, ct);
+        written.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var head = await _s3.GetObjectMetadataAsync(Bucket, "untyped.bin", ct);
+        head.Headers.ContentType.Should().Be("binary/octet-stream");
+    }
+
+    [Fact]
+    public async Task PutObject_of_a_key_ending_in_a_slash_creates_a_folder()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        var put = await _s3.PutObjectAsync(
+            new PutObjectRequest { BucketName = Bucket, Key = "folder/", InputStream = new MemoryStream([]) },
+            ct);
+
+        put.HttpStatusCode.Should().Be(HttpStatusCode.OK);
+        (await StatAsync("/objects/folder", ct)).GetProperty("kind").GetString().Should().Be("folder");
+    }
+
+    [Fact]
+    public async Task A_psps_partition_metadata_key_places_the_object()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await _factory.AddLocalFsPartitionAsync("local-2");
+
+        await PutAsync("placed.bin", RandomBytes(2048), request => request.Metadata.Add("psps-partition", "local-2"));
+
+        var stat = await StatAsync("/objects/placed.bin", ct);
+        stat.GetProperty("partition").GetProperty("name").GetString().Should().Be("local-2");
+    }
+
+    /// <summary>The placement hint is ours, not the client's: it is stored, but echoing it back would have a
+    /// sync tool copy it onto every object it writes next.</summary>
+    [Fact]
+    public async Task A_psps_prefixed_metadata_key_is_never_echoed()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync("hinted.bin", RandomBytes(64), request =>
+        {
+            request.Metadata.Add("psps-partition", "local-1");
+            request.Metadata.Add("visible", "yes");
+        });
+
+        var head = await _s3.GetObjectMetadataAsync(Bucket, "hinted.bin", ct);
+
+        head.Metadata["x-amz-meta-visible"].Should().Be("yes");
+        head.Metadata.Keys.Should().NotContain("x-amz-meta-psps-partition");
+    }
+
+    [Fact]
+    public async Task PutObject_into_a_bucket_that_does_not_exist_is_NoSuchBucket()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        var error = await Assert.ThrowsAsync<AmazonS3Exception>(() => _s3.PutObjectAsync(
+            new PutObjectRequest { BucketName = "absent", Key = "a.bin", InputStream = new MemoryStream([1]) },
+            ct));
+
+        error.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        error.ErrorCode.Should().Be("NoSuchBucket");
+
+        // The volume must not have been created on the way to creating the key's parents.
+        using var rest = _factory.CreateClient();
+        using var stat = await rest.GetAsync(HttpExtensions.StatUri("/absent"), ct);
+        stat.StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    /// <summary>The control for the tampered case below: the same builder, untouched, must produce an upload
+    /// the server accepts — otherwise a 403 there would prove nothing.</summary>
+    [Fact]
+    public async Task A_signed_chunk_body_is_decoded_and_stored()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        using var raw = _factory.CreateClient(token: "");
+        var (request, body) = S3ChunkedRequest.Valid(_factory, "/objects/signed-chunks.bin", _accessKeyId, _secret);
+        using (request)
+        {
+            using var response = await raw.SendAsync(request, ct);
+            response.StatusCode.Should().Be(HttpStatusCode.OK);
+        }
+
+        using var rest = _factory.CreateClient();
+        (await rest.GetBytesAsync("/objects/signed-chunks.bin", ct)).Should().Equal(body);
+    }
+
+    /// <summary>Task 4 could pin the two halves of this (the mapper's code, and the router's log-and-abort)
+    /// but not the whole: no handler read a body. A tampered data chunk fails inside
+    /// <c>UploadService.PutAsync</c>, before any response header is written, so the client gets a real 403
+    /// and nothing is committed.</summary>
+    [Fact]
+    public async Task A_signed_chunk_body_with_a_tampered_chunk_is_SignatureDoesNotMatch_and_stores_nothing()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        using var raw = _factory.CreateClient(token: "");
+        using var request = S3ChunkedRequest.Tampered(_factory, "/objects/chunked.bin", _accessKeyId, _secret);
+
+        HttpResponseMessage? response = null;
+        try
+        {
+            response = await raw.SendAsync(request, ct);
+        }
+        catch (HttpRequestException)
+        {
+            // An aborted connection is the only other honest answer; it must not be what happens here,
+            // because nothing has been written yet — but a reset is never a stored object either.
+        }
+
+        if (response is not null)
+        {
+            response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await ErrorCodeAsync(response, ct)).Should().Be("SignatureDoesNotMatch");
+            response.Dispose();
+        }
+
+        await AssertAbsentAsync("/objects/chunked.bin", ct);
+    }
+
+    // ---------------------------------------------------------------- GetObject
+
+    [Fact]
+    public async Task GetObject_returns_the_bytes_and_honours_ranges()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var body = RandomBytes(4096);
+        await PutAsync("ranged.bin", body);
+
+        using var full = await _s3.GetObjectAsync(Bucket, "ranged.bin", ct);
+        (await ReadAllAsync(full, ct)).Should().Equal(body);
+
+        using var middle = await _s3.GetObjectAsync(
+            new GetObjectRequest { BucketName = Bucket, Key = "ranged.bin", ByteRange = new ByteRange(100, 199) }, ct);
+        middle.HttpStatusCode.Should().Be(HttpStatusCode.PartialContent);
+        middle.ContentRange.Should().Be($"bytes 100-199/{body.Length}");
+        (await ReadAllAsync(middle, ct)).Should().Equal(body[100..200]);
+
+        using var suffix = await _s3.GetObjectAsync(
+            new GetObjectRequest { BucketName = Bucket, Key = "ranged.bin", ByteRange = new ByteRange("bytes=-10") }, ct);
+        (await ReadAllAsync(suffix, ct)).Should().Equal(body[^10..]);
+    }
+
+    [Fact]
+    public async Task A_range_beyond_the_object_is_InvalidRange()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync("short.bin", RandomBytes(128));
+
+        var error = await Assert.ThrowsAsync<AmazonS3Exception>(() => _s3.GetObjectAsync(
+            new GetObjectRequest { BucketName = Bucket, Key = "short.bin", ByteRange = new ByteRange("bytes=999999999-") },
+            ct));
+
+        error.StatusCode.Should().Be(HttpStatusCode.RequestedRangeNotSatisfiable);
+        error.ErrorCode.Should().Be("InvalidRange");
+    }
+
+    [Fact]
+    public async Task Conditional_reads_answer_304_and_412()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var body = RandomBytes(512);
+        await PutAsync("conditional.bin", body, request => request.Metadata.Add("mtime", "1700000000"));
+        var etag = $"\"{Md5Hex(body)}\"";
+
+        using var raw = _factory.CreateClient(token: "");
+
+        using var notModified = await SendSignedAsync(raw, HttpMethod.Get, "/objects/conditional.bin", ct, ("If-None-Match", etag));
+        notModified.StatusCode.Should().Be(HttpStatusCode.NotModified);
+
+        using var failed = await SendSignedAsync(raw, HttpMethod.Get, "/objects/conditional.bin", ct, ("If-Match", "\"nope\""));
+        failed.StatusCode.Should().Be(HttpStatusCode.PreconditionFailed);
+        (await ErrorCodeAsync(failed, ct)).Should().Be("PreconditionFailed");
+
+        var after = new DateTimeOffset(2023, 11, 14, 22, 20, 0, TimeSpan.Zero).ToString("R", CultureInfo.InvariantCulture);
+        using var stale = await SendSignedAsync(raw, HttpMethod.Get, "/objects/conditional.bin", ct, ("If-Modified-Since", after));
+        stale.StatusCode.Should().Be(HttpStatusCode.NotModified);
+    }
+
+    [Fact]
+    public async Task HeadObject_of_a_folder_marker_is_200_with_no_content()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await _s3.PutObjectAsync(
+            new PutObjectRequest { BucketName = Bucket, Key = "marked/", InputStream = new MemoryStream([]) }, ct);
+
+        var head = await _s3.GetObjectMetadataAsync(Bucket, "marked/", ct);
+
+        head.HttpStatusCode.Should().Be(HttpStatusCode.OK);
+        head.ContentLength.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task HeadObject_of_a_missing_key_is_404_with_no_body()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        using var raw = _factory.CreateClient(token: "");
+        using var response = await SendSignedAsync(raw, HttpMethod.Head, "/objects/nothing.bin", ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await response.Content.ReadAsByteArrayAsync(ct)).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task GetObject_of_a_missing_key_is_NoSuchKey_and_of_a_missing_bucket_is_NoSuchBucket()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        var missingKey = await Assert.ThrowsAnyAsync<AmazonS3Exception>(
+            () => _s3.GetObjectAsync(Bucket, "gone.bin", ct));
+        missingKey.ErrorCode.Should().Be("NoSuchKey");
+
+        var missingBucket = await Assert.ThrowsAnyAsync<AmazonS3Exception>(
+            () => _s3.GetObjectAsync("nowhere", "gone.bin", ct));
+        missingBucket.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        missingBucket.ErrorCode.Should().Be("NoSuchBucket");
+    }
+
+    /// <summary>Presigned download links carry the name and type a browser should save the file under.</summary>
+    [Fact]
+    public async Task The_response_header_overrides_are_honoured()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync("overridden.bin", RandomBytes(32), request => request.ContentType = "text/plain");
+
+        using var raw = _factory.CreateClient(token: "");
+        var target = "/objects/overridden.bin?response-content-type=application%2Fpdf" +
+            "&response-content-disposition=attachment%3B%20filename%3D%22a.pdf%22";
+        using var request = S3TestClient.Signed(_factory, HttpMethod.Get, target, _accessKeyId, _secret);
+        using var response = await raw.SendAsync(request, ct);
+
+        response.Content.Headers.ContentType!.ToString().Should().Be("application/pdf");
+        response.Content.Headers.ContentDisposition!.ToString().Should().Contain("a.pdf");
+    }
+
+    // ---------------------------------------------------------------- CopyObject
+
+    [Fact]
+    public async Task CopyObject_copies_the_bytes_and_the_metadata()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var body = RandomBytes(1024);
+        await PutAsync("copy-src.bin", body, request =>
+        {
+            request.ContentType = "image/png";
+            request.Metadata.Add("foo", "bar");
+        });
+
+        var copy = await _s3.CopyObjectAsync(Bucket, "copy-src.bin", Bucket, "copy-dst.bin", ct);
+        copy.HttpStatusCode.Should().Be(HttpStatusCode.OK);
+        copy.ETag.Should().Be($"\"{Md5Hex(body)}\"");
+
+        var head = await _s3.GetObjectMetadataAsync(Bucket, "copy-dst.bin", ct);
+        head.Headers.ContentType.Should().Be("image/png");
+        head.Metadata["x-amz-meta-foo"].Should().Be("bar");
+
+        using var rest = _factory.CreateClient();
+        (await rest.GetBytesAsync("/objects/copy-dst.bin", ct)).Should().Equal(body);
+    }
+
+    [Fact]
+    public async Task CopyObject_with_REPLACE_takes_only_the_new_metadata()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync("replace-src.bin", RandomBytes(256), request =>
+        {
+            request.ContentType = "image/png";
+            request.Metadata.Add("old", "1");
+        });
+
+        var request = new CopyObjectRequest
+        {
+            SourceBucket = Bucket,
+            SourceKey = "replace-src.bin",
+            DestinationBucket = Bucket,
+            DestinationKey = "replace-dst.bin",
+            MetadataDirective = S3MetadataDirective.REPLACE,
+            ContentType = "text/csv",
+        };
+        request.Metadata.Add("new", "2");
+        await _s3.CopyObjectAsync(request, ct);
+
+        var head = await _s3.GetObjectMetadataAsync(Bucket, "replace-dst.bin", ct);
+        head.Headers.ContentType.Should().Be("text/csv");
+        head.Metadata["x-amz-meta-new"].Should().Be("2");
+        head.Metadata.Keys.Should().NotContain("x-amz-meta-old");
+    }
+
+    [Fact]
+    public async Task CopyObject_across_buckets_works()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await _s3.PutBucketAsync("elsewhere", ct);
+        var body = RandomBytes(777);
+        await PutAsync("cross.bin", body);
+
+        await _s3.CopyObjectAsync(Bucket, "cross.bin", "elsewhere", "landed.bin", ct);
+
+        using var rest = _factory.CreateClient();
+        (await rest.GetBytesAsync("/elsewhere/landed.bin", ct)).Should().Equal(body);
+    }
+
+    [Fact]
+    public async Task A_copy_source_condition_that_does_not_hold_is_PreconditionFailed()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync("cond-src.bin", RandomBytes(64));
+
+        var error = await Assert.ThrowsAsync<AmazonS3Exception>(() => _s3.CopyObjectAsync(
+            new CopyObjectRequest
+            {
+                SourceBucket = Bucket,
+                SourceKey = "cond-src.bin",
+                DestinationBucket = Bucket,
+                DestinationKey = "cond-dst.bin",
+                ETagToMatch = "\"nope\"",
+            },
+            ct));
+
+        error.StatusCode.Should().Be(HttpStatusCode.PreconditionFailed);
+        error.ErrorCode.Should().Be("PreconditionFailed");
+    }
+
+    [Fact]
+    public async Task Copying_an_object_onto_itself_without_REPLACE_is_InvalidRequest()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync("self.bin", RandomBytes(64));
+
+        var error = await Assert.ThrowsAsync<AmazonS3Exception>(
+            () => _s3.CopyObjectAsync(Bucket, "self.bin", Bucket, "self.bin", ct));
+
+        error.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        error.ErrorCode.Should().Be("InvalidRequest");
+    }
+
+    /// <summary>The legal self-copy: <c>REPLACE</c> makes it a metadata edit, which is how every S3 tool
+    /// changes a content type in place.</summary>
+    [Fact]
+    public async Task Copying_an_object_onto_itself_with_REPLACE_rewrites_its_metadata()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var body = RandomBytes(300);
+        await PutAsync("self-replace.bin", body, request => request.Metadata.Add("old", "1"));
+
+        var request = new CopyObjectRequest
+        {
+            SourceBucket = Bucket,
+            SourceKey = "self-replace.bin",
+            DestinationBucket = Bucket,
+            DestinationKey = "self-replace.bin",
+            MetadataDirective = S3MetadataDirective.REPLACE,
+            ContentType = "application/json",
+        };
+        await _s3.CopyObjectAsync(request, ct);
+
+        var head = await _s3.GetObjectMetadataAsync(Bucket, "self-replace.bin", ct);
+        head.Headers.ContentType.Should().Be("application/json");
+        head.Metadata.Keys.Should().NotContain("x-amz-meta-old");
+
+        using var rest = _factory.CreateClient();
+        (await rest.GetBytesAsync("/objects/self-replace.bin", ct)).Should().Equal(body);
+    }
+
+    [Fact]
+    public async Task Copying_from_a_key_that_is_not_there_is_NoSuchKey()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        var error = await Assert.ThrowsAsync<AmazonS3Exception>(
+            () => _s3.CopyObjectAsync(Bucket, "no-source.bin", Bucket, "dst.bin", ct));
+
+        error.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        error.ErrorCode.Should().Be("NoSuchKey");
+    }
+
+    // ---------------------------------------------------------------- DeleteObject(s)
+
+    [Fact]
+    public async Task DeleteObject_removes_the_object_and_a_second_delete_still_succeeds()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync("doomed.bin", RandomBytes(64));
+
+        var first = await _s3.DeleteObjectAsync(Bucket, "doomed.bin", ct);
+        first.HttpStatusCode.Should().Be(HttpStatusCode.NoContent);
+        await AssertAbsentAsync("/objects/doomed.bin", ct);
+
+        var second = await _s3.DeleteObjectAsync(Bucket, "doomed.bin", ct);
+        second.HttpStatusCode.Should().Be(HttpStatusCode.NoContent);
+    }
+
+    [Fact]
+    public async Task DeleteObjects_reports_every_key_including_one_that_was_not_there()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync("batch-1.bin", RandomBytes(32));
+
+        var result = await _s3.DeleteObjectsAsync(
+            new DeleteObjectsRequest
+            {
+                BucketName = Bucket,
+                Objects = [new KeyVersion { Key = "batch-1.bin" }, new KeyVersion { Key = "batch-missing.bin" }],
+            },
+            ct);
+
+        result.DeletedObjects.Select(d => d.Key)
+            .Should().BeEquivalentTo(["batch-1.bin", "batch-missing.bin"]);
+        result.DeleteErrors.Should().BeNullOrEmpty();
+        await AssertAbsentAsync("/objects/batch-1.bin", ct);
+    }
+
+    [Fact]
+    public async Task DeleteObjects_in_quiet_mode_lists_nothing_when_everything_worked()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync("quiet-1.bin", RandomBytes(32));
+
+        var result = await _s3.DeleteObjectsAsync(
+            new DeleteObjectsRequest
+            {
+                BucketName = Bucket,
+                Objects = [new KeyVersion { Key = "quiet-1.bin" }],
+                Quiet = true,
+            },
+            ct);
+
+        result.DeletedObjects.Should().BeNullOrEmpty();
+        result.DeleteErrors.Should().BeNullOrEmpty();
+    }
+
+    [Fact]
+    public async Task DeleteObjects_with_more_than_a_thousand_keys_is_MalformedXML()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        var xml = new StringBuilder("<Delete>");
+        for (var i = 0; i <= 1000; i++)
+        {
+            xml.Append(CultureInfo.InvariantCulture, $"<Object><Key>k{i}</Key></Object>");
+        }
+
+        xml.Append("</Delete>");
+        var body = Encoding.UTF8.GetBytes(xml.ToString());
+
+        using var raw = _factory.CreateClient(token: "");
+        using var request = S3TestClient.Signed(
+            _factory,
+            HttpMethod.Post,
+            "/objects?delete",
+            _accessKeyId,
+            _secret,
+            payloadHash: Convert.ToHexStringLower(SHA256.HashData(body)));
+        request.Content = new ByteArrayContent(body);
+        using var response = await raw.SendAsync(request, ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await ErrorCodeAsync(response, ct)).Should().Be("MalformedXML");
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private Task<PutObjectResponse> PutAsync(string key, byte[] body, Action<PutObjectRequest>? configure = null)
+    {
+        var request = new PutObjectRequest
+        {
+            BucketName = Bucket,
+            Key = key,
+            InputStream = new MemoryStream(body),
+        };
+        configure?.Invoke(request);
+
+        return _s3.PutObjectAsync(request, TestContext.Current.CancellationToken);
+    }
+
+    private HttpRequestMessage SignedPut(string target, byte[] body, params (string Name, string Value)[] headers)
+    {
+        var request = S3TestClient.Signed(
+            _factory,
+            HttpMethod.Put,
+            target,
+            _accessKeyId,
+            _secret,
+            payloadHash: Convert.ToHexStringLower(SHA256.HashData(body)));
+
+        request.Content = new ByteArrayContent(body);
+        foreach (var (name, value) in headers)
+        {
+            if (!request.Content.Headers.TryAddWithoutValidation(name, value))
+            {
+                request.Headers.TryAddWithoutValidation(name, value);
+            }
+        }
+
+        return request;
+    }
+
+    private async Task<HttpResponseMessage> SendSignedAsync(
+        HttpClient client,
+        HttpMethod method,
+        string target,
+        CancellationToken ct,
+        params (string Name, string Value)[] headers)
+    {
+        using var request = S3TestClient.Signed(_factory, method, target, _accessKeyId, _secret);
+        foreach (var (name, value) in headers)
+        {
+            request.Headers.TryAddWithoutValidation(name, value);
+        }
+
+        return await client.SendAsync(request, ct);
+    }
+
+    private async Task<JsonElement> StatAsync(string path, CancellationToken ct)
+    {
+        using var rest = _factory.CreateClient();
+        using var response = await rest.GetAsync(HttpExtensions.StatUri(path), ct);
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        return await response.JsonAsync(ct);
+    }
+
+    private async Task AssertAbsentAsync(string path, CancellationToken ct)
+    {
+        using var rest = _factory.CreateClient();
+        using var response = await rest.GetAsync(HttpExtensions.StatUri(path), ct);
+        response.StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    private static async Task<string?> ErrorCodeAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        var body = await response.Content.ReadAsStringAsync(ct);
+        var start = body.IndexOf("<Code>", StringComparison.Ordinal);
+        var end = body.IndexOf("</Code>", StringComparison.Ordinal);
+        return start < 0 || end < 0 ? null : body[(start + "<Code>".Length)..end];
+    }
+
+    private static async Task<byte[]> ReadAllAsync(GetObjectResponse response, CancellationToken ct)
+    {
+        using var buffer = new MemoryStream();
+        await response.ResponseStream.CopyToAsync(buffer, ct);
+        return buffer.ToArray();
+    }
+
+    private static byte[] RandomBytes(int count)
+    {
+        var bytes = new byte[count];
+        Random.Shared.NextBytes(bytes);
+        return bytes;
+    }
+
+    private static string Md5Hex(byte[] content) => Convert.ToHexStringLower(MD5.HashData(content));
+}
