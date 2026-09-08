@@ -57,6 +57,63 @@ internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
         return new Page<Node>(items, nextCursor);
     }
 
+    /// <summary>SQLite's TEXT default collation is BINARY, so the half-open <c>path &gt;= @from AND
+    /// path &lt; @to</c> comparison below is already the byte order S3 lists in. Folders are compared and
+    /// ordered on <c>path || '/'</c> — their S3 marker key — for the reason spelled out on
+    /// <see cref="INodeRepository.ListLiveByPathRangeAsync"/>; the redundant plain-<c>path</c> bounds beside
+    /// it are implied by the key bounds and exist only so <c>ix_nodes_path</c> stays usable as a range seek
+    /// instead of the expression forcing a scan.</summary>
+    public async Task<IReadOnlyList<Node>> ListLiveByPathRangeAsync(
+        NodeKind kind,
+        string fromInclusive,
+        string? toExclusive,
+        int limit,
+        CancellationToken ct)
+    {
+        var query = db.Nodes.AsNoTracking()
+            .Where(n => n.State == NodeState.Live && n.Kind == kind && n.ParentId != null);
+
+        if (kind == NodeKind.Folder)
+        {
+            var seek = FolderPathSeekBound(fromInclusive);
+            query = query.Where(n => n.Path.CompareTo(seek) >= 0 && (n.Path + "/").CompareTo(fromInclusive) >= 0);
+
+            if (toExclusive is not null)
+            {
+                query = query.Where(n => n.Path.CompareTo(toExclusive) < 0 && (n.Path + "/").CompareTo(toExclusive) < 0);
+            }
+
+            return await query.OrderBy(n => n.Path + "/").Take(limit).ToListAsync(ct).ConfigureAwait(false);
+        }
+
+        query = query.Where(n => n.Path.CompareTo(fromInclusive) >= 0);
+
+        if (toExclusive is not null)
+        {
+            query = query.Where(n => n.Path.CompareTo(toExclusive) < 0);
+        }
+
+        return await query.OrderBy(n => n.Path).Take(limit).ToListAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The lowest <c>path</c> a folder can hold while its marker key (<c>path || '/'</c>) still
+    /// sorts at or after <paramref name="fromInclusive"/>. Such a folder either has
+    /// <c>path &gt;= fromInclusive</c> outright, or its path is a proper prefix of <paramref name="fromInclusive"/>
+    /// cut immediately before a character below <c>'/'</c> (0x2F) — or, when there is no such character, cut
+    /// before a trailing <c>'/'</c>. Taking the first such cut therefore bounds every match from below.</summary>
+    private static string FolderPathSeekBound(string fromInclusive)
+    {
+        for (var i = 0; i < fromInclusive.Length; i++)
+        {
+            if (fromInclusive[i] < '/')
+            {
+                return fromInclusive[..i];
+            }
+        }
+
+        return fromInclusive.EndsWith('/') ? fromInclusive[..^1] : fromInclusive;
+    }
+
     public async Task<int> CountLiveFilesUnderAsync(VirtualPath root, CancellationToken ct) =>
         await LiveSubtreeQuery(root).CountAsync(n => n.Kind == NodeKind.File, ct).ConfigureAwait(false);
 

@@ -18,6 +18,23 @@ public interface INodeRepository
     /// <summary>Live only, path-ordered, excludes the root itself.</summary>
     Task<Page<Node>> ListSubtreeAsync(VirtualPath root, string? cursor, int limit, CancellationToken ct);
 
+    /// <summary>Live non-volume nodes of <paramref name="kind"/> whose S3 <em>sort key</em> is
+    /// &gt;= <paramref name="fromInclusive"/> and &lt; <paramref name="toExclusive"/> (null = unbounded),
+    /// ordered by that key (BINARY / byte order), at most <paramref name="limit"/> rows. Backs
+    /// <c>ListObjects</c>/<c>ListObjectsV2</c> (DS §4, §10.2).
+    ///
+    /// The sort key is the node's path for a file and the node's path plus a trailing <c>'/'</c> for a
+    /// folder, because S3 lists a folder under the key <c>&lt;relative path&gt;/</c>: <c>/b/2025-x</c> must
+    /// list before <c>/b/2025</c> exactly as <c>2025-x/</c> lists before <c>2025/</c> ('-' 0x2D &lt; '/'
+    /// 0x2F), which plain path order gets backwards. Volumes are excluded: a bucket is never one of its own
+    /// entries.</summary>
+    Task<IReadOnlyList<Node>> ListLiveByPathRangeAsync(
+        NodeKind kind,
+        string fromInclusive,
+        string? toExclusive,
+        int limit,
+        CancellationToken ct);
+
     Task<int> CountLiveFilesUnderAsync(VirtualPath root, CancellationToken ct);
 
     Task<bool> HasLiveChildrenAsync(string nodeId, CancellationToken ct);
