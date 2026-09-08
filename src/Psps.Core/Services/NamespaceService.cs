@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Storage;
@@ -34,6 +35,40 @@ public sealed partial class NamespaceService(
     {
         var node = await nodes.GetLiveByPathAsync(path, ct).ConfigureAwait(false)
             ?? throw new NotFoundException($"'{path}' does not exist.");
+
+        return await ToNodeInfoAsync(node, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Replaces a node's metadata and nothing else — no adapter call, no blob, no bytes (FS §14.3,
+    /// DS §10.2). This is what an S3 <c>CopyObject</c> onto itself with
+    /// <c>x-amz-metadata-directive: REPLACE</c> amounts to: the object at the provider is already exactly
+    /// right, so re-uploading it would be pure waste.
+    ///
+    /// <para>A null field on <paramref name="meta"/> means "leave it alone", so a caller that only wants the
+    /// mtime refreshed does not have to re-state the content type and the whole metadata set. The write is
+    /// one transaction, which for a single row is what keeps the node's <c>updated_at</c> and its metadata
+    /// from being seen apart.</para></summary>
+    public async Task<NodeInfo> UpdateMetaAsync(VirtualPath path, NodeMeta meta, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(meta);
+
+        var node = await nodes.GetLiveByPathAsync(path, ct).ConfigureAwait(false)
+            ?? throw new NotFoundException($"'{path}' does not exist.");
+
+        await uow.RunInTransactionAsync(
+            async innerCt =>
+            {
+                node.ContentType = meta.ContentType ?? node.ContentType;
+                node.Mtime = meta.Mtime ?? node.Mtime;
+                if (meta.UserMeta is not null)
+                {
+                    node.UserMetaJson = JsonSerializer.Serialize(meta.UserMeta);
+                }
+
+                node.UpdatedAt = clock.UtcNow;
+                await nodes.UpdateAsync(node, innerCt).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
 
         return await ToNodeInfoAsync(node, ct).ConfigureAwait(false);
     }

@@ -11,6 +11,8 @@ public sealed record ListOptions(bool Recursive = false, string? Cursor = null, 
 /// non-null only for file nodes.</summary>
 public sealed record NodeInfo(Node Node, Blob? Blob, Partition? Partition);
 
+/// <summary><paramref name="UserMeta"/> is the S3 <c>x-amz-meta-*</c> set stored on the node (FS §14.3);
+/// REST leaves it null, which means "write no metadata" rather than "clear what is there".</summary>
 public sealed record PutRequest(
     VirtualPath Path,
     Stream Content,
@@ -19,7 +21,8 @@ public sealed record PutRequest(
     DateTimeOffset? Mtime,
     string? ExpectedSha256,
     string? PartitionOverride,
-    bool FailIfExists);
+    bool FailIfExists,
+    IReadOnlyDictionary<string, string>? UserMeta = null);
 
 /// <summary><see cref="Created"/> is false when the request overwrote an existing live node (HTTP 200 vs 201).</summary>
 public sealed record PutOutcome(NodeInfo Node, bool Created);

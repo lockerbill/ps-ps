@@ -148,7 +148,7 @@ public sealed class UploadService(
                 $"\"{hashing.Md5Hex}\"",
                 request.ContentType,
                 request.Mtime,
-                UserMeta: null,
+                request.UserMeta,
                 prepared.Reservation,
                 request.FailIfExists),
             ct).ConfigureAwait(false);
