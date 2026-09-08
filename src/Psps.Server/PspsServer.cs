@@ -13,6 +13,7 @@ using Psps.Core.Options;
 using Psps.Core.Placement;
 using Psps.Core.Security;
 using Psps.Core.Services;
+using Psps.Core.Services.S3Listing;
 using Psps.Core.Time;
 using Psps.Index;
 using Psps.Server.Api.Rest;
@@ -230,6 +231,7 @@ public static class PspsServer
         // dedup was on must still be honoured after it is switched off.
         builder.Services.AddScoped<IDedupPolicy, DedupPolicySelector>();
         builder.Services.AddScoped<DownloadService>();
+        builder.Services.AddScoped<S3KeyLister>();
         builder.Services.AddScoped<PartitionService>();
         builder.Services.AddScoped<ApiKeyService>();
         builder.Services.AddScoped<S3CredentialService>();
