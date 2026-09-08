@@ -55,6 +55,7 @@ public enum S3Operation
 public sealed class S3Router(
     SigV4Verifier verifier,
     BucketHandlers buckets,
+    ListHandlers lists,
     IPspsSettings settings,
     IDiagnosticContext diagnostics,
     ILogger<S3Router> log)
@@ -385,6 +386,8 @@ public sealed class S3Router(
         S3Operation.HeadBucket => buckets.HeadBucketAsync(ctx),
         S3Operation.DeleteBucket => buckets.DeleteBucketAsync(ctx),
         S3Operation.GetBucketLocation => buckets.GetBucketLocationAsync(ctx),
+        S3Operation.ListObjects => lists.ListObjectsAsync(ctx),
+        S3Operation.ListObjectsV2 => lists.ListObjectsV2Async(ctx),
         _ => throw new S3Exception(
             501,
             "NotImplemented",

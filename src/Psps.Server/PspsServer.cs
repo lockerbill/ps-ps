@@ -237,6 +237,7 @@ public static class PspsServer
         builder.Services.AddScoped<S3CredentialService>();
         builder.Services.AddScoped<SigV4Verifier>();
         builder.Services.AddScoped<BucketHandlers>();
+        builder.Services.AddScoped<ListHandlers>();
         builder.Services.AddScoped<S3Router>();
         builder.Services.AddScoped<IRuleStore, RuleStore>();
         builder.Services.AddScoped<PlacementService>();
