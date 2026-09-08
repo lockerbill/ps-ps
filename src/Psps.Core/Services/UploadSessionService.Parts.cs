@@ -28,9 +28,9 @@ public sealed partial class UploadSessionService
 
         if (partNumber == row.NextPart)
         {
-            await ForwardAsync(row, partNumber, content, length, ct).ConfigureAwait(false);
+            var md5 = await ForwardAsync(row, partNumber, content, length, ct).ConfigureAwait(false);
             await DrainBufferedAsync(row, ct).ConfigureAwait(false);
-            return new PartOutcome(partNumber, Buffered: false, row.NextPart, row.BytesReceived);
+            return new PartOutcome(partNumber, Buffered: false, row.NextPart, row.BytesReceived, md5);
         }
 
         if (partNumber > row.NextPart)
@@ -82,13 +82,15 @@ public sealed partial class UploadSessionService
         row.ExpiresAt = now + settings.Current.Upload.SessionTtl;
         await uploads.UpdateAsync(row, ct).ConfigureAwait(false);
 
-        return new PartOutcome(partNumber, Buffered: !IsForwarded(stored), row.NextPart, row.BytesReceived);
+        return new PartOutcome(partNumber, Buffered: !IsForwarded(stored), row.NextPart, row.BytesReceived, stored.Md5);
     }
 
     /// <summary>Forwards one part to the provider through the running hash state (DS §6.2), then persists —
     /// in ONE transaction — the part row, the advanced <c>next_part</c>/<c>bytes_received</c>/<c>hash_state</c>
-    /// and the re-serialised provider session. No adapter call happens inside that transaction.</summary>
-    private async Task ForwardAsync(Upload row, int partNumber, Stream content, long length, CancellationToken ct)
+    /// and the re-serialised provider session. No adapter call happens inside that transaction. Returns the
+    /// part's MD5 as lower-case hex — the value recorded in <c>upload_parts.md5</c>, which is the S3 part
+    /// ETag.</summary>
+    private async Task<string> ForwardAsync(Upload row, int partNumber, Stream content, long length, CancellationToken ct)
     {
         var partition = await LoadPartitionAsync(row, ct).ConfigureAwait(false);
         var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
@@ -138,6 +140,8 @@ public sealed partial class UploadSessionService
                 await uploads.UpdateAsync(row, innerCt).ConfigureAwait(false);
             },
             ct).ConfigureAwait(false);
+
+        return md5Hex;
     }
 
     /// <summary>DS §6.2 "drain buffer": after a part is forwarded, forward every consecutive buffered part
@@ -176,6 +180,7 @@ public sealed partial class UploadSessionService
 
         var md5 = new IncrementalMd5();
         long written = 0;
+        string md5Hex;
 
         try
         {
@@ -200,6 +205,7 @@ public sealed partial class UploadSessionService
                 throw new ValidationException("Request body length does not match Content-Length.");
             }
 
+            md5Hex = Convert.ToHexStringLower(md5.Finish());
             var now = clock.UtcNow;
             await uploads.UpsertPartAsync(
                 new UploadPart
@@ -207,7 +213,7 @@ public sealed partial class UploadSessionService
                     UploadId = row.Id,
                     PartNumber = partNumber,
                     Size = written,
-                    Md5 = Convert.ToHexStringLower(md5.Finish()),
+                    Md5 = md5Hex,
                     Status = StatusBuffered,
                     BufferFile = file,
                 },
@@ -230,12 +236,14 @@ public sealed partial class UploadSessionService
         }
 
         log.LogDebug("Buffered out-of-order part {PartNumber} of upload {UploadId} ({Bytes} bytes)", partNumber, row.Id, written);
-        return new PartOutcome(partNumber, Buffered: true, row.NextPart, row.BytesReceived);
+        return new PartOutcome(partNumber, Buffered: true, row.NextPart, row.BytesReceived, md5Hex);
     }
 
-    /// <summary>Part-number and part-size rules (DS §6.2): every part but the last is exactly
-    /// <c>part_size</c>. With a declared total size the last part number and its exact length are known; with
-    /// an unknown size a short part simply ends the object, so nothing may follow it.</summary>
+    /// <summary>Part-number and part-size rules (DS §6.2), by session kind. A REST session has a fixed
+    /// <c>part_size</c>: every part but the last is exactly that long — with a declared total size the last
+    /// part number and its exact length are known; with an unknown size a short part simply ends the object,
+    /// so nothing may follow it. An S3 session has no fixed part size at all and follows S3's own rules
+    /// instead (<see cref="ValidateS3PartRequest"/>).</summary>
     private static void ValidatePartRequest(Upload row, int partNumber, long length)
     {
         if (partNumber < 1)
@@ -246,6 +254,12 @@ public sealed partial class UploadSessionService
         if (length < 0)
         {
             throw new ValidationException("Part length must not be negative.");
+        }
+
+        if (IsS3(row))
+        {
+            ValidateS3PartRequest(partNumber, length);
+            return;
         }
 
         var partSize = row.PartSize;

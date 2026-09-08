@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Storage;
@@ -82,6 +83,9 @@ public sealed partial class UploadSessionService(
         // reconciliation keep an "upload" reservation whose owning row still exists.
         var uploadId = Id.New(Id.Upload);
         var upload = settings.Current.Upload;
+        // An S3 multipart upload has no fixed part size: the client picks each part's length within S3's own
+        // bounds, so part_size is recorded as 0 and ignored (contracts "Multipart on the S3 surface").
+        var isS3 = string.Equals(request.Kind, KindS3, StringComparison.Ordinal);
         var options = new PutOptions(request.ContentType, request.Mtime, ExpectedSha256: request.ExpectedSha256);
 
         var prepared = await preparer.PrepareAsync(
@@ -124,15 +128,15 @@ public sealed partial class UploadSessionService(
             ExpectedSha256 = request.ExpectedSha256,
             ContentType = request.ContentType,
             Mtime = request.Mtime,
-            UserMetaJson = null,
-            PartSize = upload.PartSize,
+            UserMetaJson = SerializeUserMeta(request.UserMeta),
+            PartSize = isS3 ? 0 : upload.PartSize,
             NextPart = 1,
             BytesReceived = 0,
             HashState = HashState.New().Export(),
             ProviderSessionJson = sessionJson,
             Overwrite = request.Overwrite,
             ApiKeyId = request.ApiKeyId,
-            S3UploadId = null,
+            S3UploadId = isS3 ? NewS3UploadId() : null,
             TempPath = prepared.TempPath.Value,
             ReservationId = prepared.Reservation?.Id,
             CreatedAt = now,
@@ -227,6 +231,13 @@ public sealed partial class UploadSessionService(
             }
         }
 
+        // Before anything is torn down: an S3 upload whose non-final parts are too small stays open, so the
+        // client can abort it or replace the offending part.
+        if (IsS3(row))
+        {
+            EnsureS3PartSizes(forwarded);
+        }
+
         var partition = await LoadPartitionAsync(row, ct).ConfigureAwait(false);
         var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
 
@@ -283,7 +294,7 @@ public sealed partial class UploadSessionService(
                     etag,
                     row.ContentType,
                     row.Mtime,
-                    UserMeta: null,
+                    DeserializeUserMeta(row.UserMetaJson),
                     ReservationHandle(row, partition),
                     // The session's own overwrite flag, decided at begin time (FS §6.2) — without this a
                     // session started with overwrite=false would happily replace a file that appeared while
@@ -391,7 +402,25 @@ public sealed partial class UploadSessionService(
         string.Equals(part.Status, StatusForwarded, StringComparison.Ordinal);
 
     private static UploadStatus ToStatus(Upload row) =>
-        new(row.Id, row.NextPart, row.BytesReceived, row.PartSize, row.ExpiresAt, row.DeclaredSize, VirtualPath.Parse(row.Path));
+        new(
+            row.Id,
+            row.NextPart,
+            row.BytesReceived,
+            row.PartSize,
+            row.ExpiresAt,
+            row.DeclaredSize,
+            VirtualPath.Parse(row.Path),
+            row.Kind,
+            row.ContentType,
+            DeserializeUserMeta(row.UserMetaJson),
+            row.S3UploadId,
+            row.CreatedAt);
+
+    private static string? SerializeUserMeta(IReadOnlyDictionary<string, string>? userMeta) =>
+        userMeta is null ? null : JsonSerializer.Serialize(userMeta);
+
+    private static IReadOnlyDictionary<string, string>? DeserializeUserMeta(string? json) =>
+        string.IsNullOrEmpty(json) ? null : JsonSerializer.Deserialize<Dictionary<string, string>>(json);
 
     /// <summary>The reservation the row owns, as the entity the committer/preparer need. Only its id is ever
     /// used (release is by id), so it is rebuilt from the row rather than re-read.</summary>

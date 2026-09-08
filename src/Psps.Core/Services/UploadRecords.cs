@@ -55,8 +55,9 @@ public sealed record CommitInput(
     public NodeMeta Meta => new(ContentType, Mtime, UserMeta);
 }
 
-/// <summary>REST <c>POST /v1/uploads</c> (FS §6.2). <paramref name="Size"/> null means the client does not
-/// know the total length yet.</summary>
+/// <summary>REST <c>POST /v1/uploads</c> (FS §6.2) and S3 <c>CreateMultipartUpload</c> (<paramref name="Kind"/>
+/// <c>"s3"</c>). <paramref name="Size"/> null means the total length is not known yet — an S3 multipart upload
+/// never declares one. <paramref name="UserMeta"/> is the S3 <c>x-amz-meta-*</c> set; REST passes null.</summary>
 public sealed record BeginUploadRequest(
     VirtualPath Path,
     long? Size,
@@ -66,9 +67,14 @@ public sealed record BeginUploadRequest(
     string? PartitionOverride,
     bool Overwrite,
     string ApiKeyId,
-    string Kind);
+    string Kind,
+    IReadOnlyDictionary<string, string>? UserMeta = null);
 
-/// <summary>The client-visible state of a resumable upload session (FS §6.2).</summary>
+/// <summary>The client-visible state of a resumable upload session (FS §6.2). The fields after
+/// <paramref name="Path"/> are what the S3 surface needs: its own opaque upload id, the metadata a
+/// <c>CreateMultipartUpload</c> carried, the session <paramref name="Kind"/> that keeps REST and S3 sessions
+/// invisible to one another, and <paramref name="CreatedAt"/> for <c>ListMultipartUploads</c>'s
+/// <c>Initiated</c>.</summary>
 public sealed record UploadStatus(
     string UploadId,
     int NextPart,
@@ -76,8 +82,16 @@ public sealed record UploadStatus(
     long PartSize,
     DateTimeOffset ExpiresAt,
     long? DeclaredSize,
-    VirtualPath Path);
+    VirtualPath Path,
+    string Kind,
+    string? ContentType,
+    IReadOnlyDictionary<string, string>? UserMeta,
+    string? S3UploadId,
+    DateTimeOffset CreatedAt);
 
-/// <summary>The result of one <c>PUT /v1/uploads/{id}/parts/{n}</c>. <paramref name="Buffered"/> is true when
-/// the part was written to the bounded part buffer instead of being forwarded (DS §6.3).</summary>
-public sealed record PartOutcome(int PartNumber, bool Buffered, int NextPart, long BytesReceived);
+/// <summary>The result of one <c>PUT /v1/uploads/{id}/parts/{n}</c> (or one S3 <c>UploadPart</c>).
+/// <paramref name="Buffered"/> is true when the part was written to the bounded part buffer instead of being
+/// forwarded (DS §6.3). <paramref name="Md5"/> is the part's MD5 as lower-case hex — the value recorded in
+/// <c>upload_parts.md5</c>, which the S3 surface returns as the part ETag. It is not part of the REST
+/// response.</summary>
+public sealed record PartOutcome(int PartNumber, bool Buffered, int NextPart, long BytesReceived, string Md5);
