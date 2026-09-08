@@ -16,6 +16,9 @@ using Psps.Core.Services;
 using Psps.Core.Time;
 using Psps.Index;
 using Psps.Server.Api.Rest;
+using Psps.Server.Api.S3;
+using Psps.Server.Api.S3.Auth;
+using Psps.Server.Api.S3.Handlers;
 using Psps.Server.Hosting;
 using Serilog;
 using Serilog.Events;
@@ -230,6 +233,10 @@ public static class PspsServer
         builder.Services.AddScoped<PartitionService>();
         builder.Services.AddScoped<ApiKeyService>();
         builder.Services.AddScoped<S3CredentialService>();
+        builder.Services.AddScoped<SigV4Verifier>();
+        builder.Services.AddScoped<S3Auth>();
+        builder.Services.AddScoped<BucketHandlers>();
+        builder.Services.AddScoped<S3Router>();
         builder.Services.AddScoped<IRuleStore, RuleStore>();
         builder.Services.AddScoped<PlacementService>();
         builder.Services.AddScoped<ReservationService>();
@@ -327,6 +334,10 @@ public static class PspsServer
         app.MapAuthS3Endpoints();
         app.MapRulesEndpoints();
         app.MapConfigEndpoints();
+
+        // Last of the routes: its catch-all pattern would otherwise be a candidate for every REST path,
+        // and anything a REST route does not claim is an S3 request (DS §10.2).
+        app.MapS3Endpoints();
 
         app.MapOpenApi("/openapi/{documentName}.json").AllowAnonymous();
     }

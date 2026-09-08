@@ -5,6 +5,7 @@
     <PackageReference Include="xunit.runner.visualstudio" />
     <PackageReference Include="FluentAssertions" />
     <PackageReference Include="NSubstitute" />
+    <PackageReference Include="AWSSDK.S3" />
     <ProjectReference Include="../../src/Psps.Server/Psps.Server.csproj" />
     <ProjectReference Include="../../src/Psps.Client/Psps.Client.csproj" />
     <ProjectReference Include="../../src/Psps.Cli/Psps.Cli.csproj" />

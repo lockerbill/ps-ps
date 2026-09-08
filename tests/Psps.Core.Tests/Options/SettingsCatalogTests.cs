@@ -29,6 +29,7 @@ public sealed class SettingsCatalogTests
             "integrity.fullScrubSchedule",
             "integrity.fullScrubSamplePercent",
             "share.rateLimitPerMinute",
+            "s3.virtualHostBase",
         ]);
     }
 
@@ -49,15 +50,40 @@ public sealed class SettingsCatalogTests
         }
     }
 
+    /// <summary>Every key renders its effective value for <c>GET /v1/config</c>. The one exception is a key
+    /// FS §18 documents as <em>unset</em> by default: it renders JSON null, which is the honest answer and
+    /// what <c>ConfigEntryJson.Value</c> is nullable for.</summary>
     [Fact]
     public void Defaults_are_reported_for_every_key()
     {
+        var unsetByDefault = new[] { "s3.virtualHostBase" };
         var options = new PspsOptions();
 
         foreach (var definition in SettingsCatalog.All)
         {
+            if (unsetByDefault.Contains(definition.Key, StringComparer.Ordinal))
+            {
+                definition.Format(options).Should().BeNull($"'{definition.Key}' is unset by default");
+                continue;
+            }
+
             definition.Format(options).Should().NotBeNull($"'{definition.Key}' should render a default value");
         }
+    }
+
+    [Fact]
+    public void A_virtual_host_base_is_stored_trimmed_and_an_empty_one_is_refused()
+    {
+        var definition = SettingsCatalog.Find("s3.virtualHostBase")!;
+
+        definition.TryNormalize(JsonValue.Create(" s3.example.com "), out var normalized, out _).Should().BeTrue();
+        normalized!.ToJsonString().Should().Be("\"s3.example.com\"");
+
+        definition.TryNormalize(JsonValue.Create("  "), out _, out var problem).Should().BeFalse();
+        problem.Should().Contain("non-empty");
+
+        definition.Format(new PspsOptions { S3 = new S3Options { VirtualHostBase = "s3.example.com" } })!
+            .ToJsonString().Should().Be("\"s3.example.com\"");
     }
 
     [Theory]

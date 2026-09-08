@@ -75,6 +75,7 @@ public static class SettingsCatalog
         Text("integrity.fullScrubSchedule", "Integrity:FullScrubSchedule", o => o.Integrity.FullScrubSchedule, null),
         Number("integrity.fullScrubSamplePercent", "Integrity:FullScrubSamplePercent", o => o.Integrity.FullScrubSamplePercent, 0, 100),
         Integer("share.rateLimitPerMinute", "Share:RateLimitPerMinute", o => o.Share.RateLimitPerMinute, 1, 10_000),
+        OptionalText("s3.virtualHostBase", "S3:VirtualHostBase", o => o.S3.VirtualHostBase),
     ];
 
     private static readonly Dictionary<string, SettingDefinition> ByKey =
@@ -201,6 +202,30 @@ public static class SettingsCatalog
                 }
 
                 normalized = JsonValue.Create(parsed);
+                problem = null;
+                return true;
+            });
+
+    /// <summary>A string setting that may legitimately be unset: <c>GET /v1/config</c> renders it as JSON
+    /// null, and there is no allowed-value list to check it against. Clearing it is done by removing the
+    /// settings row, the same as every other key, so an empty submitted value is refused rather than stored
+    /// as "".</summary>
+    private static SettingDefinition OptionalText(string key, string path, Func<PspsOptions, string?> read) =>
+        new(
+            key,
+            path,
+            "string",
+            options => read(options) is { } value ? JsonValue.Create(value) : null,
+            (JsonNode? value, out JsonNode? normalized, out string? problem) =>
+            {
+                normalized = null;
+                if (!TryText(value, out var text) || string.IsNullOrWhiteSpace(text))
+                {
+                    problem = $"{key}: expected a non-empty string.";
+                    return false;
+                }
+
+                normalized = JsonValue.Create(text.Trim());
                 problem = null;
                 return true;
             });
