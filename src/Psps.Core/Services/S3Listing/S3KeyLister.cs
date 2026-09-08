@@ -50,25 +50,20 @@ public sealed class S3KeyLister(INodeRepository nodes, IBlobRepository blobs)
             var file = await files.PeekAsync(ct).ConfigureAwait(false);
             var folder = await folders.PeekAsync(ct).ConfigureAwait(false);
 
-            if (file is null && folder is null)
+            // A row outside the bucket or past the prefix can only turn up with an unbounded upper end (a
+            // prefix ending in U+10FFFF). The rows are ordered, so the first such row ends that stream.
+            var fileKey = file is null ? null : KeyOf(root, prefix, file);
+            var folderKey = folder is null ? null : KeyOf(root, prefix, folder);
+
+            if (fileKey is null && folderKey is null)
             {
                 break;
             }
 
-            var fileKey = file is null ? null : KeyOf(root, file);
-            var folderKey = folder is null ? null : KeyOf(root, folder);
             var takeFile = folderKey is null || (fileKey is not null && CompareKeys(fileKey, folderKey) <= 0);
-
             var stream = takeFile ? files : folders;
             var node = takeFile ? file! : folder!;
             var key = takeFile ? fileKey! : folderKey!;
-
-            // Only reachable with an unbounded upper end (a prefix ending in U+10FFFF): the keys are ordered,
-            // so the first one past the prefix is also the last thing this listing can hold.
-            if (!key.StartsWith(prefix, StringComparison.Ordinal))
-            {
-                break;
-            }
 
             if (delimiter is not null && key.IndexOf(delimiter, prefix.Length, StringComparison.Ordinal) is var at && at >= 0)
             {
@@ -168,10 +163,21 @@ public sealed class S3KeyLister(INodeRepository nodes, IBlobRepository blobs)
         return CompareKeys(bound, prefixBound) >= 0 ? bound : prefixBound;
     }
 
-    private static string KeyOf(string root, Node node)
+    /// <summary>The node's S3 key, or null when the node is not an entry of this listing at all.</summary>
+    private static string? KeyOf(string root, string prefix, Node node)
     {
+        if (node.Path.Length <= root.Length || !node.Path.StartsWith(root + "/", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
         var key = node.Path[(root.Length + 1)..];
-        return node.Kind == NodeKind.Folder ? key + "/" : key;
+        if (node.Kind == NodeKind.Folder)
+        {
+            key += "/";
+        }
+
+        return key.StartsWith(prefix, StringComparison.Ordinal) ? key : null;
     }
 
     /// <summary>Ordering by Unicode scalar value — the order of the UTF-8 bytes SQLite compares.</summary>
