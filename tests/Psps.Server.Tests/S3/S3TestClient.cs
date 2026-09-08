@@ -183,11 +183,13 @@ public static class S3TestClient
         return (target[..mark], pairs);
     }
 
-    /// <summary>Hands the SDK an <see cref="HttpClient"/> over the test server's handler. The handler is
-    /// owned by the factory (it is the <c>TestServer</c>'s), so it is never disposed here.</summary>
+    /// <summary>Hands the SDK an <see cref="HttpClient"/> over the factory's handler. Both factory kinds
+    /// mint a FRESH handler per call (a <c>HttpClientHandler</c> for Kestrel, a <c>TestServer</c>
+    /// <c>ClientHandler</c> otherwise) and hand ownership to the caller, so the client disposes it: a
+    /// Kestrel handler otherwise leaks its connection pool for the rest of the test run.</summary>
     private sealed class FactoryHttpClientFactory(PspsFactory factory) : HttpClientFactory
     {
         public override HttpClient CreateHttpClient(IClientConfig clientConfig) =>
-            new(factory.CreateHandler(), disposeHandler: false);
+            new(factory.CreateHandler(), disposeHandler: true);
     }
 }

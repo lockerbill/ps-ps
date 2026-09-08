@@ -9,7 +9,7 @@ namespace Psps.Server.Api.S3;
 /// <see cref="SigV4Result"/> into either the S3 error the client should see or the
 /// <see cref="S3Principal"/> that signed, and it opens the request body — decoding <c>aws-chunked</c>
 /// framing when the payload hash says the body is streamed.</summary>
-public sealed class S3Auth(S3CredentialService credentials)
+public static class S3Auth
 {
     /// <summary>Bytes a decoded body will yield and the stream to read them from.</summary>
     public sealed record S3Body(Stream Stream, long? Length);
@@ -83,11 +83,12 @@ public sealed class S3Auth(S3CredentialService credentials)
     /// <see cref="AwsChunkedDecoderStream"/> that strips the framing, verifies each chunk signature (or the
     /// checksum trailer) as the bytes go past, and yields exactly
     /// <c>x-amz-decoded-content-length</c> bytes.</summary>
-    public async Task<S3Body> OpenBodyAsync(HttpContext http, SigV4Parsed parsed, CancellationToken ct)
+    public static S3Body OpenBody(HttpContext http, SigV4Result verified)
     {
         ArgumentNullException.ThrowIfNull(http);
-        ArgumentNullException.ThrowIfNull(parsed);
+        ArgumentNullException.ThrowIfNull(verified);
 
+        var parsed = verified.Parsed!;
         var request = http.Request;
         var signedChunks = parsed.PayloadHash is SigV4Parser.StreamingSignedPayload
             or SigV4Parser.StreamingSignedPayloadTrailer;
@@ -101,19 +102,10 @@ public sealed class S3Auth(S3CredentialService credentials)
 
         var decodedLength = DecodedContentLength(request);
 
-        byte[]? signingKey = null;
-        if (signedChunks)
-        {
-            // The chunk chain is signed with the same key as the request itself, which means the secret —
-            // which SigV4Result deliberately does not carry, so that a verified result can be passed around
-            // without a secret in it. One extra lookup on the streaming-upload path buys that.
-            var found = await credentials.LookupAsync(parsed.Credential.AccessKeyId, ct).ConfigureAwait(false)
-                ?? throw new S3Exception(
-                    403, "InvalidAccessKeyId", "The AWS access key id you provided does not exist in our records.");
-
-            signingKey = SigV4Canonical.SigningKey(
-                found.Secret, parsed.Credential.Date, parsed.Credential.Region, parsed.Credential.Service);
-        }
+        // The chunk chain is signed with the same key as the request itself, which the verifier already
+        // derived to check the request's own signature — so a streaming upload costs no second credential
+        // lookup and no second decryption of the secret.
+        var signingKey = signedChunks ? verified.SigningKey : null;
 
         // The trailer name is only meaningful when the payload marker actually promises a trailer section;
         // passing one otherwise would have the decoder look for something the client never sends.

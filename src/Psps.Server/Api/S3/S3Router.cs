@@ -54,7 +54,6 @@ public enum S3Operation
 /// <c>PspsExceptionHandler</c>, whose JSON envelope no S3 client can read.</summary>
 public sealed class S3Router(
     SigV4Verifier verifier,
-    S3Auth auth,
     BucketHandlers buckets,
     IPspsSettings settings,
     IDiagnosticContext diagnostics,
@@ -65,41 +64,49 @@ public sealed class S3Router(
         ArgumentNullException.ThrowIfNull(http);
 
         var requestId = http.TraceIdentifier;
-        S3Headers.Apply(http.Response, requestId);
 
-        var (bucket, key) = S3RequestParser.ResolveBucketAndKey(
-            http.Request, settings.Current.S3.VirtualHostBase);
-        var resource = bucket is null ? "/" : key.Length == 0 ? $"/{bucket}" : $"/{bucket}/{key}";
-
-        // Bucket, but never the key: FS §14 keys are user data and DS §13 keeps them out of the log.
-        diagnostics.Set("S3Bucket", bucket);
+        // Declared out here so the catch-all below can still name the request when the failure happened
+        // before the path was resolved or the operation was known.
+        string? bucket = null;
+        var resource = http.Request.Path.Value ?? "/";
+        S3Operation? operation = null;
 
         try
         {
+            // Inside the try, all of it: anything escaping this method would land in PspsExceptionHandler
+            // and answer an S3 client with the FS §15 JSON envelope, which no S3 client can read.
+            S3Headers.Apply(http.Response, requestId);
+
+            string key;
+            (bucket, key) = S3RequestParser.ResolveBucketAndKey(
+                http.Request, settings.Current.S3.VirtualHostBase);
+            resource = bucket is null ? "/" : key.Length == 0 ? $"/{bucket}" : $"/{bucket}/{key}";
+
+            // Bucket, but never the key: FS §14 keys are user data and DS §13 keeps them out of the log.
+            diagnostics.Set("S3Bucket", bucket);
+
             var verified = await verifier
                 .VerifyAsync(S3RequestParser.CreateView(http.Request), http.RequestAborted)
                 .ConfigureAwait(false);
 
             if (S3Auth.Failure(verified, resource) is { } failure)
             {
-                await S3ErrorWriter.WriteAsync(http, failure, http.RequestAborted).ConfigureAwait(false);
+                await FailAsync(http, failure, null, bucket, requestId, exception: null).ConfigureAwait(false);
                 return;
             }
 
-            var operation = Resolve(http.Request, bucket, key);
+            operation = Resolve(http.Request, bucket, key);
             diagnostics.Set("S3Op", operation.ToString());
 
             var principal = verified.Principal!;
-            if (!S3Auth.Allows(principal, RequiredScope(operation)))
+            if (!S3Auth.Allows(principal, RequiredScope(operation.Value)))
             {
                 throw new S3Exception(403, "AccessDenied", "Access Denied", resource);
             }
 
-            RejectUnaddressableBucket(operation, bucket, resource);
+            RejectUnaddressableBucket(operation.Value, bucket, resource);
 
-            var body = await auth
-                .OpenBodyAsync(http, verified.Parsed!, http.RequestAborted)
-                .ConfigureAwait(false);
+            var body = S3Auth.OpenBody(http, verified);
 
             var context = new S3Context
             {
@@ -112,7 +119,7 @@ public sealed class S3Router(
                 BodyLength = body.Length,
             };
 
-            await DispatchAsync(operation, context).ConfigureAwait(false);
+            await DispatchAsync(operation.Value, context).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (http.RequestAborted.IsCancellationRequested)
         {
@@ -120,17 +127,69 @@ public sealed class S3Router(
         }
         catch (Exception ex)
         {
-            var error = S3ErrorMapper.Map(ex, resource);
-
-            if (error.Status >= StatusCodes.Status500InternalServerError)
-            {
-                // The client is told only the code; the detail — a provider path, a stack — stays in the log
-                // under the request id it was given, exactly as PspsExceptionHandler does for REST.
-                log.LogError(ex, "S3 request {RequestId} failed with {Code}", requestId, error.Code);
-            }
-
-            await S3ErrorWriter.WriteAsync(http, error, http.RequestAborted).ConfigureAwait(false);
+            await FailAsync(http, S3ErrorMapper.Map(ex, resource), operation, bucket, requestId, ex)
+                .ConfigureAwait(false);
         }
+    }
+
+    /// <summary>Logs one refused request, then writes its XML body. <em>Every</em> mapped error is logged —
+    /// at Error with the exception when the status is 5xx (a bug or a provider failure), at Warning
+    /// otherwise — because the client's copy of the answer can be lost: a failure raised once the response
+    /// has started (a chunk signature that does not verify partway through an upload, say) can only be
+    /// reported by resetting the connection, and then this log line is the sole record that it happened.
+    /// The operation and the bucket are named; the key never is, because it is user data (DS §13).</summary>
+    private async Task FailAsync(
+        HttpContext http,
+        S3Exception error,
+        S3Operation? operation,
+        string? bucket,
+        string requestId,
+        Exception? exception)
+    {
+        var operationName = operation?.ToString();
+
+        if (error.Status >= StatusCodes.Status500InternalServerError)
+        {
+            // The client is told only the code; the detail — a provider path, a stack — stays in the log
+            // under the request id it was given, exactly as PspsExceptionHandler does for REST.
+            log.LogError(
+                exception,
+                "S3 {S3Op} on {S3Bucket} failed for request {RequestId}: {Status} {Code}",
+                operationName,
+                bucket,
+                requestId,
+                error.Status,
+                error.Code);
+        }
+        else
+        {
+            log.LogWarning(
+                exception,
+                "S3 {S3Op} on {S3Bucket} refused for request {RequestId}: {Status} {Code}",
+                operationName,
+                bucket,
+                requestId,
+                error.Status,
+                error.Code);
+        }
+
+        if (http.RequestAborted.IsCancellationRequested)
+        {
+            // The client is gone (the mapping table's "aborted request writes nothing" row). The log line
+            // above is the whole record; attempting the write would only throw on the cancelled token.
+            return;
+        }
+
+        if (http.Response.HasStarted)
+        {
+            log.LogWarning(
+                "S3 {S3Op} on {S3Bucket} for request {RequestId}: response already started; connection aborted",
+                operationName,
+                bucket,
+                requestId);
+        }
+
+        await S3ErrorWriter.WriteAsync(http, error, http.RequestAborted).ConfigureAwait(false);
     }
 
     /// <summary>Ruling: a bucket name the path rules can never hold does not <em>exist</em>, so every

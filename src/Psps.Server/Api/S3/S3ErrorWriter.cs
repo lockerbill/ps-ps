@@ -17,7 +17,8 @@ public static class S3ErrorWriter
         if (http.Response.HasStarted)
         {
             // The body is already on the wire; the only honest thing left is to cut the connection so the
-            // client sees a truncated response rather than a complete-looking wrong one.
+            // client sees a truncated response rather than a complete-looking wrong one. The client is
+            // therefore never told WHY, which is why S3Router logs every error it maps before calling here.
             http.Abort();
             return;
         }

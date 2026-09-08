@@ -114,6 +114,13 @@ public sealed class PspsFactory : IAsyncDisposable
         return client;
     }
 
+    /// <summary>The running server's DI container, so a test can resolve a real service (inside a scope of
+    /// its own) and drive it directly. Used where an HTTP request cannot reach the code under test — a
+    /// failure raised after the response has already started, for instance, which by definition never
+    /// reaches the client that would otherwise assert on it.</summary>
+    public IServiceProvider Services =>
+        _app?.Services ?? throw new InvalidOperationException("The factory has not been started.");
+
     /// <summary>The message handler <see cref="CreateClient"/> sends through, so a test can put its own
     /// <see cref="DelegatingHandler"/> in front of it (counting requests, injecting a failure). The caller
     /// owns the returned handler and must set <c>BaseAddress</c> and the bearer token on whatever

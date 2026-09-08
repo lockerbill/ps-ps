@@ -189,6 +189,45 @@ public sealed class SigV4VerifierTests
         result.Principal.Scope.Should().Be(ApiScope.Rw);
     }
 
+    /// <summary>The signing key is handed back on success so an <c>aws-chunked</c> body's per-chunk
+    /// signatures can be verified without looking the credential up (and decrypting the secret) a second
+    /// time. It is derived from the secret but not reversible to it.</summary>
+    [Fact]
+    public async Task A_verified_request_carries_the_signing_key_for_its_credential_scope()
+    {
+        var (verifier, _) = NewVerifier();
+        var headers = ExampleHeaders();
+        headers["authorization"] =
+            $"{SigV4Signer.Algorithm} Credential={ExampleAccessKeyId}/20130524/us-east-1/s3/aws4_request, " +
+            "SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, " +
+            "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41";
+
+        var result = await verifier.VerifyAsync(
+            View("GET", "/test.txt", headers), TestContext.Current.CancellationToken);
+
+        result.Failure.Should().Be(SigV4Failure.None);
+        result.SigningKey.Should().Equal(
+            SigV4Canonical.SigningKey(ExampleSecret, "20130524", "us-east-1", "s3"));
+    }
+
+    [Fact]
+    public async Task A_refused_request_carries_no_signing_key()
+    {
+        var (verifier, _) = NewVerifier();
+        var headers = ExampleHeaders();
+        headers["authorization"] =
+            $"{SigV4Signer.Algorithm} Credential={ExampleAccessKeyId}/20130524/us-east-1/s3/aws4_request, " +
+            "SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, " +
+            $"Signature={new string('a', 64)}";
+
+        var result = await verifier.VerifyAsync(
+            View("GET", "/test.txt", headers), TestContext.Current.CancellationToken);
+
+        result.Failure.Should().Be(SigV4Failure.SignatureDoesNotMatch);
+        result.SigningKey.Should().BeNull();
+        result.Principal.Should().BeNull();
+    }
+
     [Fact]
     public async Task Presigned_form_verifies()
     {

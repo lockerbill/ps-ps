@@ -164,7 +164,8 @@ public sealed class S3BucketTests : IAsyncLifetime
 
         response.Headers.GetValues("x-amz-request-id").Should().ContainSingle();
         response.Headers.GetValues("x-amz-id-2").Should().ContainSingle();
-        response.Headers.Server.ToString().Should().Contain("psps");
+        response.Headers.Server.ToString().Should().Be("psps", "Kestrel's own Server header must not survive");
+        response.Headers.Date.Should().NotBeNull();
     }
 
     /// <summary>Virtual-hosted-style addressing (FS §14.1): with <c>s3.virtualHostBase</c> configured, the

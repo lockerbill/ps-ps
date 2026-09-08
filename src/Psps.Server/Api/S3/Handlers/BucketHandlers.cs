@@ -13,9 +13,9 @@ namespace Psps.Server.Api.S3.Handlers;
 /// <see cref="InvalidPathException"/> becomes <c>InvalidBucketName</c>.</summary>
 public sealed class BucketHandlers(NamespaceService names)
 {
-    /// <summary>All volumes, oldest first as S3 returns them. Buckets are few (a namespace has tens, not
-    /// millions), so the whole root listing is paged through rather than truncated: <c>ListBuckets</c> has
-    /// no continuation token to offer a client.</summary>
+    /// <summary>All volumes, ordered by name as S3 returns them. Buckets are few (a namespace has tens,
+    /// not millions), so the whole root listing is paged through rather than truncated: <c>ListBuckets</c>
+    /// has no continuation token to offer a client.</summary>
     public async Task ListBucketsAsync(S3Context ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);

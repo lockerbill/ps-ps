@@ -36,6 +36,12 @@ public sealed record SigV4Result(
     /// <see cref="SigV4Failure.None"/>, so the caller can authorise the operation without a second lookup.
     /// A projection, not the credential row: the encrypted secret never leaves the service.</summary>
     public S3Principal? Principal { get; init; }
+
+    /// <summary>The SigV4 signing key for this request's credential scope, set only on success. It is what
+    /// an <c>aws-chunked</c> body's per-chunk signatures are verified with, so the router can decode a
+    /// streaming payload without looking the credential up (and decrypting the secret) a second time. Derived
+    /// from the secret but not reversible to it, and never rendered into a response or a log.</summary>
+    public byte[]? SigningKey { get; init; }
 }
 
 /// <summary>Verifies AWS Signature Version 4 in both the <c>Authorization</c> header form and the presigned
@@ -103,7 +109,9 @@ public sealed class SigV4Verifier(S3CredentialService credentials, IClock clock)
             SigV4Signer.Scope(claim.Credential),
             canonicalRequest);
 
-        var expected = SigV4Signer.Sign(found.Value.Secret, claim.Credential, stringToSign);
+        var signingKey = SigV4Canonical.SigningKey(
+            found.Value.Secret, claim.Credential.Date, claim.Credential.Region, claim.Credential.Service);
+        var expected = SigV4Signer.SignWithKey(signingKey, stringToSign);
 
         if (!HexEquals(expected, claim.Signature))
         {
@@ -121,6 +129,7 @@ public sealed class SigV4Verifier(S3CredentialService credentials, IClock clock)
                 found.Value.Credential.Name,
                 found.Value.Credential.Scope,
                 found.Value.Credential.AccessKeyId),
+            SigningKey = signingKey,
         };
     }
 
