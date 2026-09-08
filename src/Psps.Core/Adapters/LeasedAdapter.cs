@@ -22,7 +22,7 @@ namespace Psps.Core.Adapters;
 internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
 {
     private int _leases;
-    private bool _retired;
+    private int _retired;
     private int _disposed;
 
     /// <summary>The adapter the factory actually built. For tests, which assert on the instance rather than
@@ -32,10 +32,16 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
     public AdapterCapabilities Capabilities => Inner.Capabilities;
 
     /// <summary>Takes the instance out of service. It is disposed here if nothing is using it, and otherwise
-    /// by whichever operation happens to release the last lease.</summary>
+    /// by whichever operation happens to release the last lease.
+    ///
+    /// <para><see cref="Interlocked.Exchange(ref int, int)"/> rather than a volatile write, because this and
+    /// <see cref="ExitAsync"/> are a store-then-load pair on each side of the same two fields — the one
+    /// ordering a release/acquire write does NOT give you. Without a full fence here, this method could read
+    /// a lease count taken before a concurrent exit's decrement while that exit reads a retired flag from
+    /// before this store, and neither would dispose.</para></summary>
     public ValueTask Retire()
     {
-        Volatile.Write(ref _retired, true);
+        Interlocked.Exchange(ref _retired, 1);
         return Volatile.Read(ref _leases) == 0 ? DisposeInnerOnceAsync() : ValueTask.CompletedTask;
     }
 
@@ -233,12 +239,13 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
     private void Enter() => Interlocked.Increment(ref _leases);
 
     /// <summary>Releases one lease, disposing the instance if that was the last one and it has already been
-    /// retired. The <see cref="Volatile"/> read is ordered after the decrement, so a <see cref="Retire"/>
-    /// racing this exit is seen by one of the two: either <c>Retire</c> observes a non-zero count and leaves
-    /// the disposal to this exit, or this exit observes the flag. <see cref="DisposeInnerOnceAsync"/> makes
-    /// the case where both do harmless.</summary>
+    /// retired. Both this and <see cref="Retire"/> store one field and then read the other, so both need a
+    /// full fence between the two — here it is the <see cref="Interlocked.Decrement(ref int)"/> — for a
+    /// concurrent pair to be seen by at least one of them: either <c>Retire</c> sees the lease still held
+    /// and leaves the disposal to this exit, or this exit sees the retired flag, or both do.
+    /// <see cref="DisposeInnerOnceAsync"/> makes that last case harmless.</summary>
     private ValueTask ExitAsync() =>
-        Interlocked.Decrement(ref _leases) == 0 && Volatile.Read(ref _retired)
+        Interlocked.Decrement(ref _leases) == 0 && Volatile.Read(ref _retired) == 1
             ? DisposeInnerOnceAsync()
             : ValueTask.CompletedTask;
 
@@ -250,6 +257,7 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
     private sealed class LeasedStream(Stream inner, LeasedAdapter owner) : Stream
     {
         private int _released;
+        private int _innerDisposed;
 
         public override bool CanRead => inner.CanRead;
 
@@ -283,9 +291,16 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
 
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
+        /// <summary><see cref="Stream.DisposeAsync"/>'s base implementation ends up in
+        /// <see cref="Dispose(bool)"/>, so the inner stream is claimed once and whichever of the two paths
+        /// gets there first is the one that closes it.</summary>
         public override async ValueTask DisposeAsync()
         {
-            await inner.DisposeAsync().ConfigureAwait(false);
+            if (ClaimInner())
+            {
+                await inner.DisposeAsync().ConfigureAwait(false);
+            }
+
             await ReleaseAsync().ConfigureAwait(false);
             await base.DisposeAsync().ConfigureAwait(false);
         }
@@ -294,7 +309,10 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
         {
             if (disposing)
             {
-                inner.Dispose();
+                if (ClaimInner())
+                {
+                    inner.Dispose();
+                }
 
                 // A synchronous Dispose cannot await the adapter's teardown; the wrapper's own bookkeeping
                 // is synchronous, and only the (rare) last-lease disposal is left to run unobserved.
@@ -303,6 +321,8 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
 
             base.Dispose(disposing);
         }
+
+        private bool ClaimInner() => Interlocked.Exchange(ref _innerDisposed, 1) == 0;
 
         private ValueTask ReleaseAsync() =>
             Interlocked.Exchange(ref _released, 1) == 0 ? owner.ExitAsync() : ValueTask.CompletedTask;

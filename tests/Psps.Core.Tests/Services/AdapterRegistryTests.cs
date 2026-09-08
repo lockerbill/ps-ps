@@ -74,6 +74,7 @@ public sealed class AdapterRegistryTests
         await inFlight;
 
         await PollUntilAsync(() => held.Disposed, "the retired adapter to be disposed once it went idle");
+        held.Disposals.Should().Be(1, "the instance is torn down once, whoever released the last lease");
     }
 
     /// <summary>A download outlives the call that opened it: the lease belongs to the returned stream and is
@@ -95,6 +96,7 @@ public sealed class AdapterRegistryTests
         await stream.DisposeAsync();
 
         await PollUntilAsync(() => held.Disposed, "the retired adapter to be disposed once the stream closed");
+        held.Disposals.Should().Be(1, "the instance is torn down once, whoever released the last lease");
     }
 
     /// <summary>Same for an upload session, which is held across many requests: the lease is released by the
@@ -117,6 +119,37 @@ public sealed class AdapterRegistryTests
         await session.DisposeAsync();
 
         await PollUntilAsync(() => held.Disposed, "the retired adapter to be disposed once the session finished");
+        held.Disposals.Should().Be(1, "the instance is torn down once, whoever released the last lease");
+    }
+
+    /// <summary>A session releases its lease exactly once even though the caller both aborts and disposes it
+    /// — the shape Core actually uses (abort, then dispose in a <c>finally</c>). A second release would take
+    /// the count negative, and the next operation's lease would then no longer be keeping the adapter
+    /// alive.</summary>
+    [Fact]
+    public async Task A_finished_upload_session_releases_its_lease_exactly_once()
+    {
+        var held = new TrackingAdapter();
+        var factory = new FakeAdapterFactory { Adapter = held };
+        var registry = new AdapterRegistry([factory], new FakeSecretProtector(), NullLogger<AdapterRegistry>.Instance);
+        var partition = MakePartition();
+
+        var adapter = await registry.GetAsync(partition, TestContext.Current.CancellationToken);
+        var session = await adapter.BeginUploadAsync(SomePath, null, new PutOptions(), TestContext.Current.CancellationToken);
+        await session.AbortAsync(TestContext.Current.CancellationToken);
+        await session.DisposeAsync();
+
+        // The session is finished, so this call is now the only thing holding the adapter open.
+        var inFlight = adapter.StatAsync(SomePath, CancellationToken.None);
+        await registry.InvalidateAsync(partition.Id);
+
+        held.Disposed.Should().BeFalse("the in-flight call holds the only lease — one released twice by the session would have cancelled it out");
+
+        held.Release();
+        await inFlight;
+
+        await PollUntilAsync(() => held.Disposed, "the retired adapter to be disposed once the call finished");
+        held.Disposals.Should().Be(1, "the instance is torn down once, whoever released the last lease");
     }
 
     [Fact]
@@ -237,7 +270,13 @@ public sealed class AdapterRegistryTests
     {
         private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public bool Disposed { get; private set; }
+        private int _disposals;
+
+        /// <summary>Read from the test thread while the registry disposes from wherever the last lease was
+        /// released, so both are interlocked reads of one counter rather than a plain <c>bool</c>.</summary>
+        public bool Disposed => Volatile.Read(ref _disposals) > 0;
+
+        public int Disposals => Volatile.Read(ref _disposals);
 
         public AdapterCapabilities Capabilities => AdapterCapabilities.None;
 
@@ -260,7 +299,7 @@ public sealed class AdapterRegistryTests
 
         public ValueTask DisposeAsync()
         {
-            Disposed = true;
+            Interlocked.Increment(ref _disposals);
             return ValueTask.CompletedTask;
         }
 
