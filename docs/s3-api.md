@@ -176,8 +176,8 @@ Tolerated no-ops, so that tools which call them do not fail:
 
 | Operation | Answer |
 |---|---|
-| `GetBucketVersioning` | `200` — always `Suspended`. There is one version of every object. |
-| `PutBucketVersioning` | `200`, and nothing changes. A later `GET` still says `Suspended`. |
+| `GetBucketVersioning` | `200` — the empty document S3 returns for a bucket that never had versioning. Not `Suspended`: that would tell a client old versions may exist, and rclone then asks for `?versions` and gives up when it cannot have them. |
+| `PutBucketVersioning` | `200`, and nothing changes. A later `GET` still reports no versioning. |
 | `GetBucketAcl`, `GetObjectAcl` | `200` — full control to the single owner, `psps`. |
 | `PutBucketAcl`, `PutObjectAcl` | `200`, and nothing changes. There is only one identity to grant to. |
 | `GetBucketRequestPayment` | `200` — `BucketOwner`. |

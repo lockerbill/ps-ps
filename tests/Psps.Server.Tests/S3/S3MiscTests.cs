@@ -38,8 +38,11 @@ public sealed class S3MiscTests : IAsyncLifetime
         await _factory.DisposeAsync();
     }
 
+    /// <summary>The empty document, not <c>Suspended</c>: "suspended" means versioning was on and then
+    /// turned off, so a client is entitled to go looking for the old versions. rclone does exactly that, and
+    /// its <c>purge</c> fails on the <c>?versions</c> listing psps has no answer for.</summary>
     [Fact]
-    public async Task GetBucketVersioning_reports_suspended()
+    public async Task GetBucketVersioning_reports_a_bucket_that_never_had_versioning()
     {
         var ct = TestContext.Current.CancellationToken;
 
@@ -47,7 +50,9 @@ public sealed class S3MiscTests : IAsyncLifetime
             new GetBucketVersioningRequest { BucketName = "photos" }, ct);
 
         response.HttpStatusCode.Should().Be(HttpStatusCode.OK);
-        response.VersioningConfig.Status.Should().Be(VersionStatus.Suspended);
+
+        // The SDK spells "the document carried no Status element" as VersionStatus.Off.
+        response.VersioningConfig.Status.Should().Be(VersionStatus.Off);
     }
 
     [Fact]
@@ -66,7 +71,7 @@ public sealed class S3MiscTests : IAsyncLifetime
         put.HttpStatusCode.Should().Be(HttpStatusCode.OK);
 
         var read = await _s3.GetBucketVersioningAsync(new GetBucketVersioningRequest { BucketName = "photos" }, ct);
-        read.VersioningConfig.Status.Should().Be(VersionStatus.Suspended);
+        read.VersioningConfig.Status.Should().Be(VersionStatus.Off);
     }
 
     [Fact]

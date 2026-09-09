@@ -237,7 +237,7 @@ public sealed class ObjectHandlers(
 
         await RequireBucketAsync(ctx).ConfigureAwait(false);
 
-        await DeleteOneAsync(KeyPath(ctx), ctx).ConfigureAwait(false);
+        await DeleteOneAsync(KeyPath(ctx), ctx.Key.EndsWith('/'), ctx).ConfigureAwait(false);
 
         ctx.Response.StatusCode = StatusCodes.Status204NoContent;
         ctx.Response.ContentLength = 0;
@@ -260,7 +260,7 @@ public sealed class ObjectHandlers(
         {
             try
             {
-                await DeleteOneAsync(ObjectPath(ctx, key), ctx).ConfigureAwait(false);
+                await DeleteOneAsync(ObjectPath(ctx, key), key.EndsWith('/'), ctx).ConfigureAwait(false);
                 deleted.Add(key);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -348,6 +348,17 @@ public sealed class ObjectHandlers(
         }
 
         var node = info.Node;
+
+        // FS §14.1: a folder is the object "<key>/" and nothing else. Its bare key names no object, so a
+        // read of it is NoSuchKey exactly as on S3 — CopyObjectAsync has always made the same check. This is
+        // not cosmetic: rclone probes a remote path with HEAD to decide file-versus-directory, and a 200
+        // here makes it treat a whole directory as one empty file.
+        if (node.Kind != NodeKind.File && !ctx.Key.EndsWith('/'))
+        {
+            // The bucket is known to exist: the path resolved to a node inside it.
+            throw new S3Exception(404, "NoSuchKey", "The specified key does not exist.", ctx.Resource);
+        }
+
         var blob = info.Blob;
         var etag = blob?.ETag ?? EmptyETag;
         var size = blob?.Size ?? 0;
@@ -440,7 +451,7 @@ public sealed class ObjectHandlers(
         long end,
         long size)
     {
-        ApplyObjectHeaders(ctx, info, etag, length);
+        ApplyObjectHeaders(ctx, info, etag, length, isPartial);
 
         if (isPartial)
         {
@@ -450,7 +461,7 @@ public sealed class ObjectHandlers(
         ctx.Response.StatusCode = isPartial ? StatusCodes.Status206PartialContent : StatusCodes.Status200OK;
     }
 
-    private static void ApplyObjectHeaders(S3Context ctx, NodeInfo info, string etag, long length)
+    private static void ApplyObjectHeaders(S3Context ctx, NodeInfo info, string etag, long length, bool isPartial)
     {
         var response = ctx.Response;
         var query = ctx.Request.Query;
@@ -474,24 +485,59 @@ public sealed class ObjectHandlers(
 
         // The checksum is only reported when asked for, exactly as S3 does: it costs a header on every
         // object read otherwise, and most clients ignore it.
-        if (info.Blob is not null &&
+        //
+        // Never on a 206. The digest psps holds is the WHOLE object's, so putting it on a partial response
+        // tells the client to validate bytes it did not receive — which is precisely what a client that
+        // asked for the checksum will then do, and fail. aws-cli downloads anything over 8 MiB in ranges,
+        // so this made `aws s3 cp` of a large object impossible.
+        if (!isPartial &&
+            info.Blob is not null &&
             string.Equals(ctx.Request.Headers["x-amz-checksum-mode"].ToString(), "ENABLED", StringComparison.OrdinalIgnoreCase))
         {
             response.Headers["x-amz-checksum-sha256"] = Base64Digest(info.Blob.Sha256);
         }
     }
 
-    /// <summary>Deletes one key, treating "it was not there" as success (S3's delete is idempotent) and a
-    /// non-empty folder as the one refusal a key delete can make.</summary>
-    private async Task DeleteOneAsync(VirtualPath path, S3Context ctx)
+    /// <summary>Deletes one key. S3's delete is idempotent — a key that is not there is a silent success —
+    /// and FS §14.1's two spellings decide what "there" means: <c>"&lt;key&gt;"</c> names the file and
+    /// <c>"&lt;key&gt;/"</c> names the folder marker, so each spelling is a no-op against the other kind.
+    ///
+    /// <para>Deleting a marker whose folder still has keys under it is a success that changes nothing: on S3
+    /// a directory marker is an ordinary object and removing it says nothing about the prefix, which goes on
+    /// existing for as long as something is under it. Without that, <c>aws s3 rb --force</c> — which deletes
+    /// every listed key, markers included, and then removes the bucket — could never empty a
+    /// bucket.</para></summary>
+    private async Task DeleteOneAsync(VirtualPath path, bool markerKey, S3Context ctx)
     {
+        NodeInfo info;
+        try
+        {
+            info = await names.StatAsync(path, ctx.Ct).ConfigureAwait(false);
+        }
+        catch (NotFoundException)
+        {
+            // Deleting what is not there is what the caller asked for.
+            return;
+        }
+
+        var isFolder = info.Node.Kind != NodeKind.File;
+        if (isFolder != markerKey)
+        {
+            // The other spelling: the object this key names does not exist.
+            return;
+        }
+
         try
         {
             await names.DeleteAsync(path, recursive: false, ctx.Ct).ConfigureAwait(false);
         }
         catch (NotFoundException)
         {
-            // Deleting what is not there is what the caller asked for.
+            // Deleted underneath us between the stat and here; the caller's outcome is the same either way.
+        }
+        catch (ConflictException) when (isFolder)
+        {
+            // The folder still has children, so the prefix stays. Nothing to change and nothing to report.
         }
         catch (ConflictException ex)
         {

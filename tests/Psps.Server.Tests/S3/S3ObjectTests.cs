@@ -788,7 +788,102 @@ public sealed class S3ObjectTests : IAsyncLifetime
         (await ErrorCodeAsync(response, ct)).Should().Be("MalformedXML");
     }
 
+    /// <summary>FS §14.1: a folder is the object <c>"&lt;key&gt;/"</c>, and its bare key names nothing. It
+    /// matters because rclone probes a remote path with HEAD to decide file-versus-directory — a 200 on the
+    /// bare key made it read a whole directory as one empty file, and <c>rclone delete ps:bucket/dir</c>
+    /// then silently deleted nothing.</summary>
+    [Fact]
+    public async Task A_folder_is_readable_by_its_marker_key_and_not_by_its_bare_one()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync("shelf/book.bin", RandomBytes(32));
+
+        using var raw = _factory.CreateClient(token: "");
+
+        using var bareHead = await SendSignedAsync(raw, HttpMethod.Head, "/objects/shelf", ct);
+        bareHead.StatusCode.Should().Be(HttpStatusCode.NotFound);
+
+        // A HEAD carries no body, so the code itself is asserted on the GET of the same key.
+        using var bareGet = await SendSignedAsync(raw, HttpMethod.Get, "/objects/shelf", ct);
+        bareGet.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await ErrorCodeAsync(bareGet, ct)).Should().Be("NoSuchKey");
+
+        using var marker = await SendSignedAsync(raw, HttpMethod.Head, "/objects/shelf/", ct);
+        marker.StatusCode.Should().Be(HttpStatusCode.OK);
+        marker.Content.Headers.ContentLength.Should().Be(0);
+    }
+
+    /// <summary>The digest psps holds is the whole object's, so a 206 must not carry it: a client that asked
+    /// for the checksum validates what it received against it and fails. aws-cli downloads anything over
+    /// 8 MiB in ranges, which made <c>aws s3 cp</c> of a large object impossible.</summary>
+    [Fact]
+    public async Task The_checksum_header_is_on_a_whole_read_and_never_on_a_ranged_one()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var body = RandomBytes(4096);
+        await PutAsync("checksummed.bin", body);
+
+        using var raw = _factory.CreateClient(token: "");
+
+        using var whole = await SendSignedAsync(
+            raw, HttpMethod.Get, "/objects/checksummed.bin", ct, ("x-amz-checksum-mode", "ENABLED"));
+        whole.StatusCode.Should().Be(HttpStatusCode.OK);
+        HeaderValue(whole, "x-amz-checksum-sha256")
+            .Should().Be(Convert.ToBase64String(SHA256.HashData(body)));
+
+        using var ranged = await SendSignedAsync(
+            raw,
+            HttpMethod.Get,
+            "/objects/checksummed.bin",
+            ct,
+            ("x-amz-checksum-mode", "ENABLED"),
+            ("Range", "bytes=0-1023"));
+        ranged.StatusCode.Should().Be(HttpStatusCode.PartialContent);
+        HeaderValue(ranged, "x-amz-checksum-sha256").Should().BeNull();
+    }
+
+    /// <summary>On S3 a directory marker is an ordinary object: deleting it says nothing about the keys
+    /// under the prefix, and the prefix goes on existing while they do. Without that, <c>aws s3 rb
+    /// --force</c> — which deletes every listed key, markers included — could never empty a bucket.</summary>
+    [Fact]
+    public async Task Deleting_a_folder_marker_leaves_the_keys_under_it_and_removes_an_empty_folder()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync("crate/inner/thing.bin", RandomBytes(16));
+
+        var occupied = await _s3.DeleteObjectAsync(Bucket, "crate/", ct);
+        occupied.HttpStatusCode.Should().Be(HttpStatusCode.NoContent);
+        (await StatAsync("/objects/crate/inner/thing.bin", ct)).GetProperty("kind").GetString().Should().Be("file");
+        (await StatAsync("/objects/crate", ct)).GetProperty("kind").GetString().Should().Be("folder");
+
+        // A bare key that names a folder is not an object either: nothing to delete, and nothing deleted.
+        (await _s3.DeleteObjectAsync(Bucket, "crate", ct)).HttpStatusCode.Should().Be(HttpStatusCode.NoContent);
+        (await StatAsync("/objects/crate", ct)).GetProperty("kind").GetString().Should().Be("folder");
+
+        // Once the folder is empty its marker delete removes it.
+        await _s3.DeleteObjectAsync(Bucket, "crate/inner/thing.bin", ct);
+        (await _s3.DeleteObjectAsync(Bucket, "crate/inner/", ct)).HttpStatusCode.Should().Be(HttpStatusCode.NoContent);
+        await AssertAbsentAsync("/objects/crate/inner", ct);
+
+        // And a marker for a prefix that was never there is a silent success, like any missing key.
+        (await _s3.DeleteObjectAsync(Bucket, "never-there/", ct)).HttpStatusCode.Should().Be(HttpStatusCode.NoContent);
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    /// <summary>A response header wherever HttpClient filed it — a custom header on a response with content
+    /// can land on either collection.</summary>
+    private static string? HeaderValue(HttpResponseMessage response, string name)
+    {
+        if (response.Headers.TryGetValues(name, out var values) ||
+            response.Content.Headers.TryGetValues(name, out values))
+        {
+            return values.FirstOrDefault();
+        }
+
+        return null;
+    }
+
 
     private Task<PutObjectResponse> PutAsync(string key, byte[] body, Action<PutObjectRequest>? configure = null)
     {

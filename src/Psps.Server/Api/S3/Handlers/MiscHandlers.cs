@@ -27,10 +27,15 @@ public sealed class MiscHandlers(NamespaceService names)
     /// Bounds the parse before the tag count is even looked at.</summary>
     private const long MaxTaggingDocumentChars = 64 * 1024;
 
-    /// <summary>Always <c>Suspended</c>, never <c>Enabled</c> and never absent. psps overwrites an object in
-    /// place (the previous blob goes to trash, FS §7), which is precisely what a versioning-suspended bucket
-    /// does, and a client told <c>Suspended</c> stops asking for version ids — where one told nothing at all
-    /// may keep probing <c>?versions</c>.</summary>
+    /// <summary>The empty document, which is how S3 says "versioning was never configured here" — no
+    /// <c>Status</c> element at all, never <c>Enabled</c> and never <c>Suspended</c>.
+    ///
+    /// <para>Ruling, reversing the earlier one: <c>Suspended</c> does not mean "there are no versions", it
+    /// means versioning was switched on and then off again, so old versions may well exist. rclone reads it
+    /// exactly that way — its <c>purge</c> then lists <c>?versions</c>, gets the <c>NotImplemented</c> psps
+    /// owes it (there is no versioning to list), and abandons the purge after three attempts. A bucket that
+    /// never had versioning is the truth here and it is what every client already knows how to
+    /// read.</para></summary>
     public async Task GetBucketVersioningAsync(S3Context ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
@@ -42,7 +47,6 @@ public sealed class MiscHandlers(NamespaceService names)
             writer =>
             {
                 writer.WriteStartElement("VersioningConfiguration", S3Xml.Ns);
-                S3Xml.Element(writer, "Status", "Suspended");
                 writer.WriteEndElement();
             },
             ct: ctx.Ct).ConfigureAwait(false);
@@ -50,8 +54,8 @@ public sealed class MiscHandlers(NamespaceService names)
 
     /// <summary>Accepted and discarded. Ruling: enabling versioning is <em>not</em> refused, because a tool
     /// that turns it on as a matter of course (Cyberduck offers it on bucket creation) would otherwise fail
-    /// a bucket it is about to use perfectly well. The subsequent <c>GetBucketVersioning</c> reports
-    /// <c>Suspended</c>, so a client that checks is never misled about what it got.</summary>
+    /// a bucket it is about to use perfectly well. The subsequent <c>GetBucketVersioning</c> still reports a
+    /// bucket with no versioning, so a client that checks is never misled about what it got.</summary>
     public async Task PutBucketVersioningAsync(S3Context ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);

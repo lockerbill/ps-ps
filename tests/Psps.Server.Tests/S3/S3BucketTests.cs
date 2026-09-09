@@ -1,5 +1,6 @@
 using System.Net;
 using Amazon.S3;
+using Amazon.S3.Model;
 using FluentAssertions;
 using Psps.Core.Domain;
 using Psps.Server.Tests.Support;
@@ -148,6 +149,39 @@ public sealed class S3BucketTests : IAsyncLifetime
         var error = await Assert.ThrowsAsync<AmazonS3Exception>(() => _s3.DeleteBucketAsync("full-one", ct));
         error.StatusCode.Should().Be(HttpStatusCode.Conflict);
         error.ErrorCode.Should().Be("BucketNotEmpty");
+    }
+
+    /// <summary>"Empty" is measured in objects, not in nodes (FS §14.1). A client that uploads
+    /// <c>tree/sub/a.txt</c> creates two folder nodes it never asked for and cannot delete — a marker delete
+    /// leaves the prefix alone while keys are under it — so if those counted, no bucket a client had ever
+    /// written to could be removed again. This is what <c>aws s3 rb --force</c> and <c>rclone purge</c> do:
+    /// delete everything listed, then the bucket.</summary>
+    [Fact]
+    public async Task DeleteBucket_ignores_the_folder_nodes_an_upload_left_behind()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await _s3.PutBucketAsync("emptied", ct);
+        await _s3.PutObjectAsync(
+            new PutObjectRequest
+            {
+                BucketName = "emptied",
+                Key = "tree/sub/a.txt",
+                InputStream = new MemoryStream("hello"u8.ToArray()),
+            },
+            ct);
+
+        var stillFull = await Assert.ThrowsAsync<AmazonS3Exception>(() => _s3.DeleteBucketAsync("emptied", ct));
+        stillFull.ErrorCode.Should().Be("BucketNotEmpty");
+
+        await _s3.DeleteObjectAsync("emptied", "tree/sub/a.txt", ct);
+
+        // Only the two folder nodes are left, and they go with the volume.
+        var deleted = await _s3.DeleteBucketAsync("emptied", ct);
+        deleted.HttpStatusCode.Should().Be(HttpStatusCode.NoContent);
+
+        using var rest = _factory.CreateClient();
+        using var gone = await rest.GetAsync(HttpExtensions.StatUri("/emptied"), ct);
+        gone.StatusCode.Should().Be(HttpStatusCode.NotFound);
     }
 
     [Fact]
