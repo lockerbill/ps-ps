@@ -301,47 +301,60 @@ public sealed class S3ResilienceTests
     /// the permit — otherwise a single throttled request would stall every other request on the partition for
     /// the whole retry ladder, which is exactly what M5's long-lived GetObject streams cannot afford.
     ///
-    /// <para>Proved with gates rather than a stopwatch: the retrying call's SECOND attempt blocks until the
-    /// test lets it go, so it cannot finish first, and the limiter's queue is FIFO — so "the second caller
-    /// completed while the first is still unfinished" is a fact about the pipeline's shape, not about how
-    /// long Polly's jittered backoff happened to be.</para></summary>
+    /// <para>Proved by the pipeline itself rather than by timing. The retried call fails EVERY attempt until
+    /// the second caller has actually been served — the delegate looks at a flag the second caller's own
+    /// delegate sets — so the assertion never depends on a <c>Task.Run</c> having reached the limiter before
+    /// some other step: whichever attempt takes the freed permit, it gives it straight back, and the
+    /// retrying call cannot succeed until the other one has gone through. With the retry INSIDE the limiter
+    /// the other caller is never admitted, the ladder runs out, and the test FAILS (it does not hang: the
+    /// attempts are bounded and the retried call then throws).</para></summary>
     [Fact]
     public async Task A_retrying_call_releases_the_concurrency_permit_between_attempts()
     {
+        const int MaxAttempts = 15;
+
         var retriedPath = ProviderPath.Parse("dir/retried.bin");
         var firstAttemptReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFirstAttempt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseSecondAttempt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var otherServed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var attempts = 0;
+        var retryingWasUnfinished = false;
+        Task<ObjectInfo?>? retrying = null;
 
         var client = Substitute.For<IAmazonS3>();
         client.GetObjectMetadataAsync(Arg.Any<GetObjectMetadataRequest>(), Arg.Any<CancellationToken>())
             .Returns<Task<GetObjectMetadataResponse>>(call =>
                 call.Arg<GetObjectMetadataRequest>().Key.EndsWith("retried.bin", StringComparison.Ordinal)
                     ? RetriedAsync()
-                    : Task.FromResult(Head(size: 3)));
+                    : OtherAsync());
 
-        // One permit, so the second caller can only run if the first one gave its permit up.
+        // One permit, so the second caller can only ever run if the first one gave its permit up. The delays
+        // are the window it has to arrive in — every one of them is time the retrying call spends holding
+        // nothing at all, which is the property under test.
         var options = new S3ResilienceOptions(
-            MaxAttempts: 3, TimeSpan.Zero, TimeSpan.Zero, ConcurrencyLimit: 1, BreakerFailures: 1000, S3ErrorMappingTests.MinBreakDuration);
+            MaxAttempts,
+            TimeSpan.FromMilliseconds(10),
+            TimeSpan.FromMilliseconds(200),
+            ConcurrencyLimit: 1,
+            BreakerFailures: 1000,
+            S3ErrorMappingTests.MinBreakDuration);
         await using var adapter = S3ErrorMappingTests.Adapter(client, options);
 
-        var retrying = Task.Run(() => adapter.StatAsync(retriedPath, CancellationToken.None));
+        retrying = Task.Run(() => adapter.StatAsync(retriedPath, CancellationToken.None));
         await firstAttemptReached.Task;
 
-        // Queued behind the permit the first attempt is holding, so the pipeline — not the test's timing —
-        // decides when it gets in.
+        // Queued behind the permit the first attempt is holding — or on its way there; the retried delegate
+        // above waits for it either way.
         var other = Task.Run(() => adapter.StatAsync(Path, CancellationToken.None));
         releaseFirstAttempt.SetResult();
 
         var admitted = await Task.WhenAny(other, Task.Delay(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
         admitted.Should().BeSameAs(other, "the retrying call released its permit when its attempt failed");
         (await other)!.Size.Should().Be(3);
-        retrying.IsCompleted.Should().BeFalse("the retrying call is still held inside its second attempt");
 
-        releaseSecondAttempt.SetResult();
+        retryingWasUnfinished.Should().BeTrue("the second caller was served while the first was still retrying");
         (await retrying)!.Size.Should().Be(9);
-        attempts.Should().Be(2);
+        Volatile.Read(ref attempts).Should().BeGreaterThan(1).And.BeLessThan(MaxAttempts);
 
         async Task<GetObjectMetadataResponse> RetriedAsync()
         {
@@ -352,8 +365,22 @@ public sealed class S3ResilienceTests
                 throw S3ErrorMappingTests.S3Failure("SlowDown", 503);
             }
 
-            await releaseSecondAttempt.Task.ConfigureAwait(false);
+            // Never block while holding the permit: until the other caller has been served, this attempt
+            // fails and hands the permit straight back, which is precisely what the pipeline's shape is
+            // supposed to make possible.
+            if (!otherServed.Task.IsCompleted)
+            {
+                throw S3ErrorMappingTests.S3Failure("SlowDown", 503);
+            }
+
             return Head(size: 9);
+        }
+
+        Task<GetObjectMetadataResponse> OtherAsync()
+        {
+            retryingWasUnfinished = retrying is { IsCompleted: false };
+            otherServed.TrySetResult();
+            return Task.FromResult(Head(size: 3));
         }
     }
 
