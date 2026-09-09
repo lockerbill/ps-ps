@@ -283,6 +283,161 @@ public sealed class S3MiscTests : IAsyncLifetime
         read.Tagging.Should().ContainSingle(t => t.Key == "b" && t.Value == "2");
     }
 
+    /// <summary>I4: the tags a client sets must not depend on how big its file is. A
+    /// <c>CreateMultipartUpload</c> carrying <c>x-amz-tagging</c> stores exactly what a <c>PutObject</c>
+    /// carrying it would — silently dropping them meant the same request kept its tags under the client's
+    /// multipart cutoff and lost them above it, with a 200 either way.</summary>
+    [Fact]
+    public async Task CreateMultipartUpload_stores_the_tags_the_x_amz_tagging_header_carries()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        var created = await _s3.InitiateMultipartUploadAsync(
+            new InitiateMultipartUploadRequest
+            {
+                BucketName = "photos",
+                Key = "tagged-multi.bin",
+                TagSet = [new Tag { Key = "a", Value = "1" }, new Tag { Key = "b", Value = "2" }],
+            },
+            ct);
+
+        var part = await _s3.UploadPartAsync(
+            new UploadPartRequest
+            {
+                BucketName = "photos",
+                Key = "tagged-multi.bin",
+                UploadId = created.UploadId,
+                PartNumber = 1,
+                InputStream = new MemoryStream("multipart body"u8.ToArray()),
+                PartSize = 14,
+            },
+            ct);
+
+        await _s3.CompleteMultipartUploadAsync(
+            new CompleteMultipartUploadRequest
+            {
+                BucketName = "photos",
+                Key = "tagged-multi.bin",
+                UploadId = created.UploadId,
+                PartETags = [new PartETag(1, part.ETag)],
+            },
+            ct);
+
+        var read = await _s3.GetObjectTaggingAsync(
+            new GetObjectTaggingRequest { BucketName = "photos", Key = "tagged-multi.bin" }, ct);
+
+        read.Tagging.Should().HaveCount(2);
+        read.Tagging.Should().ContainSingle(t => t.Key == "a" && t.Value == "1");
+        read.Tagging.Should().ContainSingle(t => t.Key == "b" && t.Value == "2");
+    }
+
+    /// <summary>I4: the two directives are independent on S3, so replacing the metadata says nothing about
+    /// the tags — with no <c>x-amz-tagging-directive</c> the copy is a tag COPY however the metadata was
+    /// handled.</summary>
+    [Fact]
+    public async Task CopyObject_with_metadata_REPLACE_keeps_the_source_tags()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await _s3.PutObjectAsync(
+            new PutObjectRequest
+            {
+                BucketName = "photos",
+                Key = "tag-src.txt",
+                ContentBody = "hello",
+                TagSet = [new Tag { Key = "keep", Value = "me" }],
+            },
+            ct);
+
+        await _s3.CopyObjectAsync(
+            new CopyObjectRequest
+            {
+                SourceBucket = "photos",
+                SourceKey = "tag-src.txt",
+                DestinationBucket = "photos",
+                DestinationKey = "tag-copy-meta.txt",
+                MetadataDirective = S3MetadataDirective.REPLACE,
+                Metadata = { ["colour"] = "green" },
+            },
+            ct);
+
+        var read = await _s3.GetObjectTaggingAsync(
+            new GetObjectTaggingRequest { BucketName = "photos", Key = "tag-copy-meta.txt" }, ct);
+        read.Tagging.Should().ContainSingle(t => t.Key == "keep" && t.Value == "me");
+
+        var head = await _s3.GetObjectMetadataAsync(
+            new GetObjectMetadataRequest { BucketName = "photos", Key = "tag-copy-meta.txt" }, ct);
+        head.Metadata["colour"].Should().Be("green");
+    }
+
+    [Fact]
+    public async Task CopyObject_with_a_REPLACE_tagging_directive_takes_the_requests_tags()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await _s3.PutObjectAsync(
+            new PutObjectRequest
+            {
+                BucketName = "photos",
+                Key = "tag-src2.txt",
+                ContentBody = "hello",
+                TagSet = [new Tag { Key = "old", Value = "1" }],
+            },
+            ct);
+
+        await _s3.CopyObjectAsync(
+            new CopyObjectRequest
+            {
+                SourceBucket = "photos",
+                SourceKey = "tag-src2.txt",
+                DestinationBucket = "photos",
+                DestinationKey = "tag-copy-replaced.txt",
+                TaggingDirective = TaggingDirective.REPLACE,
+                TagSet = [new Tag { Key = "new", Value = "2" }],
+            },
+            ct);
+
+        var read = await _s3.GetObjectTaggingAsync(
+            new GetObjectTaggingRequest { BucketName = "photos", Key = "tag-copy-replaced.txt" }, ct);
+
+        read.Tagging.Should().ContainSingle();
+        read.Tagging.Should().ContainSingle(t => t.Key == "new" && t.Value == "2");
+    }
+
+    /// <summary>A <c>REPLACE</c> with no <c>x-amz-tagging</c> at all clears the tag set, exactly as a
+    /// metadata <c>REPLACE</c> with no <c>x-amz-meta-*</c> clears the metadata.</summary>
+    [Fact]
+    public async Task CopyObject_with_a_REPLACE_tagging_directive_and_no_tags_clears_them()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await _s3.PutObjectAsync(
+            new PutObjectRequest
+            {
+                BucketName = "photos",
+                Key = "tag-src3.txt",
+                ContentBody = "hello",
+                TagSet = [new Tag { Key = "old", Value = "1" }],
+            },
+            ct);
+
+        await _s3.CopyObjectAsync(
+            new CopyObjectRequest
+            {
+                SourceBucket = "photos",
+                SourceKey = "tag-src3.txt",
+                DestinationBucket = "photos",
+                DestinationKey = "tag-copy-cleared.txt",
+                TaggingDirective = TaggingDirective.REPLACE,
+            },
+            ct);
+
+        var read = await _s3.GetObjectTaggingAsync(
+            new GetObjectTaggingRequest { BucketName = "photos", Key = "tag-copy-cleared.txt" }, ct);
+
+        (read.Tagging ?? []).Should().BeEmpty();
+    }
+
     [Fact]
     public async Task Tagging_a_key_that_is_not_there_is_NoSuchKey()
     {

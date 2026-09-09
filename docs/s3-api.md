@@ -184,9 +184,16 @@ Tolerated no-ops, so that tools which call them do not fail:
 | `GetBucketLogging`, `GetBucketNotification` | `200` — the empty document S3 returns. |
 
 Tagging is real, not a no-op: `PutObjectTagging`, `GetObjectTagging` and `DeleteObjectTagging` work, as do
-the bucket equivalents, and `PutObject` honours an `x-amz-tagging` header. Tags are kept alongside the
-object's metadata (at most 10 per object, key ≤ 128 and value ≤ 256 characters). They are *not* visible as
-`x-amz-meta-*` headers — they are their own thing, exactly as on S3.
+the bucket equivalents, and both `PutObject` and `CreateMultipartUpload` honour an `x-amz-tagging` header —
+so an object keeps the tags you set on it whether or not your client decided it was big enough for a
+multipart upload. Tags are kept alongside the object's metadata (at most 10 per object, key ≤ 128 and value
+≤ 256 characters). They are *not* visible as `x-amz-meta-*` headers — they are their own thing, exactly as
+on S3.
+
+On `CopyObject` the tag set follows `x-amz-tagging-directive`, which is independent of
+`x-amz-metadata-directive`: without it (or with `COPY`) the copy keeps the source's tags even when the
+metadata is replaced, and with `REPLACE` it takes the tags from this request's `x-amz-tagging` — or clears
+them when there is none.
 
 ### Directory markers
 

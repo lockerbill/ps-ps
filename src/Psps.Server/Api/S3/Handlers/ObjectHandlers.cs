@@ -132,7 +132,11 @@ public sealed class ObjectHandlers(
     /// <summary>Server-side copy. <c>x-amz-metadata-directive: COPY</c> (the default) carries the source's
     /// content type and metadata over; <c>REPLACE</c> takes them from this request instead and nothing from
     /// the source. A copy onto the object's own key is only legal with <c>REPLACE</c>, and then it is a pure
-    /// metadata update — the bytes at the provider are already exactly right.</summary>
+    /// metadata update — the bytes at the provider are already exactly right.
+    ///
+    /// <para>Tags follow their own directive, <c>x-amz-tagging-directive</c>, and the two are independent:
+    /// the destination keeps the source's tag set unless that header says <c>REPLACE</c>, whatever the
+    /// metadata directive is.</para></summary>
     public async Task CopyObjectAsync(S3Context ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
@@ -174,9 +178,32 @@ public sealed class ObjectHandlers(
                 ctx.Resource);
         }
 
+        var sourceMeta = S3Metadata.Deserialize(source.Node.UserMetaJson);
+
         var meta = replace
             ? ReplacementMeta(ctx)
-            : new NodeMeta(null, null, S3Metadata.Deserialize(source.Node.UserMetaJson));
+            : new NodeMeta(null, null, sourceMeta);
+
+        // The two directives are independent, as they are on S3: x-amz-metadata-directive says nothing about
+        // the tags, so a metadata REPLACE still carries the source's tag set over. Only
+        // x-amz-tagging-directive: REPLACE changes it, to this request's x-amz-tagging — or, with no such
+        // header, to nothing at all, the same way a metadata REPLACE with no x-amz-meta-* clears metadata.
+        var replaceTags = TaggingDirective(ctx);
+        IReadOnlyList<KeyValuePair<string, string>> tags;
+        if (replaceTags)
+        {
+            tags = S3Tags.Decode(ctx.Request.Headers[S3Tags.Header].ToString());
+            S3Tags.Validate(tags, ctx.Resource);
+        }
+        else
+        {
+            tags = S3Tags.Read(sourceMeta);
+        }
+
+        if (replaceTags || tags.Count > 0)
+        {
+            meta = meta with { UserMeta = S3Tags.Apply(meta.UserMeta, tags).UserMeta };
+        }
 
         NodeInfo result;
         if (self)
@@ -671,6 +698,28 @@ public sealed class ObjectHandlers(
 
         throw new S3Exception(
             400, "InvalidArgument", "The metadata directive specified is invalid.", ctx.Resource);
+    }
+
+    /// <summary>True for a <c>x-amz-tagging-directive: REPLACE</c>, false for <c>COPY</c> or an absent
+    /// header — which is the S3 default and means the destination keeps the SOURCE's tags, whatever
+    /// <c>x-amz-metadata-directive</c> says. Anything else is refused rather than read as <c>COPY</c>,
+    /// exactly as <see cref="MetadataDirective"/> does.</summary>
+    private static bool TaggingDirective(S3Context ctx)
+    {
+        var directive = ctx.Request.Headers["x-amz-tagging-directive"].ToString();
+
+        if (string.IsNullOrEmpty(directive) || string.Equals(directive, "COPY", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (string.Equals(directive, "REPLACE", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        throw new S3Exception(
+            400, "InvalidArgument", "The tagging directive specified is invalid.", ctx.Resource);
     }
 
     /// <summary>The metadata a <c>REPLACE</c> writes. The set is never null, so a <c>REPLACE</c> carrying no

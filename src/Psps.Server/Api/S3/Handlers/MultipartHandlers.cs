@@ -50,7 +50,11 @@ public sealed class MultipartHandlers(NamespaceService names, UploadSessionServi
         await RequireBucketAsync(ctx).ConfigureAwait(false);
 
         var path = KeyPath(ctx);
-        var meta = S3Metadata.Read(ctx.Request, ctx.Resource);
+
+        // Tags fold in exactly as they do on PutObject: an x-amz-tagging on the create belongs to the object
+        // the session will produce, and dropping it here would mean the same request kept its tags for a
+        // small file and lost them for a large one.
+        var meta = S3Tags.WithRequestTags(S3Metadata.Read(ctx.Request, ctx.Resource), ctx.Request, ctx.Resource);
 
         var status = await sessions.BeginAsync(
             new BeginUploadRequest(
