@@ -6,8 +6,13 @@ using System.Text.Json;
 using Amazon.S3;
 using Amazon.S3.Model;
 using FluentAssertions;
+using Psps.Adapters.Contract.Fakes;
 using Psps.Core.Domain;
 using Psps.Server.Tests.Support;
+
+// Not a whole using: Psps.Core.Abstractions.Storage.ByteRange would collide with Amazon.S3.Model.ByteRange,
+// which the range tests here use.
+using StorageUnavailableException = Psps.Core.Abstractions.Storage.StorageUnavailableException;
 
 namespace Psps.Server.Tests.S3;
 
@@ -183,6 +188,65 @@ public sealed class S3ObjectTests : IAsyncLifetime
         head.Headers.ContentType.Should().Be("binary/octet-stream");
     }
 
+    /// <summary>A body whose length nobody declared is 411 before anything else happens — including before
+    /// the key's trailing slash is looked at. Reading it as a folder marker would create the folder and
+    /// silently discard whatever the client was streaming.</summary>
+    [Fact]
+    public async Task A_lengthless_put_of_a_folder_marker_is_MissingContentLength()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        using var raw = _factory.CreateClient(token: "");
+        using var response = await SendLengthlessPutAsync(raw, "/objects/no-length/", ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.LengthRequired);
+        (await ErrorCodeAsync(response, ct)).Should().Be("MissingContentLength");
+        await AssertAbsentAsync("/objects/no-length", ct);
+    }
+
+    /// <summary>And 411 before the bucket is looked up, so a client that forgot the header is told what is
+    /// actually wrong with its request rather than being sent to create a bucket it already has.</summary>
+    [Fact]
+    public async Task A_lengthless_put_into_a_missing_bucket_is_MissingContentLength()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        using var raw = _factory.CreateClient(token: "");
+        using var response = await SendLengthlessPutAsync(raw, "/no-such-bucket/a.bin", ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.LengthRequired);
+        (await ErrorCodeAsync(response, ct)).Should().Be("MissingContentLength");
+    }
+
+    /// <summary>S3's conditional write: <c>If-None-Match: *</c> means "create it only if it is not there",
+    /// which Core spells <c>FailIfExists</c>.</summary>
+    [Fact]
+    public async Task If_none_match_star_on_a_key_that_exists_is_PreconditionFailed()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var body = "first writer wins"u8.ToArray();
+        await PutAsync("only-once.bin", body);
+
+        using var raw = _factory.CreateClient(token: "");
+        using var request = SignedPut("/objects/only-once.bin", body, ("If-None-Match", "*"));
+        using var response = await raw.SendAsync(request, ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.PreconditionFailed);
+        (await ErrorCodeAsync(response, ct)).Should().Be("PreconditionFailed");
+    }
+
+    [Fact]
+    public async Task If_none_match_star_on_a_key_that_is_free_writes_it()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        using var raw = _factory.CreateClient(token: "");
+        using var request = SignedPut("/objects/first-time.bin", "new"u8.ToArray(), ("If-None-Match", "*"));
+        using var response = await raw.SendAsync(request, ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
     [Fact]
     public async Task PutObject_of_a_key_ending_in_a_slash_creates_a_folder()
     {
@@ -275,23 +339,12 @@ public sealed class S3ObjectTests : IAsyncLifetime
         using var raw = _factory.CreateClient(token: "");
         using var request = S3ChunkedRequest.Tampered(_factory, "/objects/chunked.bin", _accessKeyId, _secret);
 
-        HttpResponseMessage? response = null;
-        try
-        {
-            response = await raw.SendAsync(request, ct);
-        }
-        catch (HttpRequestException)
-        {
-            // An aborted connection is the only other honest answer; it must not be what happens here,
-            // because nothing has been written yet — but a reset is never a stored object either.
-        }
+        using var response = await raw.SendAsync(request, ct);
 
-        if (response is not null)
-        {
-            response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
-            (await ErrorCodeAsync(response, ct)).Should().Be("SignatureDoesNotMatch");
-            response.Dispose();
-        }
+        // Unconditionally: the failure is raised while UploadService.PutAsync is reading the body, long
+        // before a response header is written, so the client must get a real 403 XML body and never a reset.
+        response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await ErrorCodeAsync(response, ct)).Should().Be("SignatureDoesNotMatch");
 
         await AssertAbsentAsync("/objects/chunked.bin", ct);
     }
@@ -393,6 +446,78 @@ public sealed class S3ObjectTests : IAsyncLifetime
             () => _s3.GetObjectAsync("nowhere", "gone.bin", ct));
         missingBucket.StatusCode.Should().Be(HttpStatusCode.NotFound);
         missingBucket.ErrorCode.Should().Be("NoSuchBucket");
+    }
+
+    /// <summary>A read that dies at the provider must not carry the headers of the read that did not happen.
+    /// <c>S3ErrorWriter</c> only overwrites the status, the <c>Content-Type</c> and the
+    /// <c>Content-Length</c>, so an <c>ETag</c>, a <c>Content-Range</c> or the object's whole metadata set
+    /// written before <c>OpenAsync</c> would ride out on the 503 and tell the client the read succeeded.
+    /// Its own factory: the faulty provider has to be registered before the host is built.</summary>
+    [Fact]
+    public async Task GetObject_from_a_down_partition_answers_503_with_none_of_the_object_headers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const string PartitionName = "s3-faulty-read";
+
+        // Reset first: the control registry is process-wide, and creating the partition runs a health check
+        // and a root EnsureFolder through the very adapter this fact is about to break.
+        FaultyAdapterControl.Reset(PartitionName);
+
+        await using var factory = await PspsFactory.CreateAsync(o =>
+        {
+            o.UseKestrel = true;
+            o.RegisterFaultyLocalFs = true;
+
+            // Pin the scheduled sweep past the life of this fact, the way FallbackTests and HealthTests do:
+            // a check landing mid-fact would move the partition to Unreachable on its own and the 503 would
+            // then be the health gate's rather than the read's.
+            o.ExtraConfig["Health:Interval"] = "12:00:00";
+        });
+
+        try
+        {
+            await factory.AddPartitionAsync(PartitionName, "localfs-faulty");
+            var (keyId, secret) = await factory.CreateS3CredentialAsync(ApiScope.Rw);
+            using var s3 = S3TestClient.Create(factory, keyId, secret);
+            await s3.PutBucketAsync(Bucket, ct);
+
+            var put = new PutObjectRequest
+            {
+                BucketName = Bucket,
+                Key = "unreadable.bin",
+                InputStream = new MemoryStream(RandomBytes(4096)),
+            };
+            put.Metadata.Add("psps-partition", PartitionName);
+            put.Metadata.Add("foo", "bar");
+            await s3.PutObjectAsync(put, ct);
+
+            FaultyAdapterControl.For(PartitionName).FaultInjector = (op, _) =>
+                string.Equals(op, FaultyAdapter.OpRead, StringComparison.Ordinal)
+                    ? new StorageUnavailableException("localfs-faulty", "the account is not reachable")
+                    : null;
+
+            using var raw = factory.CreateClient(token: "");
+
+            // A ranged GET, so that Content-Range is among the headers that must not appear either.
+            using var request = S3TestClient.Signed(factory, HttpMethod.Get, "/objects/unreadable.bin", keyId, secret);
+            request.Headers.TryAddWithoutValidation("Range", "bytes=0-99");
+            using var response = await raw.SendAsync(request, ct);
+
+            response.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+            (await ErrorCodeAsync(response, ct)).Should().Be("ServiceUnavailable");
+
+            response.Headers.ETag.Should().BeNull();
+            response.Headers.AcceptRanges.Should().BeEmpty();
+            response.Headers.Should().NotContain(
+                h => h.Key.StartsWith("x-amz-meta-", StringComparison.OrdinalIgnoreCase),
+                "the object's metadata is part of a successful read and of nothing else");
+            response.Content.Headers.ContentRange.Should().BeNull();
+            response.Content.Headers.LastModified.Should().BeNull();
+        }
+        finally
+        {
+            FaultyAdapterControl.Reset(PartitionName);
+        }
     }
 
     /// <summary>Presigned download links carry the name and type a browser should save the file under.</summary>
@@ -637,6 +762,32 @@ public sealed class S3ObjectTests : IAsyncLifetime
         (await ErrorCodeAsync(response, ct)).Should().Be("MalformedXML");
     }
 
+    /// <summary>The other bound on the delete document: a body under the key limit but over the reader's
+    /// character limit is refused by the reader itself, so one enormous key can never be buffered whole.
+    /// </summary>
+    [Fact]
+    public async Task DeleteObjects_with_a_document_over_a_mebibyte_is_MalformedXML()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        var body = Encoding.UTF8.GetBytes(
+            $"<Delete><Object><Key>{new string('k', 2 * 1024 * 1024)}</Key></Object></Delete>");
+
+        using var raw = _factory.CreateClient(token: "");
+        using var request = S3TestClient.Signed(
+            _factory,
+            HttpMethod.Post,
+            "/objects?delete",
+            _accessKeyId,
+            _secret,
+            payloadHash: Convert.ToHexStringLower(SHA256.HashData(body)));
+        request.Content = new ByteArrayContent(body);
+        using var response = await raw.SendAsync(request, ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await ErrorCodeAsync(response, ct)).Should().Be("MalformedXML");
+    }
+
     // ---------------------------------------------------------------- helpers
 
     private Task<PutObjectResponse> PutAsync(string key, byte[] body, Action<PutObjectRequest>? configure = null)
@@ -672,6 +823,22 @@ public sealed class S3ObjectTests : IAsyncLifetime
         }
 
         return request;
+    }
+
+    /// <summary>A signed PUT that declares no length at all: <c>Transfer-Encoding: chunked</c> is what
+    /// HttpClient sends for a content of unknown length, which is exactly the shape the 411 guards.</summary>
+    private async Task<HttpResponseMessage> SendLengthlessPutAsync(
+        HttpClient client,
+        string target,
+        CancellationToken ct)
+    {
+        using var request = S3TestClient.Signed(
+            _factory, HttpMethod.Put, target, _accessKeyId, _secret, payloadHash: S3TestClient.EmptySha256);
+
+        request.Content = new StreamContent(new MemoryStream([]));
+        request.Headers.TransferEncodingChunked = true;
+
+        return await client.SendAsync(request, ct);
     }
 
     private async Task<HttpResponseMessage> SendSignedAsync(

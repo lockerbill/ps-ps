@@ -34,6 +34,13 @@ public static class S3Metadata
 
     public const int MaxTotalBytes = 2048;
 
+    /// <summary>The epoch second below which a bare number is not believed to be one (1973-03-03). Without a
+    /// floor, <c>x-amz-meta-mtime: 2023</c> — a year, written by a tool that thinks the field is a date —
+    /// would be read as 33 minutes past the epoch and stamped on the object as its modification time, which
+    /// is both wrong and silent. The cost is that a genuine timestamp inside the first three years of the
+    /// epoch is refused; nothing psps can store was modified in 1970.</summary>
+    public const long MinPlausibleEpochSeconds = 100_000_000;
+
     private const string HeaderPrefix = "x-amz-meta-";
 
     /// <summary>Everything about the object that is not its bytes, read off the request: the
@@ -88,8 +95,9 @@ public static class S3Metadata
     }
 
     /// <summary>rclone's <c>mtime</c>: unix seconds with an optional fraction, with RFC 3339 accepted as
-    /// well because other tools write that. Anything unreadable is null — the object still arrives and the
-    /// value is still echoed back, it just does not move the node's clock.</summary>
+    /// well because other tools write that. Anything unreadable — or a bare number too small to be a
+    /// believable epoch second (<see cref="MinPlausibleEpochSeconds"/>) — is null: the object still arrives
+    /// and the value is still stored and echoed back, it just does not move the node's clock.</summary>
     public static DateTimeOffset? ParseMtime(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -103,13 +111,24 @@ public static class S3Metadata
                 CultureInfo.InvariantCulture,
                 out var seconds))
         {
-            // Decimal rather than double: a fractional unix second in double loses the sub-millisecond
-            // digits rclone can write, and the value has to round-trip.
-            var ticks = seconds * TimeSpan.TicksPerSecond;
-            if (ticks < long.MinValue || ticks > long.MaxValue)
+            // A number is unambiguously the epoch form, so it is never re-tried as a date: "2023" is either
+            // an implausible epoch second or a year, and guessing which would be worse than refusing it.
+            if (seconds < MinPlausibleEpochSeconds)
             {
                 return null;
             }
+
+            // The ceiling is checked before the multiply, not after: decimal holds numbers far larger than
+            // a tick count, so scaling one of those up by 10^7 throws OverflowException rather than
+            // producing a value to compare, and a header is not worth a 500.
+            if (seconds > long.MaxValue / TimeSpan.TicksPerSecond)
+            {
+                return null;
+            }
+
+            // Decimal rather than double: a fractional unix second in double loses the sub-millisecond
+            // digits rclone can write, and the value has to round-trip.
+            var ticks = seconds * TimeSpan.TicksPerSecond;
 
             try
             {

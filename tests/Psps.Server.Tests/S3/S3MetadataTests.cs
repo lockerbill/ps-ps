@@ -50,6 +50,42 @@ public sealed class S3MetadataTests
         meta.Mtime.Should().Be(new DateTimeOffset(2023, 11, 14, 22, 13, 20, TimeSpan.Zero));
     }
 
+    /// <summary>A bare number too small to be an epoch second is a year, or a mistake, and either way is not
+    /// 33 minutes past 1970 — which is what reading it as seconds would silently stamp on the object.</summary>
+    [Theory]
+    [InlineData("2023")]
+    [InlineData("0")]
+    [InlineData("-5")]
+    [InlineData("20231114")]
+    public void A_bare_number_that_cannot_be_an_epoch_second_is_refused(string value)
+    {
+        var meta = S3Metadata.Read(Request(("x-amz-meta-mtime", value)), "/b/k");
+
+        meta.Mtime.Should().BeNull();
+        meta.UserMeta!["mtime"].Should().Be(value);
+    }
+
+    /// <summary>The floor itself is 1973-03-03, and one second past it is a timestamp again.</summary>
+    [Fact]
+    public void The_first_plausible_epoch_second_still_parses()
+    {
+        S3Metadata.ParseMtime(S3Metadata.MinPlausibleEpochSeconds.ToString(CultureInfo.InvariantCulture))
+            .Should().Be(DateTimeOffset.UnixEpoch.AddSeconds(S3Metadata.MinPlausibleEpochSeconds));
+
+        S3Metadata.ParseMtime((S3Metadata.MinPlausibleEpochSeconds - 1).ToString(CultureInfo.InvariantCulture))
+            .Should().BeNull();
+    }
+
+    /// <summary>And at the other end: a number decimal can hold but a tick count cannot is null, not an
+    /// <c>OverflowException</c> thrown out of the multiply and answered as a 500.</summary>
+    [Theory]
+    [InlineData("1000000000000")]
+    [InlineData("79228162514264337593543950335")]
+    public void A_bare_number_too_large_to_be_a_tick_count_is_refused(string value)
+    {
+        S3Metadata.ParseMtime(value).Should().BeNull();
+    }
+
     /// <summary>An mtime nobody can read is not worth refusing an upload over: the object still arrives, the
     /// value is still echoed back verbatim, and the node keeps the server's own clock.</summary>
     [Fact]

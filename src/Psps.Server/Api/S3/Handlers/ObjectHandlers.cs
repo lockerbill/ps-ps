@@ -33,6 +33,11 @@ public sealed class ObjectHandlers(
 
     private const int MaxDeleteKeys = 1000;
 
+    /// <summary>1 MiB: <see cref="MaxDeleteKeys"/> keys of the 1024-byte maximum a path can be (DS §3.1),
+    /// plus room for the framing around them. A document larger than this is refused by the reader itself,
+    /// which surfaces as <c>MalformedXML</c> like any other unparseable body.</summary>
+    private const long MaxDeleteDocumentChars = 1024 * 1024;
+
     private const int CopyBufferSize = 81920;
 
     /// <summary>A single-shot upload (DS §6.1). The body is streamed to the partition placement picked, and
@@ -46,6 +51,16 @@ public sealed class ObjectHandlers(
     {
         ArgumentNullException.ThrowIfNull(ctx);
 
+        // First of all, before the bucket is looked up and before the key's shape is considered: a body whose
+        // length nobody declared cannot be stored (there is nothing to reserve and no way to tell a truncated
+        // upload from a complete one), and it cannot be waved through as a folder marker either — a chunked
+        // PUT of "dir/" with no x-amz-decoded-content-length would otherwise silently create a folder and
+        // discard whatever the client was sending.
+        if (ctx.BodyLength is not { } length)
+        {
+            throw new LengthRequiredException("You must provide the Content-Length HTTP header.");
+        }
+
         await RequireBucketAsync(ctx).ConfigureAwait(false);
 
         var path = KeyPath(ctx);
@@ -53,13 +68,8 @@ public sealed class ObjectHandlers(
 
         if (ctx.Key.EndsWith('/'))
         {
-            await PutFolderMarkerAsync(ctx, path).ConfigureAwait(false);
+            await PutFolderMarkerAsync(ctx, path, length).ConfigureAwait(false);
             return;
-        }
-
-        if (ctx.BodyLength is not { } length)
-        {
-            throw new LengthRequiredException("You must provide the Content-Length HTTP header.");
         }
 
         var expectedSha256 = ExpectedSha256(ctx);
@@ -296,9 +306,9 @@ public sealed class ObjectHandlers(
             ct: ctx.Ct).ConfigureAwait(false);
     }
 
-    private async Task PutFolderMarkerAsync(S3Context ctx, VirtualPath path)
+    private async Task PutFolderMarkerAsync(S3Context ctx, VirtualPath path, long length)
     {
-        if ((ctx.BodyLength ?? 0) != 0)
+        if (length != 0)
         {
             throw new S3Exception(
                 400,
@@ -383,24 +393,23 @@ public sealed class ObjectHandlers(
 
         var length = size == 0 ? 0 : end - start + 1;
 
-        ApplyObjectHeaders(ctx, info, etag, length);
-        if (isPartial)
-        {
-            ctx.Response.Headers.ContentRange = $"bytes {start}-{end}/{size}";
-        }
-
-        ctx.Response.StatusCode = isPartial ? StatusCodes.Status206PartialContent : StatusCodes.Status200OK;
-
-        // A folder marker has no content of its own; the headers above are the whole answer.
+        // A HEAD is answered from the index alone, and a folder marker has no content to open.
         if (HttpMethods.IsHead(ctx.Request.Method) || blob is null)
         {
+            WriteObjectHeaders(ctx, info, etag, length, isPartial, start, end, size);
             return;
         }
 
+        // The download is opened BEFORE a single response header is set. OpenAsync is what discovers that the
+        // partition is unavailable, rate-limited or broken, and S3ErrorWriter only overwrites the status, the
+        // Content-Type and the Content-Length — so headers set first would ride out on the 503/502 and tell
+        // the client the read succeeded (an ETag, a Content-Range, the object's whole metadata set).
         var range = isPartial ? new ByteRange(start, end) : (ByteRange?)null;
         var result = await downloads.OpenAsync(path, range, ctx.Ct).ConfigureAwait(false);
         await using (result.ConfigureAwait(false))
         {
+            WriteObjectHeaders(ctx, info, etag, length, isPartial, start, end, size);
+
             try
             {
                 await result.Content.CopyToAsync(ctx.Response.Body, CopyBufferSize, ctx.Ct).ConfigureAwait(false);
@@ -417,6 +426,28 @@ public sealed class ObjectHandlers(
                 ctx.Http.Abort();
             }
         }
+    }
+
+    /// <summary>Every header and the status of a successful read, in one place — called only once the answer
+    /// is certain to be that read (see <see cref="ReadAsync"/>), never before.</summary>
+    private static void WriteObjectHeaders(
+        S3Context ctx,
+        NodeInfo info,
+        string etag,
+        long length,
+        bool isPartial,
+        long start,
+        long end,
+        long size)
+    {
+        ApplyObjectHeaders(ctx, info, etag, length);
+
+        if (isPartial)
+        {
+            ctx.Response.Headers.ContentRange = $"bytes {start}-{end}/{size}";
+        }
+
+        ctx.Response.StatusCode = isPartial ? StatusCodes.Status206PartialContent : StatusCodes.Status200OK;
     }
 
     private static void ApplyObjectHeaders(S3Context ctx, NodeInfo info, string etag, long length)
@@ -485,8 +516,11 @@ public sealed class ObjectHandlers(
         }
     }
 
-    /// <summary>Parses a <c>&lt;Delete&gt;</c> document. Streamed with <see cref="XmlReader"/> and capped at
-    /// <see cref="MaxDeleteKeys"/> keys, so a hostile body cannot be turned into unbounded memory.</summary>
+    /// <summary>Parses a <c>&lt;Delete&gt;</c> document, streamed with <see cref="XmlReader"/>. Two separate
+    /// bounds keep a hostile body from becoming unbounded memory: <see cref="MaxDeleteKeys"/> caps how many
+    /// keys are collected, and <see cref="MaxDeleteDocumentChars"/> caps the document itself, which is what
+    /// stops one enormous <c>&lt;Key&gt;</c> (or a megabyte of whitespace between two of them) from ever
+    /// reaching the key counter. External entities and DTDs are refused outright.</summary>
     private static async Task<(List<string> Keys, bool Quiet)> ReadDeleteRequestAsync(S3Context ctx)
     {
         var settings = new XmlReaderSettings
@@ -496,6 +530,7 @@ public sealed class ObjectHandlers(
             IgnoreComments = true,
             IgnoreProcessingInstructions = true,
             DtdProcessing = DtdProcessing.Prohibit,
+            MaxCharactersInDocument = MaxDeleteDocumentChars,
             XmlResolver = null,
             CloseInput = false,
         };
