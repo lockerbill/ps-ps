@@ -58,7 +58,7 @@ public sealed class S3MultipartTests : IAsyncLifetime
         var ct = TestContext.Current.CancellationToken;
         var body = RandomBytes(40 * MiB);
 
-        using var transfer = new TransferUtility(_s3);
+        using var transfer = new TransferUtility(_s3, new TransferUtilityConfig { ConcurrentServiceRequests = 4 });
         using var source = new MemoryStream(body, writable: false);
         await transfer.UploadAsync(
             new TransferUtilityUploadRequest
@@ -186,6 +186,95 @@ public sealed class S3MultipartTests : IAsyncLifetime
             new ListPartsRequest { BucketName = Bucket, Key = key, UploadId = uploadId },
             TestContext.Current.CancellationToken);
         listed.Parts.Should().HaveCount(3);
+    }
+
+    /// <summary>Kestrel puts no limit on the body, so the reader has to: a single enormous <c>&lt;ETag&gt;</c>
+    /// must never become an unbounded string, however few parts the document claims to list.</summary>
+    [Fact]
+    public async Task A_complete_body_over_the_document_limit_is_MalformedXML()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (uploadId, key, _) = await ThreeTinyPartsAsync("huge-xml.bin");
+
+        var xml = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>" +
+            new string('a', 2 * MiB) + "</ETag></Part></CompleteMultipartUpload>";
+
+        var (status, body) = await SendCompleteAsync(uploadId, key, xml, ct);
+
+        status.Should().Be(HttpStatusCode.BadRequest);
+        body.Should().Contain("<Code>MalformedXML</Code>");
+    }
+
+    /// <summary>An upload id addresses one object. Quoting a real id against another key must not act on the
+    /// session and then answer with the key the request named.</summary>
+    [Fact]
+    public async Task An_upload_id_used_against_a_different_key_is_NoSuchUpload()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (uploadId, key, etags) = await ThreeTinyPartsAsync("owned.bin");
+
+        var complete = () => CompleteAsync(uploadId, "not-owned.bin", [1, 2, 3], etags);
+        var list = () => _s3.ListPartsAsync(
+            new ListPartsRequest { BucketName = Bucket, Key = "not-owned.bin", UploadId = uploadId }, ct);
+        var abort = () => _s3.AbortMultipartUploadAsync(
+            new AbortMultipartUploadRequest { BucketName = Bucket, Key = "not-owned.bin", UploadId = uploadId }, ct);
+
+        await ShouldFailAsync(complete, HttpStatusCode.NotFound, "NoSuchUpload");
+        await ShouldFailAsync(list, HttpStatusCode.NotFound, "NoSuchUpload");
+        await ShouldFailAsync(abort, HttpStatusCode.NotFound, "NoSuchUpload");
+
+        // Untouched: the session still belongs to the key it was created for.
+        var listed = await _s3.ListPartsAsync(
+            new ListPartsRequest { BucketName = Bucket, Key = key, UploadId = uploadId }, ct);
+        listed.Parts.Should().HaveCount(3);
+    }
+
+    // ---------------------------------------------------------------- the S3 part-size rules over HTTP
+
+    /// <summary>A part shorter than 5 MiB is taken when it arrives — it may legitimately be the last one —
+    /// and refused only at complete time, once a later part proves it was not. The session is left open, so
+    /// the client can replace the part or abort (DS §6.2).</summary>
+    [Fact]
+    public async Task A_short_part_before_the_last_is_EntityTooSmall_at_complete()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        var created = await _s3.InitiateMultipartUploadAsync(
+            new InitiateMultipartUploadRequest { BucketName = Bucket, Key = "short.bin" }, ct);
+
+        var first = await UploadPartAsync(created.UploadId, "short.bin", 1, RandomBytes(MiB));
+        var second = await UploadPartAsync(created.UploadId, "short.bin", 2, RandomBytes(6 * MiB));
+
+        var act = () => CompleteAsync(created.UploadId, "short.bin", [1, 2], [first.ETag, second.ETag]);
+        await ShouldFailAsync(act, HttpStatusCode.BadRequest, "EntityTooSmall");
+
+        var listed = await _s3.ListPartsAsync(
+            new ListPartsRequest { BucketName = Bucket, Key = "short.bin", UploadId = created.UploadId }, ct);
+        listed.Parts.Should().HaveCount(2);
+
+        var head = () => _s3.GetObjectMetadataAsync(Bucket, "short.bin", ct);
+        (await head.Should().ThrowAsync<AmazonS3Exception>()).Which.StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    /// <summary>The other end of the part-number range. Sent by hand because the SDK will not marshal a part
+    /// number outside 1..10000 at all. (The 5 GiB <c>EntityTooLarge</c> ceiling is covered by
+    /// <c>UploadSessionServiceS3Tests</c> with a length-only stream: putting 5 GiB on the wire to prove a
+    /// check that runs before the body is read is not worth the run time.)</summary>
+    [Fact]
+    public async Task A_part_number_past_ten_thousand_is_refused_before_the_session_is_touched()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var created = await _s3.InitiateMultipartUploadAsync(
+            new InitiateMultipartUploadRequest { BucketName = Bucket, Key = "range.bin" }, ct);
+
+        var (status, body) = await PutPartRawAsync(created.UploadId, "range.bin", 10001, RandomBytes(1024), ct);
+
+        status.Should().Be(HttpStatusCode.BadRequest);
+        body.Should().Contain("<Code>InvalidArgument</Code>");
+
+        var listed = await _s3.ListPartsAsync(
+            new ListPartsRequest { BucketName = Bucket, Key = "range.bin", UploadId = created.UploadId }, ct);
+        (listed.Parts ?? []).Should().BeEmpty();
     }
 
     // ---------------------------------------------------------------- (d) abort and listing
@@ -426,7 +515,7 @@ public sealed class S3MultipartTests : IAsyncLifetime
 
     /// <summary>A hand-written <c>CompleteMultipartUpload</c> body, for the shapes the SDK will not put on
     /// the wire. Returns the status and the raw XML rather than an <c>AmazonS3Exception</c>.</summary>
-    private async Task<(HttpStatusCode Status, string Body)> CompleteRawAsync(
+    private Task<(HttpStatusCode Status, string Body)> CompleteRawAsync(
         string uploadId, string key, (int PartNumber, string ETag)[] parts, CancellationToken ct)
     {
         var xml = new StringBuilder("<CompleteMultipartUpload>");
@@ -438,15 +527,35 @@ public sealed class S3MultipartTests : IAsyncLifetime
 
         xml.Append("</CompleteMultipartUpload>");
 
-        using var client = _factory.CreateClient(token: "");
-        using var request = S3TestClient.Signed(
-            _factory,
+        return SendCompleteAsync(uploadId, key, xml.ToString(), ct);
+    }
+
+    private Task<(HttpStatusCode Status, string Body)> SendCompleteAsync(
+        string uploadId, string key, string xml, CancellationToken ct) =>
+        SendRawAsync(
             HttpMethod.Post,
             $"/{Bucket}/{key}?uploadId={Uri.EscapeDataString(uploadId)}",
-            _accessKeyId,
-            _secret,
-            payloadHash: SigV4Parser.UnsignedPayload);
-        request.Content = new StringContent(xml.ToString(), Encoding.UTF8, "application/xml");
+            new StringContent(xml, Encoding.UTF8, "application/xml"),
+            ct);
+
+    private Task<(HttpStatusCode Status, string Body)> PutPartRawAsync(
+        string uploadId, string key, int partNumber, byte[] data, CancellationToken ct) =>
+        SendRawAsync(
+            HttpMethod.Put,
+            $"/{Bucket}/{key}?partNumber={partNumber.ToString(CultureInfo.InvariantCulture)}" +
+            $"&uploadId={Uri.EscapeDataString(uploadId)}",
+            new ByteArrayContent(data),
+            ct);
+
+    /// <summary>One hand-signed request with a body, for what the SDK refuses to send. The content is
+    /// disposed with the request.</summary>
+    private async Task<(HttpStatusCode Status, string Body)> SendRawAsync(
+        HttpMethod method, string target, HttpContent content, CancellationToken ct)
+    {
+        using var client = _factory.CreateClient(token: "");
+        using var request = S3TestClient.Signed(
+            _factory, method, target, _accessKeyId, _secret, payloadHash: SigV4Parser.UnsignedPayload);
+        request.Content = content;
 
         using var response = await client.SendAsync(request, ct);
         return (response.StatusCode, await response.Content.ReadAsStringAsync(ct));

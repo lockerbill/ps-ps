@@ -24,6 +24,13 @@ public sealed class MultipartHandlers(NamespaceService names, UploadSessionServi
     /// <summary>S3's own ceiling, and what <see cref="UploadSessionService"/> enforces per part.</summary>
     private const int MaxParts = UploadSessionService.S3MaxPartNumber;
 
+    /// <summary>1 MiB: <see cref="MaxParts"/> parts of a part number, a 32-byte hex ETag and their framing
+    /// is well under this. Kestrel puts no limit on the body, and <see cref="MaxParts"/> alone would not
+    /// stop one enormous <c>&lt;ETag&gt;</c> — or a megabyte of junk before the first <c>&lt;/Part&gt;</c> —
+    /// from becoming an unbounded string, so the reader refuses the document itself, which surfaces as
+    /// <c>MalformedXML</c> like any other unparseable body.</summary>
+    private const long MaxCompleteDocumentChars = 1024 * 1024;
+
     private const int MaxListParts = 1000;
 
     private const int MaxListUploads = 1000;
@@ -311,8 +318,12 @@ public sealed class MultipartHandlers(NamespaceService names, UploadSessionServi
     }
 
     /// <summary>The session behind this request's <c>uploadId</c>. Everything that means "this id is not
-    /// usable" — unknown, expired, torn down, or a REST session that never had one — is the same
-    /// <c>NoSuchUpload</c> to an S3 client.</summary>
+    /// usable here" — unknown, expired, torn down, a REST session that never had one, or one opened against
+    /// a different key — is the same <c>NoSuchUpload</c> to an S3 client.
+    ///
+    /// <para>The bucket and key are part of the address, not decoration: an <c>uploadId</c> is only valid
+    /// for the object it was created for, and a request that quotes the right id against the wrong key must
+    /// not act on the session and then answer with the key it asked about.</para></summary>
     private async Task<UploadStatus> LookupAsync(S3Context ctx)
     {
         var uploadId = ctx.Request.Query["uploadId"].ToString();
@@ -331,9 +342,13 @@ public sealed class MultipartHandlers(NamespaceService names, UploadSessionServi
             throw NoSuchUpload(ctx);
         }
 
-        return string.Equals(status.Kind, UploadSessionService.KindS3, StringComparison.Ordinal)
-            ? status
-            : throw NoSuchUpload(ctx);
+        if (!string.Equals(status.Kind, UploadSessionService.KindS3, StringComparison.Ordinal) ||
+            !string.Equals(status.Path.Value, KeyPath(ctx).Value, StringComparison.Ordinal))
+        {
+            throw NoSuchUpload(ctx);
+        }
+
+        return status;
     }
 
     private static S3Exception NoSuchUpload(S3Context ctx) => new(
@@ -407,6 +422,7 @@ public sealed class MultipartHandlers(NamespaceService names, UploadSessionServi
             IgnoreComments = true,
             IgnoreProcessingInstructions = true,
             DtdProcessing = DtdProcessing.Prohibit,
+            MaxCharactersInDocument = MaxCompleteDocumentChars,
             XmlResolver = null,
             CloseInput = false,
         };
