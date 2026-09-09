@@ -188,6 +188,64 @@ public sealed class UploadServiceTests
         partition.UsedBytes.Should().Be(0);
     }
 
+    /// <summary>C1: the MD5 the client declared is checked on the way in, exactly as the SHA-256 is, so a
+    /// mismatch never reaches the commit — nothing is written, nothing is deleted, and (see the overwrite
+    /// test below) whatever was already at the path is still there.</summary>
+    [Fact]
+    public async Task PutAsync_md5_mismatch_deletes_the_temp_object_and_records_nothing()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+
+        var act = () => TestSupport.UploadAsync(
+            harness, "/vol/file.txt", "hello"u8.ToArray(), expectedMd5: new string('0', 32));
+
+        await act.Should().ThrowAsync<ChecksumMismatchException>();
+        adapter.Objects.Should().BeEmpty();
+        harness.Index.Nodes.Values.Should().NotContain(n => n.Kind == NodeKind.File);
+        harness.Index.Blobs.Should().BeEmpty();
+        partition.UsedBytes.Should().Be(0);
+    }
+
+    /// <summary>C1, the case that made it critical: a rejected overwrite must leave the previous content
+    /// readable. The MD5 is verified before the commit, so the existing node keeps its blob and no provider
+    /// object is deleted.</summary>
+    [Fact]
+    public async Task PutAsync_md5_mismatch_on_an_overwrite_leaves_the_previous_object_in_place()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+
+        var first = await TestSupport.UploadAsync(harness, "/vol/file.txt", "original"u8.ToArray());
+        var blobId = first.Node.Blob!.Id;
+        var providerRef = first.Node.Blob.ProviderRef;
+
+        var act = () => TestSupport.UploadAsync(
+            harness, "/vol/file.txt", "replacement"u8.ToArray(), expectedMd5: new string('0', 32));
+
+        await act.Should().ThrowAsync<ChecksumMismatchException>();
+
+        harness.Index.Nodes[first.Node.Node.Id].BlobId.Should().Be(blobId);
+        harness.Index.Blobs.Should().ContainKey(blobId);
+        adapter.Objects.Should().ContainKey(providerRef);
+        adapter.Calls.Should().NotContain(c => c.StartsWith("delete ", StringComparison.Ordinal) && c.Contains(providerRef, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task PutAsync_matching_md5_is_committed()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        var body = "hello"u8.ToArray();
+
+        var outcome = await TestSupport.UploadAsync(
+            harness, "/vol/file.txt", body, expectedMd5: Convert.ToHexStringLower(MD5.HashData(body)));
+
+        outcome.Node.Blob!.Md5.Should().Be(Convert.ToHexStringLower(MD5.HashData(body)));
+    }
+
     [Fact]
     public async Task PutAsync_short_body_deletes_the_temp_object_and_throws_Validation()
     {

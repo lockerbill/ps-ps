@@ -66,7 +66,8 @@ public sealed class UploadService(
     }
 
     /// <summary>DS §6.1 steps 5-6 on the partition the preparer settled on: stream the body to the temp
-    /// object, hashing on the way, verify the client's expected SHA-256, then hand over to the committer.</summary>
+    /// object, hashing on the way, verify whichever digests the client declared (SHA-256, MD5), then hand
+    /// over to the committer.</summary>
     private async Task<PutOutcome> StreamAndCommitAsync(PutRequest request, Prepared prepared, CancellationToken ct)
     {
         var partition = prepared.Partition;
@@ -131,6 +132,19 @@ public sealed class UploadService(
             await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
             throw new ChecksumMismatchException(
                 $"Expected SHA-256 '{request.ExpectedSha256}' but the uploaded content hashed to '{hashing.Sha256Hex}'.");
+        }
+
+        // Both digests are checked HERE, before the commit, and for the same reason: a rejected upload must
+        // leave the path exactly as it was. Checking the MD5 after the commit — against the blob the commit
+        // produced — would mean an overwrite had already replaced the previous content by the time the
+        // client was told BadDigest, and the only way back would be to delete the key it thought it was
+        // protecting. The MD5 costs nothing here: the hashing stream computed it on the way in.
+        if (request.ExpectedMd5 is not null &&
+            !string.Equals(request.ExpectedMd5, hashing.Md5Hex, StringComparison.OrdinalIgnoreCase))
+        {
+            await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
+            throw new ChecksumMismatchException(
+                $"Expected MD5 '{request.ExpectedMd5}' but the uploaded content hashed to '{hashing.Md5Hex}'.");
         }
 
         log.LogDebug("Streamed {Bytes} bytes to {Partition} for {Path}", putResult.Size, partition.Name, request.Path);

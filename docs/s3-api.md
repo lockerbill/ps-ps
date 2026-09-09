@@ -227,7 +227,7 @@ and retention, storage classes and restore, S3 Select, and anything that bills o
   computed over the parts as you sent them.
 - **`x-amz-checksum-sha256`** on `PutObject` and `CompleteMultipartUpload` is verified against what actually
   arrived and reflected back. A mismatch is `BadDigest` and nothing is stored.
-- **`Content-MD5`** is checked the same way.
+- **`Content-MD5`** is checked the same way — against the bytes as they arrive, before anything is committed, so a `BadDigest` leaves an object you were overwriting exactly as it was.
 - **`x-amz-meta-*`** is stored on the object, 2 KiB total across all keys and values, and returned on `GET`
   and `HEAD`. Over the limit is `MetadataTooLarge`, refused before the body is read.
 - **`x-amz-meta-mtime`** is special: it is honoured as the object's modification time (unix seconds, with an

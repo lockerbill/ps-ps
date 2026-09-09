@@ -139,8 +139,8 @@ public sealed class S3ObjectTests : IAsyncLifetime
         await AssertAbsentAsync("/objects/badsha.bin", ct);
     }
 
-    /// <summary>The MD5 is checked against the blob the commit produced, so a mismatch has to undo the write
-    /// it has already made — the object must not be left behind under a key the client was told failed.</summary>
+    /// <summary>The MD5 is verified against the bytes as they arrive, BEFORE the commit, so a mismatch
+    /// never creates anything and never has anything to undo.</summary>
     [Fact]
     public async Task PutObject_with_a_wrong_content_md5_is_BadDigest_and_leaves_no_object()
     {
@@ -155,6 +155,31 @@ public sealed class S3ObjectTests : IAsyncLifetime
         response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
         (await ErrorCodeAsync(response, ct)).Should().Be("BadDigest");
         await AssertAbsentAsync("/objects/badmd5.bin", ct);
+    }
+
+    /// <summary>C1: the same rejection over an object that already exists. The client is told its request
+    /// changed nothing, so nothing may have changed — the previous content has to still be readable, byte
+    /// for byte, with its own ETag.</summary>
+    [Fact]
+    public async Task PutObject_with_a_wrong_content_md5_over_an_existing_object_leaves_it_intact()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var original = "the content the client thought it was protecting"u8.ToArray();
+        var put = await PutAsync("keepme.bin", original);
+
+        var wrong = Convert.ToBase64String(MD5.HashData("something else"u8.ToArray()));
+        using var raw = _factory.CreateClient(token: "");
+        using var request = SignedPut("/objects/keepme.bin", "replacement"u8.ToArray(), ("Content-MD5", wrong));
+        using var response = await raw.SendAsync(request, ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await ErrorCodeAsync(response, ct)).Should().Be("BadDigest");
+
+        using var got = await _s3.GetObjectAsync(Bucket, "keepme.bin", ct);
+        using var buffer = new MemoryStream();
+        await got.ResponseStream.CopyToAsync(buffer, ct);
+        buffer.ToArray().Should().Equal(original);
+        got.ETag.Should().Be(put.ETag);
     }
 
     [Fact]

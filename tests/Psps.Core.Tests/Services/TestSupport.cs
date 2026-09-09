@@ -13,7 +13,8 @@ internal static class TestSupport
         bool failIfExists = false,
         string? expectedSha256 = null,
         string? contentType = null,
-        DateTimeOffset? mtime = null)
+        DateTimeOffset? mtime = null,
+        string? expectedMd5 = null)
     {
         var request = new PutRequest(
             VirtualPath.Parse(virtualPath),
@@ -23,7 +24,9 @@ internal static class TestSupport
             mtime,
             expectedSha256,
             partitionOverride,
-            failIfExists);
+            failIfExists,
+            UserMeta: null,
+            expectedMd5);
 
         return harness.Upload.PutAsync(request, TestContext.Current.CancellationToken);
     }

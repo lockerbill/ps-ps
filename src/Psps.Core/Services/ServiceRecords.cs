@@ -12,7 +12,12 @@ public sealed record ListOptions(bool Recursive = false, string? Cursor = null, 
 public sealed record NodeInfo(Node Node, Blob? Blob, Partition? Partition);
 
 /// <summary><paramref name="UserMeta"/> is the S3 <c>x-amz-meta-*</c> set stored on the node (FS §14.3);
-/// REST leaves it null, which means "write no metadata" rather than "clear what is there".</summary>
+/// REST leaves it null, which means "write no metadata" rather than "clear what is there".
+///
+/// <para><paramref name="ExpectedSha256"/> and <paramref name="ExpectedMd5"/> are lower-case hex digests the
+/// client declared for the body (S3's <c>x-amz-checksum-sha256</c> and <c>Content-MD5</c>). Both are checked
+/// against the bytes that actually arrived BEFORE the commit, so a mismatch leaves whatever was at the path
+/// exactly as it was.</para></summary>
 public sealed record PutRequest(
     VirtualPath Path,
     Stream Content,
@@ -22,7 +27,8 @@ public sealed record PutRequest(
     string? ExpectedSha256,
     string? PartitionOverride,
     bool FailIfExists,
-    IReadOnlyDictionary<string, string>? UserMeta = null);
+    IReadOnlyDictionary<string, string>? UserMeta = null,
+    string? ExpectedMd5 = null);
 
 /// <summary><see cref="Created"/> is false when the request overwrote an existing live node (HTTP 200 vs 201).</summary>
 public sealed record PutOutcome(NodeInfo Node, bool Created);

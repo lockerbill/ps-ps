@@ -41,9 +41,9 @@ public sealed class ObjectHandlers(
     private const int CopyBufferSize = 81920;
 
     /// <summary>A single-shot upload (DS §6.1). The body is streamed to the partition placement picked, and
-    /// nothing about the request is trusted until it has been: the SHA-256 the client declared is checked by
-    /// Core against what actually arrived, and the <c>Content-MD5</c> is checked here against the blob the
-    /// commit produced.
+    /// nothing about the request is trusted until it has been: both the SHA-256 the client declared and its
+    /// <c>Content-MD5</c> are checked by Core against what actually arrived, before the commit — so a
+    /// rejected digest leaves whatever was already at the key untouched.
     ///
     /// <para>A key ending in <c>/</c> with an empty body is a directory marker (FS §14.1) and creates a
     /// folder node instead — that is how <c>aws s3 cp</c> and Cyberduck make a "folder".</para></summary>
@@ -85,7 +85,8 @@ public sealed class ObjectHandlers(
             S3Metadata.PartitionOverride(meta.UserMeta),
             // S3 spells "create only if absent" as If-None-Match: * (the conditional-write API).
             FailIfExists: ctx.Request.Headers.IfNoneMatch.Any(v => v == "*"),
-            meta.UserMeta);
+            meta.UserMeta,
+            expectedMd5);
 
         PutOutcome outcome;
         try
@@ -99,22 +100,6 @@ public sealed class ObjectHandlers(
         }
 
         var blob = outcome.Node.Blob;
-
-        if (expectedMd5 is not null && blob is not null &&
-            !string.Equals(expectedMd5, blob.Md5, StringComparison.OrdinalIgnoreCase))
-        {
-            // Ruling: the MD5 is checked AFTER the put, against the blob the commit produced, rather than by
-            // hashing the body a second time on the way in — the pipeline already computes the MD5 exactly
-            // once (DS §6.1) and re-deriving it would mean either a second pass or buffering the body. The
-            // object that did arrive is therefore removed again, so a rejected upload leaves nothing behind.
-            await DeleteBestEffortAsync(path, ctx).ConfigureAwait(false);
-
-            throw new S3Exception(
-                400,
-                "BadDigest",
-                "The Content-MD5 you specified did not match what we received.",
-                ctx.Resource);
-        }
 
         if (blob is not null)
         {
@@ -542,23 +527,6 @@ public sealed class ObjectHandlers(
         catch (ConflictException ex)
         {
             throw new S3Exception(409, "InvalidRequest", ex.Message, ctx.Resource);
-        }
-    }
-
-    private async Task DeleteBestEffortAsync(VirtualPath path, S3Context ctx)
-    {
-        try
-        {
-            await names.DeleteAsync(path, recursive: false, ctx.Ct).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            // The client is being told BadDigest either way; failing to clean up must not change that.
-            log.LogWarning(
-                ex,
-                "S3 PutObject on {S3Bucket} for request {RequestId}: could not remove the object rejected by Content-MD5",
-                ctx.Bucket,
-                ctx.RequestId);
         }
     }
 
