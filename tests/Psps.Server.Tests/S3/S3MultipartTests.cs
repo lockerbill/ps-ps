@@ -301,6 +301,35 @@ public sealed class S3MultipartTests : IAsyncLifetime
         (after.MultipartUploads ?? []).Should().NotContain(u => u.UploadId == uploadId);
     }
 
+    /// <summary>T7 / DS §6.2: the two upload surfaces are mutually invisible. A REST resumable session is
+    /// not an S3 multipart upload — it has no upload id an S3 client could use and must never appear in
+    /// <c>ListMultipartUploads</c> — and an S3 upload id is not a REST session id, so
+    /// <c>GET /v1/uploads/{id}</c> does not find it. Only a Core-level test covered this before; it is an
+    /// isolation guarantee about two HTTP surfaces, so it is worth asserting over HTTP.</summary>
+    [Fact]
+    public async Task A_REST_session_and_an_S3_upload_are_invisible_to_each_other()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var rest = _factory.CreateClient();
+
+        var restSession = await UploadsApiTests.BeginAsync(rest, $"/{Bucket}/rest-only.bin", 4 * MiB, ct);
+        var (s3UploadId, _, _) = await ThreeTinyPartsAsync("s3-only.bin");
+
+        var uploads = await _s3.ListMultipartUploadsAsync(new ListMultipartUploadsRequest { BucketName = Bucket }, ct);
+        uploads.MultipartUploads.Should().ContainSingle(u => u.UploadId == s3UploadId);
+        uploads.MultipartUploads.Should().NotContain(u => u.UploadId == restSession.UploadId);
+        uploads.MultipartUploads.Should().NotContain(u => u.Key == "rest-only.bin");
+
+        using var s3ById = await rest.GetAsync(UploadsHttp.UploadUri(s3UploadId), ct);
+        s3ById.StatusCode.Should().Be(HttpStatusCode.NotFound);
+
+        using var list = await rest.GetAsync("/v1/uploads", ct);
+        list.StatusCode.Should().Be(HttpStatusCode.OK);
+        var items = (await list.JsonAsync(ct)).GetProperty("items").EnumerateArray().ToList();
+        items.Should().Contain(i => i.GetProperty("uploadId").GetString() == restSession.UploadId);
+        items.Should().NotContain(i => i.GetProperty("uploadId").GetString() == s3UploadId);
+    }
+
     // ---------------------------------------------------------------- (e) the strict-ordering contract
 
     /// <summary>ADR-0014's S3 mapping, with the buffer switched off entirely: a part ahead of the one the

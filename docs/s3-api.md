@@ -190,6 +190,12 @@ multipart upload. Tags are kept alongside the object's metadata (at most 10 per 
 ≤ 256 characters). They are *not* visible as `x-amz-meta-*` headers — they are their own thing, exactly as
 on S3.
 
+`GetBucketTagging` on a bucket that has no tags answers an empty `TagSet` where S3 answers `404
+NoSuchTagSet` — a deliberate deviation, because every client on the conformance list treats the empty set as
+"no tags" and some treat the 404 as a broken endpoint. The tag set counts against the object's 2 KiB
+metadata budget (§7): a `PutObject` whose headers and tags together go over is `MetadataTooLarge`, and a
+`PutObjectTagging` that would push an object over is `InvalidTag`.
+
 On `CopyObject` the tag set follows `x-amz-tagging-directive`, which is independent of
 `x-amz-metadata-directive`: without it (or with `COPY`) the copy keeps the source's tags even when the
 metadata is replaced, and with `REPLACE` it takes the tags from this request's `x-amz-tagging` — or clears

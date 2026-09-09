@@ -132,6 +132,35 @@ public sealed class S3MetadataTests
         S3Metadata.Read(request, "/b/k").UserMeta.Should().ContainKey("k");
     }
 
+    /// <summary>T8/M1: the cap is over what the node ends up holding, and the encoded tag set is one of the
+    /// entries it holds. Counted from the other end, ten maximal tags are ~3.8 KiB, so leaving them out of
+    /// the sum let an object keep about three times the 2 KiB FS §14.3 publishes.</summary>
+    [Fact]
+    public void The_cap_counts_the_tag_set_the_x_amz_tagging_header_adds()
+    {
+        // "k" + value + "psps-tags" (9) + "k=v" (3) = 2049.
+        var request = Request(("x-amz-meta-k", new string('v', 2036)), ("x-amz-tagging", "k=v"));
+
+        var error = Assert.Throws<S3Exception>(
+            () => S3Tags.WithRequestTags(S3Metadata.Read(request, "/b/k"), request, "/b/k"));
+
+        error.Status.Should().Be(400);
+        error.Code.Should().Be("MetadataTooLarge");
+        error.Resource.Should().Be("/b/k");
+    }
+
+    [Fact]
+    public void Exactly_two_kibibytes_including_the_tag_set_is_accepted()
+    {
+        // One byte less: 1 + 2035 + 9 + 3 = 2048.
+        var request = Request(("x-amz-meta-k", new string('v', 2035)), ("x-amz-tagging", "k=v"));
+
+        var meta = S3Tags.WithRequestTags(S3Metadata.Read(request, "/b/k"), request, "/b/k");
+
+        S3Metadata.TotalBytes(meta.UserMeta).Should().Be(S3Metadata.MaxTotalBytes);
+        S3Tags.Read(meta.UserMeta).Should().ContainSingle(t => t.Key == "k" && t.Value == "v");
+    }
+
     [Fact]
     public void No_metadata_headers_leave_the_set_null()
     {

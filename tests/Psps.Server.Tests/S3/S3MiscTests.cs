@@ -438,6 +438,41 @@ public sealed class S3MiscTests : IAsyncLifetime
         (read.Tagging ?? []).Should().BeEmpty();
     }
 
+    /// <summary>T8/M1: <c>PutObjectTagging</c> merges into the node's metadata, so it has to answer for the
+    /// total. An object already holding nearly 2 KiB cannot be given a tag set on top of it.</summary>
+    [Fact]
+    public async Task PutObjectTagging_that_would_break_the_metadata_cap_is_InvalidTag()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await _s3.PutObjectAsync(
+            new PutObjectRequest
+            {
+                BucketName = "photos",
+                Key = "stuffed.txt",
+                ContentBody = "hello",
+                Metadata = { ["k"] = new string('v', 2040) },
+            },
+            ct);
+
+        var act = () => _s3.PutObjectTaggingAsync(
+            new PutObjectTaggingRequest
+            {
+                BucketName = "photos",
+                Key = "stuffed.txt",
+                Tagging = new Tagging { TagSet = [new Tag { Key = "k", Value = "v" }] },
+            },
+            ct);
+
+        var error = (await act.Should().ThrowAsync<AmazonS3Exception>()).Which;
+        error.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        error.ErrorCode.Should().Be("InvalidTag");
+
+        var read = await _s3.GetObjectTaggingAsync(
+            new GetObjectTaggingRequest { BucketName = "photos", Key = "stuffed.txt" }, ct);
+        (read.Tagging ?? []).Should().BeEmpty("a refused tag set is not stored");
+    }
+
     [Fact]
     public async Task Tagging_a_key_that_is_not_there_is_NoSuchKey()
     {

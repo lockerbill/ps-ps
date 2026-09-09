@@ -1,4 +1,5 @@
 using FluentAssertions;
+using Microsoft.Extensions.Logging.Abstractions;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Security;
 using Psps.Core.Domain;
@@ -88,7 +89,7 @@ public sealed class SigV4VerifierTests
             CancellationToken.None).GetAwaiter().GetResult();
 
         var clock = new TestClock(now ?? ExampleTime);
-        return (new SigV4Verifier(new S3CredentialService(repository, protector, clock), clock), clock);
+        return (new SigV4Verifier(new S3CredentialService(repository, protector, clock, NullLogger<S3CredentialService>.Instance), clock), clock);
     }
 
     private static SigV4RequestView View(

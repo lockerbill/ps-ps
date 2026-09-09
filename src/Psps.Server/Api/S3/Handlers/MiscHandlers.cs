@@ -165,6 +165,16 @@ public sealed class MiscHandlers(NamespaceService names)
         S3Tags.Validate(tags, ctx.Resource);
 
         var meta = S3Tags.Apply(S3Metadata.Deserialize(info.Node.UserMetaJson), tags);
+
+        // FS §14.3's 2 KiB is over everything the node holds, tags included, so a tag set that would push an
+        // already well-stocked object over the line is refused rather than stored. InvalidTag rather than
+        // MetadataTooLarge: this request is a tagging request, and the tags are what will not fit.
+        S3Metadata.EnsureWithinCap(
+            meta.UserMeta,
+            "InvalidTag",
+            "The tag set you specified does not fit within the object's metadata limit.",
+            ctx.Resource);
+
         await names.UpdateMetaAsync(TargetPath(ctx), meta, ctx.Ct).ConfigureAwait(false);
 
         ctx.Response.StatusCode = StatusCodes.Status200OK;

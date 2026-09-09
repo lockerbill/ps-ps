@@ -1,6 +1,9 @@
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using FluentAssertions;
 using Psps.Core.Abstractions.Index;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Psps.Core.Abstractions.Security;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
@@ -56,13 +59,48 @@ public sealed class S3CredentialServiceTests
         }
     }
 
+    /// <summary>A master key that no longer decrypts what is in the column.</summary>
+    private sealed class WrongKeyProtector : ISecretProtector
+    {
+        public string Protect(string plaintext) => plaintext;
+
+        public string Unprotect(string protectedValue) =>
+            throw new CryptographicException("The payload was not encrypted with this key.");
+
+        public bool IsProtected(string value) => true;
+    }
+
+    private sealed class CapturingLogger<T> : ILogger<T>
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            ArgumentNullException.ThrowIfNull(formatter);
+            Entries.Add((logLevel, formatter(state, exception) + " " + (exception?.ToString() ?? "")));
+        }
+    }
+
     private sealed record Fixture(InMemoryS3Credentials Repository, FakeClock Clock, S3CredentialService Service);
 
     private static Fixture NewFixture()
     {
         var repository = new InMemoryS3Credentials();
         var clock = new FakeClock();
-        return new Fixture(repository, clock, new S3CredentialService(repository, new PrefixProtector(), clock));
+        return new Fixture(
+            repository,
+            clock,
+            new S3CredentialService(repository, new PrefixProtector(), clock, NullLogger<S3CredentialService>.Instance));
     }
 
     [Fact]
@@ -134,6 +172,28 @@ public sealed class S3CredentialServiceTests
         var found = await f.Service.LookupAsync("PSPSAAAAAAAAAAAAAAAA", TestContext.Current.CancellationToken);
 
         found.Should().BeNull();
+    }
+
+    /// <summary>T2: a row the master key no longer decrypts still fails closed, but it must not fail
+    /// silently — otherwise a mismatched <c>PSPS_MASTER_KEY</c> presents as <c>InvalidAccessKeyId</c> on
+    /// every S3 request with nothing anywhere to explain it. The warning names the credential and its access
+    /// key id and nothing else: never the secret, never the ciphertext.</summary>
+    [Fact]
+    public async Task LookupAsync_warns_and_returns_null_when_the_secret_cannot_be_decrypted()
+    {
+        var f = NewFixture();
+        var created = await f.Service.CreateAsync("rclone", ApiScope.Rw, TestContext.Current.CancellationToken);
+        var logger = new CapturingLogger<S3CredentialService>();
+        var service = new S3CredentialService(f.Repository, new WrongKeyProtector(), f.Clock, logger);
+
+        var found = await service.LookupAsync(created.Credential.AccessKeyId, TestContext.Current.CancellationToken);
+
+        found.Should().BeNull();
+
+        var warning = logger.Entries.Should().ContainSingle(e => e.Level == LogLevel.Warning).Which.Message;
+        warning.Should().Contain(created.Credential.Id).And.Contain(created.Credential.AccessKeyId);
+        warning.Should().NotContain(created.SecretAccessKey);
+        warning.Should().NotContain(created.Credential.SecretEncrypted);
     }
 
     [Fact]

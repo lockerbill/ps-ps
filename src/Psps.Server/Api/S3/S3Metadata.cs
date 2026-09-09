@@ -94,6 +94,37 @@ public static class S3Metadata
         return meta;
     }
 
+    /// <summary>The size FS §14.3 caps: every key and every value in the set, as UTF-8, added up. It counts
+    /// the reserved entries too — <c>psps-tags</c> in particular — because they are stored on the node like
+    /// any other entry and a client that could not see them counted would be able to keep ~6 KiB against a
+    /// published 2 KiB.</summary>
+    public static int TotalBytes(IReadOnlyDictionary<string, string>? meta)
+    {
+        if (meta is null)
+        {
+            return 0;
+        }
+
+        var bytes = 0;
+        foreach (var (key, value) in meta)
+        {
+            bytes += Encoding.UTF8.GetByteCount(key) + Encoding.UTF8.GetByteCount(value);
+        }
+
+        return bytes;
+    }
+
+    /// <summary>Refuses a metadata set over <see cref="MaxTotalBytes"/>. The code differs by caller because
+    /// S3's does: too much metadata on a write is <c>MetadataTooLarge</c>, while a tag set that will not fit
+    /// is the tag request's problem and is <c>InvalidTag</c>.</summary>
+    public static void EnsureWithinCap(IReadOnlyDictionary<string, string>? meta, string code, string message, string? resource)
+    {
+        if (TotalBytes(meta) > MaxTotalBytes)
+        {
+            throw new S3Exception(400, code, message, resource);
+        }
+    }
+
     /// <summary>rclone's <c>mtime</c>: unix seconds with an optional fraction, with RFC 3339 accepted as
     /// well because other tools write that. Anything unreadable — or a bare number too small to be a
     /// believable epoch second (<see cref="MinPlausibleEpochSeconds"/>) — is null: the object still arrives

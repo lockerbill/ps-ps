@@ -370,7 +370,7 @@ A user-facing guide to all of this — pointing rclone, the AWS CLI and Cyberduc
 
 ### 14.3 Semantics
 
-- Object metadata: `Content-Type`, `x-amz-meta-*` (stored on the node, ≤ 2 KiB total), `x-amz-meta-mtime` honoured as modification time.
+- Object metadata: `Content-Type`, `x-amz-meta-*` (stored on the node, ≤ 2 KiB total — the object's tag set is stored there too and counts against the same 2 KiB), `x-amz-meta-mtime` honoured as modification time.
 - ETag rules as in §6.4. `x-amz-checksum-sha256` on `PutObject`/`CompleteMultipartUpload` is verified and reflected.
 - Multipart: parts 1–10000, min 5 MiB except last, MAY arrive out of order and concurrently (bounded buffering, DESIGN §6.3). `x-amz-meta-psps-partition` on `CreateMultipartUpload`/`PutObject` overrides placement.
 - `DeleteObject` trashes; there is no versioning so `x-amz-delete-marker` is never set.

@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Security;
 using Psps.Core.Domain;
@@ -17,7 +18,11 @@ public sealed record S3Principal(string CredentialId, string Name, ApiScope Scop
 
 /// <summary>S3 credentials (FS §12.2). Secrets are encrypted rather than hashed because SigV4 verification
 /// has to recompute the signature from the plaintext.</summary>
-public sealed class S3CredentialService(IS3CredentialRepository repository, ISecretProtector protector, IClock clock)
+public sealed class S3CredentialService(
+    IS3CredentialRepository repository,
+    ISecretProtector protector,
+    IClock clock,
+    ILogger<S3CredentialService> log)
 {
     private static readonly TimeSpan LastUsedThrottle = TimeSpan.FromMinutes(1);
 
@@ -90,6 +95,15 @@ public sealed class S3CredentialService(IS3CredentialRepository repository, ISec
         }
         catch (Exception ex) when (ex is FormatException or System.Security.Cryptography.CryptographicException)
         {
+            // Fail closed, but say so: without this line a master key that no longer matches the column
+            // presents as InvalidAccessKeyId on every S3 request with nothing to explain it. Only the
+            // credential's own identifiers are logged — never the secret, and never the ciphertext.
+            log.LogWarning(
+                ex,
+                "S3 credential {S3CredentialId} ({S3AccessKeyId}) could not be decrypted; check the master key",
+                credential.Id,
+                credential.AccessKeyId);
+
             return null;
         }
 

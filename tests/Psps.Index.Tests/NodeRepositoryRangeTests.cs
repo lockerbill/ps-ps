@@ -96,6 +96,34 @@ public sealed class NodeRepositoryRangeTests : IAsyncLifetime
             .And.Contain("LIMIT");
     }
 
+    /// <summary>T6: the Folder kind is the one worth pinning. Its bounds and its ordering are on
+    /// <c>path || '/'</c> — the folder's S3 marker key (DS §4) — and the plain-<c>path</c> bounds beside them
+    /// exist only so <c>ix_nodes_path</c> stays a range seek. If the expression stopped being translated,
+    /// every folder row would be ordered on the client and the listing would page wrongly.</summary>
+    [Fact]
+    public async Task The_folder_marker_key_ordering_is_translated_to_sql()
+    {
+        var repo = Services.GetRequiredService<INodeRepository>();
+        _sql.Messages.Clear();
+
+        await repo.ListLiveByPathRangeAsync(
+            NodeKind.Folder, "/ord/", "/ord0", 10, TestContext.Current.CancellationToken);
+
+        var command = _sql.Messages.Last(m => m.Contains("FROM \"nodes\"", StringComparison.Ordinal));
+
+        // The marker-key expression, on both bounds and on the ordering.
+        command.Should()
+            .MatchRegex(@"""path"" \|\| '/' >= @")
+            .And.MatchRegex(@"""path"" \|\| '/' < @")
+            .And.MatchRegex(@"ORDER BY [^\r\n]*""path"" \|\| '/'")
+            .And.Contain("LIMIT");
+
+        // And the plain-path seek bounds beside them, which keep the index usable.
+        command.Should()
+            .MatchRegex(@"""path"" >= @")
+            .And.MatchRegex(@"""path"" < @");
+    }
+
     [Fact]
     public async Task Limit_is_honoured()
     {

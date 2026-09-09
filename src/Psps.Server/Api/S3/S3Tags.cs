@@ -158,7 +158,18 @@ public static class S3Tags
         var tags = Decode(header);
         Validate(tags, resource);
 
-        return meta with { UserMeta = Apply(meta.UserMeta, tags).UserMeta };
+        var merged = Apply(meta.UserMeta, tags).UserMeta;
+
+        // The 2 KiB of FS §14.3 is over what the node ENDS UP holding, so it is re-checked once the encoded
+        // tag set has been folded in: the per-header check in S3Metadata.ReadUserMeta ran before this entry
+        // existed, and ten maximal tags are ~3.8 KiB on their own.
+        S3Metadata.EnsureWithinCap(
+            merged,
+            "MetadataTooLarge",
+            "Your metadata headers exceed the maximum allowed metadata size.",
+            resource);
+
+        return meta with { UserMeta = merged };
     }
 
     private static string Unescape(string value) => Uri.UnescapeDataString(value.Replace('+', ' '));
