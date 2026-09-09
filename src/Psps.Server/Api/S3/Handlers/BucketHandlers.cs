@@ -104,20 +104,24 @@ public sealed class BucketHandlers(NamespaceService names)
     /// responsible for them would leave every emptied bucket undeletable — which is exactly what
     /// <c>aws s3 rb --force</c> and <c>rclone purge</c> ran into.
     ///
-    /// <para>They go with the volume instead: <c>recursive: true</c> over a subtree with no files removes
-    /// the folder rows and, per partition that held one of the deleted files, asks the adapter to remove the
-    /// now-empty provider directory — <c>IStorageAdapter.DeleteFolderIfEmptyAsync</c>, which on
-    /// LocalFs is a non-recursive <c>Directory.Delete</c> guarded by an emptiness check and so can never
-    /// remove an object. No file is deleted here: there is none left to delete, and this path is only
-    /// reached once that has been established.</para></summary>
+    /// <para>They go with the volume instead, inside <see cref="NamespaceService.DeleteVolumeIfNoFilesAsync"/>:
+    /// the emptiness test and the row deletes are one transaction, so a file that appears while this handler
+    /// is working — an upload, or a multipart completing — is seen by the re-check and makes the whole delete
+    /// <c>BucketNotEmpty</c> instead of being destroyed by it. That is the difference from a check here
+    /// followed by a recursive delete, which had a full paged subtree walk of a window and is the shape
+    /// <c>rclone purge</c> and <c>aws s3 rb --force</c> both drive. No provider object is deleted on this
+    /// path at all.</para></summary>
     public async Task DeleteBucketAsync(S3Context ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
 
         await StatBucketAsync(ctx).ConfigureAwait(false);
 
-        var path = ctx.BucketPath();
-        if (await HoldsAnObjectAsync(path, ctx.Ct).ConfigureAwait(false))
+        try
+        {
+            await names.DeleteVolumeIfNoFilesAsync(ctx.BucketPath(), ctx.Ct).ConfigureAwait(false);
+        }
+        catch (ConflictException)
         {
             throw new S3Exception(
                 409,
@@ -125,8 +129,6 @@ public sealed class BucketHandlers(NamespaceService names)
                 "The bucket you tried to delete is not empty.",
                 ctx.Resource);
         }
-
-        await names.DeleteAsync(path, recursive: true, ctx.Ct).ConfigureAwait(false);
 
         ctx.Response.StatusCode = StatusCodes.Status204NoContent;
         ctx.Response.ContentLength = 0;
@@ -160,30 +162,6 @@ public sealed class BucketHandlers(NamespaceService names)
         {
             throw new S3Exception(404, "NoSuchBucket", "The specified bucket does not exist.", ctx.Resource);
         }
-    }
-
-    /// <summary>True as soon as one live file is found anywhere under <paramref name="path"/>. The subtree
-    /// is paged rather than counted and the walk stops at the first file, so the usual answer costs one page
-    /// — only a bucket that really is nothing but folders is walked to the end.</summary>
-    private async Task<bool> HoldsAnObjectAsync(VirtualPath path, CancellationToken ct)
-    {
-        string? cursor = null;
-        do
-        {
-            var page = await names
-                .ListAsync(path, new ListOptions(Recursive: true, cursor, Limit: 1000), ct)
-                .ConfigureAwait(false);
-
-            if (page.Items.Any(i => i.Node.Kind == NodeKind.File))
-            {
-                return true;
-            }
-
-            cursor = page.NextCursor;
-        }
-        while (cursor is not null);
-
-        return false;
     }
 
     private async Task<bool> ExistsAsync(VirtualPath path, CancellationToken ct)

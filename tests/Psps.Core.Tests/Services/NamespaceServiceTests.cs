@@ -487,6 +487,88 @@ public sealed class NamespaceServiceTests
         partition.UsedBytes.Should().Be(0);
     }
 
+    /// <summary>I1: the volume delete behind S3's <c>DeleteBucket</c>. The emptiness test is inside the
+    /// transaction that removes the rows, so a file that exists when it runs stops the whole delete — the
+    /// folder rows stay, and no provider object is touched.</summary>
+    [Fact]
+    public async Task DeleteVolumeIfNoFilesAsync_removes_the_folder_rows_of_an_object_free_volume()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        await TestSupport.UploadAsync(harness, "/vol/dir/sub/a.txt", "a"u8.ToArray());
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/dir/sub/a.txt"), recursive: false, TestContext.Current.CancellationToken);
+        var callsBefore = adapter.Calls.Count;
+
+        await harness.Namespace.DeleteVolumeIfNoFilesAsync(VirtualPath.Parse("/vol"), TestContext.Current.CancellationToken);
+
+        harness.Index.Nodes.Values.Select(n => n.Path).Should().NotContain(["/vol", "/vol/dir", "/vol/dir/sub"]);
+        adapter.Calls.Skip(callsBefore).Should().NotContain(c => c.StartsWith("delete", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task DeleteVolumeIfNoFilesAsync_throws_Conflict_and_deletes_nothing_when_a_file_is_under_it()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        var uploaded = await TestSupport.UploadAsync(harness, "/vol/dir/a.txt", "a"u8.ToArray());
+
+        var act = () => harness.Namespace.DeleteVolumeIfNoFilesAsync(VirtualPath.Parse("/vol"), TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<ConflictException>();
+        harness.Index.Nodes.Values.Select(n => n.Path).Should().Contain(["/vol", "/vol/dir", "/vol/dir/a.txt"]);
+        harness.Index.Blobs.Should().ContainKey(uploaded.Node.Blob!.Id);
+        adapter.Objects.Should().ContainKey(uploaded.Node.Blob.ProviderRef);
+        adapter.Calls.Should().NotContain(c => c.StartsWith("delete ", StringComparison.Ordinal));
+    }
+
+    /// <summary>The window I1 named: a file that appears after the caller's own emptiness check but before
+    /// the delete. The re-check runs inside the transaction, so the late file is seen and nothing goes.</summary>
+    [Fact]
+    public async Task DeleteVolumeIfNoFilesAsync_sees_a_file_created_after_the_callers_own_check()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+
+        await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/dir"), TestContext.Current.CancellationToken);
+
+        // The caller looked, found no objects, and only then did an upload land.
+        (await harness.Namespace.ListAsync(VirtualPath.Parse("/vol"), new ListOptions(Recursive: true), TestContext.Current.CancellationToken))
+            .Items.Should().NotContain(n => n.Node.Kind == NodeKind.File);
+        var late = await TestSupport.UploadAsync(harness, "/vol/dir/late.txt", "late"u8.ToArray());
+
+        var act = () => harness.Namespace.DeleteVolumeIfNoFilesAsync(VirtualPath.Parse("/vol"), TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<ConflictException>();
+        harness.Index.Nodes.Should().ContainKey(late.Node.Node.Id);
+        adapter.Objects.Should().ContainKey(late.Node.Blob!.ProviderRef);
+        adapter.Calls.Should().NotContain(c => c.StartsWith("delete ", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task DeleteVolumeIfNoFilesAsync_refuses_a_path_that_is_not_a_volume()
+    {
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/dir"), TestContext.Current.CancellationToken);
+
+        var act = () => harness.Namespace.DeleteVolumeIfNoFilesAsync(VirtualPath.Parse("/vol/dir"), TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<InvalidPathException>();
+    }
+
+    [Fact]
+    public async Task DeleteVolumeIfNoFilesAsync_throws_NotFound_for_a_volume_that_is_not_there()
+    {
+        var harness = new ServiceTestHarness();
+
+        var act = () => harness.Namespace.DeleteVolumeIfNoFilesAsync(VirtualPath.Parse("/nope"), TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<NotFoundException>();
+    }
+
     [Fact]
     public async Task DeleteAsync_refuses_the_root()
     {

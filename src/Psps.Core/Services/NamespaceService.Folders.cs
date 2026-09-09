@@ -99,6 +99,81 @@ public sealed partial class NamespaceService
         }
     }
 
+    /// <summary>Removes a volume that holds no objects, together with the folder rows underneath it — the
+    /// operation behind S3's <c>DeleteBucket</c> (FS §14.1), where "empty" is measured in objects rather
+    /// than in nodes: the folder rows a client's uploads created along the way are not objects it can see or
+    /// delete, so making it responsible for them would leave every emptied bucket undeletable.
+    ///
+    /// <para><b>This method can never delete a provider object.</b> The emptiness test and the row deletes
+    /// are one transaction (<c>BEGIN IMMEDIATE</c>, so the count and the deletes are serialized against any
+    /// other writer), and a live file found by the re-check aborts the whole thing with
+    /// <see cref="ConflictException"/> — which is what closes the window a check-then-act
+    /// <c>DeleteAsync(recursive: true)</c> left open, where a file created between the caller's check and
+    /// the delete was destroyed. It makes no provider call at all — see the note at the end of the
+    /// method.</para></summary>
+    public async Task DeleteVolumeIfNoFilesAsync(VirtualPath volume, CancellationToken ct)
+    {
+        if (!volume.IsVolume)
+        {
+            throw new InvalidPathException("NotAVolume", "Only a top-level volume can be deleted this way.");
+        }
+
+        var node = await nodes.GetLiveByPathAsync(volume, ct).ConfigureAwait(false)
+            ?? throw new NotFoundException($"'{volume}' does not exist.");
+
+        if (node.Kind != NodeKind.Folder)
+        {
+            throw new ConflictException($"'{volume}' is not a folder.");
+        }
+
+        await uow.RunInTransactionAsync(
+            async innerCt =>
+            {
+                // Inside the transaction, so it is a fact about the rows this transaction is deleting and
+                // not about a state the volume was in a page-walk ago.
+                if (await nodes.CountLiveFilesUnderAsync(volume, innerCt).ConfigureAwait(false) > 0)
+                {
+                    throw new ConflictException($"'{volume}' is not empty.");
+                }
+
+                // Folder rows deepest-first, exactly as DeleteAsync orders them: ListSubtreeAsync is
+                // path-ordered shallow-to-deep, so the collected pages reversed are deepest-first, and the
+                // volume row itself goes last.
+                var folderIds = new List<string>();
+                string? cursor = null;
+                do
+                {
+                    var page = await nodes.ListSubtreeAsync(volume, cursor, 5000, innerCt).ConfigureAwait(false);
+                    foreach (var descendant in page.Items)
+                    {
+                        if (descendant.Kind == NodeKind.Folder)
+                        {
+                            folderIds.Add(descendant.Id);
+                        }
+                    }
+
+                    cursor = page.NextCursor;
+                }
+                while (cursor is not null);
+
+                folderIds.Reverse();
+
+                foreach (var folderId in folderIds)
+                {
+                    await nodes.DeleteAsync(folderId, innerCt).ConfigureAwait(false);
+                }
+
+                await nodes.DeleteAsync(node.Id, innerCt).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+
+        // Nothing on any provider is touched. A volume with no objects under it names no partition:
+        // the only thing that ever attributed a provider directory to one was the blob of a file inside it,
+        // and there is none left — which is exactly the state this method insists on before it deletes a
+        // row. An emptied provider directory is therefore left where it is (a REST-path artefact M8's scrub
+        // owns), and no delete of any kind reaches an adapter from here.
+    }
+
     /// <summary>M1 runs this synchronously and without checkpointing; a mid-move failure can leave some
     /// files already moved on their provider while the index has already committed the new paths, and — if
     /// this move overwrote a destination file — with no compensation for that purge either: unlike the
