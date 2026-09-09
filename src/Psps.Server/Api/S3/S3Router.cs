@@ -61,6 +61,7 @@ public sealed class S3Router(
     BucketHandlers buckets,
     ListHandlers lists,
     ObjectHandlers objects,
+    MultipartHandlers multipart,
     IPspsSettings settings,
     IDiagnosticContext diagnostics,
     ILogger<S3Router> log)
@@ -402,6 +403,12 @@ public sealed class S3Router(
         S3Operation.CopyObject => objects.CopyObjectAsync(ctx),
         S3Operation.DeleteObject => objects.DeleteObjectAsync(ctx),
         S3Operation.DeleteObjects => objects.DeleteObjectsAsync(ctx),
+        S3Operation.CreateMultipartUpload => multipart.CreateMultipartUploadAsync(ctx),
+        S3Operation.UploadPart => multipart.UploadPartAsync(ctx),
+        S3Operation.ListParts => multipart.ListPartsAsync(ctx),
+        S3Operation.ListMultipartUploads => multipart.ListMultipartUploadsAsync(ctx),
+        S3Operation.CompleteMultipartUpload => multipart.CompleteMultipartUploadAsync(ctx),
+        S3Operation.AbortMultipartUpload => multipart.AbortMultipartUploadAsync(ctx),
         _ => throw new S3Exception(
             501,
             "NotImplemented",

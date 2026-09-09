@@ -49,6 +49,18 @@ public sealed partial class UploadSessionService
         return ToStatus(row);
     }
 
+    /// <summary>Every part recorded for a session, ascending — forwarded and still-buffered alike, because
+    /// both have been received and both carry the ETag S3's <c>ListParts</c> must report.</summary>
+    public async Task<IReadOnlyList<UploadPartInfo>> GetPartsAsync(string uploadId, CancellationToken ct)
+    {
+        var row = await LoadAsync(uploadId, ct).ConfigureAwait(false);
+        EnsureNotExpired(row);
+
+        var parts = await uploads.GetPartsAsync(row.Id, ct).ConfigureAwait(false);
+        return [.. parts.OrderBy(p => p.PartNumber)
+            .Select(p => new UploadPartInfo(p.PartNumber, p.Size, p.Md5, !IsForwarded(p)))];
+    }
+
     private static bool IsS3(Upload row) => string.Equals(row.Kind, KindS3, StringComparison.Ordinal);
 
     /// <summary>Part rules for an S3 session. There is no fixed part size: only the part-number range and the

@@ -322,11 +322,28 @@ Both map to the same `UploadSessionService`:
 
 Part sizes: REST fixed `part_size` per session. S3 clients choose their own sizes (≥ 5 MiB). Drive resumable uploads require chunks in multiples of 256 KiB except the last: the Drive session buffers the tail remainder of each part in memory (< 256 KiB) and prepends it to the next part (the same applies to OneDrive's 320 KiB fragments).
 
+**Part rules by session kind (M5).** `uploads.kind` decides which set `UploadSessionService` applies, and an S3 session records `part_size = 0` because it has none:
+
+| | REST (`kind = "rest"`) | S3 (`kind = "s3"`) |
+| --- | --- | --- |
+| part number | ≥ 1; with a declared size, ≤ the last part number | 1 ≤ n ≤ 10000 |
+| at write time | exactly `part_size`, except the last part; with an unknown total size a short part ends the object and nothing may follow it | ≤ 5 GiB (`EntityTooLarge`); a **short part is accepted**, because it may legitimately be the last one and S3 clients send parts out of order |
+| at complete time | parts 1..N all forwarded, and `bytes_received` = the declared size when there was one | every forwarded part except the highest-numbered must be ≥ 5 MiB, else `EntityTooSmall` — and **the session is left open**, so the client can abort it or replace the offending part |
+
+The two S3 size rules are the only place Core knows an S3 error code: `UploadSessionService` raises them as a `ValidationException` whose message begins `EntityTooLarge`/`EntityTooSmall`, and `MultipartHandlers` turns that prefix into the S3 code. Everything else about an S3 session — ordered forwarding, the buffer, the hash state, completion — is the REST path verbatim.
+
+An S3 session additionally carries `uploads.s3_upload_id`: 24 random bytes as base64url, the opaque `uploadId` every multipart request quotes, unique among live sessions and looked up with `IUploadRepository.GetByS3UploadIdAsync`. Only S3 sessions have one, which is what makes a REST resumable upload invisible to `ListMultipartUploads` and an S3 one invisible to `GET /v1/uploads`. `x-amz-meta-*` from the `CreateMultipartUpload` is persisted in `uploads.user_meta_json` and handed to the committer at complete time, so the finished object carries the metadata the create asked for. Ownership beyond the kind is not checked: psps is single-user, so any S3 credential with the right scope may act on any S3 upload.
+
 ### 6.3 Part buffer
 
 Directory `<dataDir>/partbuf/`. A `PartBufferService` tracks total bytes (persisted in `upload_parts` so it is correct after restart). Cleanup: on upload complete/abort, and on startup for sessions that no longer exist. Config `upload.partBufferBytes` (default 1 GiB); if the VPS disk is tiny set to 0 → strict ordering only (S3 clients then need concurrency 1). Sizing guidance: rclone's default is 4 concurrent 5 MiB parts per transfer and 4 transfers (80 MiB); the AWS CLI uses 10 × 8 MiB (80 MiB); 1 GiB comfortably covers several tools running at once with larger chunk sizes.
 
-When the budget is full, `PartOutOfOrder(nextPart)` names the head of the gap even though later parts are safely buffered, so a client obeying it literally resends from there. That is what FS §6.2 and ADR-0014 specify for REST, but S3's `SlowDown` means "retry *this* part" — a different contract. M5 must decide the S3 mapping deliberately rather than reusing the REST one.
+When the budget is full, `PartOutOfOrder(nextPart)` names the head of the gap even though later parts are safely buffered, so a REST client obeying it literally resends from there (FS §6.2, ADR-0014).
+
+**The S3 mapping, settled in M5.** The same `PartOutOfOrderException` means two different things on the S3 surface, so it is answered in two places:
+
+- From `UploadPart` it is `503 SlowDown` with `Retry-After: 1` — the default in `S3ErrorMapper`. S3 has no way to say "send part 3 first", and `SlowDown` is the one code every client already backs off and retries on; `nextPart` is deliberately not leaked, because an S3 client has nowhere to put it. A client that keeps its parts in flight will eventually send the one the session is waiting for, and with `upload.partBufferBytes = 0` a single-threaded client (`--s3-upload-concurrency 1`, `ConcurrentServiceRequests = 1`) never sees it at all.
+- From `CompleteMultipartUpload` it is `400 InvalidPart`, thrown by `MultipartHandlers` around its `CompleteAsync` call: at complete time the exception means a part the client listed never landed, which is exactly what `InvalidPart` tells it. The handler checks the client's part list against the session first — strictly ascending numbers (`InvalidPartOrder`), exactly 1..N with no gaps and every ETag equal to the recorded `upload_parts.md5` (`InvalidPart`) — so most mismatches are refused before any bytes are assembled and the session survives to be retried or aborted.
 
 ### 6.4 Download
 

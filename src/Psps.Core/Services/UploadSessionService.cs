@@ -414,7 +414,8 @@ public sealed partial class UploadSessionService(
             row.ContentType,
             DeserializeUserMeta(row.UserMetaJson),
             row.S3UploadId,
-            row.CreatedAt);
+            row.CreatedAt,
+            row.LastActivityAt);
 
     private static string? SerializeUserMeta(IReadOnlyDictionary<string, string>? userMeta) =>
         userMeta is null ? null : JsonSerializer.Serialize(userMeta);

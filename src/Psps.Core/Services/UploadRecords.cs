@@ -87,7 +87,12 @@ public sealed record UploadStatus(
     string? ContentType,
     IReadOnlyDictionary<string, string>? UserMeta,
     string? S3UploadId,
-    DateTimeOffset CreatedAt);
+    DateTimeOffset CreatedAt,
+    DateTimeOffset LastActivityAt);
+
+/// <summary>One recorded part of a session, forwarded or still buffered — what S3's <c>ListParts</c>
+/// reports. <paramref name="Md5"/> is lower-case hex, the part ETag.</summary>
+public sealed record UploadPartInfo(int PartNumber, long Size, string Md5, bool Buffered);
 
 /// <summary>The result of one <c>PUT /v1/uploads/{id}/parts/{n}</c> (or one S3 <c>UploadPart</c>).
 /// <paramref name="Buffered"/> is true when the part was written to the bounded part buffer instead of being
