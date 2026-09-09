@@ -81,17 +81,20 @@ Steps:
 Acceptance: FS §20 scenario 3 passes (rclone sync twice, second is a no-op; `rclone check` clean); aws-cli multipart upload of a 100 MiB file with default concurrency succeeds and its ETag matches what aws-cli computes; signature failures return `SignatureDoesNotMatch` with the canonical request in the error `StringToSign` fields as S3 does (helps users debug).
 
 Evidence (`Psps.S3Conformance`, run 2026-09-09 against `rclone/rclone:latest` and `amazon/aws-cli:latest`
-containers, 5 tests, 1 m 57 s): FS §20 scenario 3 passes — `rclone check` reports `0 differences found` and
-the second `rclone sync` reports `Transferred: 0 B / 0 B`, with `rclone lsl` returning every seeded size and
-mtime and `rclone copy` back byte-identical. The aws-cli 100 MiB multipart upload succeeds and
-`head-object` returns `c29198e7f44c95d5946e20120a1201c5-13`, the composite ETag computed independently from
-8 MiB parts. `TransferUtility` round-trips 200 MiB with concurrency 4 against a 64 MiB part buffer, SHA-256
-equal, peak working set under 300 MiB. `SignatureDoesNotMatch` bodies are covered by
+containers on a live server with three LocalFs partitions — **5 tests, all passing, 1 m 57 s**): FS §20
+scenario 3 passes — `rclone check` reports `0 differences found` and the second `rclone sync` reports
+`Transferred: 0 B / 0 B`, with `rclone lsl` returning every seeded size and mtime and `rclone copy` back
+byte-identical; `rclone delete` of a subtree and `rclone purge` of the bucket both work. The aws-cli 100 MiB
+multipart upload succeeds with the CLI's defaults and `head-object` returns
+`c29198e7f44c95d5946e20120a1201c5-13`, the composite ETag computed independently from 8 MiB parts, with the
+download back byte-identical and `sync`/`ls`/`rm`/`rb --force` all clean. `TransferUtility` round-trips
+200 MiB with concurrency 4 against a 64 MiB part buffer, SHA-256 equal, peak working set under 300 MiB.
+`SignatureDoesNotMatch` bodies are covered by
 `S3AuthTests.A_bad_signature_is_SignatureDoesNotMatch_and_shows_what_was_signed_but_never_the_secret`.
-Three conformance gaps remain open and are listed in `docs/superpowers/plans/2026-09-07-m5-s3-api.md`
-§"Acceptance": `GET`/`HEAD` of a folder key answers 200 instead of `NoSuchKey`; `x-amz-checksum-sha256` is
-returned on a ranged read; `DeleteObject` on a directory-marker key refuses while the folder has children.
-`rclone mount` and `s3cmd` (FS §14.4) are verified by hand, not in the suite.
+The first run failed 3 of the 5 and found four compatibility defects (folder addressing, a checksum header
+on a ranged read, directory-marker deletes, and `GetBucketVersioning` reporting `Suspended`); all four are
+fixed and recorded in `docs/superpowers/plans/2026-09-07-m5-s3-api.md` §"Acceptance". `rclone mount` and
+`s3cmd` (FS §14.4) are verified by hand, not in the suite.
 
 ## M6 — Trash, overwrite semantics, jobs framework
 
