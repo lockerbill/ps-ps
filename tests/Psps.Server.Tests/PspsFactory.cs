@@ -60,6 +60,12 @@ public sealed class PspsFactory : IAsyncDisposable
     /// <c>http://127.0.0.1:&lt;port&gt;/</c> for Kestrel.</summary>
     public string BaseAddress { get; private set; } = "";
 
+    /// <summary>The TCP port Kestrel actually bound, so a caller can build another authority for the same
+    /// server — <c>host.docker.internal:&lt;port&gt;</c> for a container, for instance (see
+    /// <see cref="PspsFactoryOptions.ListenAllInterfaces"/>). Zero on a TestServer factory, which has no
+    /// socket at all.</summary>
+    public int PublicPort { get; private set; }
+
     public static async Task<PspsFactory> CreateAsync(Action<PspsFactoryOptions>? configure = null)
     {
         var options = new PspsFactoryOptions();
@@ -262,8 +268,9 @@ public sealed class PspsFactory : IAsyncDisposable
         {
             Environment.SetEnvironmentVariable("PSPS_BOOTSTRAP_ADMIN_KEY", AdminToken);
 
+            var listenHost = _options.ListenAllInterfaces ? "0.0.0.0" : "127.0.0.1";
             var args = _options.UseKestrel
-                ? new[] { "--dataDir", DataDir, "--urls", "http://127.0.0.1:0" }
+                ? new[] { "--dataDir", DataDir, "--urls", $"http://{listenHost}:0" }
                 : ["--dataDir", DataDir];
 
             _app = PspsServer.BuildApp(args, builder =>
@@ -313,13 +320,21 @@ public sealed class PspsFactory : IAsyncDisposable
     {
         if (!_options.UseKestrel)
         {
+            PublicPort = 0;
             return _app!.GetTestServer().BaseAddress.ToString();
         }
 
         var addresses = _app!.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()?.Addresses;
         var address = addresses?.FirstOrDefault()
             ?? throw new InvalidOperationException("Kestrel did not report a listen address.");
-        return address.EndsWith('/') ? address : address + "/";
+
+        // With ListenAllInterfaces the reported address is http://0.0.0.0:<port>, which is a bind address
+        // and not a destination anything can connect to. Keep BaseAddress on the loopback authority — every
+        // in-process caller (S3TestClient, HttpClient) uses it — and expose the port separately for the
+        // callers that need another authority for the same listener.
+        var uri = new Uri(address);
+        PublicPort = uri.Port;
+        return new UriBuilder(uri) { Host = "127.0.0.1" }.Uri.ToString();
     }
 
     /// <summary>Polls <see cref="ReadinessState"/> straight off the DI container rather than making an HTTP

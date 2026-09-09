@@ -17,8 +17,18 @@ jobs:
         run: dotnet build --no-restore -warnaserror
       - name: Test
         run: dotnet test --no-build -- --filter-not-trait "Category=Perf" --filter-not-trait "Category=Conformance" --report-trx
+      # Scoped to the one project that has Perf tests: an assembly where the filter matches nothing reports
+      # "zero tests ran", which the test platform exits non-zero on, and there is no way to opt out
+      # (--minimum-expected-tests refuses 0).
       - name: Perf smoke
-        run: dotnet test --no-build -- --filter-trait "Category=Perf"
+        run: dotnet test tests/Psps.Server.Tests --no-build -- --filter-trait "Category=Perf"
+      # The S3 conformance suite drives rclone and the AWS CLI against a real server. It needs Docker (or
+      # those binaries on PATH); PSPS_REQUIRE_DOCKER=1 turns "Docker is not reachable" from a skip into a
+      # failure, because on a runner it always is.
+      - name: Conformance
+        env:
+          PSPS_REQUIRE_DOCKER: "1"
+        run: dotnet test tests/Psps.S3Conformance --no-build -- --filter-trait "Category=Conformance"
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4

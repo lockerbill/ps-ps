@@ -35,7 +35,9 @@ ps-ps ("Personal Storage Proxy Server", binary `psps`) presents many cloud stora
 ```
 dotnet build
 dotnet test                                   # unit + index + contract(LocalFs; MinIO via Testcontainers when Docker is available, otherwise skipped) + integration
-dotnet test --filter Category=Conformance     # needs Docker
+dotnet test tests/Psps.S3Conformance -- --filter-trait Category=Conformance   # rclone/aws-cli/TransferUtility; needs Docker, or rclone+aws on PATH
+dotnet test -- --filter-not-trait Category=Conformance --filter-not-trait Category=Perf   # what CI's main test step runs
+# A trait filter must name one project: an assembly the filter matches nothing in reports "zero tests ran", which fails the run.
 dotnet run --project src/Psps.Cli -- serve --data-dir ./.data --listen http://localhost:8080
 dotnet run --project src/Psps.Cli -- --server http://localhost:8080 --key psps_... status
 docker compose -f deploy/docker-compose.yml --profile dev up      # server + caddy + minio + seeded localfs partitions

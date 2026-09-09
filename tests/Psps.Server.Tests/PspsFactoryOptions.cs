@@ -8,6 +8,14 @@ public sealed class PspsFactoryOptions
     /// (e.g. the M1 perf test).</summary>
     public bool UseKestrel { get; set; }
 
+    /// <summary>Only meaningful with <see cref="UseKestrel"/>. False (default): Kestrel binds
+    /// <c>http://127.0.0.1:0</c>, reachable from this process only. True: it binds
+    /// <c>http://0.0.0.0:0</c>, so a Docker container can reach the server through
+    /// <c>host.docker.internal</c> (`Psps.S3Conformance`). <see cref="PspsFactory.BaseAddress"/> still
+    /// reports <c>http://127.0.0.1:&lt;port&gt;/</c> either way; <see cref="PspsFactory.PublicPort"/> gives
+    /// the port to build any other authority from.</summary>
+    public bool ListenAllInterfaces { get; set; }
+
     /// <summary>Caps the default partition's reported capacity (localfs config field <c>capacityBytes</c>).
     /// Only applies when <see cref="CreateDefaultPartition"/> is true.</summary>
     public long? PartitionCapacityBytes { get; set; }
