@@ -140,7 +140,7 @@ public sealed class ObjectHandlers(
         await RequireBucketAsync(ctx).ConfigureAwait(false);
 
         var to = KeyPath(ctx);
-        var from = CopySourcePath(ctx);
+        var (from, fromIsMarkerKey) = CopySourcePath(ctx);
         var replace = MetadataDirective(ctx);
 
         NodeInfo source;
@@ -153,7 +153,10 @@ public sealed class ObjectHandlers(
             throw new S3Exception(404, "NoSuchKey", "The specified key does not exist.", "/" + from.Value.TrimStart('/'));
         }
 
-        if (source.Node.Kind != NodeKind.File || source.Blob is null)
+        // The same two-way rule the read path applies (FS §14.1): a folder is only ever the source
+        // "<key>/", and "<key>/" of a file names no object — VirtualPath drops the trailing empty segment,
+        // so without this a copy could read a key no listing shows and no delete can remove.
+        if (source.Node.Kind != NodeKind.File || source.Blob is null || fromIsMarkerKey)
         {
             throw new S3Exception(404, "NoSuchKey", "The specified key does not exist.", "/" + from.Value.TrimStart('/'));
         }
@@ -334,11 +337,13 @@ public sealed class ObjectHandlers(
 
         var node = info.Node;
 
-        // FS §14.1: a folder is the object "<key>/" and nothing else. Its bare key names no object, so a
-        // read of it is NoSuchKey exactly as on S3 — CopyObjectAsync has always made the same check. This is
-        // not cosmetic: rclone probes a remote path with HEAD to decide file-versus-directory, and a 200
-        // here makes it treat a whole directory as one empty file.
-        if (node.Kind != NodeKind.File && !ctx.Key.EndsWith('/'))
+        // FS §14.1: a folder is the object "<key>/" and nothing else, and the two spellings are exclusive in
+        // BOTH directions — the bare key of a folder names no object, and the marker key of a file names no
+        // object either (VirtualPath.TryParse drops the trailing empty segment, so "file.txt/" would
+        // otherwise resolve to the file). This is not cosmetic: rclone probes a remote path with HEAD to
+        // decide file-versus-directory, and the listing and the delete already agree with this rule, so a
+        // read that did not would answer for a key nothing else admits exists.
+        if ((node.Kind != NodeKind.File) != ctx.Key.EndsWith('/'))
         {
             // The bucket is known to exist: the path resolved to a node inside it.
             throw new S3Exception(404, "NoSuchKey", "The specified key does not exist.", ctx.Resource);
@@ -616,8 +621,10 @@ public sealed class ObjectHandlers(
 
     /// <summary>The <c>x-amz-copy-source</c> path, as <c>/bucket/key</c> or <c>bucket/key</c>, percent-decoded
     /// and with any <c>?versionId=</c> dropped (there is no versioning, so the only id that can be asked for
-    /// is <c>null</c>).</summary>
-    private static VirtualPath CopySourcePath(S3Context ctx)
+    /// is <c>null</c>). The flag says whether the source key was written in the folder-marker spelling, which
+    /// the path itself cannot record: <see cref="VirtualPath.TryParse"/> drops the trailing empty
+    /// segment.</summary>
+    private static (VirtualPath Path, bool IsMarkerKey) CopySourcePath(S3Context ctx)
     {
         var raw = ctx.Request.Headers["x-amz-copy-source"].ToString();
         if (string.IsNullOrWhiteSpace(raw))
@@ -643,7 +650,7 @@ public sealed class ObjectHandlers(
                 400, "InvalidArgument", "The x-amz-copy-source you specified is not valid.", ctx.Resource);
         }
 
-        return path;
+        return (path, decoded.EndsWith('/'));
     }
 
     /// <summary>True for <c>REPLACE</c>, false for <c>COPY</c> or an absent header. Anything else is refused

@@ -838,6 +838,41 @@ public sealed class S3ObjectTests : IAsyncLifetime
         marker.Content.Headers.ContentLength.Should().Be(0);
     }
 
+    /// <summary>I3, the converse of the rule above: <c>"&lt;key&gt;/"</c> names the folder marker and
+    /// nothing else, so the marker spelling of a FILE names no object either. Both directions have to be
+    /// refused or the rule is only half a rule — a key that appears in no listing and cannot be deleted
+    /// could still be read and copied.</summary>
+    [Fact]
+    public async Task A_file_is_not_readable_by_a_marker_key_and_cannot_be_copied_from_one()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync("plain.bin", RandomBytes(24));
+
+        using var raw = _factory.CreateClient(token: "");
+
+        using var markerHead = await SendSignedAsync(raw, HttpMethod.Head, "/objects/plain.bin/", ct);
+        markerHead.StatusCode.Should().Be(HttpStatusCode.NotFound);
+
+        using var markerGet = await SendSignedAsync(raw, HttpMethod.Get, "/objects/plain.bin/", ct);
+        markerGet.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await ErrorCodeAsync(markerGet, ct)).Should().Be("NoSuchKey");
+
+        var copy = () => _s3.CopyObjectAsync(
+            new CopyObjectRequest
+            {
+                SourceBucket = Bucket,
+                SourceKey = "plain.bin/",
+                DestinationBucket = Bucket,
+                DestinationKey = "copied-from-marker.bin",
+            },
+            ct);
+        (await copy.Should().ThrowAsync<AmazonS3Exception>()).Which.ErrorCode.Should().Be("NoSuchKey");
+
+        // The real key still reads, and the folder marker of a real folder still reads (above).
+        using var plain = await SendSignedAsync(raw, HttpMethod.Get, "/objects/plain.bin", ct);
+        plain.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
     /// <summary>The digest psps holds is the whole object's, so a 206 must not carry it: a client that asked
     /// for the checksum validates what it received against it and fails. aws-cli downloads anything over
     /// 8 MiB in ranges, which made <c>aws s3 cp</c> of a large object impossible.</summary>

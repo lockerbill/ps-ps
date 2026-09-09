@@ -191,7 +191,9 @@ object's metadata (at most 10 per object, key ≤ 128 and value ≤ 256 characte
 ### Directory markers
 
 A `PUT` of a zero-length key ending in `/` creates a real folder, which is how `aws s3 cp` and Cyberduck
-make one. Folders come back as `CommonPrefixes` when you list with `delimiter=/`, and additionally as
+make one. The trailing slash is part of the name: `dir/` is the folder and `dir` is nothing, just as
+`file.txt` is the file and `file.txt/` is nothing. `GET`, `HEAD` and `CopyObject` all answer `NoSuchKey` for
+the wrong spelling, the same way a listing never shows it and a delete never removes it. Folders come back as `CommonPrefixes` when you list with `delimiter=/`, and additionally as
 zero-byte keys ending in `/` when you use `list-type=2` with no delimiter — which is what rclone and
 Cyberduck expect.
 
