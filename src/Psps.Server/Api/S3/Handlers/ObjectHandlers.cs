@@ -64,7 +64,7 @@ public sealed class ObjectHandlers(
         await RequireBucketAsync(ctx).ConfigureAwait(false);
 
         var path = KeyPath(ctx);
-        var meta = S3Metadata.Read(ctx.Request, ctx.Resource);
+        var meta = S3Tags.WithRequestTags(S3Metadata.Read(ctx.Request, ctx.Resource), ctx.Request, ctx.Resource);
 
         if (ctx.Key.EndsWith('/'))
         {

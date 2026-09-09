@@ -362,7 +362,11 @@ Node JSON:
 
 `ListBuckets`, `CreateBucket`, `DeleteBucket`, `HeadBucket`, `GetBucketLocation`, `ListObjectsV2` (and legacy `ListObjects` v1), `HeadObject`, `GetObject` (with `Range`, conditional headers), `PutObject`, `CopyObject` (same or cross bucket; `x-amz-metadata-directive`), `DeleteObject`, `DeleteObjects` (multi), `CreateMultipartUpload`, `UploadPart`, `ListParts`, `ListMultipartUploads`, `CompleteMultipartUpload`, `AbortMultipartUpload`. Everything else (including `UploadPartCopy`, which is post-v1) returns `NotImplemented` (501) with the standard S3 XML error body.
 
-Unsupported-but-tolerated: `PutBucketVersioning`/`GetBucketVersioning` (report suspended), `GetBucketAcl`/`PutObjectAcl` (accept, no-op, because some tools call them), `PutObjectTagging` (stored as metadata), lifecycle/CORS/policy (501).
+Unsupported-but-tolerated: `PutBucketVersioning`/`GetBucketVersioning` (report suspended), `GetBucketAcl`/`GetObjectAcl` (a canned full-control grant to the single owner `psps`) and `PutBucketAcl`/`PutObjectAcl` (accept, no-op, because some tools call them). Tagging is really implemented rather than tolerated: `PutObjectTagging`/`GetObjectTagging`/`DeleteObjectTagging` and their bucket equivalents, plus `PutObject`'s `x-amz-tagging` header, all store the set as one reserved metadata entry (`psps-tags`, holding the `k=v&k2=v2` form) which is never returned as an `x-amz-meta-*` header.
+
+Subresources psps has no answer for are recognised by an allow-list of the query keys that are *parameters* (`prefix`, `uploadId`, the presigning `X-Amz-*`, …); anything else names an operation, so a key the server does not know can never be dropped and the request read as the plain method. Lifecycle, CORS, policy, replication, acceleration, object lock, `?versions`, `?torrent` and `UploadPartCopy` are 501, as is *writing* any of the tolerated configurations. Four reads answer 404 with the code clients special-case as "never configured" — `?encryption` → `ServerSideEncryptionConfigurationNotFoundError`, `?website` → `NoSuchWebsiteConfiguration`, `?publicAccessBlock` → `NoSuchPublicAccessBlockConfiguration`, `?ownershipControls` → `OwnershipControlsNotFoundError` — and three answer 200 with the empty document S3 returns: `?requestPayment`, `?logging`, `?notification`. Reading a subresource needs only the `ro` scope; writing one needs `rw`.
+
+A user-facing guide to all of this — pointing rclone, the AWS CLI and Cyberduck at the server — is `docs/s3-api.md`.
 
 ### 14.3 Semantics
 

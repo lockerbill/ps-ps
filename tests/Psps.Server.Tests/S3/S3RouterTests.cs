@@ -28,9 +28,11 @@ public sealed class S3RouterTests
         { "GET", "/photos", "?tagging", S3Operation.GetBucketTagging },
         { "GET", "/photos", "?uploads", S3Operation.ListMultipartUploads },
         { "POST", "/photos", "?delete", S3Operation.DeleteObjects },
-        { "GET", "/photos", "?lifecycle", S3Operation.BucketSubresource },
-        { "GET", "/photos", "?cors", S3Operation.BucketSubresource },
-        { "GET", "/photos", "?policy", S3Operation.BucketSubresource },
+        { "GET", "/photos", "?lifecycle", S3Operation.GetSubresource },
+        { "PUT", "/photos", "?cors", S3Operation.PutSubresource },
+        { "GET", "/photos", "?policy", S3Operation.GetSubresource },
+        { "GET", "/photos", "?somethingNobodyHasHeardOf", S3Operation.GetSubresource },
+        { "GET", "/photos/a.jpg", "?torrent", S3Operation.GetSubresource },
         { "GET", "/photos/a.jpg", "", S3Operation.GetObject },
         { "HEAD", "/photos/a.jpg", "", S3Operation.HeadObject },
         { "PUT", "/photos/a.jpg", "", S3Operation.PutObject },
@@ -41,6 +43,7 @@ public sealed class S3RouterTests
         { "DELETE", "/photos/a.jpg", "?tagging", S3Operation.DeleteObjectTagging },
         { "POST", "/photos/a.jpg", "?uploads", S3Operation.CreateMultipartUpload },
         { "PUT", "/photos/a.jpg", "?partNumber=1&uploadId=u_1", S3Operation.UploadPart },
+        { "GET", "/photos/a.jpg", "?response-content-type=text/plain", S3Operation.GetObject },
         { "GET", "/photos/a.jpg", "?uploadId=u_1", S3Operation.ListParts },
         { "POST", "/photos/a.jpg", "?uploadId=u_1", S3Operation.CompleteMultipartUpload },
         { "DELETE", "/photos/a.jpg", "?uploadId=u_1", S3Operation.AbortMultipartUpload },
@@ -83,7 +86,9 @@ public sealed class S3RouterTests
     [InlineData(S3Operation.PutObject, ApiScope.Rw)]
     [InlineData(S3Operation.DeleteObjects, ApiScope.Rw)]
     [InlineData(S3Operation.UploadPart, ApiScope.Rw)]
-    [InlineData(S3Operation.BucketSubresource, ApiScope.Rw)]
+    [InlineData(S3Operation.GetSubresource, ApiScope.Ro)]
+    [InlineData(S3Operation.PutSubresource, ApiScope.Rw)]
+    [InlineData(S3Operation.UploadPartCopy, ApiScope.Rw)]
     public void RequiredScope_asks_for_ro_to_read_and_rw_for_everything_else(S3Operation operation, ApiScope expected)
     {
         S3Router.RequiredScope(operation).Should().Be(expected);

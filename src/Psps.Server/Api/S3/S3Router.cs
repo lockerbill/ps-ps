@@ -43,13 +43,24 @@ public enum S3Operation
     DeleteObjectTagging,
     CreateMultipartUpload,
     UploadPart,
+
+    /// <summary>A <c>?partNumber</c> <c>PUT</c> carrying <c>x-amz-copy-source</c>: same request line as
+    /// <see cref="UploadPart"/>, and post-v1 (FS §14.2), so it is named only to be refused precisely.</summary>
+    UploadPartCopy,
     ListParts,
     CompleteMultipartUpload,
     AbortMultipartUpload,
 
-    /// <summary>Lifecycle, CORS and policy: recognised so they answer <c>NotImplemented</c> with an S3 XML
-    /// body rather than falling into a generic branch (FS §14.2).</summary>
-    BucketSubresource,
+    /// <summary>Reading a subresource psps does not implement — lifecycle, CORS, policy, encryption, or one
+    /// nobody has heard of. Recognised so it answers the canned document, the "never configured" 404 or
+    /// <c>NotImplemented</c> in S3 XML, rather than falling into the plain method's branch and being served
+    /// a bucket listing (FS §14.2).</summary>
+    GetSubresource,
+
+    /// <summary>Writing one. Split from <see cref="GetSubresource"/> only for the scope: reading what the
+    /// server cannot do needs no more than <c>ro</c>, so a read-only credential is told <c>NotImplemented</c>
+    /// rather than <c>AccessDenied</c> for a scope the request never needed (DS §9.2).</summary>
+    PutSubresource,
 }
 
 /// <summary>The single endpoint behind the whole S3 surface (DS §10.2). One request goes: response headers
@@ -62,6 +73,7 @@ public sealed class S3Router(
     ListHandlers lists,
     ObjectHandlers objects,
     MultipartHandlers multipart,
+    MiscHandlers misc,
     IPspsSettings settings,
     IDiagnosticContext diagnostics,
     ILogger<S3Router> log)
@@ -240,12 +252,15 @@ public sealed class S3Router(
 
         var isObject = key.Length > 0;
 
-        if (query.ContainsKey("lifecycle") || query.ContainsKey("cors") || query.ContainsKey("policy") ||
-            query.ContainsKey("encryption") || query.ContainsKey("replication") || query.ContainsKey("website") ||
-            query.ContainsKey("logging") || query.ContainsKey("notification") || query.ContainsKey("accelerate") ||
-            query.ContainsKey("requestPayment") || query.ContainsKey("object-lock"))
+        // First, because this is the arm that decides whether a query key names an operation at all. A key
+        // nobody recognised must never be quietly dropped and the request read as the plain method: that is
+        // what would make GET /photos?policy answer with a bucket listing (S3Subresource explains the
+        // allow-list this is built on).
+        if (S3Subresource.Find(query) is not null)
         {
-            return S3Operation.BucketSubresource;
+            return HttpMethods.IsGet(method) || HttpMethods.IsHead(method)
+                ? S3Operation.GetSubresource
+                : S3Operation.PutSubresource;
         }
 
         if (query.ContainsKey("uploads"))
@@ -259,7 +274,11 @@ public sealed class S3Router(
         {
             if (HttpMethods.IsPut(method))
             {
-                return S3Operation.UploadPart;
+                // Same request line as an UploadPart; only the header tells them apart, exactly as it tells
+                // a CopyObject from a PutObject.
+                return request.Headers.ContainsKey("x-amz-copy-source")
+                    ? S3Operation.UploadPartCopy
+                    : S3Operation.UploadPart;
             }
 
             if (HttpMethods.IsPost(method))
@@ -364,9 +383,12 @@ public sealed class S3Router(
     }
 
     /// <summary>What the caller's credential must hold (DS §9.2): anything that only reads needs <c>ro</c>,
-    /// everything else <c>rw</c>. An unimplemented operation is still scope-checked, so a <c>ro</c>
-    /// credential is told <c>AccessDenied</c> rather than <c>NotImplemented</c> — refusing on authorisation
-    /// before revealing what the server can do is the order S3 uses too.</summary>
+    /// everything else <c>rw</c>. The scope is checked before the operation is dispatched, so a <c>ro</c>
+    /// credential attempting a write is told <c>AccessDenied</c> rather than <c>NotImplemented</c> —
+    /// refusing on authorisation before revealing what the server can do is the order S3 uses too. Reading
+    /// an unimplemented subresource is a read, though, and needs no more than <c>ro</c>: a monitoring tool
+    /// holding a read-only key and probing <c>?lifecycle</c> is asking what the server can do, not asking to
+    /// change anything.</summary>
     public static ApiScope RequiredScope(S3Operation operation) => operation switch
     {
         S3Operation.ListBuckets or
@@ -382,12 +404,15 @@ public sealed class S3Router(
         S3Operation.GetObject or
         S3Operation.HeadObject or
         S3Operation.GetObjectAcl or
-        S3Operation.GetObjectTagging => ApiScope.Ro,
+        S3Operation.GetObjectTagging or
+        S3Operation.GetSubresource => ApiScope.Ro,
         _ => ApiScope.Rw,
     };
 
-    /// <summary>Tasks 5–8 replace the <c>NotImplemented</c> arms below with their handlers; the resolution,
-    /// authentication and error paths above them do not change.</summary>
+    /// <summary>One arm per operation. The <c>_</c> below is unreachable today — every member of
+    /// <see cref="S3Operation"/> is named — and is kept only so that adding a member is a 501 rather than a
+    /// compiler error in a switch expression that would otherwise throw
+    /// <see cref="System.Runtime.CompilerServices.SwitchExpressionException"/> as a 500.</summary>
     private Task DispatchAsync(S3Operation operation, S3Context ctx) => operation switch
     {
         S3Operation.ListBuckets => buckets.ListBucketsAsync(ctx),
@@ -409,6 +434,16 @@ public sealed class S3Router(
         S3Operation.ListMultipartUploads => multipart.ListMultipartUploadsAsync(ctx),
         S3Operation.CompleteMultipartUpload => multipart.CompleteMultipartUploadAsync(ctx),
         S3Operation.AbortMultipartUpload => multipart.AbortMultipartUploadAsync(ctx),
+        S3Operation.UploadPartCopy => misc.UploadPartCopyAsync(ctx),
+        S3Operation.GetBucketVersioning => misc.GetBucketVersioningAsync(ctx),
+        S3Operation.PutBucketVersioning => misc.PutBucketVersioningAsync(ctx),
+        S3Operation.GetBucketAcl or S3Operation.GetObjectAcl => misc.GetAclAsync(ctx),
+        S3Operation.PutBucketAcl or S3Operation.PutObjectAcl => misc.PutAclAsync(ctx),
+        S3Operation.GetBucketTagging or S3Operation.GetObjectTagging => misc.GetTaggingAsync(ctx),
+        S3Operation.PutBucketTagging or S3Operation.PutObjectTagging => misc.PutTaggingAsync(ctx),
+        S3Operation.DeleteBucketTagging or S3Operation.DeleteObjectTagging => misc.DeleteTaggingAsync(ctx),
+        S3Operation.GetSubresource => misc.ReadSubresourceAsync(ctx),
+        S3Operation.PutSubresource => misc.WriteSubresourceAsync(ctx),
         _ => throw new S3Exception(
             501,
             "NotImplemented",
