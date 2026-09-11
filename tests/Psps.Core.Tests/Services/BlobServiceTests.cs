@@ -52,7 +52,7 @@ public sealed class BlobServiceTests
         var promoted = await TestSupport.UploadAsync(harness, "/vol/b.bin", content);
         adapter.Calls.Clear();
 
-        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.bin"), recursive: false, ct);
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.bin"), recursive: false, permanent: true, ct);
 
         var blob = harness.Index.Blobs[canonical.Node.Blob!.Id];
         blob.RefCount.Should().Be(2);
@@ -83,7 +83,7 @@ public sealed class BlobServiceTests
         var reference = await TestSupport.UploadAsync(harness, "/vol/b.bin", content);
         adapter.ThrowOn = (op, _) => op == "move" ? new IOException("boom") : null;
 
-        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.bin"), recursive: false, ct);
+        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.bin"), recursive: false, permanent: true, ct);
 
         await act.Should().ThrowAsync<IOException>();
 
@@ -109,7 +109,7 @@ public sealed class BlobServiceTests
         await TestSupport.UploadAsync(harness, "/vol/b.bin", content);
         adapter.Calls.Clear();
 
-        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/b.bin"), recursive: false, ct);
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/b.bin"), recursive: false, permanent: true, ct);
 
         harness.Index.Blobs[canonical.Node.Blob!.Id].RefCount.Should().Be(1);
         harness.Index.Nodes.Values.Should().NotContain(n => n.Path == "/vol/b.bin");
@@ -128,8 +128,8 @@ public sealed class BlobServiceTests
         var canonical = await TestSupport.UploadAsync(harness, "/vol/a.bin", content);
         await TestSupport.UploadAsync(harness, "/vol/b.bin", content);
 
-        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/b.bin"), recursive: false, ct);
-        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.bin"), recursive: false, ct);
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/b.bin"), recursive: false, permanent: true, ct);
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.bin"), recursive: false, permanent: true, ct);
 
         harness.Index.Blobs.Should().NotContainKey(canonical.Node.Blob!.Id);
         harness.Index.Nodes.Values.Should().NotContain(n => n.Kind == NodeKind.File);
@@ -237,7 +237,8 @@ public sealed class BlobServiceTests
 
         overwritten.Created.Should().BeFalse("the path already had a live node");
         overwritten.Node.Blob!.Id.Should().NotBe(canonical.Node.Blob!.Id);
-        harness.Index.Blobs[canonical.Node.Blob.Id].RefCount.Should().Be(1, "b.bin stopped referencing it");
+        harness.Index.Blobs[canonical.Node.Blob.Id].RefCount.Should().Be(
+            2, "b.bin was trashed, not purged, and a trashed node is still a reference (DS §8.4)");
         adapter.Objects["vol/a.bin"].Should().Equal(shared, "the other reference's content is untouched");
         adapter.Objects["vol/b.bin"].Should().Equal(replacement);
         partition.UsedBytes.Should().Be(shared.Length + replacement.Length);
@@ -264,7 +265,7 @@ public sealed class BlobServiceTests
         adapter.Objects["vol/b.bin"].Should().Equal(shared, "the surviving reference took the old object over");
 
         var oldBlob = harness.Index.Blobs[canonical.Node.Blob!.Id];
-        oldBlob.RefCount.Should().Be(1);
+        oldBlob.RefCount.Should().Be(2, "the trashed node is still a reference");
         oldBlob.ProviderRef.Should().Be("vol/b.bin");
         harness.Index.Nodes[reference.Node.Node.Id].IsCanonical.Should().BeTrue();
         partition.UsedBytes.Should().Be(shared.Length + replacement.Length);
@@ -368,8 +369,14 @@ public sealed class BlobServiceTests
         created.Should().BeFalse("an existing node was replaced");
         linked.Blob!.Id.Should().Be(original.Node.Blob.Id);
         linked.Blob.RefCount.Should().Be(2);
-        adapter.Objects.Should().NotContainKey("vol/b.bin", "the overwritten node held that blob's last reference");
-        adapter.Objects.Keys.Should().ContainSingle().Which.Should().Be("vol/a.bin");
+
+        // The overwritten node held its own blob's last live reference, so that blob's object went into the
+        // node's trash slot rather than being deleted (FS §7).
+        var trashedId = harness.Index.Nodes.Values.Single(n => n.State == NodeState.Trashed).Id;
+        adapter.Objects.Should().NotContainKey("vol/b.bin");
+        adapter.Objects[$".psps-trash/{trashedId}/b.bin"].Should().Equal(other);
+        adapter.Objects["vol/a.bin"].Should().Equal(content);
+        adapter.Calls.Should().NotContain(c => c.StartsWith("delete ", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -401,7 +408,7 @@ public sealed class BlobServiceTests
         await TestSupport.UploadAsync(harness, "/vol/dir/a.bin", content);
         await TestSupport.UploadAsync(harness, "/vol/dir/sub/b.bin", content);
 
-        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/dir"), recursive: true, ct);
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/dir"), recursive: true, permanent: true, ct);
 
         harness.Index.Nodes.Values.Select(n => n.Path).Should().NotContain(["/vol/dir", "/vol/dir/a.bin", "/vol/dir/sub", "/vol/dir/sub/b.bin"]);
         harness.Index.Blobs.Should().BeEmpty();
@@ -434,7 +441,7 @@ public sealed class BlobServiceTests
             return null;
         };
 
-        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.bin"), recursive: false, ct);
+        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.bin"), recursive: false, permanent: true, ct);
 
         (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Message.Should().Be("index is busy");
 
@@ -451,25 +458,28 @@ public sealed class BlobServiceTests
         partition.UsedBytes.Should().Be(content.Length);
     }
 
-    /// <summary>Replace-then-remove at the upload commit seam: the old node's object is only deleted once the
-    /// replacement node is committed, so the path is never left holding neither.</summary>
+    /// <summary>Trash-then-replace at the upload commit seam (FS §7): the old node's content is safely in
+    /// the trash BEFORE the replacement node exists, so nothing at the seam can destroy it.</summary>
     [Fact]
-    public async Task A_dedup_overwrite_deletes_the_replaced_object_only_after_the_new_node_exists()
+    public async Task A_dedup_overwrite_trashes_the_replaced_content_before_the_new_node_exists()
     {
         using var harness = NewDedupHarness(out _, out var adapter);
         var shared = "content that already exists"u8.ToArray();
         var doomed = "content only b.bin has"u8.ToArray();
 
         await TestSupport.UploadAsync(harness, "/vol/a.bin", shared);
-        await TestSupport.UploadAsync(harness, "/vol/b.bin", doomed);
+        var replaced = await TestSupport.UploadAsync(harness, "/vol/b.bin", doomed);
 
-        var nodesAtDelete = ObserveNodesWhenDeleting(harness, adapter, "vol/b.bin", "/vol/b.bin");
+        var nodesAtTrash = ObserveNodesWhenTrashing(harness, adapter, "vol/b.bin", "/vol/b.bin");
 
         await TestSupport.UploadAsync(harness, "/vol/b.bin", shared);
 
-        nodesAtDelete.Should().ContainSingle("the replacement node is committed before the old object is touched");
-        nodesAtDelete[0].IsCanonical.Should().BeFalse();
-        adapter.Objects.Keys.Should().ContainSingle().Which.Should().Be("vol/a.bin");
+        nodesAtTrash.Should().ContainSingle("the old node is still the one at the path when its object moves");
+        nodesAtTrash[0].Id.Should().Be(replaced.Node.Node.Id);
+        adapter.Objects["vol/a.bin"].Should().Equal(shared);
+        adapter.Objects[$".psps-trash/{replaced.Node.Node.Id}/b.bin"].Should().Equal(doomed);
+        adapter.Calls.Should().NotContain(c =>
+            c.StartsWith("delete ", StringComparison.Ordinal) && !c.Contains(".psps-upload-", StringComparison.Ordinal));
     }
 
     /// <summary>...and if that one transaction fails, the old node and its object are exactly as they were —
@@ -500,7 +510,7 @@ public sealed class BlobServiceTests
     }
 
     [Fact]
-    public async Task A_link_overwrite_deletes_the_replaced_object_only_after_the_new_node_exists()
+    public async Task A_link_overwrite_trashes_the_replaced_content_before_the_new_node_exists()
     {
         using var harness = NewDedupHarness(out _, out var adapter);
         var content = "link me"u8.ToArray();
@@ -508,16 +518,17 @@ public sealed class BlobServiceTests
         var ct = TestContext.Current.CancellationToken;
 
         var original = await TestSupport.UploadAsync(harness, "/vol/a.bin", content);
-        await TestSupport.UploadAsync(harness, "/vol/b.bin", other);
+        var replaced = await TestSupport.UploadAsync(harness, "/vol/b.bin", other);
 
-        var nodesAtDelete = ObserveNodesWhenDeleting(harness, adapter, "vol/b.bin", "/vol/b.bin");
+        var nodesAtTrash = ObserveNodesWhenTrashing(harness, adapter, "vol/b.bin", "/vol/b.bin");
 
         var (linked, _) = await harness.Namespace.LinkAsync(
             VirtualPath.Parse("/vol/b.bin"), original.Node.Blob!.Sha256, content.Length, overwrite: true, mtime: null, contentType: null, ct);
 
-        nodesAtDelete.Should().ContainSingle().Which.BlobId.Should().Be(original.Node.Blob.Id);
+        nodesAtTrash.Should().ContainSingle().Which.Id.Should().Be(replaced.Node.Node.Id);
         linked.Blob!.RefCount.Should().Be(2);
-        adapter.Objects.Keys.Should().ContainSingle().Which.Should().Be("vol/a.bin");
+        adapter.Objects["vol/a.bin"].Should().Equal(content);
+        adapter.Objects[$".psps-trash/{replaced.Node.Node.Id}/b.bin"].Should().Equal(other);
     }
 
     [Fact]
@@ -547,7 +558,7 @@ public sealed class BlobServiceTests
     }
 
     [Fact]
-    public async Task A_reference_copy_over_a_destination_deletes_its_object_only_after_the_new_node_exists()
+    public async Task A_reference_copy_over_a_destination_trashes_it_before_the_new_node_exists()
     {
         using var harness = NewDedupHarness(out _, out var adapter);
         var content = "copy me"u8.ToArray();
@@ -555,17 +566,18 @@ public sealed class BlobServiceTests
         var ct = TestContext.Current.CancellationToken;
 
         var original = await TestSupport.UploadAsync(harness, "/vol/a.txt", content);
-        await TestSupport.UploadAsync(harness, "/vol/b.txt", other);
+        var destination = await TestSupport.UploadAsync(harness, "/vol/b.txt", other);
 
-        var nodesAtDelete = ObserveNodesWhenDeleting(harness, adapter, "vol/b.txt", "/vol/b.txt");
+        var nodesAtTrash = ObserveNodesWhenTrashing(harness, adapter, "vol/b.txt", "/vol/b.txt");
 
         var copy = await harness.Namespace.CopyAsync(
             VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, ct);
 
-        nodesAtDelete.Should().ContainSingle().Which.BlobId.Should().Be(original.Node.Blob!.Id);
-        copy.Blob!.Id.Should().Be(original.Node.Blob.Id);
+        nodesAtTrash.Should().ContainSingle().Which.Id.Should().Be(destination.Node.Node.Id);
+        copy.Blob!.Id.Should().Be(original.Node.Blob!.Id);
         copy.Blob.RefCount.Should().Be(2);
-        adapter.Objects.Keys.Should().ContainSingle().Which.Should().Be("vol/a.txt");
+        adapter.Objects["vol/a.txt"].Should().Equal(content);
+        adapter.Objects[$".psps-trash/{destination.Node.Node.Id}/b.txt"].Should().Equal(other);
     }
 
     [Fact]
@@ -660,7 +672,7 @@ public sealed class BlobServiceTests
         adapter.TransferProviderHash = "deadbeef";
         adapter.TransferProviderHashKind = "md5";
 
-        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.bin"), recursive: false, ct);
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.bin"), recursive: false, permanent: true, ct);
 
         var blob = harness.Index.Blobs[canonical.Node.Blob!.Id];
         blob.ProviderRef.Should().Be("vol/b.bin");
@@ -669,9 +681,9 @@ public sealed class BlobServiceTests
     }
 
     /// <summary>Records the live nodes sitting at <paramref name="virtualPath"/> at the exact moment the
-    /// adapter is asked to delete <paramref name="providerPath"/>. Replace-then-remove means the list must
-    /// hold the REPLACEMENT node: the delete only ever happens after the new node has committed.</summary>
-    private static List<Node> ObserveNodesWhenDeleting(
+    /// adapter is asked to move <paramref name="providerPath"/> into the trash. Trash-then-replace means the
+    /// list must hold the node being REPLACED: its content is in the trash before the new node exists.</summary>
+    private static List<Node> ObserveNodesWhenTrashing(
         ServiceTestHarness harness,
         InMemoryAdapter adapter,
         string providerPath,
@@ -680,7 +692,7 @@ public sealed class BlobServiceTests
         var seen = new List<Node>();
         adapter.ThrowOn = (op, path) =>
         {
-            if (op == "delete" && string.Equals(path.Value, providerPath, StringComparison.Ordinal))
+            if (op == "move" && string.Equals(path.Value, providerPath, StringComparison.Ordinal))
             {
                 seen.AddRange(harness.Index.Nodes.Values.Where(n => n.Path == virtualPath && n.State == NodeState.Live));
             }

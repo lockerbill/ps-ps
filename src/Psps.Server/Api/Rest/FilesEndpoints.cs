@@ -273,10 +273,7 @@ public static class FilesEndpoints
             return ScopeGuards.Forbidden(http, "admin");
         }
 
-        // M1 interim (constraints.md; FS §7 trash arrives in M6): there is no trash yet, so a delete already
-        // removes the underlying provider object for good regardless of whether the caller asked for
-        // `permanent=true` — only the *scope requirement* for that flag is enforced here.
-        await namespaceService.DeleteAsync(vp, recursive ?? false, ct).ConfigureAwait(false);
+        await namespaceService.DeleteAsync(vp, recursive ?? false, permanent == true, ct).ConfigureAwait(false);
         return Results.NoContent();
     }
 

@@ -83,11 +83,11 @@ public sealed class UploadCommitterTests
         adapter.Objects.Keys.Should().NotContain(k => k.Contains(".psps-upload-", StringComparison.Ordinal));
     }
 
-    /// <summary>Step 9 over an EXISTING node (Task 4 skipped this because it needs
-    /// <see cref="BlobService.RemoveReferenceAsync"/>): the overwritten node's own reference is dropped
-    /// first, so its content really goes away, and the response is still a 200.</summary>
+    /// <summary>Step 9 over an EXISTING node: the overwritten node is TRASHED first (FS §7) — it held its
+    /// blob's last live reference, so that blob's object moves into the node's trash slot — and only then is
+    /// the new reference created. The response is still a 200.</summary>
     [Fact]
-    public async Task Dedup_overwrite_drops_the_old_reference_before_creating_the_new_one()
+    public async Task Dedup_overwrite_trashes_the_old_node_before_creating_the_new_reference()
     {
         using var harness = new ServiceTestHarness();
         harness.EnableDedup();
@@ -106,10 +106,16 @@ public sealed class UploadCommitterTests
         outcome.Node.Node.IsCanonical.Should().BeFalse();
         outcome.Node.Blob.RefCount.Should().Be(2);
 
-        harness.Index.Blobs.Should().NotContainKey(replaced.Node.Blob!.Id, "b.bin held that blob's last reference");
-        harness.Index.Nodes.Values.Should().NotContain(n => n.Id == replaced.Node.Node.Id);
-        adapter.Objects.Keys.Should().ContainSingle().Which.Should().Be("vol/a.bin");
-        partition.UsedBytes.Should().Be(shared.Length);
+        harness.Index.Blobs.Should().ContainKey(replaced.Node.Blob!.Id, "trashing keeps the reference");
+        var trashed = harness.Index.Nodes[replaced.Node.Node.Id];
+        trashed.State.Should().Be(NodeState.Trashed);
+        trashed.TrashReason.Should().Be(TrashReasons.Overwrite);
+        trashed.TrashProviderRef.Should().Be($".psps-trash/{replaced.Node.Node.Id}/b.bin");
+        adapter.Objects[$".psps-trash/{replaced.Node.Node.Id}/b.bin"].Should().Equal(doomed);
+        adapter.Objects["vol/a.bin"].Should().Equal(shared);
+        adapter.Calls.Should().NotContain(c =>
+            c.StartsWith("delete ", StringComparison.Ordinal) && !c.Contains(".psps-upload-", StringComparison.Ordinal));
+        partition.UsedBytes.Should().Be(shared.Length + doomed.Length);
     }
 
     [Fact]

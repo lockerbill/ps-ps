@@ -20,9 +20,9 @@ namespace Psps.Core.Services;
 /// <list type="number">
 /// <item>(7) the live node at the path already references a blob with the same <c>(sha256, size)</c> — the
 /// upload was a no-op, so the temp object goes away and only the node's metadata changes;</item>
-/// <item>(8) a different live node at the path is overwritten (M1 rule: same-partition moves replace the
-/// object atomically, a cross-partition overwrite deletes the old object AFTER the index commit; M6 turns
-/// this into a trash move);</item>
+/// <item>(8) a different live node at the path is overwritten: it is TRASHED (FS §7, DS §8.3) — its object
+/// moves into <c>.psps-trash/</c> or is promoted to another live reference — BEFORE the new object is moved
+/// into place, so a failure at the commit seam can never destroy the previous content;</item>
 /// <item>(9) dedup: an existing blob with the same content means the new copy is dropped and the node becomes
 /// a reference to it (<see cref="IDedupPolicy"/>);</item>
 /// <item>(10) otherwise the temp object is moved into place and the blob + node + <c>used_bytes</c> +
@@ -32,14 +32,13 @@ public sealed class UploadCommitter(
     INodeRepository nodes,
     IBlobRepository blobs,
     IPartitionRepository partitions,
-    IAdapterRegistry adapters,
     IUnitOfWork uow,
     IClock clock,
     NamespaceService namespaceService,
     ReservationService reservations,
     UploadPreparer preparer,
     IDedupPolicy dedup,
-    BlobService blobService,
+    TrashService trash,
     IPspsSettings settings,
     ILogger<UploadCommitter> log)
 {
@@ -98,30 +97,20 @@ public sealed class UploadCommitter(
             var reusable = await dedup.FindReusableAsync(input.Sha256, input.Size, ct).ConfigureAwait(false);
             if (reusable is not null)
             {
-                return await CommitReferenceAsync(input, existing, oldBlob, reusable, ct).ConfigureAwait(false);
+                return await CommitReferenceAsync(input, existing, reusable, ct).ConfigureAwait(false);
             }
         }
 
-        // An overwrite whose old blob is ALSO referenced by other live nodes cannot take step 10's inline
-        // purge: deleting that blob row would strand the other references. Dropping this one is a reference
-        // removal — an adapter move when the overwritten node was the canonical one — so it happens here,
-        // before the commit and outside every transaction, and the upload then commits as a brand-new node.
+        // Step 8: the node already at the path goes to the trash BEFORE anything new is committed (FS §7).
+        // That is also what frees the provider location the move in step 10 is about to take, so the old
+        // content is never overwritten in place and the upload then commits as a brand-new node.
         var overwrote = existing is not null;
-        if (existing is not null && oldBlob is not null && await HasOtherLiveReferencesAsync(oldBlob, existing, ct).ConfigureAwait(false))
+        if (existing is not null)
         {
-            await blobService.RemoveReferenceAsync(oldBlob, existing, ct).ConfigureAwait(false);
-            existing = null;
-            oldBlob = null;
-            oldPartition = null;
+            await trash.TrashFileAsync(existing, TrashReasons.Overwrite, ct).ConfigureAwait(false);
         }
 
-        return await CommitNewObjectAsync(input, parentNode, existing, oldBlob, oldPartition, overwrote, ct).ConfigureAwait(false);
-    }
-
-    private async Task<bool> HasOtherLiveReferencesAsync(Blob blob, Node node, CancellationToken ct)
-    {
-        var live = await nodes.ListLiveByBlobAsync(blob.Id, ct).ConfigureAwait(false);
-        return live.Any(n => !string.Equals(n.Id, node.Id, StringComparison.Ordinal));
+        return await CommitNewObjectAsync(input, parentNode, overwrote, ct).ConfigureAwait(false);
     }
 
     /// <summary>Step 7: delete the temp object, give the reservation back and update only the node's
@@ -149,46 +138,20 @@ public sealed class UploadCommitter(
     /// dropped and the node becomes a reference to the existing blob. The upload partition's
     /// <c>used_bytes</c> is untouched — the reservation is simply released.
     ///
-    /// <para>Overwrite (step 8 seen from here): the node already at the path loses its own reference, and the
-    /// new reference is created in the SAME transaction (replace-then-remove), so the path is never
-    /// momentarily empty and a failure before the commit leaves the old node and its content untouched. Any
-    /// promotion the removal needs still moves the object first, outside the transaction; a last reference's
-    /// object is deleted only after the commit. Step 7 has already ruled out the case where the old node
-    /// references this very blob, so the removal can never take away the object the new reference needs.</para></summary>
-    private async Task<PutOutcome> CommitReferenceAsync(CommitInput input, Node? existing, Blob? oldBlob, Blob reusable, CancellationToken ct)
+    /// <para>Overwrite (step 8 seen from here): the node already at the path is trashed first (FS §7), which
+    /// may promote its object to another live reference or move it into a trash slot, and the new reference
+    /// is created afterwards. Step 7 has already ruled out the case where the old node references this very
+    /// blob, so the trash can never take away the object the new reference needs.</para></summary>
+    private async Task<PutOutcome> CommitReferenceAsync(CommitInput input, Node? existing, Blob reusable, CancellationToken ct)
     {
         await DiscardAsync(input).ConfigureAwait(false);
 
-        Node? node;
-
-        if (existing is null)
+        if (existing is not null)
         {
-            node = await dedup.AddReferenceAsync(reusable, input.Path, input.Meta, ct).ConfigureAwait(false);
-        }
-        else
-        {
-            Node? created = null;
-            Func<CancellationToken, Task> add = async innerCt =>
-                created = await dedup.AddReferenceAsync(reusable, input.Path, input.Meta, innerCt).ConfigureAwait(false);
-
-            if (oldBlob is not null)
-            {
-                await blobService.RemoveReferenceAsync(oldBlob, existing, add, ct).ConfigureAwait(false);
-            }
-            else
-            {
-                await uow.RunInTransactionAsync(
-                    async innerCt =>
-                    {
-                        await nodes.DeleteAsync(existing.Id, innerCt).ConfigureAwait(false);
-                        await add(innerCt).ConfigureAwait(false);
-                    },
-                    ct).ConfigureAwait(false);
-            }
-
-            node = created!;
+            await trash.TrashFileAsync(existing, TrashReasons.Overwrite, ct).ConfigureAwait(false);
         }
 
+        var node = await dedup.AddReferenceAsync(reusable, input.Path, input.Meta, ct).ConfigureAwait(false);
         var blobPartition = await partitions.GetByIdAsync(reusable.PartitionId, ct).ConfigureAwait(false);
 
         log.LogInformation(
@@ -199,14 +162,13 @@ public sealed class UploadCommitter(
         return new PutOutcome(new NodeInfo(node, reusable, blobPartition), Created: existing is null);
     }
 
-    /// <summary>Step 10 (with step 8's overwrite handling): move the temp object into place, then commit the
-    /// blob, the node, the partition's <c>used_bytes</c> and the reservation release in one transaction.</summary>
+    /// <summary>Step 10: move the temp object into place, then commit the blob, the node, the partition's
+    /// <c>used_bytes</c> and the reservation release in one transaction. Whatever used to be at the path is
+    /// already in the trash by now (step 8), so this only ever CREATES a node — and the object it moves into
+    /// place is brand new, which is what lets a failed commit delete it.</summary>
     private async Task<PutOutcome> CommitNewObjectAsync(
         CommitInput input,
         Node parentNode,
-        Node? existing,
-        Blob? oldBlob,
-        Partition? oldPartition,
         bool overwrote,
         CancellationToken ct)
     {
@@ -237,7 +199,7 @@ public sealed class UploadCommitter(
         }
 
         var now = clock.UtcNow;
-        var nodeId = existing?.Id ?? Id.New(Id.Node);
+        var nodeId = Id.New(Id.Node);
         var contentType = input.ContentType ?? DefaultContentType;
         var userMetaJson = input.UserMeta is null ? null : SerializeUserMeta(input.UserMeta);
 
@@ -273,60 +235,29 @@ public sealed class UploadCommitter(
                     // FK-safe write order (nodes.blob_id -> blobs.id and blobs.holder_node_id -> nodes.id are
                     // both non-deferrable RESTRICT FKs): the node must exist with BlobId = null before the new
                     // blob can name it as holder, and only then can the node's BlobId be pointed at the blob.
-                    if (existing is not null)
+                    createdNode = new Node
                     {
-                        if (existing.BlobId is not null)
-                        {
-                            existing.BlobId = null;
-                            await nodes.UpdateAsync(existing, innerCt).ConfigureAwait(false);
-                        }
-                    }
-                    else
-                    {
-                        createdNode = new Node
-                        {
-                            Id = nodeId,
-                            ParentId = parentNode.Id,
-                            Name = path.Name,
-                            Kind = NodeKind.File,
-                            Path = path.Value,
-                            State = NodeState.Live,
-                            Size = input.Size,
-                            ContentType = contentType,
-                            Mtime = input.Mtime ?? now,
-                            CreatedAt = now,
-                            UpdatedAt = now,
-                            BlobId = null,
-                            IsCanonical = true,
-                            UserMetaJson = userMetaJson,
-                        };
-                        await nodes.AddAsync(createdNode, innerCt).ConfigureAwait(false);
-                    }
+                        Id = nodeId,
+                        ParentId = parentNode.Id,
+                        Name = path.Name,
+                        Kind = NodeKind.File,
+                        Path = path.Value,
+                        State = NodeState.Live,
+                        Size = input.Size,
+                        ContentType = contentType,
+                        Mtime = input.Mtime ?? now,
+                        CreatedAt = now,
+                        UpdatedAt = now,
+                        BlobId = null,
+                        IsCanonical = true,
+                        UserMetaJson = userMetaJson,
+                    };
+                    await nodes.AddAsync(createdNode, innerCt).ConfigureAwait(false);
 
                     await blobs.AddAsync(newBlob, innerCt).ConfigureAwait(false);
 
-                    if (oldBlob is not null)
-                    {
-                        await blobs.DeleteAsync(oldBlob.Id, innerCt).ConfigureAwait(false);
-                        if (oldPartition is not null)
-                        {
-                            await partitions.AdjustUsedBytesAsync(oldPartition.Id, -oldBlob.Size, innerCt).ConfigureAwait(false);
-                        }
-                    }
-
-                    var holderNode = existing ?? createdNode!;
-                    holderNode.Size = input.Size;
-                    holderNode.ContentType = contentType;
-                    holderNode.Mtime = input.Mtime ?? now;
-                    if (userMetaJson is not null)
-                    {
-                        holderNode.UserMetaJson = userMetaJson;
-                    }
-
-                    holderNode.BlobId = newBlob.Id;
-                    holderNode.IsCanonical = true;
-                    holderNode.UpdatedAt = now;
-                    await nodes.UpdateAsync(holderNode, innerCt).ConfigureAwait(false);
+                    createdNode.BlobId = newBlob.Id;
+                    await nodes.UpdateAsync(createdNode, innerCt).ConfigureAwait(false);
 
                     await partitions.AdjustUsedBytesAsync(partition.Id, input.Size, innerCt).ConfigureAwait(false);
 
@@ -340,61 +271,29 @@ public sealed class UploadCommitter(
                 },
                 ct).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch
         {
-            // The content already moved into place at `path`'s provider location before the index commit
-            // failed. A brand-new file has no index row at all yet, so the object is a safe-to-delete orphan;
-            // an overwrite's object now holds the NEW bytes at what the (rolled-back) index still thinks is
-            // the OLD blob's location — deleting it would destroy data with no compensating benefit, so it
-            // is left in place and logged loudly instead (there is no automated reconciliation for this yet;
-            // a later milestone's integrity scrub is the eventual fix, not anything running today).
-            if (existing is null)
+            // The object already moved into place at `path`'s provider location before the index commit
+            // failed, and the (rolled-back) index has no row for it at all — whatever used to be at this path
+            // is in the TRASH, under a different name, with its own row. So this object is a brand-new orphan
+            // and deleting it destroys nothing: FS §7's "cleaning up a brand-new object whose index commit
+            // failed after it had already been moved to its final path".
+            try
             {
-                try
-                {
-                    await adapter.DeleteAsync(moved.Ref, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (Exception cleanupEx)
-                {
-                    log.LogWarning(cleanupEx, "Failed to clean up the orphaned object at {Path} after a failed upload commit", path);
-                }
+                await adapter.DeleteAsync(moved.Ref, CancellationToken.None).ConfigureAwait(false);
             }
-            else
+            catch (Exception cleanupEx)
             {
-                log.LogError(ex, "Upload to {Path} moved new content into place but the index commit failed; object and index are inconsistent and need manual reconciliation", path);
+                log.LogWarning(cleanupEx, "Failed to clean up the orphaned object at {Path} after a failed upload commit", path);
             }
 
             await preparer.ReleaseBestEffortAsync(input.Reservation).ConfigureAwait(false);
             throw;
         }
 
-        // Only now that the index commit succeeded do we touch the old object's provider. Same-partition
-        // overwrites never get here (IStorageAdapter.MoveAsync above already replaced it atomically) — this
-        // only fires for a cross-partition overwrite (PartitionOverride pointing somewhere new), where the
-        // move only ever touched the destination partition and nothing else would ever clean up the old
-        // object. Doing this before the commit would risk losing the old content if the move or the commit
-        // then failed, while the rolled-back index still pointed at it.
-        if (oldBlob is not null && oldPartition is not null && !string.Equals(oldPartition.Id, partition.Id, StringComparison.Ordinal))
-        {
-            try
-            {
-                var oldAdapter = await adapters.GetAsync(oldPartition, ct).ConfigureAwait(false);
-                await oldAdapter.DeleteAsync(new ProviderRef(oldBlob.ProviderRef), ct).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                // Best effort: the new content is already committed; a stray object on another partition is
-                // a problem for a later milestone's integrity scrub to catch, not a reason to fail an
-                // otherwise-successful upload.
-                log.LogWarning(ex, "Failed to delete the old object on partition {Partition} during a cross-partition overwrite of {Path}", oldPartition.Name, path);
-            }
-        }
-
-        var finalNode = existing ?? createdNode!;
-
-        // `overwrote` rather than `existing is null`: a shared-blob overwrite already dropped its node above,
-        // and the response must still say 200 (replaced), not 201 (created).
-        return new PutOutcome(new NodeInfo(finalNode, newBlob, partition), Created: !overwrote);
+        // `overwrote` rather than `createdNode is null`: the node this upload created is always new, but an
+        // upload that replaced a previous one must still say 200 (replaced), not 201 (created).
+        return new PutOutcome(new NodeInfo(createdNode!, newBlob, partition), Created: !overwrote);
     }
 
     /// <summary>The freshly uploaded copy is not needed (steps 7 and 9, and the pre-commit conflict checks):

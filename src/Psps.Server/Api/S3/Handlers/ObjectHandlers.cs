@@ -563,7 +563,7 @@ public sealed class ObjectHandlers(
 
         try
         {
-            await names.DeleteAsync(path, recursive: false, ctx.Ct).ConfigureAwait(false);
+            await names.DeleteAsync(path, recursive: false, permanent: false, ctx.Ct).ConfigureAwait(false);
         }
         catch (NotFoundException)
         {

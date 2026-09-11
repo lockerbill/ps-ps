@@ -138,6 +138,53 @@ internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
             .ToListAsync(ct)
             .ConfigureAwait(false);
 
+    /// <summary>Backed by <c>ix_nodes_state_trashed_at</c>. The keyset cursor compares the pair
+    /// <c>(trashed_at, id)</c> the same way the ORDER BY does, so purges and new trash entries arriving
+    /// between pages neither duplicate nor skip a row. <c>trashed_at</c> is stored as unix ms, which the
+    /// value converter makes a plain integer comparison.</summary>
+    public async Task<Page<Node>> ListTrashedAsync(string? cursor, int limit, string? pathPrefix, CancellationToken ct)
+    {
+        var query = db.Nodes.AsNoTracking().Where(n => n.State == NodeState.Trashed);
+
+        if (!string.IsNullOrEmpty(pathPrefix))
+        {
+            var prefixLength = pathPrefix.Length;
+            query = query.Where(n => n.TrashOriginalPath != null && n.TrashOriginalPath.Substring(0, prefixLength) == pathPrefix);
+        }
+
+        if (cursor is not null)
+        {
+            var (afterTrashedAt, afterId) = TrashCursor.Decode(cursor);
+            query = query.Where(n =>
+                n.TrashedAt < afterTrashedAt ||
+                (n.TrashedAt == afterTrashedAt && string.Compare(n.Id, afterId) < 0));
+        }
+
+        var items = await query
+            .OrderByDescending(n => n.TrashedAt)
+            .ThenByDescending(n => n.Id)
+            .Take(limit)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        var nextCursor = items.Count == limit ? TrashCursor.Encode(items[^1]) : null;
+        return new Page<Node>(items, nextCursor);
+    }
+
+    public async Task<IReadOnlyList<Node>> ListTrashedOlderThanAsync(DateTimeOffset cutoff, int limit, CancellationToken ct) =>
+        await db.Nodes.AsNoTracking()
+            .Where(n => n.State == NodeState.Trashed && n.TrashedAt != null && n.TrashedAt < cutoff)
+            .OrderBy(n => n.TrashedAt)
+            .ThenBy(n => n.Id)
+            .Take(limit)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+    public async Task<Node?> GetTrashedByIdAsync(string id, CancellationToken ct) =>
+        await db.Nodes.AsNoTracking()
+            .FirstOrDefaultAsync(n => n.Id == id && n.State == NodeState.Trashed, ct)
+            .ConfigureAwait(false);
+
     public async Task AddAsync(Node node, CancellationToken ct)
     {
         db.Nodes.Add(node);

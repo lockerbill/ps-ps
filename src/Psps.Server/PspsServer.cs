@@ -234,6 +234,7 @@ public static class PspsServer
             sp.GetRequiredService<ILogger<JobDispatcher>>()));
 
         builder.Services.AddScoped<BlobService>();
+        builder.Services.AddScoped<TrashService>();
         builder.Services.AddScoped<NamespaceService>();
         builder.Services.AddScoped<UploadPreparer>();
         builder.Services.AddScoped<UploadCommitter>();

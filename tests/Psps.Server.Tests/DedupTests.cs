@@ -85,7 +85,8 @@ public sealed class DedupTests : IAsyncLifetime
 
         var promoted = await StatAsync(client, "/vol/b.bin", ct);
         promoted.GetProperty("canonical").GetBoolean().Should().BeTrue();
-        promoted.GetProperty("refCount").GetInt32().Should().Be(1);
+        promoted.GetProperty("refCount").GetInt32().Should().Be(
+            2, "the deleted node went to the trash (FS §7) and a trashed node is still a reference");
         (await client.GetBytesAsync("/vol/b.bin", ct)).Should().Equal(payload);
         (await UsedBytesAsync(client, ct)).Should().Be(OneMiB);
 

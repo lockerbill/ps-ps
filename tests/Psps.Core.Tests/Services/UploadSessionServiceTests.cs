@@ -494,7 +494,9 @@ public sealed class UploadSessionServiceTests
         outcome.Created.Should().BeFalse();
         outcome.Node.Blob!.Sha256.Should().Be(Convert.ToHexStringLower(SHA256.HashData(content)));
         adapter.Objects[ProviderFilePath].Should().Equal(content);
-        partition.UsedBytes.Should().Be(content.Length);
+
+        // The squatter went to the trash rather than being destroyed (FS §7), so its bytes still count.
+        partition.UsedBytes.Should().Be(content.Length + "squatter"u8.ToArray().Length);
     }
 
     [Fact]

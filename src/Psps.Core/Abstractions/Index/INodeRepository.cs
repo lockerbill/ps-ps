@@ -50,6 +50,20 @@ public interface INodeRepository
     /// reference left behind turns the delete into a constraint violation.</summary>
     Task<IReadOnlyList<Node>> ListByBlobAsync(string blobId, CancellationToken ct);
 
+    /// <summary>Trashed nodes, newest first (<c>trashed_at</c> descending, then <c>id</c> descending), the
+    /// order FS §7's listing renders. <paramref name="pathPrefix"/>, when given, matches
+    /// <c>trash_original_path</c> — the path the client knew the file by, not the trash slot. The cursor is
+    /// base64url of <c>&lt;trashedAtUnixMs&gt;|&lt;id&gt;</c>, so a page stays stable while older entries are
+    /// purged underneath it.</summary>
+    Task<Page<Node>> ListTrashedAsync(string? cursor, int limit, string? pathPrefix, CancellationToken ct);
+
+    /// <summary>Trashed nodes with <c>trashed_at &lt; cutoff</c>, oldest first, at most
+    /// <paramref name="limit"/> rows — one page of the bulk purge (FS §7, DS §8.4).</summary>
+    Task<IReadOnlyList<Node>> ListTrashedOlderThanAsync(DateTimeOffset cutoff, int limit, CancellationToken ct);
+
+    /// <summary>The node with this id if it is trashed; null when it is missing or still live.</summary>
+    Task<Node?> GetTrashedByIdAsync(string id, CancellationToken ct);
+
     Task AddAsync(Node node, CancellationToken ct);
 
     Task UpdateAsync(Node node, CancellationToken ct);

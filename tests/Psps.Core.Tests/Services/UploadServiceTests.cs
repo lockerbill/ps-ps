@@ -85,34 +85,42 @@ public sealed class UploadServiceTests
     }
 
     [Fact]
-    public async Task PutAsync_overwrite_on_the_same_partition_lets_the_move_replace_the_old_object_and_adjusts_UsedBytes()
+    public async Task PutAsync_overwrite_trashes_the_previous_content_before_the_new_object_lands()
     {
         var harness = new ServiceTestHarness();
         var partition = harness.AddPartition("p1");
         var adapter = harness.AdapterFor(partition);
 
         var first = await TestSupport.UploadAsync(harness, "/vol/file.txt", "one two three"u8.ToArray());
+        adapter.Calls.Clear();
 
         var second = await TestSupport.UploadAsync(harness, "/vol/file.txt", "four"u8.ToArray());
 
-        second.Created.Should().BeFalse();
-        second.Node.Node.Id.Should().Be(first.Node.Node.Id);
+        second.Created.Should().BeFalse("the path already had a live node");
+        second.Node.Node.Id.Should().NotBe(first.Node.Node.Id, "the previous node keeps its own row in the trash");
         second.Node.Node.Size.Should().Be(4);
-        partition.UsedBytes.Should().Be(4);
         adapter.Objects["vol/file.txt"].Should().Equal("four"u8.ToArray());
-        harness.Index.Blobs.Should().NotContainKey(first.Node.Blob!.Id);
-        harness.Index.Blobs.Should().ContainKey(second.Node.Blob!.Id);
 
-        // IStorageAdapter.MoveAsync overwrites its destination atomically (IAdapterRegistry doc, IStorageAdapter
-        // doc): a same-partition overwrite must never explicitly delete the old object first — the move
-        // (which appears after the two "put"/"ensure-folder" calls for the second upload) replaces it.
+        // FS §7: the previous content is in the trash, its bytes still count, and both blob rows survive.
+        var trashSlot = $".psps-trash/{first.Node.Node.Id}/file.txt";
+        adapter.Objects[trashSlot].Should().Equal("one two three"u8.ToArray());
+        harness.Index.Nodes[first.Node.Node.Id].State.Should().Be(NodeState.Trashed);
+        harness.Index.Nodes[first.Node.Node.Id].TrashReason.Should().Be(TrashReasons.Overwrite);
+        harness.Index.Blobs.Should().ContainKey(first.Node.Blob!.Id);
+        harness.Index.Blobs.Should().ContainKey(second.Node.Blob!.Id);
+        partition.UsedBytes.Should().Be("one two three"u8.ToArray().Length + 4);
+
+        // Nothing is ever deleted from the provider, and the trash move strictly precedes the new object's
+        // move into place — which is what makes an overwrite crash-safe.
         adapter.Calls.Should().NotContain(c => c.StartsWith("delete ", StringComparison.Ordinal));
-        var lastMoveIndex = adapter.Calls.FindLastIndex(c => c.StartsWith("move ", StringComparison.Ordinal));
-        lastMoveIndex.Should().Be(adapter.Calls.Count - 1, "the move is the last thing the second upload does to the adapter");
+        var trashIndex = adapter.Calls.IndexOf($"move vol/file.txt -> {trashSlot}");
+        var finalIndex = adapter.Calls.FindLastIndex(c => c.EndsWith("-> vol/file.txt", StringComparison.Ordinal));
+        trashIndex.Should().BeGreaterThanOrEqualTo(0);
+        finalIndex.Should().BeGreaterThan(trashIndex);
     }
 
     [Fact]
-    public async Task PutAsync_overwrite_across_partitions_deletes_the_old_object_only_after_the_commit()
+    public async Task PutAsync_overwrite_across_partitions_trashes_the_old_object_on_its_own_partition()
     {
         var sharedLog = new List<string>();
         var adapter1 = new InMemoryAdapter { SharedCallLog = sharedLog };
@@ -131,26 +139,27 @@ public sealed class UploadServiceTests
 
         var second = await TestSupport.UploadAsync(harness, "/vol/file.txt", "four"u8.ToArray(), partitionOverride: "p2");
 
+        var trashSlot = $".psps-trash/{first.Node.Node.Id}/file.txt";
+
         second.Node.Blob!.PartitionId.Should().Be(partition2.Id);
-        adapter1.Calls.Should().Contain($"delete {oldRef}");
+        sharedLog.Should().NotContain(c => c.StartsWith("delete ", StringComparison.Ordinal));
         adapter1.Objects.Should().NotContainKey(oldRef);
-        harness.Index.Blobs.Should().NotContainKey(first.Node.Blob.Id);
-        partition1.UsedBytes.Should().Be(0);
+        adapter1.Objects[trashSlot].Should().Equal("one two three"u8.ToArray());
+        harness.Index.Blobs.Should().ContainKey(first.Node.Blob.Id);
+        harness.Index.Nodes[first.Node.Node.Id].State.Should().Be(NodeState.Trashed);
+        partition1.UsedBytes.Should().Be("one two three"u8.ToArray().Length, "trashed bytes still count (FS §7)");
         partition2.UsedBytes.Should().Be(4);
 
-        // The new content's move into its final path (on partition2) must precede the old object's delete
-        // (on partition1) — otherwise a failure between the two would leave the old content unrecoverable
-        // while the index still pointed at it. Pinned to the exact move/delete this upload makes, not just
-        // "some move happened somewhere" — and the delete must be the very last adapter call of all.
+        // The old content is safely in the trash on partition1 BEFORE the new content lands on partition2,
+        // so a failure between the two can never destroy it.
+        var trashIndex = sharedLog.FindIndex(c => c == $"move {oldRef} -> {trashSlot}");
         var moveIndex = sharedLog.FindIndex(c => c.StartsWith("move ", StringComparison.Ordinal) && c.EndsWith("-> vol/file.txt", StringComparison.Ordinal));
-        var deleteIndex = sharedLog.FindIndex(c => c == $"delete {oldRef}");
-        moveIndex.Should().BeGreaterThanOrEqualTo(0);
-        deleteIndex.Should().BeGreaterThan(moveIndex);
-        deleteIndex.Should().Be(sharedLog.Count - 1, "the old object's delete must be the last adapter call this overwrite makes");
+        trashIndex.Should().BeGreaterThanOrEqualTo(0);
+        moveIndex.Should().BeGreaterThan(trashIndex);
     }
 
     [Fact]
-    public async Task PutAsync_overwrite_across_partitions_when_the_move_throws_leaves_the_old_object_and_index_untouched()
+    public async Task PutAsync_overwrite_whose_move_throws_leaves_the_previous_content_in_the_trash()
     {
         var adapter1 = new InMemoryAdapter();
         var adapter2 = new InMemoryAdapter();
@@ -165,10 +174,15 @@ public sealed class UploadServiceTests
         var act = () => TestSupport.UploadAsync(harness, "/vol/file.txt", "four"u8.ToArray(), partitionOverride: "p2");
 
         await act.Should().ThrowAsync<IOException>();
+
+        // DS §6.1: step 8 (trash) runs before step 10 (move into place), so a move that fails afterwards
+        // leaves the path empty and the previous content recoverable from the trash — never destroyed.
         adapter1.Calls.Should().NotContain(c => c.StartsWith("delete ", StringComparison.Ordinal));
-        adapter1.Objects.Should().ContainKey(oldRef);
+        adapter1.Objects.Should().NotContainKey(oldRef);
+        adapter1.Objects[$".psps-trash/{first.Node.Node.Id}/file.txt"].Should().Equal("one two three"u8.ToArray());
         harness.Index.Blobs.Should().ContainKey(first.Node.Blob!.Id);
         var node = harness.Index.Nodes[first.Node.Node.Id];
+        node.State.Should().Be(NodeState.Trashed);
         node.BlobId.Should().Be(first.Node.Blob.Id);
     }
 

@@ -214,9 +214,10 @@ public sealed class NamespaceServiceTests
 
         // Arm the index to fail the very next transaction at the exact moment the adapter move throws — that
         // next transaction is the compensation, so both the move AND its compensation fail.
-        adapter.ThrowOn = (op, _) =>
+        // "move vol/a.txt -> ..." only: the overwrite trashes b.txt first, which is a move of its own.
+        adapter.ThrowOn = (op, path) =>
         {
-            if (op != "move")
+            if (op != "move" || path.Value != "vol/a.txt")
             {
                 return null;
             }
@@ -278,7 +279,7 @@ public sealed class NamespaceServiceTests
     }
 
     [Fact]
-    public async Task MoveAsync_folder_overwrite_purges_the_destination_file_and_deletes_its_object()
+    public async Task MoveAsync_folder_overwrite_trashes_the_destination_file()
     {
         var harness = new ServiceTestHarness();
         var partition = harness.AddPartition("p1");
@@ -291,10 +292,11 @@ public sealed class NamespaceServiceTests
 
         moved.Node.Path.Should().Be("/vol/group/dst");
         moved.Node.Kind.Should().Be(NodeKind.Folder);
-        harness.Index.Nodes.Should().NotContainKey(destination.Node.Node.Id);
-        harness.Index.Blobs.Should().NotContainKey(destination.Node.Blob!.Id);
+        harness.Index.Nodes[destination.Node.Node.Id].State.Should().Be(NodeState.Trashed);
+        harness.Index.Blobs.Should().ContainKey(destination.Node.Blob!.Id);
         adapter.Objects.Should().ContainKey("vol/group/dst/a.txt");
-        adapter.Calls.Should().Contain($"delete {destination.Node.Blob.ProviderRef}");
+        adapter.Objects[$".psps-trash/{destination.Node.Node.Id}/dst"].Should().Equal("old file at dst"u8.ToArray());
+        adapter.Calls.Should().NotContain(c => c.StartsWith("delete ", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -391,12 +393,15 @@ public sealed class NamespaceServiceTests
         moved.Node.Path.Should().Be("/vol/b.txt");
         adapter.Objects["vol/b.txt"].Should().Equal("source bytes"u8.ToArray());
         adapter.Objects.Should().NotContainKey("vol/a.txt");
-        harness.Index.Nodes.Should().NotContainKey(destination.Node.Node.Id);
-        harness.Index.Blobs.Should().NotContainKey(destination.Node.Blob!.Id);
-        partition.UsedBytes.Should().Be("source bytes"u8.ToArray().Length);
 
-        // Same-partition overwrite: IStorageAdapter.MoveAsync overwrites the destination atomically, so no
-        // explicit delete of the destination's object should ever be issued.
+        // FS §7: the destination's previous content is in the trash, not gone.
+        harness.Index.Nodes[destination.Node.Node.Id].State.Should().Be(NodeState.Trashed);
+        harness.Index.Nodes[destination.Node.Node.Id].TrashReason.Should().Be(TrashReasons.Overwrite);
+        harness.Index.Blobs.Should().ContainKey(destination.Node.Blob!.Id);
+        adapter.Objects[$".psps-trash/{destination.Node.Node.Id}/b.txt"].Should().Equal("old destination"u8.ToArray());
+        partition.UsedBytes.Should().Be("source bytes"u8.ToArray().Length + "old destination"u8.ToArray().Length);
+
+        // Nothing is ever deleted from the provider by a move.
         adapter.Calls.Should().NotContain(c => c.StartsWith("delete ", StringComparison.Ordinal));
 
         var statAtOld = () => harness.Namespace.StatAsync(VirtualPath.Parse("/vol/a.txt"), TestContext.Current.CancellationToken);
@@ -404,7 +409,7 @@ public sealed class NamespaceServiceTests
     }
 
     [Fact]
-    public async Task MoveAsync_overwrite_across_partitions_deletes_the_destination_only_after_the_move()
+    public async Task MoveAsync_overwrite_across_partitions_trashes_the_destination_before_the_move()
     {
         var sharedLog = new List<string>();
         var adapter1 = new InMemoryAdapter { SharedCallLog = sharedLog };
@@ -425,32 +430,34 @@ public sealed class NamespaceServiceTests
         var moved = await harness.Namespace.MoveAsync(
             VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
 
+        var trashSlot = $".psps-trash/{destination.Node.Node.Id}/b.txt";
+
         moved.Node.Id.Should().Be(source.Node.Node.Id);
         adapter1.Objects["vol/b.txt"].Should().Equal("source bytes"u8.ToArray());
         adapter2.Objects.Should().NotContainKey(destinationRef);
-        harness.Index.Nodes.Should().NotContainKey(destination.Node.Node.Id);
-        harness.Index.Blobs.Should().NotContainKey(destination.Node.Blob.Id);
-        partition2.UsedBytes.Should().Be(0);
+        adapter2.Objects[trashSlot].Should().Equal("old destination"u8.ToArray());
+        harness.Index.Nodes[destination.Node.Node.Id].State.Should().Be(NodeState.Trashed);
+        harness.Index.Blobs.Should().ContainKey(destination.Node.Blob.Id);
+        partition2.UsedBytes.Should().Be("old destination"u8.ToArray().Length, "trashed bytes still count (FS §7)");
 
-        // The source's own move into its final path (on partition1) must precede the destination's delete
-        // (on partition2) — pinned to the exact move/delete this move makes, and the delete must be the very
-        // last adapter call of all.
+        // The destination's content is in the trash (on partition2) BEFORE the source moves onto its path
+        // (on partition1), and nothing is deleted anywhere.
+        sharedLog.Should().NotContain(c => c.StartsWith("delete ", StringComparison.Ordinal));
+        var trashIndex = sharedLog.FindIndex(c => c == $"move {destinationRef} -> {trashSlot}");
         var moveIndex = sharedLog.FindIndex(c => c == "move vol/a.txt -> vol/b.txt");
-        var deleteIndex = sharedLog.FindIndex(c => c == $"delete {destinationRef}");
-        moveIndex.Should().BeGreaterThanOrEqualTo(0);
-        deleteIndex.Should().BeGreaterThan(moveIndex, "the destination's own object must only be deleted after the move committed the new content");
-        deleteIndex.Should().Be(sharedLog.Count - 1, "the destination's delete must be the last adapter call this move makes");
+        trashIndex.Should().BeGreaterThanOrEqualTo(0);
+        moveIndex.Should().BeGreaterThan(trashIndex);
     }
 
     [Fact]
-    public async Task DeleteAsync_file_removes_the_object_blob_and_node_and_adjusts_UsedBytes()
+    public async Task DeleteAsync_permanent_removes_the_object_blob_and_node_and_adjusts_UsedBytes()
     {
         var harness = new ServiceTestHarness();
         var partition = harness.AddPartition("p1");
         var adapter = harness.AdapterFor(partition);
         var uploaded = await TestSupport.UploadAsync(harness, "/vol/file.txt", "hello"u8.ToArray());
 
-        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/file.txt"), recursive: false, TestContext.Current.CancellationToken);
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/file.txt"), recursive: false, permanent: true, TestContext.Current.CancellationToken);
 
         harness.Index.Nodes.Should().NotContainKey(uploaded.Node.Node.Id);
         harness.Index.Blobs.Should().NotContainKey(uploaded.Node.Blob!.Id);
@@ -465,13 +472,13 @@ public sealed class NamespaceServiceTests
         harness.AddPartition("p1");
         await TestSupport.UploadAsync(harness, "/vol/dir/file.txt", "x"u8.ToArray());
 
-        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/dir"), recursive: false, TestContext.Current.CancellationToken);
+        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/dir"), recursive: false, permanent: false, TestContext.Current.CancellationToken);
 
         await act.Should().ThrowAsync<ConflictException>();
     }
 
     [Fact]
-    public async Task DeleteAsync_folder_recursive_deletes_everything_underneath()
+    public async Task DeleteAsync_folder_recursive_permanent_deletes_everything_underneath()
     {
         var harness = new ServiceTestHarness();
         var partition = harness.AddPartition("p1");
@@ -479,7 +486,7 @@ public sealed class NamespaceServiceTests
         await TestSupport.UploadAsync(harness, "/vol/dir/a.txt", "a"u8.ToArray());
         await TestSupport.UploadAsync(harness, "/vol/dir/sub/b.txt", "bb"u8.ToArray());
 
-        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/dir"), recursive: true, TestContext.Current.CancellationToken);
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/dir"), recursive: true, permanent: true, TestContext.Current.CancellationToken);
 
         harness.Index.Nodes.Values.Select(n => n.Path).Should().NotContain(["/vol/dir", "/vol/dir/a.txt", "/vol/dir/sub", "/vol/dir/sub/b.txt"]);
         adapter.Objects.Should().NotContainKey("vol/dir/a.txt");
@@ -497,7 +504,7 @@ public sealed class NamespaceServiceTests
         var partition = harness.AddPartition("p1");
         var adapter = harness.AdapterFor(partition);
         await TestSupport.UploadAsync(harness, "/vol/dir/sub/a.txt", "a"u8.ToArray());
-        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/dir/sub/a.txt"), recursive: false, TestContext.Current.CancellationToken);
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/dir/sub/a.txt"), recursive: false, permanent: false, TestContext.Current.CancellationToken);
         var callsBefore = adapter.Calls.Count;
 
         await harness.Namespace.DeleteVolumeIfNoFilesAsync(VirtualPath.Parse("/vol"), TestContext.Current.CancellationToken);
@@ -574,7 +581,7 @@ public sealed class NamespaceServiceTests
     {
         var harness = new ServiceTestHarness();
 
-        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Root, recursive: true, TestContext.Current.CancellationToken);
+        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Root, recursive: true, permanent: false, TestContext.Current.CancellationToken);
 
         (await act.Should().ThrowAsync<InvalidPathException>()).Which.Reason.Should().Be("Root");
     }
@@ -677,7 +684,7 @@ public sealed class NamespaceServiceTests
     }
 
     [Fact]
-    public async Task CopyAsync_overwrite_completes_even_when_the_destination_delete_throws()
+    public async Task CopyAsync_overwrite_trashes_the_destination_and_keeps_its_bytes()
     {
         var harness = new ServiceTestHarness();
         harness.DisableDedup(); // dedup.mode "reference" turns this into a reference; see the dedup tests
@@ -685,7 +692,6 @@ public sealed class NamespaceServiceTests
         var adapter = harness.AdapterFor(partition);
         await TestSupport.UploadAsync(harness, "/vol/a.txt", "source"u8.ToArray());
         var destination = await TestSupport.UploadAsync(harness, "/vol/b.txt", "old destination"u8.ToArray());
-        adapter.ThrowOn = (op, path) => op == "delete" ? new IOException("boom") : null;
 
         var copy = await harness.Namespace.CopyAsync(
             VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
@@ -693,9 +699,12 @@ public sealed class NamespaceServiceTests
         copy.Node.Path.Should().Be("/vol/b.txt");
         adapter.Objects["vol/b.txt"].Should().Equal("source"u8.ToArray());
         adapter.Objects.Keys.Should().NotContain(k => k.Contains(".psps-upload-", StringComparison.Ordinal));
-        harness.Index.Nodes.Should().NotContainKey(destination.Node.Node.Id);
-        harness.Index.Blobs.Should().NotContainKey(destination.Node.Blob!.Id);
+        adapter.Objects[$".psps-trash/{destination.Node.Node.Id}/b.txt"].Should().Equal("old destination"u8.ToArray());
+        adapter.Calls.Should().NotContain(c => c.StartsWith("delete ", StringComparison.Ordinal));
+        harness.Index.Nodes[destination.Node.Node.Id].State.Should().Be(NodeState.Trashed);
+        harness.Index.Blobs.Should().ContainKey(destination.Node.Blob!.Id);
         harness.Index.Nodes.Should().ContainKey(copy.Node.Id);
+        partition.UsedBytes.Should().Be(("source"u8.ToArray().Length * 2) + "old destination"u8.ToArray().Length);
     }
 
     [Fact]

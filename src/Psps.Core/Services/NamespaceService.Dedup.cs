@@ -4,13 +4,13 @@ using Psps.Core.Paths;
 
 namespace Psps.Core.Services;
 
-/// <summary>The dedup-aware half of the namespace (FS §3.3, §8.1, DS §8.3): copying by reference, linking to
-/// content already stored, and getting an overwritten destination out of the way when its blob is shared.
+/// <summary>The dedup-aware half of the namespace (FS §3.3, §8.1, DS §8.3): copying by reference and
+/// linking to content already stored.
 ///
-/// <para>The shape everything here follows is <b>replace-then-remove</b>: the node that takes a path over is
-/// created inside the very transaction that removes the one it replaces
-/// (<see cref="BlobService.RemoveReferenceAsync(Blob, Node, Func{CancellationToken, Task}, CancellationToken)"/>),
-/// so nothing before the commit can leave the path holding neither.</para></summary>
+/// <para>The shape everything here follows since M6 is <b>trash-then-replace</b>: whatever occupied the path
+/// goes to the trash first (<see cref="TrashService.TrashFileAsync"/>) and the new reference is created
+/// afterwards, so a failure in between costs an index entry and never any bytes — the previous content is
+/// already safely in the trash (FS §7).</para></summary>
 public sealed partial class NamespaceService
 {
     /// <summary>FS §8.1 / <c>POST /v1/files/link</c>: point a new node at content already stored, without
@@ -105,81 +105,22 @@ public sealed partial class NamespaceService
         return new NodeInfo(node, sourceBlob, sourcePartition);
     }
 
-    /// <summary>Creates a reference to <paramref name="blob"/> at <paramref name="path"/>, replacing
-    /// <paramref name="replaced"/> if there is one. The replacement node is created in the SAME transaction
-    /// that drops the old node's reference, so the path never loses its node and a failure before the commit
-    /// leaves the old node and its content untouched (any promotion move the removal needs still happens
-    /// first, outside the transaction — see <see cref="BlobService.RemoveReferenceAsync(Blob, Node, Func{CancellationToken, Task}, CancellationToken)"/>).</summary>
+    /// <summary>Creates a reference to <paramref name="blob"/> at <paramref name="path"/>, trashing
+    /// <paramref name="replaced"/> first if there is one (FS §7: the previous content of an overwritten path
+    /// goes to the trash, and it goes there BEFORE the replacement is committed, so a failure in between
+    /// costs an index entry and never any bytes).
+    ///
+    /// <para>The caller has already ruled out the case where <paramref name="replaced"/> references
+    /// <paramref name="blob"/> itself — <see cref="LinkAsync"/> and <see cref="CopyAsReferenceAsync"/> both
+    /// return early for it — so the trash can never take away the object the new reference needs.</para></summary>
     private async Task<Node> ReplaceWithReferenceAsync(Node? replaced, Blob blob, VirtualPath path, NodeMeta meta, CancellationToken ct)
     {
-        if (replaced is null)
+        if (replaced is not null)
         {
-            return await blobService.AddReferenceAsync(blob, path, meta, ct).ConfigureAwait(false);
+            await trash.TrashFileAsync(replaced, TrashReasons.Overwrite, ct).ConfigureAwait(false);
         }
 
-        Node? created = null;
-        Func<CancellationToken, Task> add = async innerCt =>
-            created = await blobService.AddReferenceAsync(blob, path, meta, innerCt).ConfigureAwait(false);
-
-        var replacedBlob = replaced.BlobId is null
-            ? null
-            : await blobs.GetByIdAsync(replaced.BlobId, ct).ConfigureAwait(false);
-
-        if (replacedBlob is not null)
-        {
-            await blobService.RemoveReferenceAsync(replacedBlob, replaced, add, ct).ConfigureAwait(false);
-        }
-        else
-        {
-            // A node with no content of its own (or whose blob row has already gone): only the row is in the
-            // way, but the replacement still goes in the same transaction.
-            await uow.RunInTransactionAsync(
-                async innerCt =>
-                {
-                    await nodes.DeleteAsync(replaced.Id, innerCt).ConfigureAwait(false);
-                    await add(innerCt).ConfigureAwait(false);
-                },
-                ct).ConfigureAwait(false);
-        }
-
-        return created!;
-    }
-
-    /// <summary>An overwritten destination whose blob is ALSO referenced by other live nodes cannot go
-    /// through <see cref="PurgeDestinationIndexAsync"/>: deleting the blob row would strand those references,
-    /// and deleting the object would destroy content they still point at. Dropping such a destination is a
-    /// reference removal (promoting the object to another reference's path when the destination was the
-    /// canonical one), which is an adapter move and so cannot live inside the caller's transaction — it
-    /// happens here, up front.
-    ///
-    /// <para>That is the one place the "never touch the destination until the replacement is in place" rule
-    /// bends: if the move/copy then fails, the destination path is gone. No bytes are ever lost, though —
-    /// another live node still references the blob — so the cost is an index entry, not content.</para>
-    ///
-    /// <para>Returns true when the destination was removed, i.e. the caller must carry on as if nothing had
-    /// been there. A destination holding the blob's LAST reference returns false and keeps the M1 deferred
-    /// handling, where its object is only deleted once the new content is committed.</para></summary>
-    private async Task<bool> TryRemoveSharedDestinationAsync(Node destination, CancellationToken ct)
-    {
-        if (destination.Kind != NodeKind.File || destination.BlobId is null)
-        {
-            return false;
-        }
-
-        var blob = await blobs.GetByIdAsync(destination.BlobId, ct).ConfigureAwait(false);
-        if (blob is null)
-        {
-            return false;
-        }
-
-        var live = await nodes.ListLiveByBlobAsync(blob.Id, ct).ConfigureAwait(false);
-        if (!live.Any(n => !string.Equals(n.Id, destination.Id, StringComparison.Ordinal)))
-        {
-            return false;
-        }
-
-        await blobService.RemoveReferenceAsync(blob, destination, ct).ConfigureAwait(false);
-        return true;
+        return await blobService.AddReferenceAsync(blob, path, meta, ct).ConfigureAwait(false);
     }
 
     /// <summary>Read per call, never cached: <c>dedup.mode</c> is runtime-tunable (FS §18).</summary>

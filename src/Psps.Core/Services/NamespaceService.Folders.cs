@@ -9,7 +9,11 @@ namespace Psps.Core.Services;
 /// <summary>Folder move and (recursive) folder delete: the operations that touch more than one node.</summary>
 public sealed partial class NamespaceService
 {
-    public async Task DeleteAsync(VirtualPath path, bool recursive, CancellationToken ct)
+    /// <summary>FS §7 delete. Each file underneath goes to the TRASH unless <paramref name="permanent"/> is
+    /// set, and the folder rows themselves go last — they are not content, so there is nothing to trash about
+    /// them. M6 turns a large subtree into a job (DS §8.2); the synchronous shape here stays for the small
+    /// ones.</summary>
+    public async Task DeleteAsync(VirtualPath path, bool recursive, bool permanent, CancellationToken ct)
     {
         if (path.IsRoot)
         {
@@ -23,7 +27,7 @@ public sealed partial class NamespaceService
 
         if (node.Kind == NodeKind.File)
         {
-            await DeleteFileAsync(node, ct).ConfigureAwait(false);
+            await DeleteFileAsync(node, permanent, ct).ConfigureAwait(false);
             return;
         }
 
@@ -46,7 +50,7 @@ public sealed partial class NamespaceService
                 }
             }
 
-            await DeleteFileAsync(file, ct).ConfigureAwait(false);
+            await DeleteFileAsync(file, permanent, ct).ConfigureAwait(false);
         }
 
         // Folder rows deepest-first: ListSubtreeAsync is path-ordered shallow-to-deep, so reversing the
@@ -182,22 +186,11 @@ public sealed partial class NamespaceService
     /// single-file <see cref="MoveFileAsync"/> path, restoring a potentially large already-rewritten subtree
     /// on top of the failure isn't cheap enough to do inline here. M6 converts this whole synchronous path
     /// into a checkpointed, resumable, lock-guarded job (DS §8.2) that can compensate correctly.</summary>
-    private async Task<NodeInfo> MoveFolderAsync(Node source, VirtualPath from, VirtualPath to, Node? destination, CancellationToken ct)
+    private async Task<NodeInfo> MoveFolderAsync(Node source, VirtualPath from, VirtualPath to, CancellationToken ct)
     {
-        Blob? destinationBlob = null;
-        Partition? destinationPartition = null;
-
         await uow.RunInTransactionAsync(
             async innerCt =>
             {
-                // A folder move has no single "source partition" to compare the destination against (it
-                // spans however many partitions its files live on), so an overwritten destination file's
-                // object is always deleted explicitly below, never relied on to be overwritten atomically.
-                if (destination is not null)
-                {
-                    (destinationBlob, destinationPartition) = await PurgeDestinationIndexAsync(destination, innerCt).ConfigureAwait(false);
-                }
-
                 await nodes.RewriteSubtreePathsAsync(from, to, innerCt).ConfigureAwait(false);
 
                 var parent = to.Parent.IsRoot ? null : await nodes.GetLiveByPathAsync(to.Parent, innerCt).ConfigureAwait(false);
@@ -287,21 +280,6 @@ public sealed partial class NamespaceService
                 .ThenBy(f => f.Value, StringComparer.Ordinal))
             {
                 await DeleteFolderIfEmptyBestEffortAsync(folderPath, partition, ct).ConfigureAwait(false);
-            }
-        }
-
-        // Only now that the whole move has committed and completed do we touch a purged destination's own
-        // object — deleting it any earlier would risk losing it if the move then failed partway through.
-        if (destinationBlob is not null && destinationPartition is not null)
-        {
-            try
-            {
-                var destinationAdapter = await adapters.GetAsync(destinationPartition, ct).ConfigureAwait(false);
-                await destinationAdapter.DeleteAsync(new ProviderRef(destinationBlob.ProviderRef), ct).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                log.LogWarning(ex, "Failed to delete the destination object on partition {Partition} after folder move from {From} to {To}", destinationPartition.Name, from, to);
             }
         }
 

@@ -68,6 +68,9 @@ internal sealed class ServiceTestHarness : IDisposable
     /// use for reference removal, and what <see cref="EnableDedup"/> points <see cref="Dedup"/> at.</summary>
     public BlobService Blobs { get; }
 
+    /// <summary>The M6 trash: what every delete and every overwrite goes through.</summary>
+    public TrashService Trash { get; }
+
     public PartBufferService PartBuffer { get; }
 
     public UploadLocks Locks { get; } = new();
@@ -97,16 +100,18 @@ internal sealed class ServiceTestHarness : IDisposable
         Jobs = new JobService(Index, Clock, Signal, CurrentJob);
         Dispatcher = new JobDispatcher(
             () => new FakeJobScope(this), Index, JobKinds.Singletons, Settings, Clock, NullLogger<JobDispatcher>.Instance);
+        Trash = new TrashService(
+            Index, Index, Index, Registry, Index, Clock, Blobs, Jobs, Settings, NullLogger<TrashService>.Instance);
         Namespace = new NamespaceService(
-            Index, Index, Index, Registry, Index, Clock, Blobs, new ForwardingDedupPolicy(this), Jobs, Settings,
+            Index, Index, Index, Registry, Index, Clock, Blobs, new ForwardingDedupPolicy(this), Trash, Jobs, Settings,
             NullLogger<NamespaceService>.Instance);
         Rules = new RuleStore(Index, Index, new RuleCache());
         Placement = new PlacementService(Index, Rules, new PlacementEngine());
         Reservations = new ReservationService(Index, Index, Settings, Clock, NullLogger<ReservationService>.Instance);
         Preparer = new UploadPreparer(Index, Registry, Placement, Reservations, HealthTrigger, Clock, NullLogger<UploadPreparer>.Instance);
         Committer = new UploadCommitter(
-            Index, Index, Index, Registry, Index, Clock, Namespace, Reservations, Preparer,
-            new ForwardingDedupPolicy(this), Blobs, Settings, NullLogger<UploadCommitter>.Instance);
+            Index, Index, Index, Index, Clock, Namespace, Reservations, Preparer,
+            new ForwardingDedupPolicy(this), Trash, Settings, NullLogger<UploadCommitter>.Instance);
         PartBuffer = new PartBufferService(DataDir, Settings, Index);
         Sessions = new UploadSessionService(
             Index, Index, Index, Registry, Index, Index, Clock, Namespace, Preparer, Committer,
@@ -188,8 +193,8 @@ internal sealed class ServiceTestHarness : IDisposable
     {
         var preparer = new UploadPreparer(Index, Registry, Placement, Reservations, HealthTrigger, Clock, NullLogger<UploadPreparer>.Instance);
         var committer = new UploadCommitter(
-            Index, Index, Index, Registry, Index, Clock, Namespace, Reservations, preparer,
-            new ForwardingDedupPolicy(this), Blobs, Settings, NullLogger<UploadCommitter>.Instance);
+            Index, Index, Index, Index, Clock, Namespace, Reservations, preparer,
+            new ForwardingDedupPolicy(this), Trash, Settings, NullLogger<UploadCommitter>.Instance);
 
         return new UploadSessionService(
             Index, Index, Index, Registry, Index, Index, Clock, Namespace, preparer, committer,

@@ -90,7 +90,7 @@ public sealed class JobLocksTests
         var ct = TestContext.Current.CancellationToken;
         using var harness = await LockedHarnessAsync(ct);
 
-        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Parse("/photos/a.txt"), false, ct);
+        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Parse("/photos/a.txt"), false, false, ct);
 
         await act.Should().ThrowAsync<JobConflictException>();
     }
@@ -107,7 +107,7 @@ public sealed class JobLocksTests
             new EnqueueJob(JobKinds.FolderMove, new { }, [], [VirtualPath.Parse("/photos/2024")]),
             ct);
 
-        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Parse("/photos"), true, ct);
+        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Parse("/photos"), true, false, ct);
 
         await act.Should().ThrowAsync<JobConflictException>();
     }
