@@ -99,6 +99,46 @@ public sealed class NodeRepositoryTrashTests(SqliteFixture fixture) : IClassFixt
     }
 
     [Fact]
+    public async Task RewriteSubtreePathsAsync_leaves_a_trashed_node_s_path_snapshot_alone()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<INodeRepository>();
+
+        var folder = new Node
+        {
+            Id = Id.New(Id.Node),
+            ParentId = null,
+            Name = "trash-rewrite",
+            Kind = NodeKind.Folder,
+            Path = "/trash-rewrite",
+            State = NodeState.Live,
+            Mtime = Base,
+            CreatedAt = Base,
+            UpdatedAt = Base,
+        };
+        await repo.AddAsync(folder, CancellationToken.None);
+
+        var live = NewTrashed("/trash-rewrite", "live.txt", 1);
+        live.State = NodeState.Live;
+        live.TrashedAt = null;
+        live.TrashOriginalPath = null;
+        live.ParentId = folder.Id;
+        var trashed = NewTrashed("/trash-rewrite", "gone.txt", 1);
+        await repo.AddAsync(live, CancellationToken.None);
+        await repo.AddAsync(trashed, CancellationToken.None);
+
+        await repo.RewriteSubtreePathsAsync(
+            Psps.Core.Paths.VirtualPath.Parse("/trash-rewrite"),
+            Psps.Core.Paths.VirtualPath.Parse("/trash-moved"),
+            CancellationToken.None);
+
+        (await repo.GetByIdAsync(live.Id, CancellationToken.None))!.Path.Should().Be("/trash-moved/live.txt");
+        var after = (await repo.GetByIdAsync(trashed.Id, CancellationToken.None))!;
+        after.Path.Should().Be("/trash-rewrite/gone.txt", "a trashed node's path is a snapshot, not a place in the tree");
+        after.TrashOriginalPath.Should().Be("/trash-rewrite/gone.txt");
+    }
+
+    [Fact]
     public async Task GetTrashedByIdAsync_returns_null_for_a_live_node()
     {
         using var scope = fixture.CreateScope();

@@ -214,7 +214,11 @@ internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
     /// to the <paramref name="newRoot"/> prefix, in one UPDATE. It does NOT touch the moved node's own
     /// `Name`/`ParentId` — the caller updates those separately via <see cref="UpdateAsync"/>. `LIKE` is
     /// case-insensitive in SQLite for ASCII, so descendants are matched with an exact `substr` prefix
-    /// comparison instead.</summary>
+    /// comparison instead.
+    ///
+    /// <para>LIVE rows only (<c>state = 0</c>): a trashed node has left the tree, and its <c>path</c> is the
+    /// snapshot of where it was when it was trashed — moving the folder it used to live in must not rewrite
+    /// that, or the snapshot would stop agreeing with <c>trash_original_path</c> (FS §7).</para></summary>
     public async Task RewriteSubtreePathsAsync(VirtualPath oldRoot, VirtualPath newRoot, CancellationToken ct)
     {
         var oldValue = oldRoot.Value;
@@ -225,7 +229,8 @@ internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
                 $"""
                  UPDATE nodes
                  SET path = {newValue} || substr(path, {oldValue.Length + 1})
-                 WHERE path = {oldValue} OR substr(path, 1, {oldPrefix.Length}) = {oldPrefix}
+                 WHERE state = 0
+                   AND (path = {oldValue} OR substr(path, 1, {oldPrefix.Length}) = {oldPrefix})
                  """,
                 ct)
             .ConfigureAwait(false);
