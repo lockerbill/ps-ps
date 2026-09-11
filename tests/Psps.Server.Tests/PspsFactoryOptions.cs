@@ -1,3 +1,5 @@
+using Microsoft.Extensions.DependencyInjection;
+
 namespace Psps.Server.Tests;
 
 /// <summary>Options for <see cref="PspsFactory.CreateAsync"/>.</summary>
@@ -33,6 +35,10 @@ public sealed class PspsFactoryOptions
     /// <c>localfs-faulty</c>) alongside the real one, so a test can create a partition whose provider calls
     /// fail on demand via <c>FaultyAdapterControl.For(name)</c>.</summary>
     public bool RegisterFaultyLocalFs { get; set; }
+
+    /// <summary>Runs on the host's <see cref="IServiceCollection"/> just before <c>Build()</c>, so a test can
+    /// register services of its own — an <c>IJobHandler</c> for a test-only job kind, for instance.</summary>
+    public Action<IServiceCollection>? ConfigureServices { get; set; }
 
     /// <summary>Extra configuration entries layered on top of the above via an in-memory source (same
     /// mechanism <c>PspsServer.BuildApp</c>'s <c>configure</c> callback uses) — highest precedence.</summary>

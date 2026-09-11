@@ -302,6 +302,8 @@ public sealed class PspsFactory : IAsyncDisposable
                 }
 
                 builder.Configuration.AddInMemoryCollection(config);
+
+                _options.ConfigureServices?.Invoke(builder.Services);
             });
 
             await _app.StartAsync().ConfigureAwait(false);

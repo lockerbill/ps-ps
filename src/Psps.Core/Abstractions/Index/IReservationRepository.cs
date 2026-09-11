@@ -31,6 +31,13 @@ public interface IReservationRepository
     /// Used by startup reconciliation (DS §4.1). Returns the number of rows deleted.</summary>
     Task<int> DeleteUploadOrphansAsync(CancellationToken ct);
 
+    /// <summary>Deletes reservations with <c>owner_kind = "job"</c> whose <c>owner_id</c> is not a
+    /// <c>queued</c> or <c>running</c> job (DS §3.3: a job reservation lives exactly as long as the job that
+    /// can still release it). Does not adjust <c>reserved_bytes</c> — callers recompute via
+    /// <see cref="RecomputeReservedBytesAsync"/>. Used by startup reconciliation (DS §4.1). Returns the
+    /// number of rows deleted.</summary>
+    Task<int> DeleteJobOrphansAsync(CancellationToken ct);
+
     /// <summary>Recomputes every partition's <c>reserved_bytes</c> as Σ reservations.bytes for that
     /// partition, in one statement.</summary>
     Task RecomputeReservedBytesAsync(CancellationToken ct);

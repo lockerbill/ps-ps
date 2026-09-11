@@ -3,6 +3,7 @@ using Psps.Core.Abstractions.Index;
 using Psps.Core.Adapters;
 using Psps.Core.Domain;
 using Psps.Core.Ids;
+using Psps.Core.Jobs;
 using Psps.Core.Paths;
 using Psps.Core.Placement;
 using Psps.Core.Services;
@@ -73,13 +74,30 @@ internal sealed class ServiceTestHarness : IDisposable
 
     public UploadSessionService Sessions { get; }
 
+    /// <summary>The M6 job table service every write path consults for path locks.</summary>
+    public JobService Jobs { get; }
+
+    public JobSignal Signal { get; } = new();
+
+    /// <summary>The handlers <see cref="Dispatcher"/> resolves, by kind. A test adds a
+    /// <see cref="FakeJobHandler"/> here before enqueueing work of that kind.</summary>
+    public List<IJobHandler> Handlers { get; } = [];
+
+    /// <summary>Kinds the dispatcher treats as singletons (at most one running at a time).</summary>
+    public HashSet<string> SingletonKinds { get; } = new(StringComparer.Ordinal);
+
+    public JobDispatcher Dispatcher { get; }
+
     public ServiceTestHarness(params FakeAdapterFactory[] factories)
     {
         Factories = [.. (factories.Length > 0 ? factories : [new FakeAdapterFactory()])];
         Registry = new AdapterRegistry(Factories, Protector, NullLogger<AdapterRegistry>.Instance);
         Blobs = new BlobService(Index, Index, Index, Registry, Index, Clock, NullLogger<BlobService>.Instance);
+        Jobs = new JobService(Index, Clock, Signal);
+        Dispatcher = new JobDispatcher(
+            () => new FakeJobScope(this), Index, SingletonKinds, Settings, Clock, NullLogger<JobDispatcher>.Instance);
         Namespace = new NamespaceService(
-            Index, Index, Index, Registry, Index, Clock, Blobs, new ForwardingDedupPolicy(this), Settings,
+            Index, Index, Index, Registry, Index, Clock, Blobs, new ForwardingDedupPolicy(this), Jobs, Settings,
             NullLogger<NamespaceService>.Instance);
         Rules = new RuleStore(Index, Index, new RuleCache());
         Placement = new PlacementService(Index, Rules, new PlacementEngine());
@@ -91,8 +109,8 @@ internal sealed class ServiceTestHarness : IDisposable
         PartBuffer = new PartBufferService(DataDir, Settings, Index);
         Sessions = new UploadSessionService(
             Index, Index, Index, Registry, Index, Index, Clock, Namespace, Preparer, Committer,
-            PartBuffer, Locks, Settings, NullLogger<UploadSessionService>.Instance);
-        Upload = new UploadService(Index, Namespace, Preparer, Committer, NullLogger<UploadService>.Instance);
+            PartBuffer, Locks, Jobs, Settings, NullLogger<UploadSessionService>.Instance);
+        Upload = new UploadService(Index, Namespace, Preparer, Committer, Jobs, NullLogger<UploadService>.Instance);
         Download = new DownloadService(Index, Index, Index, Registry, Clock, NullLogger<DownloadService>.Instance);
         Partitions = new PartitionService(Index, Index, Index, Registry, Protector, Index, Settings, Clock, HealthState, Index, Sessions);
         ApiKeys = new ApiKeyService(Index, Clock);
@@ -174,7 +192,7 @@ internal sealed class ServiceTestHarness : IDisposable
 
         return new UploadSessionService(
             Index, Index, Index, Registry, Index, Index, Clock, Namespace, preparer, committer,
-            new PartBufferService(DataDir, Settings, Index), new UploadLocks(), Settings,
+            new PartBufferService(DataDir, Settings, Index), new UploadLocks(), Jobs, Settings,
             NullLogger<UploadSessionService>.Instance);
     }
 
@@ -193,6 +211,19 @@ internal sealed class ServiceTestHarness : IDisposable
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
         }
+    }
+
+    /// <summary>An <see cref="IJobScope"/> over the harness itself: the same in-memory index and the
+    /// handlers a test put in <see cref="Handlers"/>. Nothing to dispose — a real scope owns a DbContext, this
+    /// one owns nothing.</summary>
+    private sealed class FakeJobScope(ServiceTestHarness harness) : IJobScope
+    {
+        public IJobRepository Jobs => harness.Index;
+
+        public IJobHandler? Resolve(string kind) =>
+            harness.Handlers.FirstOrDefault(h => string.Equals(h.Kind, kind, StringComparison.Ordinal));
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     /// <summary>Lets <see cref="Dedup"/> be swapped after the committer has already been built.</summary>

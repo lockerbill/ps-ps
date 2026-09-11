@@ -3,6 +3,8 @@ using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
+using Psps.Core.Jobs;
+using Psps.Core.Paths;
 using Psps.Core.Streams;
 
 namespace Psps.Core.Services;
@@ -17,8 +19,13 @@ public sealed class UploadService(
     NamespaceService namespaceService,
     UploadPreparer preparer,
     UploadCommitter committer,
+    JobService jobs,
     ILogger<UploadService> log)
 {
+    /// <summary>FS §3.3: an upload refuses while a queued or running job holds a lock at, under or above the
+    /// target path.</summary>
+    private Task EnsureWritableAsync(VirtualPath path, CancellationToken ct) => jobs.EnsureNotLockedAsync(path, ct);
+
     public async Task<PutOutcome> PutAsync(PutRequest request, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -28,6 +35,8 @@ public sealed class UploadService(
         {
             throw new InvalidPathException("FileAtRoot", "Files need a parent folder (depth >= 2).");
         }
+
+        await EnsureWritableAsync(path, ct).ConfigureAwait(false);
 
         await namespaceService.EnsureFolderAsync(path.Parent, ct).ConfigureAwait(false);
 

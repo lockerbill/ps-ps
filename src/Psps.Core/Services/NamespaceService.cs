@@ -6,6 +6,7 @@ using Psps.Core.Adapters;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Ids;
+using Psps.Core.Jobs;
 using Psps.Core.Options;
 using Psps.Core.Paths;
 using Psps.Core.Time;
@@ -28,9 +29,15 @@ public sealed partial class NamespaceService(
     IClock clock,
     BlobService blobService,
     IDedupPolicy dedupPolicy,
+    JobService jobs,
     IPspsSettings settings,
     ILogger<NamespaceService> log)
 {
+    /// <summary>FS §3.3: every write refuses while a queued or running job holds a lock at, under or above
+    /// <paramref name="path"/>. Called first, before any read, any adapter call and any transaction — a
+    /// refused write must change nothing at all.</summary>
+    internal Task EnsureWritableAsync(VirtualPath path, CancellationToken ct) => jobs.EnsureNotLockedAsync(path, ct);
+
     public async Task<NodeInfo> StatAsync(VirtualPath path, CancellationToken ct)
     {
         var node = await nodes.GetLiveByPathAsync(path, ct).ConfigureAwait(false)
@@ -108,6 +115,8 @@ public sealed partial class NamespaceService(
             throw new InvalidPathException("Root", "Cannot create the root folder.");
         }
 
+        await EnsureWritableAsync(path, ct).ConfigureAwait(false);
+
         return await uow.RunInTransactionAsync(
             async innerCt =>
             {
@@ -156,6 +165,9 @@ public sealed partial class NamespaceService(
 
     public async Task<NodeInfo> MoveAsync(VirtualPath from, VirtualPath to, bool overwrite, CancellationToken ct)
     {
+        await EnsureWritableAsync(from, ct).ConfigureAwait(false);
+        await EnsureWritableAsync(to, ct).ConfigureAwait(false);
+
         var source = await nodes.GetLiveByPathAsync(from, ct).ConfigureAwait(false)
             ?? throw new NotFoundException($"'{from}' does not exist.");
 
@@ -220,6 +232,8 @@ public sealed partial class NamespaceService(
 
     public async Task<NodeInfo> CopyAsync(VirtualPath from, VirtualPath to, bool overwrite, CancellationToken ct)
     {
+        await EnsureWritableAsync(to, ct).ConfigureAwait(false);
+
         var source = await nodes.GetLiveByPathAsync(from, ct).ConfigureAwait(false)
             ?? throw new NotFoundException($"'{from}' does not exist.");
 

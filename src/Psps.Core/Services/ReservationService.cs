@@ -71,10 +71,11 @@ public sealed class ReservationService(
         // M3: an "upload" reservation is only dropped when its owning `uploads` row is gone (DS §3.3).
         var uploadCount = await reservations.DeleteUploadOrphansAsync(ct).ConfigureAwait(false);
 
-        // M2 interim: "job" reservations should only be dropped when their owning job is not queued/running,
-        // but the jobs table is never written before M6 — so every such row is orphaned by definition today.
-        // M6 narrows this to the ownerless/non-active rows.
-        var jobCount = await reservations.DeleteWhereAsync(OwnerKindJob, ct).ConfigureAwait(false);
+        // M6: a "job" reservation belongs to a job that can still release it, so it survives exactly as long
+        // as its owner is queued or running (DS §3.3). Rows owned by a finished job — or by no job at all —
+        // are what a crash left behind. A job left `running` by that crash is re-queued by
+        // JobDispatcher.RecoverAfterRestartAsync, so it counts as active here either way.
+        var jobCount = await reservations.DeleteJobOrphansAsync(ct).ConfigureAwait(false);
 
         await reservations.RecomputeReservedBytesAsync(ct).ConfigureAwait(false);
 

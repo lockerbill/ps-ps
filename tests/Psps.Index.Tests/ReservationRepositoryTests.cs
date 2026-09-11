@@ -224,6 +224,55 @@ public sealed class ReservationRepositoryTests(SqliteFixture fixture) : IClassFi
     }
 
     [Fact]
+    public async Task DeleteJobOrphansAsync_keeps_a_reservation_whose_job_is_queued_or_running()
+    {
+        using var scope = fixture.CreateScope();
+        var partitions = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+        var reservations = scope.ServiceProvider.GetRequiredService<IReservationRepository>();
+        var jobs = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+
+        var id = Id.New(Id.Partition);
+        await partitions.AddAsync(NewPartition(id, $"job-orphans-{id}", capacityBytes: 1000), CancellationToken.None);
+
+        var active = new Job
+        {
+            Id = Id.New(Id.Job),
+            Kind = "migrate",
+            Status = "running",
+            ParamsJson = "{}",
+            PartitionIdsJson = "[]",
+            LockedPrefixesJson = "[]",
+            CreatedAt = DateTimeOffset.UtcNow,
+        };
+        var finished = new Job
+        {
+            Id = Id.New(Id.Job),
+            Kind = "migrate",
+            Status = "succeeded",
+            ParamsJson = "{}",
+            PartitionIdsJson = "[]",
+            LockedPrefixesJson = "[]",
+            CreatedAt = DateTimeOffset.UtcNow,
+        };
+        await jobs.AddAsync(active, CancellationToken.None);
+        await jobs.AddAsync(finished, CancellationToken.None);
+
+        var live = NewReservation(id, bytes: 10, ownerKind: "job", ownerId: active.Id);
+        var orphan = NewReservation(id, bytes: 20, ownerKind: "job", ownerId: finished.Id);
+        var ownerless = NewReservation(id, bytes: 30, ownerKind: "job");
+        (await reservations.TryReserveAsync(live, 0, CancellationToken.None)).Should().BeTrue();
+        (await reservations.TryReserveAsync(orphan, 0, CancellationToken.None)).Should().BeTrue();
+        (await reservations.TryReserveAsync(ownerless, 0, CancellationToken.None)).Should().BeTrue();
+
+        var deleted = await reservations.DeleteJobOrphansAsync(CancellationToken.None);
+
+        deleted.Should().Be(2);
+        var remaining = await reservations.GetAllAsync(CancellationToken.None);
+        remaining.Should().Contain(r => r.Id == live.Id);
+        remaining.Should().NotContain(r => r.Id == orphan.Id || r.Id == ownerless.Id);
+    }
+
+    [Fact]
     public async Task DeleteUploadOrphansAsync_keeps_a_reservation_whose_upload_row_exists_and_drops_the_orphan()
     {
         using var scope = fixture.CreateScope();

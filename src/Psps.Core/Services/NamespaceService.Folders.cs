@@ -16,6 +16,8 @@ public sealed partial class NamespaceService
             throw new InvalidPathException("Root", "Cannot delete the root.");
         }
 
+        await EnsureWritableAsync(path, ct).ConfigureAwait(false);
+
         var node = await nodes.GetLiveByPathAsync(path, ct).ConfigureAwait(false)
             ?? throw new NotFoundException($"'{path}' does not exist.");
 

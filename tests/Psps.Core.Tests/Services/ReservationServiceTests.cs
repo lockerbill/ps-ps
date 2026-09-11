@@ -2,6 +2,7 @@ using FluentAssertions;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Domain;
 using Psps.Core.Ids;
+using Psps.Core.Jobs;
 using Psps.Core.Services;
 
 namespace Psps.Core.Tests.Services;
@@ -161,6 +162,32 @@ public sealed class ReservationServiceTests
         harness.Index.Reservations.Should().ContainSingle();
         harness.Index.Reservations.Should().ContainKey(live!.Id);
         harness.Index.Reservations.Should().NotContainKey(orphan!.Id);
+        partition.ReservedBytes.Should().Be(200);
+    }
+
+    [Fact]
+    public async Task ReconcileAtStartupAsync_keeps_a_job_reservation_whose_job_is_still_active()
+    {
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1", capacityBytes: 10_000);
+        var ct = TestContext.Current.CancellationToken;
+
+        var queued = await harness.Jobs.EnqueueAsync(new EnqueueJob(JobKinds.Migrate, new { }, [partition.Id], []), ct);
+        var finished = await harness.Jobs.EnqueueAsync(new EnqueueJob(JobKinds.Migrate, new { }, [partition.Id], []), ct);
+        finished.Status = JobStatus.Failed;
+        await ((IJobRepository)harness.Index).UpdateAsync(finished, ct);
+
+        var live = await harness.Reservations.TryReserveAsync(partition, 200, ReservationService.OwnerKindJob, queued.Id, ct);
+        var orphan = await harness.Reservations.TryReserveAsync(partition, 100, ReservationService.OwnerKindJob, finished.Id, ct);
+        var ownerless = await harness.Reservations.TryReserveAsync(partition, 50, ReservationService.OwnerKindJob, null, ct);
+        partition.ReservedBytes.Should().Be(350);
+
+        await harness.Reservations.ReconcileAtStartupAsync(ct);
+
+        harness.Index.Reservations.Should().ContainSingle();
+        harness.Index.Reservations.Should().ContainKey(live!.Id);
+        harness.Index.Reservations.Should().NotContainKey(orphan!.Id);
+        harness.Index.Reservations.Should().NotContainKey(ownerless!.Id);
         partition.ReservedBytes.Should().Be(200);
     }
 

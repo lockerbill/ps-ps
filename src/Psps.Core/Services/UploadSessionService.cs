@@ -7,6 +7,7 @@ using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Hashing;
 using Psps.Core.Ids;
+using Psps.Core.Jobs;
 using Psps.Core.Options;
 using Psps.Core.Paths;
 using Psps.Core.Time;
@@ -38,9 +39,14 @@ public sealed partial class UploadSessionService(
     UploadCommitter committer,
     PartBufferService partBuffer,
     UploadLocks locks,
+    JobService jobs,
     IPspsSettings settings,
     ILogger<UploadSessionService> log) : IUploadSessionAborter
 {
+    /// <summary>FS §3.3: beginning a session refuses while a queued or running job holds a lock at, under or
+    /// above the target path — the same guard a single-shot PUT takes.</summary>
+    private Task EnsureWritableAsync(VirtualPath path, CancellationToken ct) => jobs.EnsureNotLockedAsync(path, ct);
+
     internal const string StatusForwarded = "forwarded";
     internal const string StatusBuffered = "buffered";
 
@@ -57,6 +63,8 @@ public sealed partial class UploadSessionService(
         {
             throw new InvalidPathException("FileAtRoot", "Files need a parent folder (depth >= 2).");
         }
+
+        await EnsureWritableAsync(path, ct).ConfigureAwait(false);
 
         if (request.Size is < 0)
         {

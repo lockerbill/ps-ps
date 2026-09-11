@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc;
@@ -65,6 +66,28 @@ public sealed record S3CredentialCreateRequest(string? Name, string? Scope);
 /// <summary>One entry of <c>GET/PATCH /v1/config</c>: the effective value and where it came from
 /// (<c>default</c> | <c>file</c> | <c>env</c> | <c>setting</c>).</summary>
 public sealed record ConfigEntryJson(JsonNode? Value, string Source);
+
+// ---- Jobs (FS §13, §16) ----
+
+/// <summary>A job's <c>progress</c> block; null on a job that has not checkpointed yet.</summary>
+public sealed record JobProgressJson(long Done, long Total, long BytesDone, long BytesTotal, string? CurrentItem);
+
+/// <summary>One job row (FS §16). <c>params</c> is the enqueuer's own JSON, passed straight through — job
+/// parameters are paths, ids and counts, never secrets. <c>error</c> carries the failure MESSAGE only.</summary>
+public sealed record JobJson(
+    string Id,
+    string Kind,
+    string Status,
+    JobProgressJson? Progress,
+    JsonElement Params,
+    string? Error,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? StartedAt,
+    DateTimeOffset? FinishedAt,
+    bool CancelRequested);
+
+/// <summary>Response of <c>GET /v1/jobs</c>.</summary>
+public sealed record JobListJson(IReadOnlyList<JobJson> Items, string? NextCursor);
 
 // ---- Rules (FS §5.3, §13, contracts.md "Rules API") ----
 

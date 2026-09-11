@@ -417,6 +417,13 @@ Implements FS §5.4 exactly. `PartitionSnapshot` is an immutable copy (id, name,
 
 Create folder (mkdir -p in one tx), move (file: index tx + adapter move, compensating index rollback if the adapter fails; folder: see below), copy, delete, list, stat. Every operation is written so that it is safe to re-run (idempotent) because jobs may be retried.
 
+**Path locks.** `EnsureFolderAsync`, `MoveAsync` (both ends), `CopyAsync` (destination), `DeleteAsync`,
+`UploadService.PutAsync` and `UploadSessionService.BeginAsync` each start with one
+`JobService.EnsureNotLockedAsync(path)` call, before any read, adapter call or transaction, so a refused write
+changes nothing. A queued or running job's locked prefix refuses a write **at or under** it and a write to any
+of its **ancestors** — while `/a/b` is locked, `rm -r /a` is refused too, because it would delete the subtree
+the job is working in. Reads, listings and stat are never blocked (FS §3.3).
+
 **Folder move detail**: in one transaction the job row is created with `locked_prefixes_json = [old, new]` and the subtree paths are rewritten. The `folder-move` job then, per file in path order with checkpointing: `adapter.MoveAsync(ref → new provider path)` and update `blobs.provider_ref` (for reference nodes there is nothing to move). Until a file's turn, its `provider_ref` still points at the old location, so reads keep working. Because both prefixes are locked, nothing can be written into the vacated old paths or the not-yet-populated new paths, so no clobbering or name conflicts are possible. The job finishes with `DeleteFolderIfEmptyAsync` on each old provider folder, deepest first, on every partition involved, then clears the locks. Folder copy and folder delete use the same lock mechanism (copy locks the destination; delete locks the source and removes folder rows as its final step). Rescan of a partition that has locked prefixes is refused (`JobConflict`).
 
 ### 8.3 BlobService / dedup
@@ -451,7 +458,46 @@ Rescan: refuse if the partition's paths are under a job lock; `ListAsync(root, r
 
 ### 8.9 JobRunner
 
-`BackgroundService` that polls `jobs` every second (or is signalled via a `Channel` when a job is enqueued in-process). Concurrency: global `jobs.maxConcurrent` (default 4); per-partition exclusivity via `partition_ids_json` (a job declares the partitions it performs I/O against; the runner won't start a job whose partitions overlap a running job's, except `health-check`); `drain` and `rebalance` are additionally singletons (at most one of either kind running); path locks (`locked_prefixes_json`) are enforced by the write path, not by the runner. Each job type implements `IJob { Task RunAsync(JobContext ctx, CancellationToken ct); }` with `ctx.Checkpoint(object state)` and `ctx.Progress(...)`. Cancellation = `cancel_requested` flag polled between items. Failures record `error` and stop; there is no automatic retry except for `index-snapshot`/`trash-purge`/`health-check`, which are re-scheduled.
+`JobsHostedService` (a `BackgroundService`) owns only the timing: `RecoverAfterRestartAsync`, then
+`while (!ct.IsCancellationRequested) { await dispatcher.RunOnceAsync(ct); await signal.WaitAsync(1s, ct); }`.
+`JobSignal` is a coalescing wake-up raised by `JobService.EnqueueAsync`, so a job enqueued in this process
+starts immediately rather than at the next poll; a missed signal costs latency, never correctness.
+
+Every decision lives in `Psps.Core.Jobs.JobDispatcher`, which is therefore testable without a host.
+`RunOnceAsync` reads the active set (`queued` + `running`, oldest first) once and starts as many queued jobs
+as the rules allow: the global `jobs.maxConcurrent` cap (default 4); per-partition exclusivity via
+`partition_ids_json` (a job whose declared partitions overlap a running job's waits; an empty list means "no
+partition I/O" and is never held back); and the singleton kinds (`trash-purge`, `upload-cleanup`, `drain`,
+`rebalance` — `JobKinds.Singletons`), of which at most one may be queued or running. Path locks
+(`locked_prefixes_json`) are **not** enforced here: the write path enforces them (§8.2).
+
+**Scopes.** `Psps.Core` must not reference a DI container, so the dispatcher takes a `Func<IJobScope>`;
+`IJobScope` exposes an `IJobRepository` and resolves the `IJobHandler` for a kind. The server implements it as
+`ServiceProviderJobScope` over `IServiceScopeFactory`. Each RUNNING job gets one scope for its whole run, so a
+handler never shares a DbContext with the poll loop or with another job. The dispatcher's own repository is
+`ScopedJobRepository`, a singleton that opens and closes a scope per call — the runner outlives every request
+and must not hold a connection between polls.
+
+**Handlers.** Each kind implements `IJobHandler { string Kind; Task RunAsync(JobContext ctx, CancellationToken ct); }`
+and is registered in DI as `IJobHandler`. `JobContext` gives the handler `Params<T>()`, `Checkpoint<T>()`,
+`CheckpointAsync(state, progress)` (one row write for both), `ProgressAsync(progress)`, `Now`, and
+`IsCancelRequestedAsync()`, which re-reads the row. Cancellation is a flag (`cancel_requested`), polled between
+items: a queued job is cancelled on the spot by `JobService.CancelAsync`, a running one is asked and stops when
+the handler next looks, throwing `OperationCanceledException`.
+
+**Terminal states.** Handler returns → `succeeded` (+ `finished_at`). `OperationCanceledException` **with**
+`cancel_requested` → `cancelled`; without it (a host shutdown) the row is deliberately left `running`, so
+startup recovery re-queues it. Any other exception → `failed` with `error` = the exception MESSAGE only (no
+stack, which belongs in the log). There is no automatic retry except for `index-snapshot`/`trash-purge`/
+`health-check`, which are re-scheduled.
+
+**Startup recovery.** `RecoverAfterRestartAsync` sets every row left `running` by a crash back to `queued`,
+keeping `checkpoint_json`, so the job resumes from its last checkpoint rather than restarting. A `job`
+reservation survives startup reconciliation exactly while its owning job is `queued` or `running` (§3.3), and
+recovery runs after that reconciliation for that reason.
+
+**API.** `GET /v1/jobs`, `GET /v1/jobs/{id}` (ro) and `POST /v1/jobs/{id}/cancel` (admin); `psps jobs
+list|show|cancel|watch`.
 
 Scheduler: cron expressions (`Cronos` package) evaluated by a `SchedulerService` that enqueues `index-snapshot`, `trash-purge`, `scrub(metadata)`, `scrub(full, sample)`, `health-check`, `upload-cleanup`.
 

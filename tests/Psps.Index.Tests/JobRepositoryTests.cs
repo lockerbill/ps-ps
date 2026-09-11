@@ -161,4 +161,60 @@ public sealed class JobRepositoryTests(SqliteFixture fixture) : IClassFixture<Sq
 
         collected.Should().Equal(expectedOrder);
     }
+
+    [Fact]
+    public async Task ListActiveAsync_returns_queued_and_running_oldest_first()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+
+        var kind = $"active-{Guid.NewGuid():N}";
+        var baseTime = DateTimeOffset.UtcNow;
+        var running = NewJob(kind, "running", baseTime);
+        var queued = NewJob(kind, "queued", baseTime.AddSeconds(1));
+        var done = NewJob(kind, "succeeded", baseTime.AddSeconds(2));
+        foreach (var job in new[] { running, queued, done })
+        {
+            await repo.AddAsync(job, CancellationToken.None);
+        }
+
+        var active = await repo.ListActiveAsync(CancellationToken.None);
+
+        var mine = active.Where(j => j.Kind == kind).Select(j => j.Id).ToList();
+        mine.Should().Equal(running.Id, queued.Id);
+    }
+
+    [Fact]
+    public async Task ListRunningAsync_returns_only_running_rows()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+
+        var kind = $"running-{Guid.NewGuid():N}";
+        var running = NewJob(kind, "running", DateTimeOffset.UtcNow);
+        var queued = NewJob(kind, "queued", DateTimeOffset.UtcNow);
+        await repo.AddAsync(running, CancellationToken.None);
+        await repo.AddAsync(queued, CancellationToken.None);
+
+        var rows = await repo.ListRunningAsync(CancellationToken.None);
+
+        rows.Where(j => j.Kind == kind).Select(j => j.Id).Should().Equal(running.Id);
+    }
+
+    [Fact]
+    public async Task CountActiveByKindAsync_counts_queued_and_running_of_that_kind_only()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+
+        var kind = $"count-{Guid.NewGuid():N}";
+        var otherKind = $"count-other-{Guid.NewGuid():N}";
+        await repo.AddAsync(NewJob(kind, "queued", DateTimeOffset.UtcNow), CancellationToken.None);
+        await repo.AddAsync(NewJob(kind, "running", DateTimeOffset.UtcNow), CancellationToken.None);
+        await repo.AddAsync(NewJob(kind, "cancelled", DateTimeOffset.UtcNow), CancellationToken.None);
+        await repo.AddAsync(NewJob(otherKind, "queued", DateTimeOffset.UtcNow), CancellationToken.None);
+
+        (await repo.CountActiveByKindAsync(kind, CancellationToken.None)).Should().Be(2);
+        (await repo.CountActiveByKindAsync(otherKind, CancellationToken.None)).Should().Be(1);
+    }
 }

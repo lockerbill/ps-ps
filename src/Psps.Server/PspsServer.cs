@@ -9,6 +9,7 @@ using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Security;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Adapters;
+using Psps.Core.Jobs;
 using Psps.Core.Options;
 using Psps.Core.Placement;
 using Psps.Core.Security;
@@ -217,6 +218,20 @@ public static class PspsServer
                 return await scope.ServiceProvider.GetRequiredService<IUploadRepository>().GetByIdAsync(uploadId, ct) is not null;
             }));
 
+        // Jobs (DS §8.9). JobService is scoped — every write path asks it about path locks. The signal and
+        // the dispatcher are process-wide: the dispatcher tracks the tasks it started, so it must outlive any
+        // one request, and it therefore reaches the job table through a scope-per-call repository rather than
+        // holding a DbContext of its own.
+        builder.Services.AddScoped<JobService>();
+        builder.Services.AddSingleton<JobSignal>();
+        builder.Services.AddSingleton(sp => new JobDispatcher(
+            () => new ServiceProviderJobScope(sp.GetRequiredService<IServiceScopeFactory>()),
+            new ScopedJobRepository(sp.GetRequiredService<IServiceScopeFactory>()),
+            JobKinds.Singletons,
+            sp.GetRequiredService<IPspsSettings>(),
+            sp.GetRequiredService<IClock>(),
+            sp.GetRequiredService<ILogger<JobDispatcher>>()));
+
         builder.Services.AddScoped<BlobService>();
         builder.Services.AddScoped<NamespaceService>();
         builder.Services.AddScoped<UploadPreparer>();
@@ -256,6 +271,7 @@ public static class PspsServer
         builder.Services.AddHostedService<StartupInitializer>();
         builder.Services.AddHostedService<HealthCheckService>();
         builder.Services.AddHostedService<UploadCleanupService>();
+        builder.Services.AddHostedService<JobsHostedService>();
 
         builder.Services
             .AddAuthentication(ApiKeyAuthenticationHandler.SchemeName)
@@ -339,6 +355,7 @@ public static class PspsServer
         app.MapAuthS3Endpoints();
         app.MapRulesEndpoints();
         app.MapConfigEndpoints();
+        app.MapJobsEndpoints();
 
         // Last of the routes: its catch-all pattern would otherwise be a candidate for every REST path,
         // and anything a REST route does not claim is an S3 request (DS §10.2).

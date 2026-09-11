@@ -1,11 +1,16 @@
 using Microsoft.EntityFrameworkCore;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Domain;
+using Psps.Core.Jobs;
 
 namespace Psps.Index.Repositories;
 
 internal sealed class JobRepository(PspsDbContext db) : IJobRepository
 {
+    // Local copies so the two "active" states are ordinary constants inside the LINQ trees EF translates.
+    private const string ActiveQueued = JobStatus.Queued;
+    private const string ActiveRunning = JobStatus.Running;
+
     public async Task<Job?> GetByIdAsync(string id, CancellationToken ct) =>
         await db.Jobs.AsNoTracking().FirstOrDefaultAsync(j => j.Id == id, ct).ConfigureAwait(false);
 
@@ -20,6 +25,27 @@ internal sealed class JobRepository(PspsDbContext db) : IJobRepository
         db.Jobs.Update(job);
         await db.SaveChangesMappingUniqueViolationAsync(ct).ConfigureAwait(false);
     }
+
+    public async Task<IReadOnlyList<Job>> ListActiveAsync(CancellationToken ct) =>
+        await db.Jobs.AsNoTracking()
+            .Where(j => j.Status == ActiveQueued || j.Status == ActiveRunning)
+            .OrderBy(j => j.CreatedAt)
+            .ThenBy(j => j.Id)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+    public async Task<IReadOnlyList<Job>> ListRunningAsync(CancellationToken ct) =>
+        await db.Jobs.AsNoTracking()
+            .Where(j => j.Status == ActiveRunning)
+            .OrderBy(j => j.CreatedAt)
+            .ThenBy(j => j.Id)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+    public async Task<int> CountActiveByKindAsync(string kind, CancellationToken ct) =>
+        await db.Jobs.AsNoTracking()
+            .CountAsync(j => j.Kind == kind && (j.Status == ActiveQueued || j.Status == ActiveRunning), ct)
+            .ConfigureAwait(false);
 
     /// <summary>Newest first: `ORDER BY created_at DESC, id DESC`. The cursor is base64url(id) of the last
     /// item on the previous page; its `created_at` is looked up so the boundary can be expressed as a tuple

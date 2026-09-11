@@ -81,6 +81,18 @@ internal sealed class ReservationRepository(PspsDbContext db, IUnitOfWork uow) :
                 ct)
             .ConfigureAwait(false);
 
+    public async Task<int> DeleteJobOrphansAsync(CancellationToken ct) =>
+        await db.Database.ExecuteSqlInterpolatedAsync(
+                $"""
+                 DELETE FROM reservations
+                 WHERE owner_kind = 'job'
+                   AND NOT EXISTS (SELECT 1 FROM jobs j
+                                   WHERE j.id = reservations.owner_id
+                                     AND j.status IN ('queued', 'running'))
+                 """,
+                ct)
+            .ConfigureAwait(false);
+
     public async Task RecomputeReservedBytesAsync(CancellationToken ct) =>
         await db.Database.ExecuteSqlInterpolatedAsync(
                 $"UPDATE partitions SET reserved_bytes = (SELECT COALESCE(SUM(bytes), 0) FROM reservations WHERE partition_id = partitions.id)",
