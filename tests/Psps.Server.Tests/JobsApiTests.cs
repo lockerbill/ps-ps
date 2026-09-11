@@ -3,8 +3,10 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
+using Psps.Core.Abstractions.Index;
 using Psps.Core.Domain;
 using Psps.Core.Jobs;
+using Psps.Core.Paths;
 using Psps.Server.Tests.Support;
 
 namespace Psps.Server.Tests;
@@ -31,7 +33,7 @@ public sealed class JobsApiTests : IAsyncLifetime
         await using var scope = _factory.Services.CreateAsyncScope();
         var jobs = scope.ServiceProvider.GetRequiredService<JobService>();
         return await jobs.EnqueueAsync(
-            new EnqueueJob(Kind, new { path = "/photos" }, [], [.. lockedPrefixes.Select(Psps.Core.Paths.VirtualPath.Parse)]),
+            new EnqueueJob(Kind, new { path = "/photos" }, [], [.. lockedPrefixes.Select(VirtualPath.Parse)]),
             ct);
     }
 
@@ -182,6 +184,32 @@ public sealed class JobsApiTests : IAsyncLifetime
         await stop.Task.WaitAsync(Timeout, ct);
         var cancelled = await WaitForStatusAsync(client, job.Id, "cancelled", ct);
         cancelled.GetProperty("finishedAt").ValueKind.Should().NotBe(JsonValueKind.Null);
+    }
+
+    [Fact]
+    public async Task A_row_with_unreadable_params_still_lists()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var gate = new TaskCompletionSource();
+        _handler.Body = (_, _) => gate.Task;
+
+        var job = await EnqueueAsync(ct);
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var repo = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+            var stored = await repo.GetByIdAsync(job.Id, ct);
+            stored!.ParamsJson = "not json";
+            await repo.UpdateAsync(stored, ct);
+        }
+
+        using var client = _factory.CreateClient();
+        using var response = await client.GetAsync($"/v1/jobs/{job.Id}", ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var json = await response.Content.ReadFromJsonAsync<JsonElement>(ct);
+        json.GetProperty("params").ValueKind.Should().Be(JsonValueKind.Object);
+
+        gate.SetResult();
     }
 
     [Fact]

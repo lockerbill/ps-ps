@@ -36,7 +36,7 @@ public sealed partial class NamespaceService(
     /// <summary>FS §3.3: every write refuses while a queued or running job holds a lock at, under or above
     /// <paramref name="path"/>. Called first, before any read, any adapter call and any transaction — a
     /// refused write must change nothing at all.</summary>
-    internal Task EnsureWritableAsync(VirtualPath path, CancellationToken ct) => jobs.EnsureNotLockedAsync(path, ct);
+    private Task EnsureWritableAsync(VirtualPath path, CancellationToken ct) => jobs.EnsureNotLockedAsync(path, ct);
 
     public async Task<NodeInfo> StatAsync(VirtualPath path, CancellationToken ct)
     {

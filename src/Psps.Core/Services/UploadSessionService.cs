@@ -43,12 +43,12 @@ public sealed partial class UploadSessionService(
     IPspsSettings settings,
     ILogger<UploadSessionService> log) : IUploadSessionAborter
 {
+    internal const string StatusForwarded = "forwarded";
+    internal const string StatusBuffered = "buffered";
+
     /// <summary>FS §3.3: beginning a session refuses while a queued or running job holds a lock at, under or
     /// above the target path — the same guard a single-shot PUT takes.</summary>
     private Task EnsureWritableAsync(VirtualPath path, CancellationToken ct) => jobs.EnsureNotLockedAsync(path, ct);
-
-    internal const string StatusForwarded = "forwarded";
-    internal const string StatusBuffered = "buffered";
 
     /// <summary>FS §6.2 <c>POST /v1/uploads</c>: validate, place, open the provider session as the prepare
     /// step's pre-flight (so a provider that refuses on capacity still falls back to the next partition), then

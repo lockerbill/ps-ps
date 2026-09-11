@@ -20,6 +20,8 @@ public static class JobsEndpoints
     /// rather than this type either way.</summary>
     private static readonly JsonSerializerOptions ProgressJsonOptions = new(JsonSerializerDefaults.Web);
 
+    private static readonly JsonElement EmptyObject = JsonSerializer.Deserialize<JsonElement>("{}");
+
     public static IEndpointRouteBuilder MapJobsEndpoints(this IEndpointRouteBuilder app)
     {
         ArgumentNullException.ThrowIfNull(app);
@@ -102,6 +104,9 @@ public static class JobsEndpoints
         }
     }
 
+    /// <summary>The stored <c>params_json</c> as a detached element. A row whose JSON is unreadable reports an
+    /// empty object rather than a default <see cref="JsonElement"/>, which would throw on serialisation and
+    /// turn one bad row into a 500 for the whole listing.</summary>
     private static JsonElement ReadElement(string json)
     {
         try
@@ -110,7 +115,7 @@ public static class JobsEndpoints
         }
         catch (JsonException)
         {
-            return default;
+            return EmptyObject;
         }
     }
 }
