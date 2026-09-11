@@ -131,8 +131,9 @@ public sealed class ObjectHandlers(
 
     /// <summary>Server-side copy. <c>x-amz-metadata-directive: COPY</c> (the default) carries the source's
     /// content type and metadata over; <c>REPLACE</c> takes them from this request instead and nothing from
-    /// the source. A copy onto the object's own key is only legal with <c>REPLACE</c>, and then it is a pure
-    /// metadata update — the bytes at the provider are already exactly right.
+    /// the source. A copy onto the object's own key is only legal when it changes something — a metadata
+    /// <c>REPLACE</c> or a tagging <c>REPLACE</c> — and then it is a pure index update: the bytes at the
+    /// provider are already exactly right.
     ///
     /// <para>Tags follow their own directive, <c>x-amz-tagging-directive</c>, and the two are independent:
     /// the destination keeps the source's tag set unless that header says <c>REPLACE</c>, whatever the
@@ -167,8 +168,12 @@ public sealed class ObjectHandlers(
 
         S3Conditional.CheckCopySource(ctx.Request, source.Blob.ETag, source.Node.Mtime, ctx.Resource);
 
+        // Read before the self-copy guard, because replacing the tag set is by itself a legitimate reason to
+        // copy an object onto its own key: S3 refuses a self-copy only when the request changes nothing.
+        var replaceTags = TaggingDirective(ctx);
+
         var self = from.Equals(to);
-        if (self && !replace)
+        if (self && !replace && !replaceTags)
         {
             throw new S3Exception(
                 400,
@@ -188,7 +193,6 @@ public sealed class ObjectHandlers(
         // the tags, so a metadata REPLACE still carries the source's tag set over. Only
         // x-amz-tagging-directive: REPLACE changes it, to this request's x-amz-tagging — or, with no such
         // header, to nothing at all, the same way a metadata REPLACE with no x-amz-meta-* clears metadata.
-        var replaceTags = TaggingDirective(ctx);
         IReadOnlyList<KeyValuePair<string, string>> tags;
         if (replaceTags)
         {
@@ -203,6 +207,19 @@ public sealed class ObjectHandlers(
         if (replaceTags || tags.Count > 0)
         {
             meta = meta with { UserMeta = S3Tags.Apply(meta.UserMeta, tags).UserMeta };
+
+            // FS §14.3's 2 KiB is over what the node ENDS UP holding, so it is re-checked here and not only
+            // as the request's own x-amz-meta-* headers were read: the encoded tag set did not exist then,
+            // and a metadata REPLACE that fits on its own can still be pushed over by the source's tags.
+            // The code names whichever directive brought the overflow, exactly as the two write paths do —
+            // a tagging REPLACE is a tagging request and answers InvalidTag, anything else MetadataTooLarge.
+            S3Metadata.EnsureWithinCap(
+                meta.UserMeta,
+                replaceTags ? "InvalidTag" : "MetadataTooLarge",
+                replaceTags
+                    ? "The tag set you specified does not fit within the object's metadata limit."
+                    : "Your metadata headers exceed the maximum allowed metadata size.",
+                ctx.Resource);
         }
 
         NodeInfo result;

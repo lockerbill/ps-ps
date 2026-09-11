@@ -199,7 +199,11 @@ metadata budget (§7): a `PutObject` whose headers and tags together go over is 
 On `CopyObject` the tag set follows `x-amz-tagging-directive`, which is independent of
 `x-amz-metadata-directive`: without it (or with `COPY`) the copy keeps the source's tags even when the
 metadata is replaced, and with `REPLACE` it takes the tags from this request's `x-amz-tagging` — or clears
-them when there is none.
+them when there is none. The 2 KiB budget is checked again once those tags have been folded in, so a copy
+whose metadata and tags only go over the line together is refused and nothing is written:
+`MetadataTooLarge` when the metadata directive brought the overflow, `InvalidTag` when the tagging one did.
+A copy onto the object's own key is legal whenever it changes something — a `REPLACE` of the metadata, of
+the tags, or of both — and is then a metadata-only edit that never re-uploads the bytes.
 
 ### Directory markers
 

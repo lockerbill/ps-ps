@@ -438,6 +438,135 @@ public sealed class S3MiscTests : IAsyncLifetime
         (read.Tagging ?? []).Should().BeEmpty();
     }
 
+    /// <summary>I5: FS §14.3's 2 KiB is over what the node ENDS UP holding, and on a copy the tag set is
+    /// folded in after the request's own <c>x-amz-meta-*</c> headers were counted. A metadata
+    /// <c>REPLACE</c> that fits on its own is still refused once the source's tags land on top of it — and
+    /// the code is <c>MetadataTooLarge</c>, because no tagging directive asked for anything here: it is the
+    /// metadata this request brought that does not fit.</summary>
+    [Fact]
+    public async Task CopyObject_with_metadata_REPLACE_counts_the_source_tags_against_the_cap()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        var bulky = Enumerable.Range(0, 4)
+            .Select(i => new Tag { Key = "k" + i + new string('a', 118), Value = new string('v', 250) })
+            .ToList();
+
+        await _s3.PutObjectAsync(
+            new PutObjectRequest
+            {
+                BucketName = "photos",
+                Key = "tag-cap-src.txt",
+                ContentBody = "hello",
+                TagSet = bulky,
+            },
+            ct);
+
+        var act = () => _s3.CopyObjectAsync(
+            new CopyObjectRequest
+            {
+                SourceBucket = "photos",
+                SourceKey = "tag-cap-src.txt",
+                DestinationBucket = "photos",
+                DestinationKey = "tag-cap-copy.txt",
+                MetadataDirective = S3MetadataDirective.REPLACE,
+                Metadata = { ["big"] = new string('m', 800) },
+            },
+            ct);
+
+        var error = (await act.Should().ThrowAsync<AmazonS3Exception>()).Which;
+        error.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        error.ErrorCode.Should().Be("MetadataTooLarge");
+
+        var ghost = () => _s3.GetObjectMetadataAsync(
+            new GetObjectMetadataRequest { BucketName = "photos", Key = "tag-cap-copy.txt" }, ct);
+        (await ghost.Should().ThrowAsync<AmazonS3Exception>()).Which
+            .StatusCode.Should().Be(HttpStatusCode.NotFound, "a refused copy stores nothing");
+    }
+
+    /// <summary>I5, the other half: when it is the tagging directive that brought the overflow the code is
+    /// <c>InvalidTag</c>, exactly as it is on <c>PutObjectTagging</c> — the request is a tagging request and
+    /// the tags are what will not fit.</summary>
+    [Fact]
+    public async Task CopyObject_with_a_REPLACE_tagging_directive_that_breaks_the_cap_is_InvalidTag()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await _s3.PutObjectAsync(
+            new PutObjectRequest
+            {
+                BucketName = "photos",
+                Key = "tag-cap-src2.txt",
+                ContentBody = "hello",
+                Metadata = { ["big"] = new string('m', 1700) },
+            },
+            ct);
+
+        var act = () => _s3.CopyObjectAsync(
+            new CopyObjectRequest
+            {
+                SourceBucket = "photos",
+                SourceKey = "tag-cap-src2.txt",
+                DestinationBucket = "photos",
+                DestinationKey = "tag-cap-copy2.txt",
+                TaggingDirective = TaggingDirective.REPLACE,
+                TagSet =
+                [
+                    new Tag { Key = "t1", Value = new string('v', 250) },
+                    new Tag { Key = "t2", Value = new string('v', 250) },
+                ],
+            },
+            ct);
+
+        var error = (await act.Should().ThrowAsync<AmazonS3Exception>()).Which;
+        error.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        error.ErrorCode.Should().Be("InvalidTag");
+    }
+
+    /// <summary>I5: a copy onto its own key is legal whenever it actually changes something, and replacing
+    /// the tag set is a change — S3 accepts it with no metadata directive at all. The object's own metadata
+    /// and bytes are left exactly as they were.</summary>
+    [Fact]
+    public async Task Copying_an_object_onto_itself_may_replace_only_its_tags()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await _s3.PutObjectAsync(
+            new PutObjectRequest
+            {
+                BucketName = "photos",
+                Key = "self-tags.txt",
+                ContentBody = "hello",
+                Metadata = { ["colour"] = "green" },
+                TagSet = [new Tag { Key = "old", Value = "1" }],
+            },
+            ct);
+
+        var copy = await _s3.CopyObjectAsync(
+            new CopyObjectRequest
+            {
+                SourceBucket = "photos",
+                SourceKey = "self-tags.txt",
+                DestinationBucket = "photos",
+                DestinationKey = "self-tags.txt",
+                TaggingDirective = TaggingDirective.REPLACE,
+                TagSet = [new Tag { Key = "new", Value = "2" }],
+            },
+            ct);
+
+        copy.HttpStatusCode.Should().Be(HttpStatusCode.OK);
+
+        var read = await _s3.GetObjectTaggingAsync(
+            new GetObjectTaggingRequest { BucketName = "photos", Key = "self-tags.txt" }, ct);
+
+        read.Tagging.Should().ContainSingle();
+        read.Tagging.Should().ContainSingle(t => t.Key == "new" && t.Value == "2");
+
+        var head = await _s3.GetObjectMetadataAsync(
+            new GetObjectMetadataRequest { BucketName = "photos", Key = "self-tags.txt" }, ct);
+        head.Metadata["colour"].Should().Be("green");
+    }
+
     /// <summary>T8/M1: <c>PutObjectTagging</c> merges into the node's metadata, so it has to answer for the
     /// total. An object already holding nearly 2 KiB cannot be given a tag set on top of it.</summary>
     [Fact]
