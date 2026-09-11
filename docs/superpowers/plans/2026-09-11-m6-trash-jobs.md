@@ -88,7 +88,7 @@ public sealed record EnqueueJob(string Kind, object Params, IReadOnlyList<string
 public interface IJobHandler
 {
     string Kind { get; }
-    /// Runs or resumes the job. Reads ctx.Checkpoint<T>() to resume, calls ctx.CheckpointAsync(state, progress) after every item batch, and checks ctx.CancellationRequested between items (throws OperationCanceledException(ctx.Token) to stop as cancelled).
+    /// Runs or resumes the job. Reads ctx.Checkpoint<T>() to resume, calls ctx.CheckpointAsync(state, progress) after every item batch, and checks `await ctx.IsCancelRequestedAsync(ct)` between items (throws OperationCanceledException — the `ct` passed to RunAsync is the host's shutdown token, not the cancel flag — to stop as cancelled).
     Task RunAsync(JobContext ctx, CancellationToken ct);
 }
 public sealed class JobContext(Job job, IJobRepository jobs, IClock clock)

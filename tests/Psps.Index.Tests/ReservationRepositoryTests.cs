@@ -270,6 +270,11 @@ public sealed class ReservationRepositoryTests(SqliteFixture fixture) : IClassFi
         var remaining = await reservations.GetAllAsync(CancellationToken.None);
         remaining.Should().Contain(r => r.Id == live.Id);
         remaining.Should().NotContain(r => r.Id == orphan.Id || r.Id == ownerless.Id);
+
+        // The surviving row is deliberately left by the method under test, so this test takes it away again:
+        // the fixture's database is shared with every other test in this class, and one of them counts the
+        // "job" reservations it deletes.
+        await reservations.ReleaseAsync(live.Id, CancellationToken.None);
     }
 
     [Fact]

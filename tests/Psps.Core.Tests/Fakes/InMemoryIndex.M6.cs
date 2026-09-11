@@ -14,7 +14,8 @@ public sealed partial class InMemoryIndex
     // ---------------------------------------------------------------- IJobRepository (cont'd)
 
     Task<IReadOnlyList<Job>> IJobRepository.ListActiveAsync(CancellationToken ct) =>
-        Task.FromResult<IReadOnlyList<Job>>([.. ActiveJobs().OrderBy(j => j.CreatedAt).ThenBy(j => j.Id, StringComparer.Ordinal)]);
+        Task.FromResult<IReadOnlyList<Job>>(
+            [.. ActiveJobs().OrderBy(j => j.CreatedAt).ThenBy(j => j.Id, StringComparer.Ordinal).Select(CopyOf)]);
 
     Task<IReadOnlyList<Job>> IJobRepository.ListRunningAsync(CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<Job>>(
@@ -22,11 +23,27 @@ public sealed partial class InMemoryIndex
             .. _jobs.Values
                 .Where(j => string.Equals(j.Status, JobStatus.Running, StringComparison.Ordinal))
                 .OrderBy(j => j.CreatedAt)
-                .ThenBy(j => j.Id, StringComparer.Ordinal),
+                .ThenBy(j => j.Id, StringComparer.Ordinal)
+                .Select(CopyOf),
         ]);
 
     Task<int> IJobRepository.CountActiveByKindAsync(string kind, CancellationToken ct) =>
         Task.FromResult(ActiveJobs().Count(j => string.Equals(j.Kind, kind, StringComparison.Ordinal)));
+
+    /// <summary>The conditional transition. The fake has no transactions, but every caller reaches it on one
+    /// thread at a time through this dictionary, so checking the STORED status (never the caller's copy) is
+    /// exactly the guarantee the SQLite implementation buys with <c>BEGIN IMMEDIATE</c>.</summary>
+    Task<Job?> IJobRepository.TryTransitionAsync(string id, string fromStatus, string toStatus, Action<Job>? mutate, CancellationToken ct)
+    {
+        if (!_jobs.TryGetValue(id, out var stored) || !string.Equals(stored.Status, fromStatus, StringComparison.Ordinal))
+        {
+            return Task.FromResult<Job?>(null);
+        }
+
+        mutate?.Invoke(stored);
+        stored.Status = toStatus;
+        return Task.FromResult<Job?>(CopyOf(stored));
+    }
 
     // ---------------------------------------------------------------- IReservationRepository (cont'd)
 

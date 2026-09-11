@@ -173,4 +173,34 @@ public sealed class JobLocksTests
 
         outcome.Node.Node.Path.Should().Be("/photos/new.txt");
     }
+
+    /// <summary>The Task 5 seam: while a job's own handler is the one writing (its scope carries
+    /// <c>CurrentJob</c>), the lock it holds does not refuse it — otherwise a folder job could never touch the
+    /// subtree it locked.</summary>
+    [Fact]
+    public async Task The_locking_job_can_write_inside_its_own_lock()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = await LockedHarnessAsync(ct);
+        harness.CurrentJob.Job = harness.Index.Jobs.Values.Single();
+
+        var outcome = await TestSupport.UploadAsync(harness, "/photos/new.txt", "x"u8.ToArray());
+
+        outcome.Node.Node.Path.Should().Be("/photos/new.txt");
+    }
+
+    [Fact]
+    public async Task Another_jobs_lock_still_refuses_the_running_job()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = await LockedHarnessAsync(ct);
+        var other = await harness.Jobs.EnqueueAsync(
+            new EnqueueJob(JobKinds.FolderCopy, new { }, [], [VirtualPath.Parse("/other")]),
+            ct);
+        harness.CurrentJob.Job = other;
+
+        var act = () => TestSupport.UploadAsync(harness, "/photos/new.txt", "x"u8.ToArray());
+
+        await act.Should().ThrowAsync<JobConflictException>();
+    }
 }

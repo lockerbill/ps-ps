@@ -217,4 +217,38 @@ public sealed class JobRepositoryTests(SqliteFixture fixture) : IClassFixture<Sq
         (await repo.CountActiveByKindAsync(kind, CancellationToken.None)).Should().Be(2);
         (await repo.CountActiveByKindAsync(otherKind, CancellationToken.None)).Should().Be(1);
     }
+
+    [Fact]
+    public async Task TryTransitionAsync_moves_the_row_only_from_the_expected_status()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+
+        var job = NewJob("folder-move", "queued", DateTimeOffset.UtcNow);
+        await repo.AddAsync(job, CancellationToken.None);
+
+        var startedAt = DateTimeOffset.UtcNow;
+        var started = await repo.TryTransitionAsync(job.Id, "queued", "running", j => j.StartedAt = startedAt, CancellationToken.None);
+
+        started.Should().NotBeNull();
+        started!.Status.Should().Be("running");
+        started.StartedAt.Should().NotBeNull();
+
+        // The row has moved on, so a second claim — or a cancel that thought it was still queued — loses.
+        var again = await repo.TryTransitionAsync(job.Id, "queued", "cancelled", null, CancellationToken.None);
+
+        again.Should().BeNull();
+        (await repo.GetByIdAsync(job.Id, CancellationToken.None))!.Status.Should().Be("running");
+    }
+
+    [Fact]
+    public async Task TryTransitionAsync_returns_null_for_a_row_that_is_not_there()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+
+        var result = await repo.TryTransitionAsync(Id.New(Id.Job), "queued", "running", null, CancellationToken.None);
+
+        result.Should().BeNull();
+    }
 }

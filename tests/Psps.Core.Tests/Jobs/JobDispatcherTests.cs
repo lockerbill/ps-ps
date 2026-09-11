@@ -1,6 +1,7 @@
 using FluentAssertions;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Domain;
+using Psps.Core.Ids;
 using Psps.Core.Jobs;
 using Psps.Core.Paths;
 using Psps.Core.Tests.Fakes;
@@ -97,19 +98,31 @@ public sealed class JobDispatcherTests
         await harness.Dispatcher.DrainAsync();
     }
 
+    /// <summary>The singleton set is <see cref="JobKinds.Singletons"/> and nothing else — the same set that
+    /// stops a second one being enqueued. The second row here is written straight to the index, because
+    /// <c>EnqueueAsync</c> would (correctly) refuse it.</summary>
     [Fact]
-    public async Task RunOnceAsync_runs_one_singleton_kind_at_a_time()
+    public async Task RunOnceAsync_runs_one_job_of_a_singleton_kind_at_a_time()
     {
         using var harness = new ServiceTestHarness();
         var ct = TestContext.Current.CancellationToken;
-        harness.SingletonKinds.Add(Kind);
 
         var gate = new TaskCompletionSource();
-        harness.Handlers.Add(new FakeJobHandler(Kind, (_, _) => gate.Task));
+        harness.Handlers.Add(new FakeJobHandler(JobKinds.TrashPurge, (_, _) => gate.Task));
 
-        var first = await harness.Jobs.EnqueueAsync(Request(), ct);
+        var first = await harness.Jobs.EnqueueAsync(Request(kind: JobKinds.TrashPurge), ct);
         harness.Clock.Advance(TimeSpan.FromSeconds(1));
-        var second = await harness.Jobs.EnqueueAsync(Request(), ct);
+        var second = new Job
+        {
+            Id = Id.New(Id.Job),
+            Kind = JobKinds.TrashPurge,
+            Status = JobStatus.Queued,
+            ParamsJson = "{}",
+            PartitionIdsJson = "[]",
+            LockedPrefixesJson = "[]",
+            CreatedAt = harness.Clock.UtcNow,
+        };
+        await ((IJobRepository)harness.Index).AddAsync(second, ct);
 
         await harness.Dispatcher.RunOnceAsync(ct);
 
@@ -180,18 +193,84 @@ public sealed class JobDispatcherTests
         cancelled.FinishedAt.Should().NotBeNull();
     }
 
+    /// <summary>A stray <see cref="OperationCanceledException"/> — a token of the handler's own, an HTTP
+    /// client timeout — is a FAILURE. Leaving it `running` would wedge a maxConcurrent slot until the next
+    /// restart.</summary>
     [Fact]
-    public async Task A_handler_cancelled_without_a_request_leaves_the_job_running_for_recovery()
+    public async Task A_handler_cancelled_by_neither_shutdown_nor_a_request_fails_the_job()
     {
         using var harness = new ServiceTestHarness();
         var ct = TestContext.Current.CancellationToken;
-        harness.Handlers.Add(new FakeJobHandler(Kind, (_, _) => throw new OperationCanceledException()));
+        harness.Handlers.Add(new FakeJobHandler(Kind, (_, _) => throw new OperationCanceledException("an inner token fired")));
 
         var job = await harness.Jobs.EnqueueAsync(Request(), ct);
         await harness.Dispatcher.RunOnceAsync(ct);
+
+        var failed = await WaitForAsync(harness, job.Id, j => j.Status == JobStatus.Failed, ct);
+        failed.Error.Should().Be("an inner token fired");
+        failed.FinishedAt.Should().NotBeNull();
+    }
+
+    /// <summary>Host shutdown is the one case that must NOT be a terminal state: the row stays `running` so
+    /// startup recovery re-queues it from its checkpoint.</summary>
+    [Fact]
+    public async Task A_handler_stopped_by_host_shutdown_leaves_the_job_running_for_recovery()
+    {
+        using var harness = new ServiceTestHarness();
+        var ct = TestContext.Current.CancellationToken;
+        using var shutdown = new CancellationTokenSource();
+
+        var entered = new TaskCompletionSource();
+        harness.Handlers.Add(new FakeJobHandler(Kind, async (_, innerCt) =>
+        {
+            entered.TrySetResult();
+            await Task.Delay(System.Threading.Timeout.InfiniteTimeSpan, innerCt);
+        }));
+
+        var job = await harness.Jobs.EnqueueAsync(Request(), ct);
+        await harness.Dispatcher.RunOnceAsync(shutdown.Token);
+        await entered.Task.WaitAsync(Timeout, ct);
+
+        await shutdown.CancelAsync();
         await harness.Dispatcher.DrainAsync();
 
-        (await ((IJobRepository)harness.Index).GetByIdAsync(job.Id, ct))!.Status.Should().Be(JobStatus.Running);
+        var stored = (await ((IJobRepository)harness.Index).GetByIdAsync(job.Id, ct))!;
+        stored.Status.Should().Be(JobStatus.Running);
+        stored.Error.Should().BeNull();
+    }
+
+    /// <summary>A handler must not be refused by the locks of its own job (the Task 5 seam): the dispatcher
+    /// stamps the scope's <c>CurrentJob</c> before <c>RunAsync</c>.</summary>
+    [Fact]
+    public async Task The_running_job_is_stamped_on_its_scope_so_its_own_locks_do_not_refuse_it()
+    {
+        using var harness = new ServiceTestHarness();
+        var ct = TestContext.Current.CancellationToken;
+
+        Exception? failure = null;
+        harness.Handlers.Add(new FakeJobHandler(Kind, async (jobCtx, innerCt) =>
+        {
+            try
+            {
+                await harness.Jobs.EnsureNotLockedAsync(VirtualPath.Parse("/photos/a"), innerCt);
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+                throw;
+            }
+
+            harness.CurrentJob.Job!.Id.Should().Be(jobCtx.Job.Id);
+        }));
+
+        var job = await harness.Jobs.EnqueueAsync(
+            new EnqueueJob(Kind, new { }, [], [VirtualPath.Parse("/photos")]),
+            ct);
+
+        await harness.Dispatcher.RunOnceAsync(ct);
+
+        await WaitForAsync(harness, job.Id, j => j.Status == JobStatus.Succeeded, ct);
+        failure.Should().BeNull();
     }
 
     [Fact]

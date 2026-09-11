@@ -1,4 +1,5 @@
 using Psps.Core.Abstractions.Index;
+using Psps.Core.Domain;
 
 namespace Psps.Core.Jobs;
 
@@ -14,4 +15,9 @@ public interface IJobScope : IAsyncDisposable
 
     /// <summary>The handler registered for <paramref name="kind"/>, or null when nothing implements it.</summary>
     IJobHandler? Resolve(string kind);
+
+    /// <summary>Tells the scope which job its work belongs to, before the handler runs. Everything resolved
+    /// from the scope then knows it is that job — which is how a handler gets past its own path locks
+    /// (<see cref="CurrentJob"/>).</summary>
+    void SetCurrentJob(Job job);
 }

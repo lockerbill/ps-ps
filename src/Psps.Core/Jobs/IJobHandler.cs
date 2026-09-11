@@ -10,8 +10,13 @@ public interface IJobHandler
 
     /// <summary>Runs — or RESUMES — the job. Read <c>ctx.Checkpoint&lt;T&gt;()</c> to pick up where a previous
     /// attempt stopped, call <c>ctx.CheckpointAsync(state, progress)</c> after every batch of items, and check
-    /// <c>ctx.IsCancelRequestedAsync()</c> between items, throwing
-    /// <see cref="OperationCanceledException"/> to stop as <c>cancelled</c>. Anything else that escapes marks
-    /// the job <c>failed</c> with the exception's message.</summary>
+    /// <c>await ctx.IsCancelRequestedAsync(ct)</c> between items, throwing
+    /// <see cref="OperationCanceledException"/> to stop as <c>cancelled</c>.
+    ///
+    /// <para><paramref name="ct"/> is the HOST's shutdown token, not the cancel flag: a job stopped by it is
+    /// left <c>running</c> and resumed after the restart, whereas one stopped because
+    /// <c>IsCancelRequestedAsync</c> said so ends <c>cancelled</c>. Any other exception — including an
+    /// <see cref="OperationCanceledException"/> from some token of the handler's own — marks the job
+    /// <c>failed</c> with that exception's message.</para></summary>
     Task RunAsync(JobContext ctx, CancellationToken ct);
 }

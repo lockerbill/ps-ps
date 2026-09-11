@@ -121,8 +121,11 @@ public sealed partial class InMemoryIndex
 
     // ---------------------------------------------------------------- IJobRepository
 
+    /// <summary>A COPY, like the real repository's <c>AsNoTracking</c> read: a caller that mutates what it
+    /// got back changes nothing until it calls <c>UpdateAsync</c>, so a lost read-modify-write race is
+    /// expressible in a test instead of being hidden by a shared object.</summary>
     Task<Job?> IJobRepository.GetByIdAsync(string id, CancellationToken ct) =>
-        Task.FromResult(_jobs.GetValueOrDefault(id));
+        Task.FromResult(_jobs.TryGetValue(id, out var job) ? CopyOf(job) : null);
 
     Task IJobRepository.AddAsync(Job job, CancellationToken ct)
     {
@@ -131,15 +134,32 @@ public sealed partial class InMemoryIndex
             throw new AlreadyExistsException($"Job '{job.Id}' already exists.");
         }
 
-        _jobs[job.Id] = job;
+        _jobs[job.Id] = CopyOf(job);
         return Task.CompletedTask;
     }
 
     Task IJobRepository.UpdateAsync(Job job, CancellationToken ct)
     {
-        _jobs[job.Id] = job;
+        _jobs[job.Id] = CopyOf(job);
         return Task.CompletedTask;
     }
+
+    internal static Job CopyOf(Job job) => new()
+    {
+        Id = job.Id,
+        Kind = job.Kind,
+        Status = job.Status,
+        ParamsJson = job.ParamsJson,
+        ProgressJson = job.ProgressJson,
+        CheckpointJson = job.CheckpointJson,
+        Error = job.Error,
+        PartitionIdsJson = job.PartitionIdsJson,
+        LockedPrefixesJson = job.LockedPrefixesJson,
+        CreatedAt = job.CreatedAt,
+        StartedAt = job.StartedAt,
+        FinishedAt = job.FinishedAt,
+        CancelRequested = job.CancelRequested,
+    };
 
     Task<Page<Job>> IJobRepository.ListAsync(string? status, string? kind, string? cursor, int limit, CancellationToken ct)
     {
@@ -167,7 +187,7 @@ public sealed partial class InMemoryIndex
             startIndex = lastIndex < 0 ? ordered.Count : lastIndex + 1;
         }
 
-        var page = ordered.Skip(startIndex).Take(limit).ToList();
+        var page = ordered.Skip(startIndex).Take(limit).Select(CopyOf).ToList();
         var nextCursor = startIndex + page.Count < ordered.Count ? EncodeCursor(page[^1].Id) : null;
         return Task.FromResult(new Page<Job>(page, nextCursor));
     }

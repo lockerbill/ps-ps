@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Psps.Core.Abstractions.Index;
+using Psps.Core.Domain;
 using Psps.Core.Jobs;
 
 namespace Psps.Server.Hosting;
@@ -25,6 +26,10 @@ internal sealed class ServiceProviderJobScope : IJobScope
     public IJobHandler? Resolve(string kind) =>
         _scope.ServiceProvider.GetServices<IJobHandler>()
             .FirstOrDefault(h => string.Equals(h.Kind, kind, StringComparison.Ordinal));
+
+    /// <summary>Stamps the scoped <see cref="CurrentJob"/> holder, which is how the <see cref="JobService"/>
+    /// resolved from this same scope knows to skip this job's own path locks.</summary>
+    public void SetCurrentJob(Job job) => _scope.ServiceProvider.GetRequiredService<CurrentJob>().Job = job;
 
     public ValueTask DisposeAsync() => _scope.DisposeAsync();
 }

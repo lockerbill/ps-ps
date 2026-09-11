@@ -83,8 +83,9 @@ internal sealed class ServiceTestHarness : IDisposable
     /// <see cref="FakeJobHandler"/> here before enqueueing work of that kind.</summary>
     public List<IJobHandler> Handlers { get; } = [];
 
-    /// <summary>Kinds the dispatcher treats as singletons (at most one running at a time).</summary>
-    public HashSet<string> SingletonKinds { get; } = new(StringComparer.Ordinal);
+    /// <summary>The job whose handler is "running" on this harness, if any. The dispatcher stamps it through
+    /// <c>FakeJobScope.SetCurrentJob</c>; a test can set it directly to stand in for a handler.</summary>
+    public CurrentJob CurrentJob { get; } = new();
 
     public JobDispatcher Dispatcher { get; }
 
@@ -93,9 +94,9 @@ internal sealed class ServiceTestHarness : IDisposable
         Factories = [.. (factories.Length > 0 ? factories : [new FakeAdapterFactory()])];
         Registry = new AdapterRegistry(Factories, Protector, NullLogger<AdapterRegistry>.Instance);
         Blobs = new BlobService(Index, Index, Index, Registry, Index, Clock, NullLogger<BlobService>.Instance);
-        Jobs = new JobService(Index, Clock, Signal);
+        Jobs = new JobService(Index, Clock, Signal, CurrentJob);
         Dispatcher = new JobDispatcher(
-            () => new FakeJobScope(this), Index, SingletonKinds, Settings, Clock, NullLogger<JobDispatcher>.Instance);
+            () => new FakeJobScope(this), Index, JobKinds.Singletons, Settings, Clock, NullLogger<JobDispatcher>.Instance);
         Namespace = new NamespaceService(
             Index, Index, Index, Registry, Index, Clock, Blobs, new ForwardingDedupPolicy(this), Jobs, Settings,
             NullLogger<NamespaceService>.Instance);
@@ -222,6 +223,8 @@ internal sealed class ServiceTestHarness : IDisposable
 
         public IJobHandler? Resolve(string kind) =>
             harness.Handlers.FirstOrDefault(h => string.Equals(h.Kind, kind, StringComparison.Ordinal));
+
+        public void SetCurrentJob(Job job) => harness.CurrentJob.Job = job;
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }

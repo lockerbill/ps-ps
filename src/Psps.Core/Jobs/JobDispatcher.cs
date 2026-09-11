@@ -88,7 +88,10 @@ public sealed class JobDispatcher(
                     continue;
                 }
 
-                await StartAsync(job, ct).ConfigureAwait(false);
+                if (!await TryStartAsync(job, ct).ConfigureAwait(false))
+                {
+                    continue;
+                }
 
                 foreach (var partitionId in partitionIds)
                 {
@@ -168,19 +171,34 @@ public sealed class JobDispatcher(
         }
     }
 
-    private async Task StartAsync(Job job, CancellationToken ct)
+    /// <summary>Claims a queued job. The queued → running write is CONDITIONAL: a cancel may be landing on
+    /// the same row at the same moment, and exactly one of the two must win. Losing means the job was
+    /// cancelled from under us, so nothing starts.</summary>
+    private async Task<bool> TryStartAsync(Job job, CancellationToken ct)
     {
-        job.Status = JobStatus.Running;
-        job.StartedAt = clock.UtcNow;
-        await jobs.UpdateAsync(job, ct).ConfigureAwait(false);
+        var startedAt = clock.UtcNow;
+        var started = await jobs.TryTransitionAsync(
+            job.Id,
+            JobStatus.Queued,
+            JobStatus.Running,
+            j => j.StartedAt = startedAt,
+            ct).ConfigureAwait(false);
+
+        if (started is null)
+        {
+            log.LogInformation("Job {JobId} ({JobKind}) was claimed or cancelled elsewhere; not starting it", job.Id, job.Kind);
+            return false;
+        }
 
         log.LogInformation("Job {JobId} ({JobKind}) started", job.Id, job.Kind);
 
-        var task = Task.Run(() => ExecuteAsync(job, ct), CancellationToken.None);
+        var task = Task.Run(() => ExecuteAsync(started, ct), CancellationToken.None);
         lock (_gate)
         {
-            _running[job.Id] = task;
+            _running[started.Id] = task;
         }
+
+        return true;
     }
 
     /// <summary>Runs one job to its terminal state on a scope of its own. Never throws.</summary>
@@ -194,6 +212,10 @@ public sealed class JobDispatcher(
             var handler = scope.Resolve(job.Kind)
                 ?? throw new InvalidOperationException($"no handler for kind '{job.Kind}'");
 
+            // Before the handler runs, so everything it resolves from this scope knows whose work it is and
+            // the job's own path locks do not refuse it (CurrentJob).
+            scope.SetCurrentJob(job);
+
             await handler.RunAsync(new JobContext(job, scopedJobs, clock), ct).ConfigureAwait(false);
 
             job.Status = JobStatus.Succeeded;
@@ -201,30 +223,37 @@ public sealed class JobDispatcher(
             await scopedJobs.UpdateAsync(job, CancellationToken.None).ConfigureAwait(false);
             log.LogInformation("Job {JobId} ({JobKind}) succeeded", job.Id, job.Kind);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
-            await FinishCancelledOrLeaveRunningAsync(job, scopedJobs).ConfigureAwait(false);
+            await FinishCancelledAsync(job, scopedJobs, ex, ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            // The message only — a stack trace is for the log, not for an API field (contracts.md "Jobs").
-            job.Status = JobStatus.Failed;
-            job.Error = ex.Message;
-            job.FinishedAt = clock.UtcNow;
-            await SafeUpdateAsync(job, scopedJobs).ConfigureAwait(false);
-            log.LogError(ex, "Job {JobId} ({JobKind}) failed", job.Id, job.Kind);
+            await FailAsync(job, scopedJobs, ex).ConfigureAwait(false);
         }
     }
 
-    /// <summary>A cancelled handler is only "cancelled" if someone actually asked: the same
-    /// <see cref="OperationCanceledException"/> is what a host shutdown produces, and a job stopped by
-    /// shutdown must stay <c>running</c> so startup recovery re-queues it from its checkpoint.</summary>
-    private async Task FinishCancelledOrLeaveRunningAsync(Job job, IJobRepository scopedJobs)
+    /// <summary>Three different things raise <see cref="OperationCanceledException"/>, and they must not share
+    /// an outcome:
+    /// <list type="number">
+    /// <item>the HOST is shutting down (<paramref name="ct"/> fired) — leave the row <c>running</c>, so
+    /// startup recovery re-queues it from its checkpoint;</item>
+    /// <item>someone asked (<c>cancel_requested</c>) — <c>cancelled</c>;</item>
+    /// <item>anything else (a handler's own inner token, an HTTP client timeout) — <c>failed</c>. Leaving that
+    /// case <c>running</c> would wedge a <c>maxConcurrent</c> slot until the next restart.</item>
+    /// </list></summary>
+    private async Task FinishCancelledAsync(Job job, IJobRepository scopedJobs, OperationCanceledException ex, CancellationToken ct)
     {
+        if (ct.IsCancellationRequested)
+        {
+            log.LogInformation("Job {JobId} ({JobKind}) stopped by shutdown; it stays running for recovery", job.Id, job.Kind);
+            return;
+        }
+
         var fresh = await ReadAsync(job.Id, scopedJobs).ConfigureAwait(false);
         if (fresh?.CancelRequested != true)
         {
-            log.LogInformation("Job {JobId} ({JobKind}) stopped without a cancel request; it stays queued for recovery", job.Id, job.Kind);
+            await FailAsync(job, scopedJobs, ex).ConfigureAwait(false);
             return;
         }
 
@@ -233,6 +262,16 @@ public sealed class JobDispatcher(
         job.FinishedAt = clock.UtcNow;
         await SafeUpdateAsync(job, scopedJobs).ConfigureAwait(false);
         log.LogInformation("Job {JobId} ({JobKind}) cancelled", job.Id, job.Kind);
+    }
+
+    /// <summary>The message only — a stack trace is for the log, not for an API field (contracts.md "Jobs").</summary>
+    private async Task FailAsync(Job job, IJobRepository scopedJobs, Exception ex)
+    {
+        job.Status = JobStatus.Failed;
+        job.Error = ex.Message;
+        job.FinishedAt = clock.UtcNow;
+        await SafeUpdateAsync(job, scopedJobs).ConfigureAwait(false);
+        log.LogError(ex, "Job {JobId} ({JobKind}) failed", job.Id, job.Kind);
     }
 
     private async Task<Job?> ReadAsync(string id, IJobRepository scopedJobs)

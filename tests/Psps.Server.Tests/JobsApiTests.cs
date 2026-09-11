@@ -213,6 +213,18 @@ public sealed class JobsApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_malformed_cursor_is_a_400_Validation()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var client = _factory.CreateClient();
+
+        using var response = await client.GetAsync("/v1/jobs?cursor=!!!not-base64!!!", ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await Envelope.ReadAsync(response, ct)).Code.Should().Be("Validation");
+    }
+
+    [Fact]
     public async Task A_locked_prefix_makes_a_write_under_it_a_409_JobConflict()
     {
         var ct = TestContext.Current.CancellationToken;

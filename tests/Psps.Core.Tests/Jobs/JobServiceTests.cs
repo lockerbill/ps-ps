@@ -20,14 +20,12 @@ public sealed class JobServiceTests
         string kind = JobKinds.FolderMove,
         object? parameters = null,
         IReadOnlyList<string>? partitionIds = null,
-        IReadOnlyList<string>? lockedPrefixes = null,
-        bool singleton = false) =>
+        IReadOnlyList<string>? lockedPrefixes = null) =>
         new(
             kind,
             parameters ?? new MoveParams("/a", "/b"),
             partitionIds ?? [],
-            [.. (lockedPrefixes ?? []).Select(VirtualPath.Parse)],
-            singleton);
+            [.. (lockedPrefixes ?? []).Select(VirtualPath.Parse)]);
 
     [Fact]
     public async Task EnqueueAsync_queues_the_job_and_serialises_params_partitions_and_locks()
@@ -72,29 +70,29 @@ public sealed class JobServiceTests
     }
 
     [Fact]
-    public async Task EnqueueAsync_refuses_a_second_singleton_of_the_same_kind()
+    public async Task EnqueueAsync_refuses_a_second_job_of_a_singleton_kind()
     {
         using var harness = new ServiceTestHarness();
         var ct = TestContext.Current.CancellationToken;
 
-        await harness.Jobs.EnqueueAsync(Request(JobKinds.TrashPurge, singleton: true), ct);
+        await harness.Jobs.EnqueueAsync(Request(JobKinds.TrashPurge), ct);
 
-        var act = () => harness.Jobs.EnqueueAsync(Request(JobKinds.TrashPurge, singleton: true), ct);
+        var act = () => harness.Jobs.EnqueueAsync(Request(JobKinds.TrashPurge), ct);
 
         await act.Should().ThrowAsync<JobConflictException>();
     }
 
     [Fact]
-    public async Task EnqueueAsync_allows_a_singleton_again_once_the_first_has_finished()
+    public async Task EnqueueAsync_allows_a_singleton_kind_again_once_the_first_has_finished()
     {
         using var harness = new ServiceTestHarness();
         var ct = TestContext.Current.CancellationToken;
 
-        var first = await harness.Jobs.EnqueueAsync(Request(JobKinds.TrashPurge, singleton: true), ct);
+        var first = await harness.Jobs.EnqueueAsync(Request(JobKinds.TrashPurge), ct);
         first.Status = JobStatus.Succeeded;
         await ((IJobRepository)harness.Index).UpdateAsync(first, ct);
 
-        var second = await harness.Jobs.EnqueueAsync(Request(JobKinds.TrashPurge, singleton: true), ct);
+        var second = await harness.Jobs.EnqueueAsync(Request(JobKinds.TrashPurge), ct);
 
         second.Status.Should().Be(JobStatus.Queued);
     }
@@ -264,5 +262,123 @@ public sealed class JobServiceTests
 
         job.Id.Should().StartWith(Id.Job + "_");
         ((Job)job).Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task Singleton_kinds_come_from_JobKinds_alone()
+    {
+        using var harness = new ServiceTestHarness();
+        var ct = TestContext.Current.CancellationToken;
+
+        JobKinds.Singletons.Should().BeEquivalentTo(
+            [JobKinds.TrashPurge, JobKinds.UploadCleanup, JobKinds.Drain, JobKinds.Rebalance]);
+
+        // A kind outside that set is never refused, however many are already queued.
+        await harness.Jobs.EnqueueAsync(Request(JobKinds.FolderDelete), ct);
+        await harness.Jobs.EnqueueAsync(Request(JobKinds.FolderDelete), ct);
+    }
+
+    [Fact]
+    public async Task EnsureNotLockedAsync_compares_whole_segments_so_a_sibling_by_prefix_is_writable()
+    {
+        using var harness = new ServiceTestHarness();
+        var ct = TestContext.Current.CancellationToken;
+        await harness.Jobs.EnqueueAsync(Request(lockedPrefixes: ["/vol/b"]), ct);
+
+        await harness.Jobs.EnsureNotLockedAsync(VirtualPath.Parse("/vol/bc"), ct);
+        await harness.Jobs.EnsureNotLockedAsync(VirtualPath.Parse("/vol/bc/d"), ct);
+
+        var act = () => harness.Jobs.EnsureNotLockedAsync(VirtualPath.Parse("/vol/b/c"), ct);
+        await act.Should().ThrowAsync<JobConflictException>();
+    }
+
+    [Fact]
+    public async Task EnsureNotLockedAsync_ignores_the_locks_of_the_job_running_on_this_scope()
+    {
+        using var harness = new ServiceTestHarness();
+        var ct = TestContext.Current.CancellationToken;
+
+        var mine = await harness.Jobs.EnqueueAsync(Request(lockedPrefixes: ["/vol"]), ct);
+        var theirs = await harness.Jobs.EnqueueAsync(Request(lockedPrefixes: ["/other"]), ct);
+
+        harness.CurrentJob.Job = mine;
+
+        // Its own lock does not refuse it...
+        await harness.Jobs.EnsureNotLockedAsync(VirtualPath.Parse("/vol/b"), ct);
+
+        // ...but another job's still does.
+        var act = () => harness.Jobs.EnsureNotLockedAsync(VirtualPath.Parse("/other/b"), ct);
+        (await act.Should().ThrowAsync<JobConflictException>()).Which.Message.Should().Contain(theirs.Id);
+    }
+
+    /// <summary>The race the conditional transition exists for: the dispatcher claims the row between the
+    /// cancel's read and its write. The cancel must NOT stamp `cancelled` over a job whose handler is already
+    /// running — that would release its path locks under it and leave the runner to flip the row to
+    /// `succeeded` afterwards.</summary>
+    [Fact]
+    public async Task CancelAsync_that_loses_the_start_race_only_requests_cancellation()
+    {
+        using var harness = new ServiceTestHarness();
+        var ct = TestContext.Current.CancellationToken;
+        var job = await harness.Jobs.EnqueueAsync(Request(lockedPrefixes: ["/vol"]), ct);
+
+        var repository = (IJobRepository)harness.Index;
+        var startedAt = harness.Clock.UtcNow;
+        var hooked = new HookedJobRepository(
+            repository,
+            () => repository
+                .TryTransitionAsync(job.Id, JobStatus.Queued, JobStatus.Running, j => j.StartedAt = startedAt, CancellationToken.None)
+                .GetAwaiter()
+                .GetResult());
+        var service = new JobService(hooked, harness.Clock, harness.Signal, harness.CurrentJob);
+
+        var cancelled = await service.CancelAsync(job.Id, ct);
+
+        cancelled.Status.Should().Be(JobStatus.Running);
+        cancelled.CancelRequested.Should().BeTrue();
+        cancelled.FinishedAt.Should().BeNull();
+
+        var stored = await repository.GetByIdAsync(job.Id, ct);
+        stored!.Status.Should().Be(JobStatus.Running);
+        stored.CancelRequested.Should().BeTrue();
+        stored.StartedAt.Should().NotBeNull();
+
+        // The handler is still running, so its locks are still held.
+        var act = () => harness.Jobs.EnsureNotLockedAsync(VirtualPath.Parse("/vol/b"), ct);
+        await act.Should().ThrowAsync<JobConflictException>();
+    }
+
+    /// <summary>Runs <paramref name="onFirstGet"/> exactly once, right after the first read — the seam a test
+    /// needs to drop another writer in between a read-modify-write's two halves.</summary>
+    private sealed class HookedJobRepository(IJobRepository inner, Action onFirstGet) : IJobRepository
+    {
+        private int _gets;
+
+        public async Task<Job?> GetByIdAsync(string id, CancellationToken ct)
+        {
+            var job = await inner.GetByIdAsync(id, ct);
+            if (Interlocked.Increment(ref _gets) == 1)
+            {
+                onFirstGet();
+            }
+
+            return job;
+        }
+
+        public Task AddAsync(Job job, CancellationToken ct) => inner.AddAsync(job, ct);
+
+        public Task UpdateAsync(Job job, CancellationToken ct) => inner.UpdateAsync(job, ct);
+
+        public Task<Page<Job>> ListAsync(string? status, string? kind, string? cursor, int limit, CancellationToken ct) =>
+            inner.ListAsync(status, kind, cursor, limit, ct);
+
+        public Task<IReadOnlyList<Job>> ListActiveAsync(CancellationToken ct) => inner.ListActiveAsync(ct);
+
+        public Task<IReadOnlyList<Job>> ListRunningAsync(CancellationToken ct) => inner.ListRunningAsync(ct);
+
+        public Task<int> CountActiveByKindAsync(string kind, CancellationToken ct) => inner.CountActiveByKindAsync(kind, ct);
+
+        public Task<Job?> TryTransitionAsync(string id, string fromStatus, string toStatus, Action<Job>? mutate, CancellationToken ct) =>
+            inner.TryTransitionAsync(id, fromStatus, toStatus, mutate, ct);
     }
 }

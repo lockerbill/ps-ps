@@ -222,6 +222,7 @@ public static class PspsServer
         // the dispatcher are process-wide: the dispatcher tracks the tasks it started, so it must outlive any
         // one request, and it therefore reaches the job table through a scope-per-call repository rather than
         // holding a DbContext of its own.
+        builder.Services.AddScoped<CurrentJob>();
         builder.Services.AddScoped<JobService>();
         builder.Services.AddSingleton<JobSignal>();
         builder.Services.AddSingleton(sp => new JobDispatcher(

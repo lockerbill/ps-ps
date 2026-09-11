@@ -25,6 +25,16 @@ public interface IJobRepository
     Task<IReadOnlyList<Job>> ListRunningAsync(CancellationToken ct);
 
     /// <summary>How many jobs of <paramref name="kind"/> are <c>queued</c> or <c>running</c> — the singleton
-    /// check behind <c>EnqueueJob.Singleton</c>.</summary>
+    /// check behind <see cref="Psps.Core.Jobs.JobKinds.Singletons"/>.</summary>
     Task<int> CountActiveByKindAsync(string kind, CancellationToken ct);
+
+    /// <summary>Moves a job from <paramref name="fromStatus"/> to <paramref name="toStatus"/> ONLY if it is
+    /// still in <paramref name="fromStatus"/>, applying <paramref name="mutate"/> (timestamps, flags) in the
+    /// same write. Returns the updated row, or null when the row is gone or has moved on — the caller lost
+    /// the race and must re-read.
+    ///
+    /// <para>This is what keeps "cancel a queued job" and "start a queued job" from clobbering each other:
+    /// both are read-modify-writes on the same row from different threads, and only a conditional write can
+    /// let exactly one of them win (DS §8.9).</para></summary>
+    Task<Job?> TryTransitionAsync(string id, string fromStatus, string toStatus, Action<Job>? mutate, CancellationToken ct);
 }

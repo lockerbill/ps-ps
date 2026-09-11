@@ -5,7 +5,7 @@ using Psps.Core.Jobs;
 
 namespace Psps.Index.Repositories;
 
-internal sealed class JobRepository(PspsDbContext db) : IJobRepository
+internal sealed class JobRepository(PspsDbContext db, IUnitOfWork uow) : IJobRepository
 {
     // Local copies so the two "active" states are ordinary constants inside the LINQ trees EF translates.
     private const string ActiveQueued = JobStatus.Queued;
@@ -46,6 +46,27 @@ internal sealed class JobRepository(PspsDbContext db) : IJobRepository
         await db.Jobs.AsNoTracking()
             .CountAsync(j => j.Kind == kind && (j.Status == ActiveQueued || j.Status == ActiveRunning), ct)
             .ConfigureAwait(false);
+
+    /// <summary>The conditional transition. Read and write happen inside one `BEGIN IMMEDIATE`
+    /// (<see cref="IUnitOfWork.RunInTransactionAsync{T}"/>), so a concurrent transition of the same row either
+    /// runs entirely before this one — in which case the status check fails and null comes back — or entirely
+    /// after.</summary>
+    public Task<Job?> TryTransitionAsync(string id, string fromStatus, string toStatus, Action<Job>? mutate, CancellationToken ct) =>
+        uow.RunInTransactionAsync(
+            async innerCt =>
+            {
+                var job = await db.Jobs.FirstOrDefaultAsync(j => j.Id == id, innerCt).ConfigureAwait(false);
+                if (job is null || !string.Equals(job.Status, fromStatus, StringComparison.Ordinal))
+                {
+                    return null;
+                }
+
+                mutate?.Invoke(job);
+                job.Status = toStatus;
+                await db.SaveChangesAsync(innerCt).ConfigureAwait(false);
+                return job;
+            },
+            ct);
 
     /// <summary>Newest first: `ORDER BY created_at DESC, id DESC`. The cursor is base64url(id) of the last
     /// item on the previous page; its `created_at` is looked up so the boundary can be expressed as a tuple

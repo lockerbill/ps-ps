@@ -102,23 +102,78 @@ public sealed class JobsCommandsTests : IAsyncLifetime
         gate.SetResult();
     }
 
+    /// <summary>No timers are raced: the handler parks at 1/2 until the watch command has actually READ that
+    /// state (the counting handler fires once the CLI's first response has come back), and only then does it
+    /// finish. So "watch printed a progress line" is a fact about ordering, not about how long a delay was.</summary>
     [Fact]
     public async Task Jobs_watch_prints_progress_and_exits_zero_on_success()
     {
         var ct = TestContext.Current.CancellationToken;
+        var release = new TaskCompletionSource();
         _handler.Body = async (jobCtx, innerCt) =>
         {
             await jobCtx.CheckpointAsync(new { i = 1 }, new JobProgress(1, 2, 5, 10, "first"), innerCt);
-            await Task.Delay(1200, innerCt);
+            await release.Task;
             await jobCtx.CheckpointAsync(new { i = 2 }, new JobProgress(2, 2, 10, 10, "second"), innerCt);
         };
 
         var job = await EnqueueAsync(ct);
+        await WaitForProgressAsync(job.Id, 1, ct);
 
-        var run = await _cli.RunAsync(ct, "jobs", "watch", job.Id);
+        // The CLI's first poll is a GET of the job; once its response is back, the "1/2" line is printed, so
+        // the handler may finish.
+        var polled = 0;
+        var cli = new CliRunner((_, key) => CountingClient(key, () =>
+        {
+            if (Interlocked.Increment(ref polled) == 1)
+            {
+                release.TrySetResult();
+            }
+        }));
+
+        var run = await cli.RunAsync(ct, "jobs", "watch", job.Id);
 
         run.Exit.Should().Be(0);
         run.Out.Should().Contain("1/2").And.Contain("succeeded");
+    }
+
+    private HttpClient CountingClient(string? key, Action onResponse)
+    {
+        var counting = new CountingHandler(onResponse) { InnerHandler = _factory.CreateHandler() };
+        var client = new HttpClient(counting) { BaseAddress = new Uri(_factory.BaseAddress) };
+        client.DefaultRequestHeaders.Authorization =
+            new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", string.IsNullOrEmpty(key) ? _factory.AdminToken : key);
+        return client;
+    }
+
+    /// <summary>Calls back once each response has come back, so a test can order itself against what the CLI
+    /// has already seen rather than against the clock.</summary>
+    private sealed class CountingHandler(Action onResponse) : DelegatingHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var response = await base.SendAsync(request, ct);
+            onResponse();
+            return response;
+        }
+    }
+
+    private async Task WaitForProgressAsync(string id, long done, CancellationToken ct)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        while (DateTime.UtcNow < deadline)
+        {
+            await using var scope = _factory.Services.CreateAsyncScope();
+            var job = await scope.ServiceProvider.GetRequiredService<JobService>().GetAsync(id, ct);
+            if (job.ProgressJson?.Contains($"\"Done\":{done}", StringComparison.Ordinal) == true)
+            {
+                return;
+            }
+
+            await Task.Delay(25, ct);
+        }
+
+        throw new TimeoutException($"Job '{id}' never reported progress {done}.");
     }
 
     [Fact]
