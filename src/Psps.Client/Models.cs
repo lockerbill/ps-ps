@@ -228,3 +228,26 @@ public sealed record EvaluateRejectedModel(PartitionRefModel Partition, string R
 
 /// <summary>Mirrors <c>EvaluateResponseJson</c>: the response of <c>GET /v1/rules/evaluate</c>.</summary>
 public sealed record EvaluateModel(EvaluateRuleRefModel? MatchedRule, IReadOnlyList<EvaluateCandidateModel> Candidates, IReadOnlyList<EvaluateRejectedModel> Rejected);
+
+// ---- Jobs (FS §16) ----
+
+/// <summary>Mirrors the server's <c>JobProgressJson</c>.</summary>
+public sealed record JobProgressModel(long Done, long Total, long BytesDone, long BytesTotal, string? CurrentItem);
+
+/// <summary>Mirrors the server's <c>JobJson</c> (FS §13, §16). <c>Params</c> is whatever JSON the job was
+/// enqueued with, kept opaque on this side.</summary>
+public sealed record JobModel(
+    string Id,
+    string Kind,
+    string Status,
+    JobProgressModel? Progress,
+    JsonElement Params,
+    string? Error,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? StartedAt,
+    DateTimeOffset? FinishedAt,
+    bool CancelRequested)
+{
+    /// <summary>True once the job can no longer change state on its own.</summary>
+    public bool IsTerminal => Status is "succeeded" or "failed" or "cancelled";
+}

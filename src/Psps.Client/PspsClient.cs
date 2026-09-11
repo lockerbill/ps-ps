@@ -485,6 +485,77 @@ public sealed class PspsClient(HttpClient http)
         return SendJsonAsync<EvaluateModel>(HttpMethod.Get, uri, null, ct);
     }
 
+    // ---- Jobs (FS §16) ----
+
+    public Task<PageModel<JobModel>> ListJobsAsync(string? status, string? kind, string? cursor, int? limit, CancellationToken ct)
+    {
+        var query = new List<string>();
+        if (!string.IsNullOrEmpty(status))
+        {
+            query.Add($"status={Uri.EscapeDataString(status)}");
+        }
+
+        if (!string.IsNullOrEmpty(kind))
+        {
+            query.Add($"kind={Uri.EscapeDataString(kind)}");
+        }
+
+        if (!string.IsNullOrEmpty(cursor))
+        {
+            query.Add($"cursor={Uri.EscapeDataString(cursor)}");
+        }
+
+        if (limit is not null)
+        {
+            query.Add($"limit={limit.Value.ToString(CultureInfo.InvariantCulture)}");
+        }
+
+        var uri = query.Count == 0 ? "v1/jobs" : "v1/jobs?" + string.Join('&', query);
+        return SendJsonAsync<PageModel<JobModel>>(HttpMethod.Get, uri, null, ct);
+    }
+
+    public Task<JobModel> GetJobAsync(string id, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        return SendJsonAsync<JobModel>(HttpMethod.Get, $"v1/jobs/{Uri.EscapeDataString(id)}", null, ct);
+    }
+
+    public Task<JobModel> CancelJobAsync(string id, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        return SendJsonAsync<JobModel>(HttpMethod.Post, $"v1/jobs/{Uri.EscapeDataString(id)}/cancel", null, ct);
+    }
+
+    /// <summary>Polls until the job finishes and returns it; a <c>failed</c> or <c>cancelled</c> job throws
+    /// <see cref="JobFailedException"/>, so a caller that only wants the happy path does not have to inspect
+    /// the status itself.</summary>
+    public async Task<JobModel> WaitForJobAsync(string id, TimeSpan pollInterval, CancellationToken ct)
+    {
+        var job = await WatchJobAsync(id, pollInterval, null, ct).ConfigureAwait(false);
+        return job.Status == "succeeded" ? job : throw new JobFailedException(job);
+    }
+
+    /// <summary>Polls until the job finishes, handing every poll to <paramref name="onPoll"/> on the way, and
+    /// returns the terminal job WHATEVER its status — what <c>psps jobs watch</c> needs, which has to print
+    /// progress as it goes and map the outcome to an exit code rather than to an exception.</summary>
+    public async Task<JobModel> WatchJobAsync(string id, TimeSpan pollInterval, Action<JobModel>? onPoll, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+
+        while (true)
+        {
+            var job = await GetJobAsync(id, ct).ConfigureAwait(false);
+            onPoll?.Invoke(job);
+
+            if (job.IsTerminal)
+            {
+                return job;
+            }
+
+            await Task.Delay(pollInterval, ct).ConfigureAwait(false);
+        }
+    }
+
     private async Task<T> SendJsonAsync<T>(HttpMethod method, string uri, object? body, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(method, uri);

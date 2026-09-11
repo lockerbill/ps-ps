@@ -63,6 +63,7 @@ public static class Program
         root.Subcommands.Add(AuthCommands.Build(ctx));
         root.Subcommands.Add(RulesCommands.Build(ctx));
         root.Subcommands.Add(ConfigCommands.Build(ctx));
+        root.Subcommands.Add(JobsCommands.Build(ctx));
 
         var parseResult = root.Parse(args);
 
