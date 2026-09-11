@@ -17,9 +17,14 @@ namespace Psps.Core.Services;
 /// involved (DS §8.2). Folder move/delete's recursive helpers live in <c>NamespaceService.Folders.cs</c>.
 ///
 /// <para>Every operation here is dedup-aware (FS §8.1): a file may share its blob with other nodes, so a
-/// delete or an overwrite is a <see cref="BlobService.RemoveReferenceAsync"/> rather than an unconditional
-/// object delete, a copy in <c>dedup.mode: reference</c> creates a reference instead of a second object, and
-/// moving a non-canonical node is pure index work because its object is not the one at that path.</para></summary>
+/// delete or an overwrite is a <see cref="TrashService.TrashFileAsync"/> rather than an unconditional object
+/// delete, a copy in <c>dedup.mode: reference</c> creates a reference instead of a second object, and moving
+/// a non-canonical node is pure index work because its object is not the one at that path.</para>
+///
+/// <para>Since M6 nothing here deletes a provider object except <c>permanent: true</c>, which goes through
+/// <see cref="BlobService.RemoveReferenceAsync"/> (FS §7). Anything that would replace a live file — a move,
+/// a copy or a link with <c>overwrite</c> — trashes it FIRST, which is also what frees the provider location
+/// the replacement is about to take.</para></summary>
 public sealed partial class NamespaceService(
     INodeRepository nodes,
     IBlobRepository blobs,
