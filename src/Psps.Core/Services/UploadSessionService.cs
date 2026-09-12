@@ -360,9 +360,9 @@ public sealed partial class UploadSessionService(
         await DiscardSessionAsync(row, adapter, abortProviderSession: true, ct).ConfigureAwait(false);
     }
 
-    /// <summary>DS §4.1: aborts every session whose <c>expires_at</c> has passed. Driven by the hosted
-    /// <c>UploadCleanupService</c> in M3 and by the <c>upload-cleanup</c> job from M6. Returns how many
-    /// sessions were removed; a failure on one never stops the sweep.</summary>
+    /// <summary>DS §4.1: aborts every session whose <c>expires_at</c> has passed. Driven by the scheduled
+    /// <c>upload-cleanup</c> job (DS §8.9). Returns how many sessions were removed; a failure on one never
+    /// stops the sweep.</summary>
     public async Task<int> CleanupExpiredAsync(CancellationToken ct)
     {
         var expired = await uploads.ListExpiredAsync(clock.UtcNow, ct).ConfigureAwait(false);

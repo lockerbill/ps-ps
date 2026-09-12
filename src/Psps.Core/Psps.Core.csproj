@@ -1,6 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
-    <!-- Psps.Core is pure: no ASP.NET, EF Core or provider SDK references (DS section 1). -->
+    <!-- Psps.Core is pure: no ASP.NET, EF Core or provider SDK references (DS section 1). Cronos is a
+         dependency-free cron parser, not a framework or a provider SDK, and the schedule evaluation it backs
+         is a domain decision (DS section 8.9) - so it lives here rather than in the server. -->
+    <PackageReference Include="Cronos" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
   </ItemGroup>
   <ItemGroup>

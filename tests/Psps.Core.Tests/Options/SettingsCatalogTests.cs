@@ -21,6 +21,8 @@ public sealed class SettingsCatalogTests
             "health.interval",
             "upload.partBufferBytes",
             "upload.sessionTtl",
+            "upload.cleanupSchedule",
+            "trash.purgeSchedule",
             "jobs.maxConcurrent",
             "jobs.maxBytesPerSecond",
             "index.snapshotSchedule",
@@ -103,6 +105,9 @@ public sealed class SettingsCatalogTests
     [InlineData("integrity.fullScrubSamplePercent", "12.5", "12.5")]
     [InlineData("dedup.mode", "off", "\"off\"")]
     [InlineData("index.snapshotSchedule", "0 4 * * *", "\"0 4 * * *\"")]
+    [InlineData("trash.purgeSchedule", "  0 5 * * *  ", "\"0 5 * * *\"")]
+    [InlineData("upload.cleanupSchedule", "*/15 * * * *", "\"*/15 * * * *\"")]
+    [InlineData("integrity.metadataScrubSchedule", "30 2 * * 1-5", "\"30 2 * * 1-5\"")]
     public void Accepted_values_are_stored_in_canonical_json(string key, string input, string expectedJson)
     {
         var definition = SettingsCatalog.Find(key)!;
@@ -130,6 +135,13 @@ public sealed class SettingsCatalogTests
     [InlineData("share.rateLimitPerMinute", "0")]
     [InlineData("share.rateLimitPerMinute", "10001")]
     [InlineData("index.snapshotSchedule", "   ")]
+    [InlineData("index.snapshotSchedule", "0 4 * *")]                 // four fields, not five
+    [InlineData("index.snapshotSchedule", "0 4 * * * *")]             // six: seconds are not accepted
+    [InlineData("trash.purgeSchedule", "every day at four")]
+    [InlineData("trash.purgeSchedule", "99 4 * * *")]
+    [InlineData("upload.cleanupSchedule", "*/0 * * * *")]
+    [InlineData("integrity.metadataScrubSchedule", "0 3 * * 9")]
+    [InlineData("integrity.fullScrubSchedule", "not a cron")]
     public void Refused_values_report_a_problem_naming_the_key(string key, string input)
     {
         var definition = SettingsCatalog.Find(key)!;

@@ -461,7 +461,7 @@ Rescan: refuse if the partition's paths are under a job lock; `ListAsync(root, r
 ### 8.9 JobRunner
 
 `JobsHostedService` (a `BackgroundService`) owns only the timing: `RecoverAfterRestartAsync`, then
-`while (!ct.IsCancellationRequested) { await dispatcher.RunOnceAsync(ct); await signal.WaitAsync(1s, ct); }`.
+`while (!ct.IsCancellationRequested) { await scheduler.RunOnceAsync(clock.UtcNow, ct); await dispatcher.RunOnceAsync(ct); await signal.WaitAsync(1s, ct); }`.
 `JobSignal` is a coalescing wake-up raised by `JobService.EnqueueAsync`, so a job enqueued in this process
 starts immediately rather than at the next poll; a missed signal costs latency, never correctness.
 
@@ -501,7 +501,38 @@ recovery runs after that reconciliation for that reason.
 **API.** `GET /v1/jobs`, `GET /v1/jobs/{id}` (ro) and `POST /v1/jobs/{id}/cancel` (admin); `psps jobs
 list|show|cancel|watch`.
 
-Scheduler: cron expressions (`Cronos` package) evaluated by a `SchedulerService` that enqueues `index-snapshot`, `trash-purge`, `scrub(metadata)`, `scrub(full, sample)`, `health-check`, `upload-cleanup`.
+**Scheduler.** `Psps.Core.Jobs.SchedulerService` evaluates the cron settings with the `Cronos` package
+(standard five-field crontab syntax, no seconds column) and enqueues the scheduled kinds: `trash-purge`
+(`trash.purgeSchedule`, default `0 4 * * *`) and `upload-cleanup` (`upload.cleanupSchedule`, default
+`*/10 * * * *`) today; `index-snapshot`, `scrub(metadata)`, `scrub(full, sample)` and `health-check` join the
+list as their handlers land. `RunOnceAsync(now, ct)` is called on every pass of the runner loop, so an
+occurrence is noticed within a second and the job it enqueues is dispatched by the same pass. Cronos is the
+one third-party package `Psps.Core` takes beyond the logging abstractions: it is a dependency-free parser, not
+a framework or a provider SDK, and *when* a sweep runs is a domain decision.
+
+The last-tick baseline lives in memory only, and the first tick for a kind takes it from that call's `now`:
+a process that has been down for a day resumes at the next occurrence instead of enqueueing every occurrence
+it missed, which is right for housekeeping sweeps where one run does the work of all the skipped ones. Every
+scheduled kind is a `JobKinds.Singletons` kind, so an occurrence arriving while the previous run is still
+queued or running is dropped (`JobConflictException`) rather than queued behind it, and the baseline advances
+either way — a suppressed occurrence is skipped, never retried a second later. Scheduled jobs declare no
+partitions and no locked prefixes: they touch temporaries and trashed rows only, so they never conflict with
+a folder job. A cron expression that cannot be parsed is logged once per distinct bad value and that kind is
+skipped; nothing the tick does is allowed to take the runner loop down. `SettingsCatalog` validates every
+cron setting on write (`PATCH /v1/config` → 400 `Validation`), so a broken schedule is refused at the API
+rather than discovered by a background loop.
+
+Both M6 handlers are thin. `trash-purge` calls `TrashService.PurgeExpiredAsync` (paging, per-entry isolation
+and the `trash.retention` lookup all live there) and reports `done/total` once, at the end. `upload-cleanup`
+sweeps three things in order: expired sessions (`UploadSessionService.CleanupExpiredAsync`), part-buffer
+directories whose `uploads` row is gone (`PartBufferService.CleanOrphansAsync`), and then, per partition via
+`ListAsync(root, recursive: true)`, any `.psps-upload-*` object whose mtime is older than `upload.sessionTtl`
+and which no `uploads` row's `temp_path` claims. That walk is the job's only new provider read, and its
+deletes go through the same "discard an upload temporary" path as every other discard (FS §7); an object whose
+provider reports no mtime is left alone, because "unknown age" is not "old". A partition whose provider is
+unreachable is logged and skipped, and the other partitions are still swept. This job replaces M3's
+`UploadCleanupService`, a `BackgroundService` whose timer did the first two sweeps outside the job table,
+where nothing could see, cancel or reschedule them.
 
 ---
 

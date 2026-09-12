@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Xml;
+using Cronos;
 using Psps.Core.Placement;
 
 namespace Psps.Core.Options;
@@ -67,12 +68,14 @@ public static class SettingsCatalog
         Duration("health.interval", "Health:Interval", o => o.Health.Interval, TimeSpan.FromSeconds(10)),
         Size("upload.partBufferBytes", "Upload:PartBufferBytes", o => o.Upload.PartBufferBytes, 0),
         Duration("upload.sessionTtl", "Upload:SessionTtl", o => o.Upload.SessionTtl, TimeSpan.FromMinutes(1)),
+        Cron("upload.cleanupSchedule", "Upload:CleanupSchedule", o => o.Upload.CleanupSchedule),
+        Cron("trash.purgeSchedule", "Trash:PurgeSchedule", o => o.Trash.PurgeSchedule),
         Integer("jobs.maxConcurrent", "Jobs:MaxConcurrent", o => o.Jobs.MaxConcurrent, 1, 64),
         Size("jobs.maxBytesPerSecond", "Jobs:MaxBytesPerSecond", o => o.Jobs.MaxBytesPerSecond, 0),
-        Text("index.snapshotSchedule", "Index:SnapshotSchedule", o => o.Index.SnapshotSchedule, null),
+        Cron("index.snapshotSchedule", "Index:SnapshotSchedule", o => o.Index.SnapshotSchedule),
         Integer("index.snapshotsToKeep", "Index:SnapshotsToKeep", o => o.Index.SnapshotsToKeep, 1, 365),
-        Text("integrity.metadataScrubSchedule", "Integrity:MetadataScrubSchedule", o => o.Integrity.MetadataScrubSchedule, null),
-        Text("integrity.fullScrubSchedule", "Integrity:FullScrubSchedule", o => o.Integrity.FullScrubSchedule, null),
+        Cron("integrity.metadataScrubSchedule", "Integrity:MetadataScrubSchedule", o => o.Integrity.MetadataScrubSchedule),
+        Cron("integrity.fullScrubSchedule", "Integrity:FullScrubSchedule", o => o.Integrity.FullScrubSchedule),
         Number("integrity.fullScrubSamplePercent", "Integrity:FullScrubSamplePercent", o => o.Integrity.FullScrubSamplePercent, 0, 100),
         Integer("share.rateLimitPerMinute", "Share:RateLimitPerMinute", o => o.Share.RateLimitPerMinute, 1, 10_000),
         OptionalText("s3.virtualHostBase", "S3:VirtualHostBase", o => o.S3.VirtualHostBase),
@@ -226,6 +229,41 @@ public static class SettingsCatalog
                 }
 
                 normalized = JsonValue.Create(text.Trim());
+                problem = null;
+                return true;
+            });
+
+    /// <summary>A schedule. Validated here rather than at the point of use, because the point of use is a
+    /// background loop: a cron expression that only fails when the scheduler next ticks is a setting that was
+    /// accepted with a 200 and then silently stopped a job from ever running. Standard five-field crontab
+    /// syntax — no seconds column, which is what <c>Cronos</c> calls <see cref="CronFormat.Standard"/>.</summary>
+    private static SettingDefinition Cron(string key, string path, Func<PspsOptions, string> read) =>
+        new(
+            key,
+            path,
+            "cron",
+            options => JsonValue.Create(read(options)),
+            (JsonNode? value, out JsonNode? normalized, out string? problem) =>
+            {
+                normalized = null;
+                if (!TryText(value, out var text) || string.IsNullOrWhiteSpace(text))
+                {
+                    problem = $"{key}: expected a cron expression with five fields, e.g. \"0 4 * * *\".";
+                    return false;
+                }
+
+                var trimmed = text.Trim();
+                try
+                {
+                    CronExpression.Parse(trimmed, CronFormat.Standard);
+                }
+                catch (CronFormatException ex)
+                {
+                    problem = $"{key}: not a valid five-field cron expression ({ex.Message.TrimEnd('.')}).";
+                    return false;
+                }
+
+                normalized = JsonValue.Create(trimmed);
                 problem = null;
                 return true;
             });

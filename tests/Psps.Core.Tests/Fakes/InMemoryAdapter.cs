@@ -69,9 +69,10 @@ public sealed class InMemoryAdapter : IStorageAdapter
     /// (M2.6: <c>HealthService</c>'s 30 s default).</summary>
     public TimeSpan? HealthDelay { get; set; }
 
-    /// <summary>Return a non-null exception to make the named operation ("health"|"stat"|"read"|"put"|
-    /// "move"|"copy"|"delete"|"ensure-folder"|"delete-folder-if-empty") throw for the given path. The path is
-    /// <see cref="ProviderPath.Root"/> for "health", which takes no path of its own.</summary>
+    /// <summary>Return a non-null exception to make the named operation ("health"|"stat"|"read"|"put"|"list"|
+    /// "move"|"copy"|"delete"|"ensure-folder"|"delete-folder-if-empty") throw for the given path — the listing
+    /// prefix for "list", and <see cref="ProviderPath.Root"/> for "health", which takes no path of its
+    /// own.</summary>
     public Func<string, ProviderPath, Exception?>? ThrowOn { get; set; }
 
     public async Task<HealthResult> CheckHealthAsync(CancellationToken ct)
@@ -109,6 +110,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
     public async IAsyncEnumerable<ObjectInfo> ListAsync(ProviderPath prefix, bool recursive, [EnumeratorCancellation] CancellationToken ct)
     {
         Record($"list {prefix}");
+        CheckThrow("list", prefix);
         var prefixString = prefix.IsRoot ? "" : prefix.Value + "/";
 
         foreach (var (key, data) in _objects

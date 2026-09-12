@@ -449,9 +449,11 @@ Sources in precedence order: runtime overrides stored in the index `settings` ta
 | `upload.singleShotMaxBytes` | 256 MiB | CLI threshold. The CLI overrides it per run with `psps cp --single-shot-max <bytes>` or `PSPS_SINGLE_SHOT_MAX` (client-side env var, not a server setting). |
 | `upload.partBufferBytes` | 1 GiB | Disk budget for out-of-order parts. |
 | `upload.sessionTtl` | 24 h | |
+| `upload.cleanupSchedule` | `*/10 * * * *` | cron expression for the `upload-cleanup` job (expired sessions, orphaned part buffers, abandoned `.psps-upload-*` temporaries). |
 | `placement.defaultHeadroomPercent` / `defaultHeadroomBytes` | 2 / 512 MiB | |
 | `dedup.mode` | `reference` | `reference` · `off`. |
 | `trash.retention` | 30 d | |
+| `trash.purgeSchedule` | `0 4 * * *` | cron expression for the `trash-purge` job, which purges every trash entry past `trash.retention`. |
 | `integrity.metadataScrubSchedule` | weekly | cron expression. |
 | `integrity.fullScrubSchedule` | weekly | cron expression for the sampled full scrub. |
 | `integrity.fullScrubSamplePercent` | 2 | |

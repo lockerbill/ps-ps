@@ -8,19 +8,31 @@ namespace Psps.Core.Services;
 /// temp object may never have been created; never throws.</summary>
 internal static class TempObjectCleanup
 {
-    public static async Task DeleteBestEffortAsync(IStorageAdapter adapter, ProviderPath tempPath)
+    /// <summary>The reserved name prefix every upload temporary carries. <see cref="VirtualPath"/> refuses it,
+    /// so no user file can ever be mistaken for one — which is what lets the <c>upload-cleanup</c> job sweep
+    /// by name. The names themselves are built by <c>UploadPreparer</c> and <c>NamespaceService</c>.</summary>
+    public const string NamePrefix = ".psps-upload-";
+
+    /// <summary>Deletes <paramref name="tempPath"/> if it is there. Returns true when an object was actually
+    /// deleted, so a caller sweeping many of them can report an honest count; false when there was nothing to
+    /// delete or the provider refused — the next sweep will try again.</summary>
+    public static async Task<bool> DeleteBestEffortAsync(IStorageAdapter adapter, ProviderPath tempPath)
     {
         try
         {
             var info = await adapter.StatAsync(tempPath, CancellationToken.None).ConfigureAwait(false);
-            if (info is not null)
+            if (info is null)
             {
-                await adapter.DeleteAsync(info.Ref, CancellationToken.None).ConfigureAwait(false);
+                return false;
             }
+
+            await adapter.DeleteAsync(info.Ref, CancellationToken.None).ConfigureAwait(false);
+            return true;
         }
         catch
         {
-            // Best effort: upload-cleanup (M3) sweeps anything left behind.
+            // Best effort: the upload-cleanup job sweeps anything left behind.
+            return false;
         }
     }
 }

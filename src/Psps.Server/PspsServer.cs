@@ -10,6 +10,7 @@ using Psps.Core.Abstractions.Security;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Adapters;
 using Psps.Core.Jobs;
+using Psps.Core.Jobs.Handlers;
 using Psps.Core.Options;
 using Psps.Core.Placement;
 using Psps.Core.Security;
@@ -233,6 +234,20 @@ public static class PspsServer
             sp.GetRequiredService<IClock>(),
             sp.GetRequiredService<ILogger<JobDispatcher>>()));
 
+        // The cron tick keeps its last-tick baseline in memory, so it is a singleton; it reaches the scoped
+        // JobService through a scope-per-enqueue lambda, the same shape PartBufferService uses above.
+        builder.Services.AddSingleton(sp => new SchedulerService(
+            async (request, ct) =>
+            {
+                await using var scope = sp.CreateAsyncScope();
+                await scope.ServiceProvider.GetRequiredService<JobService>().EnqueueAsync(request, ct);
+            },
+            sp.GetRequiredService<IPspsSettings>(),
+            sp.GetRequiredService<ILogger<SchedulerService>>()));
+
+        builder.Services.AddScoped<IJobHandler, TrashPurgeJob>();
+        builder.Services.AddScoped<IJobHandler, UploadCleanupJob>();
+
         builder.Services.AddScoped<BlobService>();
         builder.Services.AddScoped<TrashService>();
         builder.Services.AddScoped<NamespaceService>();
@@ -272,7 +287,6 @@ public static class PspsServer
         // (and everything before it) has finished.
         builder.Services.AddHostedService<StartupInitializer>();
         builder.Services.AddHostedService<HealthCheckService>();
-        builder.Services.AddHostedService<UploadCleanupService>();
         builder.Services.AddHostedService<JobsHostedService>();
 
         builder.Services

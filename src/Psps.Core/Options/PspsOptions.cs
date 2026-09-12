@@ -55,6 +55,10 @@ public sealed class UploadOptions
     public long PartBufferBytes { get; set; } = 1024L * 1024 * 1024;
 
     public TimeSpan SessionTtl { get; set; } = TimeSpan.FromHours(24);
+
+    /// <summary>Cron expression for the <c>upload-cleanup</c> job (DS §8.9): every ten minutes by default,
+    /// because an expired session holds both a reservation and a provider temporary.</summary>
+    public string CleanupSchedule { get; set; } = "*/10 * * * *";
 }
 
 public sealed class PlacementOptions
@@ -73,6 +77,10 @@ public sealed class DedupOptions
 public sealed class TrashOptions
 {
     public TimeSpan Retention { get; set; } = TimeSpan.FromDays(30);
+
+    /// <summary>Cron expression for the <c>trash-purge</c> job (DS §8.9): 04:00 daily by default, out of the
+    /// way of the 03:00 index snapshot.</summary>
+    public string PurgeSchedule { get; set; } = "0 4 * * *";
 }
 
 public sealed class HealthOptions
