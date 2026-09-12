@@ -229,6 +229,26 @@ public sealed record EvaluateRejectedModel(PartitionRefModel Partition, string R
 /// <summary>Mirrors <c>EvaluateResponseJson</c>: the response of <c>GET /v1/rules/evaluate</c>.</summary>
 public sealed record EvaluateModel(EvaluateRuleRefModel? MatchedRule, IReadOnlyList<EvaluateCandidateModel> Candidates, IReadOnlyList<EvaluateRejectedModel> Rejected);
 
+// ---- Trash (FS §7) ----
+
+/// <summary>Mirrors the server's <c>TrashEntryJson</c>. <c>Holder</c> true means this entry's own trash slot
+/// holds the physical object; the other entries sharing its blob are references.</summary>
+public sealed record TrashEntryModel(
+    string Id,
+    string OriginalPath,
+    string Name,
+    long Size,
+    string? Sha256,
+    DateTimeOffset TrashedAt,
+    string Reason,
+    PartitionRefModel? Partition,
+    string? BlobId,
+    int RefCount,
+    bool Holder);
+
+/// <summary>Mirrors the server's <c>PurgeResultJson</c>.</summary>
+public sealed record PurgeResultModel(int Purged);
+
 // ---- Jobs (FS §16) ----
 
 /// <summary>Mirrors the server's <c>JobProgressJson</c>.</summary>

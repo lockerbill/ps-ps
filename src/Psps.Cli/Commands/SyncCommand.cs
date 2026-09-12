@@ -1,4 +1,4 @@
-using System.CommandLine;
+﻿using System.CommandLine;
 using System.Globalization;
 using Psps.Client;
 using Psps.Core.Paths;
@@ -15,10 +15,6 @@ namespace Psps.Cli.Commands;
 /// <c>--single-shot-max</c> exactly as <c>cp</c>'s is.</para></summary>
 public static class SyncCommand
 {
-    /// <summary>M3 has no trash yet (constraints.md; FS §7 arrives in M6), so <c>--delete</c> against a remote
-    /// destination destroys content for good. The user is told once per run.</summary>
-    private const string RemoteDeleteWarning = "warning: remote deletes are permanent until trash arrives";
-
     public static Command Build(CliContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
@@ -72,7 +68,6 @@ public static class SyncCommand
         private int _skipped;
         private int _deleted;
         private int _failed;
-        private bool _warnedAboutRemoteDeletes;
 
         public async Task<int> LocalToRemoteAsync(string localRoot, RemotePath remoteRoot, UploadTarget options, CancellationToken ct)
         {
@@ -131,7 +126,6 @@ public static class SyncCommand
             {
                 try
                 {
-                    WarnAboutRemoteDeletes();
                     Report("delete", entry.RelativePath, ref _deleted);
                     if (!dryRun)
                     {
@@ -279,17 +273,6 @@ public static class SyncCommand
         /// <summary>A failure on one file must not abandon the rest of the sync; cancellation must.</summary>
         private static bool IsPerFileFailure(Exception ex) =>
             ex is not OperationCanceledException && ex is PspsApiException or IOException or UnauthorizedAccessException or InvalidOperationException;
-
-        private void WarnAboutRemoteDeletes()
-        {
-            if (_warnedAboutRemoteDeletes)
-            {
-                return;
-            }
-
-            _warnedAboutRemoteDeletes = true;
-            ctx.Env.Err.WriteLine(RemoteDeleteWarning);
-        }
 
         private void Report(string action, string relativePath, ref int counter)
         {

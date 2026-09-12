@@ -358,6 +358,7 @@ public static class PspsServer
         app.MapRulesEndpoints();
         app.MapConfigEndpoints();
         app.MapJobsEndpoints();
+        app.MapTrashEndpoints();
 
         // Last of the routes: its catch-all pattern would otherwise be a candidate for every REST path,
         // and anything a REST route does not claim is an S3 request (DS §10.2).

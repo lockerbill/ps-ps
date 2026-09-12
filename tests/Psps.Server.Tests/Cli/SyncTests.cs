@@ -1,5 +1,6 @@
-using System.Net;
+﻿using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using FluentAssertions;
 using Psps.Cli;
 using Psps.Core.Ids;
@@ -131,7 +132,7 @@ public sealed class SyncTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Delete_removes_a_remote_file_that_is_gone_locally_and_warns_once()
+    public async Task Delete_removes_a_remote_file_that_is_gone_locally_and_puts_it_in_the_trash()
     {
         var ct = TestContext.Current.CancellationToken;
         var local = NewLocalTree("delete");
@@ -149,8 +150,17 @@ public sealed class SyncTests : IAsyncLifetime
         result.Out.Should().Contain("delete removed-a.bin").And.Contain("delete removed-b.bin");
         result.Out.Should().Contain("0 uploaded, 0 downloaded, 0 linked, 1 skipped, 2 deleted");
 
-        // The M3 interim warning (constraints.md: no trash until M6) is printed once per run, not per file.
-        CountOccurrences(result.Err, "warning: remote deletes are permanent until trash arrives").Should().Be(1);
+        // M6 (FS §7): a remote delete is recoverable now, so the M3 interim warning is gone — and the two
+        // files it used to warn about are sitting in the trash.
+        result.Err.Should().NotContain("permanent");
+
+        var listed = await _cli.RunAsync(ct, "--json", "trash", "list", "--path-prefix", "/sync-delete");
+        listed.Exit.Should().Be(ExitCodes.Ok, listed.Err);
+        var trashed = JsonDocument.Parse(listed.Out).RootElement.GetProperty("items")
+            .EnumerateArray()
+            .Select(e => e.GetProperty("originalPath").GetString())
+            .ToList();
+        trashed.Should().BeEquivalentTo(["/sync-delete/removed-a.bin", "/sync-delete/removed-b.bin"]);
 
         using var raw = _factory.CreateClient();
         using var stat = await raw.GetAsync(HttpExtensions.StatUri("/sync-delete/removed-a.bin"), ct);
@@ -210,19 +220,6 @@ public sealed class SyncTests : IAsyncLifetime
         var result = await _cli.RunAsync(TestContext.Current.CancellationToken, "sync", _workDir, _workDir);
         result.Exit.Should().Be(ExitCodes.Usage);
         result.Err.Should().Contain("exactly one");
-    }
-
-    private static int CountOccurrences(string text, string value)
-    {
-        var count = 0;
-        var index = text.IndexOf(value, StringComparison.Ordinal);
-        while (index >= 0)
-        {
-            count++;
-            index = text.IndexOf(value, index + value.Length, StringComparison.Ordinal);
-        }
-
-        return count;
     }
 
     private string NewLocalTree(string name)

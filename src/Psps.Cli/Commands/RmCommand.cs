@@ -11,7 +11,7 @@ public static class RmCommand
         var cmd = new Command("rm", "Delete a file or folder.");
         var pathArg = new Argument<string>("path") { Description = "Remote path (ps:/...)." };
         var recursiveOpt = new Option<bool>("-r") { Description = "Delete a non-empty folder and its contents." };
-        var permanentOpt = new Option<bool>("--permanent") { Description = "Requires admin scope. M1 has no trash yet, so every delete is already permanent (FS §7); this only gates who may ask for it." };
+        var permanentOpt = new Option<bool>("--permanent") { Description = "Skips the trash: the content is deleted from the provider straight away and cannot be restored. Requires admin scope." };
         cmd.Arguments.Add(pathArg);
         cmd.Options.Add(recursiveOpt);
         cmd.Options.Add(permanentOpt);

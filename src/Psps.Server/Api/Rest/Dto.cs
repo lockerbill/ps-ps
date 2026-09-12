@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc;
 using Psps.Core.Domain;
+using Psps.Core.Services;
 
 namespace Psps.Server.Api.Rest;
 
@@ -88,6 +89,62 @@ public sealed record JobJson(
 
 /// <summary>Response of <c>GET /v1/jobs</c>.</summary>
 public sealed record JobListJson(IReadOnlyList<JobJson> Items, string? NextCursor);
+
+// ---- Trash (FS §7, §13) ----
+
+/// <summary>Request body for <c>POST /v1/trash/{id}/restore</c>: <c>toPath</c> null restores to the entry's
+/// own <c>originalPath</c>, and <c>overwrite</c> lets the restore trash whatever live file is in the way
+/// instead of failing with <c>409</c>.</summary>
+public sealed record RestoreRequestJson(string? ToPath, bool? Overwrite);
+
+/// <summary>Request body for <c>POST /v1/trash/purge</c>: an ISO-8601 duration (<c>P30D</c>, <c>PT1H</c>,
+/// <c>PT0S</c> for everything). Required — see <c>TrashEndpoints.ParseOlderThan</c>.</summary>
+public sealed record PurgeRequestJson(string? OlderThan);
+
+/// <summary>Response of <c>POST /v1/trash/purge</c>: how many entries actually went.</summary>
+public sealed record PurgeResultJson(int Purged);
+
+/// <summary>One trash entry (FS §7). <c>id</c> is the trashed node's id — what the restore and purge routes
+/// take. <c>holder</c> is true when this entry's own trash slot holds the physical object, which with dedup
+/// (FS §8) is at most one of the entries sharing a blob; the others are references, and purging one of those
+/// only drops a reference.</summary>
+public sealed record TrashEntryJson(
+    string Id,
+    string OriginalPath,
+    string Name,
+    long Size,
+    string? Sha256,
+    DateTimeOffset TrashedAt,
+    string Reason,
+    PartitionRefJson? Partition,
+    string? BlobId,
+    int RefCount,
+    bool Holder)
+{
+    public static TrashEntryJson From(TrashEntry entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+
+        var node = entry.Node;
+        return new TrashEntryJson(
+            Id: node.Id,
+            OriginalPath: node.TrashOriginalPath ?? node.Path,
+            Name: node.Name,
+            Size: node.Size,
+            Sha256: entry.Blob?.Sha256,
+            // Every row TrashService produces has a trashed_at; UpdatedAt is the honest fallback for a row an
+            // older build (or a rescan that could not read a sidecar) left without one.
+            TrashedAt: node.TrashedAt ?? node.UpdatedAt,
+            Reason: node.TrashReason ?? TrashReasons.Delete,
+            Partition: entry.Partition is null ? null : new PartitionRefJson(entry.Partition.Id, entry.Partition.Name),
+            BlobId: node.BlobId,
+            RefCount: entry.Blob?.RefCount ?? 0,
+            Holder: node.TrashProviderRef is not null);
+    }
+}
+
+/// <summary>Response of <c>GET /v1/trash</c>.</summary>
+public sealed record TrashListJson(IReadOnlyList<TrashEntryJson> Items, string? NextCursor);
 
 // ---- Rules (FS §5.3, §13, contracts.md "Rules API") ----
 

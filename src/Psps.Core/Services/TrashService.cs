@@ -396,7 +396,7 @@ public sealed class TrashService(
     {
         try
         {
-            await adapter.DeleteAsync(new ProviderRef(TrashPaths.Sidecar(nodeId).Value), CancellationToken.None).ConfigureAwait(false);
+            await BlobService.DeleteSidecarAsync(adapter, nodeId, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

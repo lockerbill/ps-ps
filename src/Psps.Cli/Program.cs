@@ -64,6 +64,7 @@ public static class Program
         root.Subcommands.Add(RulesCommands.Build(ctx));
         root.Subcommands.Add(ConfigCommands.Build(ctx));
         root.Subcommands.Add(JobsCommands.Build(ctx));
+        root.Subcommands.Add(TrashCommands.Build(ctx));
 
         var parseResult = root.Parse(args);
 

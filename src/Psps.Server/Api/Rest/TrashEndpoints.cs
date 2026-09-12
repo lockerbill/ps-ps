@@ -1,0 +1,109 @@
+using System.Xml;
+using Psps.Core.Abstractions.Index;
+using Psps.Core.Errors;
+using Psps.Core.Paths;
+using Psps.Core.Services;
+using Psps.Server.Hosting;
+
+namespace Psps.Server.Api.Rest;
+
+/// <summary><c>/v1/trash</c> (FS §7, §13): list what was deleted or overwritten, put it back, or get rid of
+/// it for good. Listing is a read (<c>ro</c>); restoring and purging change stored content, so they need
+/// <c>rw</c> — the same scope the delete that filled the trash needed. Only the <c>permanent=true</c> flag on
+/// <c>DELETE /v1/files</c> asks for <c>admin</c>, because that one skips the trash entirely.</summary>
+public static class TrashEndpoints
+{
+    private const int DefaultLimit = 100;
+    private const int MaxLimit = 1000;
+
+    public static IEndpointRouteBuilder MapTrashEndpoints(this IEndpointRouteBuilder app)
+    {
+        ArgumentNullException.ThrowIfNull(app);
+
+        var group = app.MapGroup("/v1/trash").WithTags("trash");
+
+        group.MapGet("/", ListAsync).RequireAuthorization(ScopePolicies.ReadOnly).WithName("ListTrash");
+        group.MapPost("/purge", PurgeAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithJsonBodySizeLimit().WithName("PurgeTrash");
+        group.MapPost("/{id}/restore", RestoreAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithJsonBodySizeLimit().WithName("RestoreTrashEntry");
+        group.MapDelete("/{id}", DeleteAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithName("PurgeTrashEntry");
+
+        return app;
+    }
+
+    /// <summary><c>GET /v1/trash?cursor=&amp;limit=&amp;pathPrefix=</c> (FS §7), newest first.
+    /// <c>pathPrefix</c> is a FOLDER filter on <c>originalPath</c>: a value that does not already end in
+    /// <c>/</c> gets one appended, so <c>/vol/photos</c> selects what was under <c>/vol/photos/</c> and not
+    /// also what was under <c>/vol/photos-2024/</c>. (The Core service takes the raw string prefix; the
+    /// folder reading is this endpoint's contract with the client.)</summary>
+    private static async Task<IResult> ListAsync(string? cursor, int? limit, string? pathPrefix, TrashService trash, CancellationToken ct)
+    {
+        var options = new TrashListOptions(
+            string.IsNullOrEmpty(cursor) ? null : cursor,
+            Math.Clamp(limit ?? DefaultLimit, 1, MaxLimit),
+            NormalisePrefix(pathPrefix));
+
+        Page<TrashEntry> page;
+        try
+        {
+            page = await trash.ListAsync(options, ct).ConfigureAwait(false);
+        }
+        catch (FormatException)
+        {
+            throw new ValidationException("invalid cursor");
+        }
+
+        return Results.Ok(new TrashListJson([.. page.Items.Select(TrashEntryJson.From)], page.NextCursor));
+    }
+
+    private static async Task<IResult> RestoreAsync(string id, RestoreRequestJson? body, TrashService trash, CancellationToken ct)
+    {
+        var toPath = string.IsNullOrEmpty(body?.ToPath) ? (VirtualPath?)null : VirtualPath.Parse(body.ToPath);
+        var info = await trash.RestoreAsync(new RestoreRequest(id, toPath, body?.Overwrite ?? false), ct).ConfigureAwait(false);
+        return Results.Ok(NodeJson.From(info));
+    }
+
+    private static async Task<IResult> DeleteAsync(string id, TrashService trash, CancellationToken ct)
+    {
+        await trash.PurgeAsync(id, ct).ConfigureAwait(false);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> PurgeAsync(PurgeRequestJson? body, TrashService trash, CancellationToken ct)
+    {
+        var purged = await trash.PurgeOlderThanAsync(ParseOlderThan(body?.OlderThan), ct).ConfigureAwait(false);
+        return Results.Ok(new PurgeResultJson(purged));
+    }
+
+    private static string? NormalisePrefix(string? pathPrefix) => pathPrefix switch
+    {
+        null or "" => null,
+        var p when p.EndsWith('/') => p,
+        var p => p + "/",
+    };
+
+    /// <summary>FS §7's <c>olderThan</c>: an ISO-8601 duration (<c>P30D</c>, <c>PT1H</c>, <c>PT0S</c> for
+    /// "everything"). Anything else — a missing value, prose, or a NEGATIVE duration, which would put the
+    /// cutoff in the future and purge entries younger than the caller asked for — is a 400
+    /// <c>Validation</c> rather than a silently surprising bulk delete.</summary>
+    private static TimeSpan ParseOlderThan(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            throw new ValidationException("'olderThan' is required (an ISO-8601 duration, e.g. P30D).");
+        }
+
+        TimeSpan parsed;
+        try
+        {
+            parsed = XmlConvert.ToTimeSpan(value);
+        }
+        catch (FormatException)
+        {
+            throw new ValidationException($"'{value}' is not an ISO-8601 duration (e.g. P30D, PT1H).");
+        }
+
+        return parsed < TimeSpan.Zero
+            ? throw new ValidationException($"'{value}' must not be a negative duration.")
+            : parsed;
+    }
+}

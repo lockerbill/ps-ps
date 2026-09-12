@@ -485,6 +485,65 @@ public sealed class PspsClient(HttpClient http)
         return SendJsonAsync<EvaluateModel>(HttpMethod.Get, uri, null, ct);
     }
 
+    // ---- Trash (FS §7) ----
+
+    public Task<PageModel<TrashEntryModel>> ListTrashAsync(string? cursor, int? limit, string? pathPrefix, CancellationToken ct)
+    {
+        var query = new List<string>();
+        if (!string.IsNullOrEmpty(cursor))
+        {
+            query.Add($"cursor={Uri.EscapeDataString(cursor)}");
+        }
+
+        if (limit is not null)
+        {
+            query.Add($"limit={limit.Value.ToString(CultureInfo.InvariantCulture)}");
+        }
+
+        if (!string.IsNullOrEmpty(pathPrefix))
+        {
+            query.Add($"pathPrefix={Uri.EscapeDataString(pathPrefix)}");
+        }
+
+        var uri = query.Count == 0 ? "v1/trash" : "v1/trash?" + string.Join('&', query);
+        return SendJsonAsync<PageModel<TrashEntryModel>>(HttpMethod.Get, uri, null, ct);
+    }
+
+    /// <summary>Puts a trash entry back at <paramref name="toPath"/>, or at its own original path when that
+    /// is null. A live file in the way is a <c>409 Conflict</c> unless <paramref name="overwrite"/> is set,
+    /// in which case it is trashed in turn.</summary>
+    public Task<NodeModel> RestoreAsync(string id, string? toPath, bool overwrite, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+
+        return SendJsonAsync<NodeModel>(
+            HttpMethod.Post,
+            $"v1/trash/{Uri.EscapeDataString(id)}/restore",
+            new { toPath, overwrite },
+            ct);
+    }
+
+    public async Task PurgeTrashEntryAsync(string id, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+
+        using var response = await http.DeleteAsync($"v1/trash/{Uri.EscapeDataString(id)}", ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            await ThrowApiExceptionAsync(response, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Bulk purge of everything trashed longer ago than <paramref name="olderThan"/>, an ISO-8601
+    /// duration (<c>P30D</c>, <c>PT1H</c>, <c>PT0S</c> for everything). Returns how many entries went.</summary>
+    public async Task<int> PurgeTrashAsync(string olderThan, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(olderThan);
+
+        var result = await SendJsonAsync<PurgeResultModel>(HttpMethod.Post, "v1/trash/purge", new { olderThan }, ct).ConfigureAwait(false);
+        return result.Purged;
+    }
+
     // ---- Jobs (FS §16) ----
 
     public Task<PageModel<JobModel>> ListJobsAsync(string? status, string? kind, string? cursor, int? limit, CancellationToken ct)

@@ -326,11 +326,27 @@ public sealed class BlobService(
             .ConfigureAwait(false);
     }
 
+    /// <summary>Deletes a trash slot's sidecar, if it is still there. A <see cref="ProviderRef"/> is
+    /// adapter-specific JSON and Core cannot spell one from a path, so the ref has to be read back with a
+    /// <c>StatAsync</c> first — one extra request on a path that only runs during trash bookkeeping.
+    /// Shared with <see cref="TrashService"/> so both halves delete exactly what
+    /// <see cref="WriteSidecarAsync"/> wrote.</summary>
+    internal static async Task DeleteSidecarAsync(IStorageAdapter adapter, string nodeId, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(adapter);
+
+        var info = await adapter.StatAsync(TrashPaths.Sidecar(nodeId), ct).ConfigureAwait(false);
+        if (info is not null)
+        {
+            await adapter.DeleteAsync(info.Ref, ct).ConfigureAwait(false);
+        }
+    }
+
     private async Task DeleteSidecarBestEffortAsync(IStorageAdapter adapter, string nodeId)
     {
         try
         {
-            await adapter.DeleteAsync(new ProviderRef(TrashPaths.Sidecar(nodeId).Value), CancellationToken.None).ConfigureAwait(false);
+            await DeleteSidecarAsync(adapter, nodeId, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
