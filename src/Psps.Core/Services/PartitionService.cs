@@ -1,4 +1,4 @@
-using System.Text.Json.Nodes;
+﻿using System.Text.Json.Nodes;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Security;
 using Psps.Core.Abstractions.Storage;
@@ -230,11 +230,16 @@ public sealed class PartitionService(
     }
 
     /// <summary>Refuses when the partition still holds blobs — or an in-flight resumable upload session —
-    /// unless <paramref name="force"/> is set. M1 interim (FS §4.2): forcing does not delete provider objects
-    /// — it abandons the index entries for this partition's blobs, so the files they backed show as missing.
+    /// unless <paramref name="force"/> is set. FS §4.2: forcing does not delete provider objects — it
+    /// abandons the index entries for this partition's blobs, so the files they backed show as missing.
     /// Live sessions ARE torn down properly first, because their <c>uploads</c> row holds a non-deferrable
     /// RESTRICT FK on the partition (DS §3.2) and their temp object and reservation would otherwise be
-    /// stranded.</summary>
+    /// stranded.
+    ///
+    /// <para>Trashed nodes are the exception to "missing": they keep <c>state = trashed</c> and their trash
+    /// columns (FS §7), because <c>Missing</c> means a LIVE file whose object vanished and flattening a
+    /// deleted file to it would drop the row out of the trash listing and the purge job at once. They lose
+    /// only their blob link, and with it the ability to be restored.</para></summary>
     public async Task RemoveAsync(string idOrName, bool force, CancellationToken ct)
     {
         var partition = await partitions.GetByIdOrNameAsync(idOrName, ct).ConfigureAwait(false)
@@ -282,8 +287,20 @@ public sealed class PartitionService(
                         foreach (var node in referencing)
                         {
                             node.BlobId = null;
-                            node.State = NodeState.Missing;
                             node.IsCanonical = false;
+
+                            // A TRASHED node keeps its state and its trash columns (FS §7). `Missing` is for
+                            // a LIVE file whose object vanished; flattening a deleted file to it would drop
+                            // the row out of the trash listing and out of the purge job at once, stranding
+                            // it for ever. What it loses is the blob link — blobs.partition_id is a RESTRICT
+                            // FK on the partition being deleted, so the blob row cannot outlive it — and
+                            // with it the ability to be restored (TrashService.RestoreAsync then answers
+                            // PartitionUnavailable). Purging it stays possible, and is index-only.
+                            if (node.State != NodeState.Trashed)
+                            {
+                                node.State = NodeState.Missing;
+                            }
+
                             await nodes.UpdateAsync(node, innerCt).ConfigureAwait(false);
                         }
 

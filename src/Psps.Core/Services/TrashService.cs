@@ -1,4 +1,4 @@
-using Microsoft.Extensions.Logging;
+﻿using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Adapters;
@@ -235,12 +235,22 @@ public sealed class TrashService(
         var partition = blob is null ? null : await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
         var now = clock.UtcNow;
 
-        var holder = blob is null ? null : await nodes.GetByIdAsync(blob.HolderNodeId, ct).ConfigureAwait(false);
+        // The blob row is gone, or its partition is: the content this entry stands for is unreachable, which
+        // in practice means the partition was force-removed out from under it (FS §4.2). The row is still a
+        // real trash entry — it lists, and it purges, index-only — but there is nothing to restore FROM, and a
+        // live node pointing at no content would be a worse answer than a 503.
+        if (blob is null || partition is null)
+        {
+            throw new PartitionUnavailableException(
+                partition?.Name ?? "(removed)",
+                $"The content of '{node.TrashOriginalPath ?? node.Path}' is on a partition that is no longer registered; the entry can be purged but not restored.");
+        }
+
+        var holder = await nodes.GetByIdAsync(blob.HolderNodeId, ct).ConfigureAwait(false);
         var holdsItsOwnObject = holder is not null && string.Equals(holder.Id, node.Id, StringComparison.Ordinal);
 
-        // (c) — a live node already holds the object, so the restored node is just another reference to it;
-        // and the same index-only shape covers a node that never had content of its own.
-        if (blob is null || partition is null || (holder is not null && holder.State == NodeState.Live && !holdsItsOwnObject))
+        // (c) — a live node already holds the object, so the restored node is just another reference to it.
+        if (holder is not null && holder.State == NodeState.Live && !holdsItsOwnObject)
         {
             await uow.RunInTransactionAsync(
                 async innerCt =>

@@ -1,4 +1,4 @@
-# Architecture Decision Records
+﻿# Architecture Decision Records
 
 Decisions from the design interview of 2026-09-03. Add new ADRs with the next number; never edit an accepted ADR's decision — supersede it.
 
@@ -19,3 +19,5 @@ Decisions from the design interview of 2026-09-03. Add new ADRs with the next nu
 - [ADR-0015: ICU globalization is required because NFC normalisation needs it](0015-icu-required-for-nfc-normalisation.md)
 - [ADR-0016: Adapters report which hash a provider hash is](0016-provider-hash-kind-on-adapter-results.md)
 - [ADR-0017: A crash between forwarding a part and committing its row ends the upload session](0017-crash-window-between-part-forward-and-index-commit.md) — superseded in M4 by `IUploadSession.RewindAsync`
+- [ADR-0018: The S3 adapter represents a folder with an empty marker object](0018-s3-folder-markers.md)
+- [ADR-0019: Force-removing a partition keeps its trash rows trashed](0019-force-removed-partition-keeps-trash-rows.md)

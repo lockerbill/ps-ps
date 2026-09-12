@@ -1,4 +1,4 @@
-# ps-ps — Personal Storage Proxy Server: Functional Specification
+﻿# ps-ps — Personal Storage Proxy Server: Functional Specification
 
 Version 1.0 · 2026-09-03 · Status: approved for implementation
 
@@ -112,7 +112,7 @@ A partition is one account on one provider, with:
 
 - **Add** — `psps partition add <provider> --name <n> [provider options]`. For OAuth providers (Drive, OneDrive, Dropbox) the CLI runs the authorisation flow and hands the resulting refresh token to the server. On add, the server verifies access, creates the `root` folder if missing, reads quota, and runs an initial rescan of `root` (which is normally empty; if not, existing content is imported into the namespace — see 4.4).
 - **Set state** — `active` (normal), `readonly` (reads only; nothing new is placed here, existing files stay), `draining` (readonly plus a job that migrates every file off it), `disabled` (no I/O at all; files on it report `503 PartitionUnavailable`). `unreachable` is set automatically by health checks and cleared automatically when the partition responds again; it is never set by the user.
-- **Remove** — allowed only when the partition holds no live or trashed blobs (drain first) or with `--force`, which abandons the index entries for its blobs (the files then show as `missing`). Removing never deletes anything on the provider.
+- **Remove** — allowed only when the partition holds no live or trashed blobs (drain first) or with `--force`, which abandons the index entries for its blobs (the files then show as `missing`). Removing never deletes anything on the provider. A **trashed** node is the exception to `missing`: it keeps `state: trashed` and its trash columns, because `missing` describes a live file whose object vanished and flattening a deleted file to it would drop the entry out of the trash listing and out of the purge job at once. Such an entry still lists and still purges (index-only, since its blob row went with the partition), but restoring it is `503 PartitionUnavailable` — there is nothing left to restore from.
 
 ### 4.3 Availability and health
 
@@ -213,10 +213,10 @@ The proxy computes SHA-256 and MD5 of every blob while streaming it in. `sha256`
 - A trash entry records `originalPath`, `trashedAt`, `reason` (`delete` | `overwrite` | `import-conflict`), size and partition. Trashed bytes still count against the partition's `usedBytes`.
 - With dedup (§8) a blob may be referenced by several trashed and live nodes; the physical object is deleted only when its **last** reference is purged. Until then, purging one trashed node just drops that reference (moving the object to another trashed node's slot if the purged one was holding it).
 - **Restore** — `POST /v1/trash/{id}/restore` `{ "toPath"?: "…" }` moves the content back to `originalPath` (or `toPath`). If the destination exists, restore fails with `409 Conflict` unless `overwrite: true` is sent, in which case the current content is trashed in turn.
-- **Purge** — `DELETE /v1/trash/{id}` deletes immediately; `POST /v1/trash/purge` `{ "olderThan": "P30D" }` bulk-purges. A scheduled job purges entries older than `trash.retention` (default 30 days).
+- **Purge** — `DELETE /v1/trash/{id}` deletes immediately; `POST /v1/trash/purge` `{ "olderThan": "P30D" }` bulk-purges and answers `{ "purged": n }`. `olderThan` is a required ISO-8601 duration (`P30D`, `PT1H`, `PT0S` for everything); anything that is not a positive duration is `400 Validation`. A scheduled job purges entries older than `trash.retention` (default 30 days).
 - **Permanent delete** — `DELETE /v1/files?path=&permanent=true` skips the trash. It requires `admin` scope.
 - **The complete list of code paths that delete an object from a provider** (everything else only moves or copies): trash purge and permanent delete of a last reference (`BlobService.DeleteLastReferenceAsync`, the object and, when the node held it in a trash slot, its sidecar); discarding an upload temporary (`.psps-upload-*`) on abort, checksum mismatch, dedup hit, or expiry via the `upload-cleanup` job; cleaning up a brand-new object whose index commit failed after it had already been moved to its final path (`UploadCommitter.CommitNewObjectAsync`) — it is at its final name, not a `.psps-upload-*` one, so the previous bullet does not cover it; removing a trash sidecar (`.psps-trash/<nodeId>/.psps-meta.json`) whose slot has been emptied by a restore or a re-home — trash bookkeeping, never file content; deleting the source after a successful migration; deleting the source half of a copy+delete move on providers without native rename; removing an S3 empty-folder marker object in `DeleteFolderIfEmptyAsync` when nothing else lives under the prefix (ADR-0018); and index snapshot retention. Rescan and scrub never delete anything (they may *enqueue* `upload-cleanup`).
-- Listing: `GET /v1/trash?cursor=&limit=&pathPrefix=`.
+- Listing: `GET /v1/trash?cursor=&limit=&pathPrefix=`, newest first. `pathPrefix` is a **folder** filter on `originalPath`: a value that does not already end in `/` gets one appended, so `/vol/photos` selects what was under `/vol/photos/` and not also what was under `/vol/photos-2024/`.
 
 ---
 
@@ -309,7 +309,8 @@ Base path `/v1`. JSON request/response bodies, `application/json; charset=utf-8`
 | `POST /v1/files/migrate` `{path,toPartition}` | admin | Migrate blob (§9). `202` + job. |
 | `POST /v1/uploads`, `PUT /v1/uploads/{id}/parts/{n}`, `GET /v1/uploads/{id}`, `POST /v1/uploads/{id}/complete`, `DELETE /v1/uploads/{id}` | rw | Resumable upload (§6.2). |
 | `GET /v1/uploads` | rw | List in-progress uploads for this key. |
-| `GET /v1/trash`, `POST /v1/trash/{id}/restore`, `DELETE /v1/trash/{id}`, `POST /v1/trash/purge` | rw | Trash (§7). |
+| `GET /v1/trash` | ro | List trash entries (§7). |
+| `POST /v1/trash/{id}/restore`, `DELETE /v1/trash/{id}`, `POST /v1/trash/purge` | rw | Restore and purge (§7). |
 | `GET /v1/partitions`, `GET /v1/partitions/{id}` | ro | List/inspect (secrets redacted). |
 | `POST /v1/partitions`, `PATCH /v1/partitions/{id}`, `DELETE /v1/partitions/{id}?force=` | admin | Manage (§4). |
 | `POST /v1/partitions/{id}/health`, `POST /v1/partitions/{id}/rescan`, `POST /v1/partitions/{id}/reauth` | admin | Actions. `reauth` starts an OAuth flow and returns the URL/device code. |
@@ -417,7 +418,7 @@ Jobs are visible via the API and CLI with `id`, `kind`, `status` (`queued` · `r
 | `psps partition add gdrive|s3|onedrive|dropbox|localfs --name <n> [...]` | OAuth providers: opens a browser (loopback redirect) or prints a device code. `s3`: `--endpoint --bucket --access-key --secret-key --capacity [--region --path-style --storage-class --priority --tag]` (`--capacity` is required because buckets report no quota; `--secret-key` may be supplied through `PSPS_S3_SECRET_KEY` instead, so the secret stays out of shell history — see `docs/providers/s3.md`). `localfs`: `--path [--capacity]`. |
 | `psps partition list|show|set-state|drain|remove [--force]|rescan [--adopt-missing-as-deleted]|health|reauth|tag` | §4, §11. |
 | `psps rules list|edit|import <file>|export|test <path> [--size]` | `edit` opens `$EDITOR` on YAML and validates before saving. |
-| `psps trash list|restore <id> [--to]|purge [--older-than]|delete <id>` | §7. |
+| `psps trash list [--path-prefix] [--limit] [--cursor]` · `restore <id> [--to ps:/…] [--overwrite]` · `purge --older-than <duration>\|--all` · `delete <id>` | §7. A bulk `purge` needs its window said out loud: without `--older-than` or `--all` it prints usage and exits 2, because the obvious default (the configured retention) would delete content the user never named. |
 | `psps share create ps:/path [--expires 7d] [--max-downloads] [--password]` · `list` · `revoke <id>` | §10. |
 | `psps migrate ps:/path --to <partition>` · `psps rebalance plan [--mode rules|even]` · `psps rebalance apply <planId>` | §9. |
 | `psps scrub [--level metadata|full] [--partition] [--sample 5]` · `psps integrity list` | §8.2. |

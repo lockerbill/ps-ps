@@ -1,7 +1,8 @@
-using System.Text.Json.Nodes;
+﻿using System.Text.Json.Nodes;
 using FluentAssertions;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
+using Psps.Core.Paths;
 using Psps.Core.Services;
 using Psps.Core.Tests.Fakes;
 
@@ -173,6 +174,86 @@ public sealed class PartitionServiceTests
             node.BlobId.Should().BeNull();
             node.IsCanonical.Should().BeFalse();
         }
+    }
+
+    /// <summary>FS §4.2 + FS §7 (task-4-brief.md step 6): force-removing a partition abandons its blobs, but
+    /// a TRASHED node is not a live file whose object went missing — it is a deleted file waiting out its
+    /// retention, and flattening it to <c>Missing</c> would drop it out of the trash listing and out of the
+    /// purge job, stranding the row for ever. So the trash columns and <c>state = trashed</c> survive; only
+    /// the blob link goes, because <c>blobs.partition_id</c> is a RESTRICT FK on the partition being
+    /// deleted. What is left is an entry you can still see and still purge, but no longer restore.</summary>
+    [Fact]
+    public async Task RemoveAsync_with_force_leaves_a_trashed_node_in_the_trash()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        var uploaded = await TestSupport.UploadAsync(harness, "/vol/gone.txt", "bytes"u8.ToArray());
+        var nodeId = uploaded.Node.Node.Id;
+
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/gone.txt"), recursive: false, permanent: false, ct);
+        var trashedAt = harness.Index.Nodes[nodeId].TrashedAt;
+
+        await harness.Partitions.RemoveAsync(partition.Id, force: true, ct);
+
+        var node = harness.Index.Nodes[nodeId];
+        node.State.Should().Be(NodeState.Trashed, "a trashed node is not a live file whose object vanished");
+        node.TrashedAt.Should().Be(trashedAt);
+        node.TrashOriginalPath.Should().Be("/vol/gone.txt");
+        node.TrashReason.Should().Be(TrashReasons.Delete);
+        node.TrashProviderRef.Should().NotBeNull("it is still the holder of record for a slot nobody can reach");
+        node.BlobId.Should().BeNull("blobs.partition_id is a RESTRICT FK, so the blob row went with the partition");
+        node.IsCanonical.Should().BeFalse();
+
+        // It is still an entry: listable, and purgeable.
+        var page = await harness.Trash.ListAsync(new TrashListOptions(), ct);
+        var entry = page.Items.Should().ContainSingle().Subject;
+        entry.Node.Id.Should().Be(nodeId);
+        entry.Blob.Should().BeNull();
+        entry.Partition.Should().BeNull();
+    }
+
+    /// <summary>...but not restorable: there is no partition left to read the object from, so the restore is
+    /// a 503 <c>PartitionUnavailable</c> rather than a live row pointing at nothing.</summary>
+    [Fact]
+    public async Task A_trashed_entry_on_a_force_removed_partition_cannot_be_restored()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var uploaded = await TestSupport.UploadAsync(harness, "/vol/gone.txt", "bytes"u8.ToArray());
+        var nodeId = uploaded.Node.Node.Id;
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/gone.txt"), recursive: false, permanent: false, ct);
+        await harness.Partitions.RemoveAsync(partition.Id, force: true, ct);
+
+        var act = () => harness.Trash.RestoreAsync(new RestoreRequest(nodeId), ct);
+
+        await act.Should().ThrowAsync<PartitionUnavailableException>();
+        harness.Index.Nodes[nodeId].State.Should().Be(NodeState.Trashed, "a refused restore changes nothing");
+    }
+
+    /// <summary>...and purging it is index-only: there is nothing to delete on a provider that is no longer
+    /// registered, and the blob row it used to reference went with the partition.</summary>
+    [Fact]
+    public async Task A_trashed_entry_on_a_force_removed_partition_purges_without_touching_an_adapter()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        var uploaded = await TestSupport.UploadAsync(harness, "/vol/gone.txt", "bytes"u8.ToArray());
+        var nodeId = uploaded.Node.Node.Id;
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/gone.txt"), recursive: false, permanent: false, ct);
+        await harness.Partitions.RemoveAsync(partition.Id, force: true, ct);
+        adapter.Calls.Clear();
+
+        await harness.Trash.PurgeAsync(nodeId, ct);
+
+        harness.Index.Nodes.Should().NotContainKey(nodeId);
+        harness.Index.Blobs.Should().NotContainKey(uploaded.Node.Blob!.Id);
+        adapter.Calls.Should().BeEmpty("the partition is gone; there is nothing to ask a provider to delete");
+        (await harness.Trash.ListAsync(new TrashListOptions(), ct)).Items.Should().BeEmpty();
     }
 
     [Fact]

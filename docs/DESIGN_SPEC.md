@@ -1,4 +1,4 @@
-# ps-ps — Personal Storage Proxy Server: Design Specification
+﻿# ps-ps — Personal Storage Proxy Server: Design Specification
 
 Version 1.0 · 2026-09-03 · Status: approved for implementation
 
@@ -436,7 +436,7 @@ the job is working in. Reads, listings and stat are never blocked (FS §3.3).
 
 ### 8.4 TrashService
 
-Trash = node with `state = trashed`, `trash_original_path`, `trash_reason`, and — when the node is the blob's holder — `trash_provider_ref` (= location under `.psps-trash/<nodeId>/<name>`). Trashing the holder also writes `.psps-trash/<nodeId>/.psps-meta.json` (`{ originalPath, reason, trashedAt, sha256, size }`) so rescan/rebuild can reconstruct the entry. Restore = §8.3 cases (c)/(d), set `state = live`, recompute `path`, create parent folders. Purge = `RemoveReference`: `ref_count--`; if the purged node was the holder and references remain → re-home per §8.3 (e); if `ref_count` reaches 0 → `adapter.DeleteAsync` (object and sidecar) → delete blob row → `used_bytes -= size`. Import conflicts found by rescan (FS §4.4) are created directly as trashed holder nodes by moving the object into a fresh `.psps-trash/<nodeId>/` slot. `trash-purge` job runs daily.
+Trash = node with `state = trashed`, `trash_original_path`, `trash_reason`, and — when the node is the blob's holder — `trash_provider_ref` (= location under `.psps-trash/<nodeId>/<name>`). Trashing the holder also writes `.psps-trash/<nodeId>/.psps-meta.json` (`{ originalPath, reason, trashedAt, sha256, size }`) so rescan/rebuild can reconstruct the entry. Restore = §8.3 cases (c)/(d), set `state = live`, recompute `path`, create parent folders. Purge = `RemoveReference`: `ref_count--`; if the purged node was the holder and references remain → re-home per §8.3 (e); if `ref_count` reaches 0 → `adapter.DeleteAsync` (object and sidecar) → delete blob row → `used_bytes -= size`. Import conflicts found by rescan (FS §4.4) are created directly as trashed holder nodes by moving the object into a fresh `.psps-trash/<nodeId>/` slot. `trash-purge` job runs daily. A trashed node whose partition was force-removed (FS §4.2) keeps `state = trashed` and its trash columns but loses `blob_id` — `blobs.partition_id` is a RESTRICT FK on the removed partition — so it lists and purges (index-only, no adapter call) while `RestoreAsync` answers `PartitionUnavailableException` (503): there is no object left to restore from.
 
 ### 8.5 ShareService
 
