@@ -1,4 +1,4 @@
-# Using ps-ps as an S3 endpoint
+﻿# Using ps-ps as an S3 endpoint
 
 ps-ps speaks enough of the S3 API that ordinary S3 tools — rclone, the AWS CLI, Cyberduck, the AWS SDKs —
 can read and write your files without knowing anything about partitions. This page is the practical side of
@@ -304,15 +304,36 @@ request id.
 
 ---
 
-## 10. Deleting: what happens today
+## 10. Deleting: the trash
 
-**Right now a delete is permanent.** `DeleteObject`, `DeleteObjects` and overwriting an existing key all
-remove the previous content from the provider immediately.
+**A delete is not permanent.** `DeleteObject`, `DeleteObjects` and overwriting an existing key all move the
+previous content to the trash instead of deleting it from the provider: the object is moved into
+`.psps-trash/<node-id>/` on the partition that held it, beside a small `.psps-meta.json` sidecar recording
+where it came from, and the index row is kept with `state = trashed`.
 
-Trash arrives in milestone M6, and after it lands the same operations will move the previous content to
-`.psps-trash/` and keep it for `trash.retention` (30 days by default) instead. Until then, treat
-`aws s3 rm` and `rclone sync --delete` against ps-ps exactly as you would treat `rm` on a disk with no
-backups.
+From S3 the object is simply gone the moment the delete returns — a listing does not show it, a `HeadObject`
+is `404 NoSuchKey`, and the key is free to be written again. There is no versioning here and no delete
+marker; the trash is not an S3 concept and is not visible through this API at all.
+
+What the trash means in practice:
+
+- **Deleted bytes still count.** A trashed object still occupies space on its provider, so it still counts
+  toward the partition's `used_bytes` and toward your provider quota until it is purged. Deleting a bucket's
+  contents does not free space; purging the trash does.
+- **Nothing is deleted on a schedule you did not set.** Entries are purged automatically once they are older
+  than `trash.retention` (30 days by default), and on demand at any time.
+- **Recovery is through the REST API**, not this one: `GET /v1/trash` lists what was deleted (newest first,
+  with the original path and the reason — `delete` or `overwrite`), `POST /v1/trash/{id}/restore` puts it
+  back, `DELETE /v1/trash/{id}` and `POST /v1/trash/purge {"olderThan":"P30D"}` get rid of it for good. On
+  the command line that is `psps trash list|restore|delete|purge`. Listing needs a `ro` key; everything else
+  needs `rw`.
+- **The only way to skip the trash** is `DELETE /v1/files?path=...&permanent=true` with an **admin** key.
+  There is no S3 spelling of it — no header, no query parameter — so a tool driving the S3 API can never
+  destroy content outright.
+
+So `aws s3 rm`, `aws s3 rb --force` and `rclone sync --delete` against ps-ps are recoverable for 30 days.
+Treat them as a move to a recycle bin, and remember that the bin is not free: purge it when you need the
+space back.
 
 ---
 
@@ -323,4 +344,5 @@ backups.
   reporting rather than an intentional limitation.
 - `UploadPartCopy` is not implemented, so a server-side copy of a very large object cannot be done in parts.
   Use `CopyObject`, which has no size limit here.
-- There is no versioning, so `x-amz-delete-marker` is never set and `?versions` is `501`.
+- There is no versioning, so `x-amz-delete-marker` is never set and `?versions` is `501`. Deleted
+  content is recoverable through the trash (§10) rather than through versions.

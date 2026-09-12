@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Text.Json;
 using FluentAssertions;
 
@@ -19,6 +19,8 @@ public sealed class AwsCliTests(ConformanceFixture fixture, ITestOutputHelper ou
     private const int ChunkSize = 8 * 1024 * 1024;
 
     private const long BigFileSize = 100L * 1024 * 1024;
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
     public async Task Aws_cli_uploads_a_hundred_mebibyte_file_and_its_etag_is_the_composite()
@@ -49,6 +51,14 @@ public sealed class AwsCliTests(ConformanceFixture fixture, ITestOutputHelper ou
         ConformanceFixture.AssertBytesIdentical(bigFile, fixture.HostPath("big.back"), "big.bin");
 
         (await RunAsync(runner, "s3", "rm", $"s3://{Bucket}/big.bin")).ShouldSucceed("aws s3 rm deletes the object");
+
+        // FS §7: an S3 delete never deletes provider content — it trashes it. The bucket is empty to S3
+        // (`rb` below would refuse otherwise) while the bytes wait in the trash until they are purged.
+        (await fixture.TrashedPathsAsync($"/{Bucket}/", Ct))
+            .Should().ContainSingle().Which.Should().Be($"/{Bucket}/big.bin");
+        await fixture.PurgeTrashAsync(Ct);
+        (await fixture.TrashedPathsAsync($"/{Bucket}/", Ct)).Should().BeEmpty();
+
         (await RunAsync(runner, "s3", "rb", $"s3://{Bucket}")).ShouldSucceed("aws s3 rb removes the emptied bucket");
 
         output.WriteLine($"aws-cli ran via: {runner.Description} against {runner.Endpoint}; ETag {expectedEtag}");
@@ -77,6 +87,13 @@ public sealed class AwsCliTests(ConformanceFixture fixture, ITestOutputHelper ou
 
         (await RunAsync(runner, "s3", "rb", $"s3://{Bucket}", "--force"))
             .ShouldSucceed("aws s3 rb --force empties the bucket and removes it");
+
+        // `rb --force` is a DeleteObjects over every key, so the whole tree is in the trash (FS §7) — and
+        // the bucket row went anyway, because a trashed node is out of the namespace.
+        (await fixture.TrashedPathsAsync($"/{Bucket}/", Ct))
+            .Should().HaveCount(ConformanceFixture.SourceFiles.Count);
+        await fixture.PurgeTrashAsync(Ct);
+        (await fixture.TrashedPathsAsync($"/{Bucket}/", Ct)).Should().BeEmpty();
     }
 
     /// <summary>The ETag S3 reports for a multipart upload: MD5 over the concatenated per-part MD5s, then

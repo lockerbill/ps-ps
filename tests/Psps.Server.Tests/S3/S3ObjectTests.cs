@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -758,6 +758,75 @@ public sealed class S3ObjectTests : IAsyncLifetime
         result.DeleteErrors.Should().BeNullOrEmpty();
     }
 
+    /// <summary>FS §7, §14.3: an S3 delete is an ordinary ps-ps delete, so the content goes to the trash
+    /// rather than to the provider's delete call. The S3 surface has no way to say otherwise — only
+    /// <c>DELETE /v1/files?permanent=true</c> with an admin key skips the trash.</summary>
+    [Fact]
+    public async Task DeleteObject_puts_the_content_in_the_trash()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var body = RandomBytes(96);
+        await PutAsync("trashed/one.bin", body);
+
+        (await _s3.DeleteObjectAsync(Bucket, "trashed/one.bin", ct)).HttpStatusCode.Should().Be(HttpStatusCode.NoContent);
+        await AssertAbsentAsync("/objects/trashed/one.bin", ct);
+
+        var entries = await TrashUnderAsync("/objects/trashed/", ct);
+        entries.Should().ContainSingle();
+        entries[0].GetProperty("originalPath").GetString().Should().Be("/objects/trashed/one.bin");
+        entries[0].GetProperty("reason").GetString().Should().Be("delete");
+        entries[0].GetProperty("size").GetInt64().Should().Be(body.Length);
+    }
+
+    [Fact]
+    public async Task DeleteObjects_puts_every_key_it_actually_deleted_in_the_trash()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync("trashed-batch/a.bin", RandomBytes(32));
+        await PutAsync("trashed-batch/b.bin", RandomBytes(32));
+
+        var result = await _s3.DeleteObjectsAsync(
+            new DeleteObjectsRequest
+            {
+                BucketName = Bucket,
+                Objects =
+                [
+                    new KeyVersion { Key = "trashed-batch/a.bin" },
+                    new KeyVersion { Key = "trashed-batch/b.bin" },
+                    new KeyVersion { Key = "trashed-batch/never-there.bin" },
+                ],
+            },
+            ct);
+
+        result.DeleteErrors.Should().BeNullOrEmpty();
+
+        var entries = await TrashUnderAsync("/objects/trashed-batch/", ct);
+        entries.Select(e => e.GetProperty("originalPath").GetString())
+            .Should().BeEquivalentTo(["/objects/trashed-batch/a.bin", "/objects/trashed-batch/b.bin"]);
+        entries.Select(e => e.GetProperty("reason").GetString()).Should().AllBe("delete");
+    }
+
+    /// <summary>FS §7: an S3 overwrite is crash-safe because the previous content is trashed BEFORE the new
+    /// object commits — the trash row is how you can tell it happened at all.</summary>
+    [Fact]
+    public async Task PutObject_over_an_existing_key_puts_the_previous_content_in_the_trash()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var first = RandomBytes(48);
+        var second = RandomBytes(64);
+        await PutAsync("trashed-overwrite/a.bin", first);
+        await PutAsync("trashed-overwrite/a.bin", second);
+
+        using var got = await _s3.GetObjectAsync(Bucket, "trashed-overwrite/a.bin", ct);
+        (await ReadAllAsync(got, ct)).Should().Equal(second);
+
+        var entries = await TrashUnderAsync("/objects/trashed-overwrite/", ct);
+        entries.Should().ContainSingle();
+        entries[0].GetProperty("reason").GetString().Should().Be("overwrite");
+        entries[0].GetProperty("originalPath").GetString().Should().Be("/objects/trashed-overwrite/a.bin");
+        entries[0].GetProperty("size").GetInt64().Should().Be(first.Length);
+    }
+
     [Fact]
     public async Task DeleteObjects_with_more_than_a_thousand_keys_is_MalformedXML()
     {
@@ -1018,6 +1087,16 @@ public sealed class S3ObjectTests : IAsyncLifetime
         using var response = await rest.GetAsync(HttpExtensions.StatUri(path), ct);
         response.StatusCode.Should().Be(HttpStatusCode.OK);
         return await response.JsonAsync(ct);
+    }
+
+    /// <summary>The trash entries whose original path was under <paramref name="prefix"/>, read back through
+    /// the REST surface (FS §7) — the S3 API has no trash of its own.</summary>
+    private async Task<List<JsonElement>> TrashUnderAsync(string prefix, CancellationToken ct)
+    {
+        using var rest = _factory.CreateClient();
+        using var response = await rest.GetAsync("/v1/trash?limit=100&pathPrefix=" + Uri.EscapeDataString(prefix), ct);
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        return [.. (await response.JsonAsync(ct)).GetProperty("items").EnumerateArray()];
     }
 
     private async Task AssertAbsentAsync(string path, CancellationToken ct)

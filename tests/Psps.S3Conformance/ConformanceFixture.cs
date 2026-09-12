@@ -1,4 +1,6 @@
-using System.Globalization;
+﻿using System.Globalization;
+using System.Text;
+using System.Text.Json;
 using Psps.Core.Domain;
 using Psps.Core.Ids;
 using Psps.Server.Tests;
@@ -106,6 +108,37 @@ public sealed class ConformanceFixture : IAsyncLifetime
         var runner = new DockerRunner(ToolRunners.Image(tool), WorkDir, ContainerEndpoint);
         LastRunnerDescription = runner.Description;
         return runner;
+    }
+
+    /// <summary>The original paths of the trash entries under <paramref name="pathPrefix"/> (FS §7), read
+    /// through the REST surface with the admin key. Every S3 delete is an ordinary ps-ps delete, so a
+    /// conformance fact that removes objects can check they went to the trash rather than to the provider's
+    /// delete call.</summary>
+    public async Task<IReadOnlyList<string>> TrashedPathsAsync(string pathPrefix, CancellationToken ct)
+    {
+        using var rest = _factory.CreateClient();
+        using var response = await rest.GetAsync(
+            new Uri($"/v1/trash?limit=1000&pathPrefix={Uri.EscapeDataString(pathPrefix)}", UriKind.Relative),
+            ct);
+        response.EnsureSuccessStatusCode();
+
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        return
+        [
+            .. json.RootElement.GetProperty("items")
+                .EnumerateArray()
+                .Select(e => e.GetProperty("originalPath").GetString()!)
+        ];
+    }
+
+    /// <summary>Empties the trash (<c>olderThan: PT0S</c>) so the shared fixture does not carry one class's
+    /// deleted bytes into the next one's partition accounting.</summary>
+    public async Task PurgeTrashAsync(CancellationToken ct)
+    {
+        using var rest = _factory.CreateClient();
+        using var content = new StringContent("""{"olderThan":"PT0S"}""", Encoding.UTF8, "application/json");
+        using var response = await rest.PostAsync(new Uri("/v1/trash/purge", UriKind.Relative), content, ct);
+        response.EnsureSuccessStatusCode();
     }
 
     /// <summary>An absolute host path under <see cref="WorkDir"/> for a <c>/data</c>-rooted name.</summary>

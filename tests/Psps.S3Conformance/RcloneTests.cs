@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Text.RegularExpressions;
 using FluentAssertions;
 
@@ -79,6 +79,7 @@ public sealed class RcloneTests(ConformanceFixture fixture, ITestOutputHelper ou
     [Fact]
     public async Task Rclone_deletes_a_subtree_and_purges_the_bucket()
     {
+        const string Bucket = "/photos-purge";
         const string Remote = "ps:photos-purge";
         var runner = await ArrangeAsync();
 
@@ -93,8 +94,23 @@ public sealed class RcloneTests(ConformanceFixture fixture, ITestOutputHelper ou
         listed.Keys.Should().NotContain(key => key.StartsWith("sub/", StringComparison.Ordinal));
         listed.Should().ContainKey("docs/readme.txt", "only the named subtree was deleted");
 
+        // FS §7: nothing rclone deletes is gone — the subtree is in the trash, out of the namespace but
+        // still on the provider, until somebody purges it.
+        var trashedSubtree = await fixture.TrashedPathsAsync(Bucket + "/sub/", Ct);
+        trashedSubtree.Should().NotBeEmpty();
+        trashedSubtree.Should().OnlyContain(path => path.StartsWith(Bucket + "/sub/", StringComparison.Ordinal));
+
         var purge = await RunAsync(runner, "purge", Remote);
         purge.ShouldSucceed("rclone purge empties the bucket and then removes it");
+
+        // `purge` deletes every remaining object too, so the whole tree is now in the trash — and the bucket
+        // went anyway, because trashed nodes are out of the namespace it was asked to empty.
+        (await fixture.TrashedPathsAsync(Bucket + "/", Ct))
+            .Should().HaveCount(ConformanceFixture.SourceFiles.Count);
+
+        // Leave the fixture as we found it: the trashed bytes still count against used_bytes (FS §7).
+        await fixture.PurgeTrashAsync(Ct);
+        (await fixture.TrashedPathsAsync(Bucket + "/", Ct)).Should().BeEmpty();
 
         var buckets = await RunAsync(runner, "lsd", "ps:");
         buckets.ShouldSucceed("rclone lsd lists the remaining buckets");
