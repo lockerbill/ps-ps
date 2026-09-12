@@ -1,4 +1,4 @@
-﻿# ps-ps — Personal Storage Proxy Server: Design Specification
+# ps-ps — Personal Storage Proxy Server: Design Specification
 
 Version 1.0 · 2026-09-03 · Status: approved for implementation
 

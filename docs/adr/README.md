@@ -1,4 +1,4 @@
-﻿# Architecture Decision Records
+# Architecture Decision Records
 
 Decisions from the design interview of 2026-09-03. Add new ADRs with the next number; never edit an accepted ADR's decision — supersede it.
 

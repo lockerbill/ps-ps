@@ -1,4 +1,4 @@
-﻿using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Adapters;
@@ -211,6 +211,11 @@ public sealed class TrashService(
         // restore before anything is read or moved.
         await jobs.EnsureNotLockedAsync(destination, ct).ConfigureAwait(false);
 
+        // BEFORE the destination is touched: a restore that cannot succeed must change nothing. With
+        // `overwrite` the next block trashes whatever live file is in the way, and refusing only afterwards
+        // would answer 503 AND cost the caller the file that was already there.
+        var (blob, partition) = await RequireReachableContentAsync(node, ct).ConfigureAwait(false);
+
         var existing = await nodes.GetLiveByPathAsync(destination, ct).ConfigureAwait(false);
         if (existing is not null)
         {
@@ -229,23 +234,10 @@ public sealed class TrashService(
             // Trashing the destination can have re-homed the very blob being restored (it may have been a
             // reference to it), so the snapshot taken above is no longer trustworthy.
             node = await RequireTrashedAsync(request.TrashNodeId, ct).ConfigureAwait(false);
+            (blob, partition) = await RequireReachableContentAsync(node, ct).ConfigureAwait(false);
         }
 
-        var blob = node.BlobId is null ? null : await blobs.GetByIdAsync(node.BlobId, ct).ConfigureAwait(false);
-        var partition = blob is null ? null : await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
         var now = clock.UtcNow;
-
-        // The blob row is gone, or its partition is: the content this entry stands for is unreachable, which
-        // in practice means the partition was force-removed out from under it (FS §4.2). The row is still a
-        // real trash entry — it lists, and it purges, index-only — but there is nothing to restore FROM, and a
-        // live node pointing at no content would be a worse answer than a 503.
-        if (blob is null || partition is null)
-        {
-            throw new PartitionUnavailableException(
-                partition?.Name ?? "(removed)",
-                $"The content of '{node.TrashOriginalPath ?? node.Path}' is on a partition that is no longer registered; the entry can be purged but not restored.");
-        }
-
         var holder = await nodes.GetByIdAsync(blob.HolderNodeId, ct).ConfigureAwait(false);
         var holdsItsOwnObject = holder is not null && string.Equals(holder.Id, node.Id, StringComparison.Ordinal);
 
@@ -366,6 +358,23 @@ public sealed class TrashService(
         }
 
         await blobService.RemoveReferenceAsync(blob, node, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The blob and partition a restore would read the object from. Both gone means the content
+    /// this entry stands for is unreachable — in practice the partition was force-removed out from under it
+    /// (FS §4.2, ADR-0019). The row is still a real trash entry (it lists, and it purges index-only), but
+    /// there is nothing to restore FROM, and a live node pointing at no content would be a worse answer than
+    /// a 503. Called before the destination is touched, so a refused restore changes nothing.</summary>
+    private async Task<(Blob Blob, Partition Partition)> RequireReachableContentAsync(Node node, CancellationToken ct)
+    {
+        var blob = node.BlobId is null ? null : await blobs.GetByIdAsync(node.BlobId, ct).ConfigureAwait(false);
+        var partition = blob is null ? null : await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
+
+        return blob is null || partition is null
+            ? throw new PartitionUnavailableException(
+                partition?.Name ?? "(removed)",
+                $"The content of '{node.TrashOriginalPath ?? node.Path}' is on a partition that is no longer registered; the entry can be purged but not restored.")
+            : (blob, partition);
     }
 
     private async Task<Node> RequireTrashedAsync(string trashNodeId, CancellationToken ct) =>

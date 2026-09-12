@@ -287,6 +287,9 @@ public sealed class TrashEndpointsTests : IAsyncLifetime
     [InlineData("P")]
     [InlineData("-P1D")]
     [InlineData("")]
+    // Well-formed ISO-8601 and far too big for a TimeSpan: XmlConvert overflows rather than refusing, which
+    // used to surface as a 500.
+    [InlineData("P1000000000D")]
     public async Task Bulk_purge_rejects_an_olderThan_that_is_not_a_positive_duration(string olderThan)
     {
         var ct = TestContext.Current.CancellationToken;

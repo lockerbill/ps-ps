@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using FluentAssertions;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
@@ -233,7 +233,37 @@ public sealed class PartitionServiceTests
         harness.Index.Nodes[nodeId].State.Should().Be(NodeState.Trashed, "a refused restore changes nothing");
     }
 
-    /// <summary>...and purging it is index-only: there is nothing to delete on a provider that is no longer
+    /// <summary>...and <c>--overwrite</c> does not buy its way past the refusal. The reachability check runs
+    /// BEFORE the destination is touched, so a caller who asks to restore an unrestorable entry over a live
+    /// file gets the 503 and keeps the file — the earlier ordering trashed the destination first and then
+    /// threw, costing them both.</summary>
+    [Fact]
+    public async Task A_refused_restore_with_overwrite_does_not_trash_the_live_destination()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var harness = new ServiceTestHarness();
+        var doomed = harness.AddPartition("p1");
+        var uploaded = await TestSupport.UploadAsync(harness, "/vol/gone.txt", "bytes"u8.ToArray());
+        var nodeId = uploaded.Node.Node.Id;
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/gone.txt"), recursive: false, permanent: false, ct);
+        await harness.Partitions.RemoveAsync(doomed.Id, force: true, ct);
+
+        // A live file back at the very path the unrestorable entry came from, on a partition that is still here.
+        harness.AddPartition("p2");
+        var occupant = await TestSupport.UploadAsync(harness, "/vol/gone.txt", "still here"u8.ToArray());
+        var occupantId = occupant.Node.Node.Id;
+        var trashedBefore = (await harness.Trash.ListAsync(new TrashListOptions(), ct)).Items.Count;
+
+        var act = () => harness.Trash.RestoreAsync(new RestoreRequest(nodeId, ToPath: null, Overwrite: true), ct);
+
+        await act.Should().ThrowAsync<PartitionUnavailableException>();
+        harness.Index.Nodes[occupantId].State.Should().Be(NodeState.Live, "the file in the way must survive a refused restore");
+        harness.Index.Nodes[occupantId].TrashedAt.Should().BeNull();
+        (await harness.Trash.ListAsync(new TrashListOptions(), ct)).Items.Count
+            .Should().Be(trashedBefore, "nothing new went to the trash");
+    }
+
+    /// <summary>...and purging it is index-only: there is nothing to delete on a provider that is no longer
     /// registered, and the blob row it used to reference went with the partition.</summary>
     [Fact]
     public async Task A_trashed_entry_on_a_force_removed_partition_purges_without_touching_an_adapter()

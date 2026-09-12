@@ -47,7 +47,10 @@ public static class TrashEndpoints
         {
             page = await trash.ListAsync(options, ct).ConfigureAwait(false);
         }
-        catch (FormatException)
+        // The base64url decode of a cursor is the only FormatException this call can raise, and it can only
+        // raise it when the caller actually SENT a cursor — the filter keeps a FormatException from anywhere
+        // else in the pipeline from being reported to the client as a bad cursor.
+        catch (FormatException) when (options.Cursor is not null)
         {
             throw new ValidationException("invalid cursor");
         }
@@ -82,9 +85,10 @@ public static class TrashEndpoints
     };
 
     /// <summary>FS §7's <c>olderThan</c>: an ISO-8601 duration (<c>P30D</c>, <c>PT1H</c>, <c>PT0S</c> for
-    /// "everything"). Anything else — a missing value, prose, or a NEGATIVE duration, which would put the
-    /// cutoff in the future and purge entries younger than the caller asked for — is a 400
-    /// <c>Validation</c> rather than a silently surprising bulk delete.</summary>
+    /// "everything"). Anything else — a missing value, prose, a duration too large for a
+    /// <see cref="TimeSpan"/>, or a NEGATIVE one, which would put the cutoff in the future and purge entries
+    /// younger than the caller asked for — is a 400 <c>Validation</c> rather than a 500 or a silently
+    /// surprising bulk delete.</summary>
     private static TimeSpan ParseOlderThan(string? value)
     {
         if (string.IsNullOrEmpty(value))
@@ -97,9 +101,11 @@ public static class TrashEndpoints
         {
             parsed = XmlConvert.ToTimeSpan(value);
         }
-        catch (FormatException)
+        // OverflowException, not just FormatException: "P1000000000D" is perfectly well-formed ISO-8601 and
+        // still does not fit a TimeSpan. That is the caller's input being wrong, not the server failing.
+        catch (Exception ex) when (ex is FormatException or OverflowException)
         {
-            throw new ValidationException($"'{value}' is not an ISO-8601 duration (e.g. P30D, PT1H).");
+            throw new ValidationException($"'{value}' is not an ISO-8601 duration a retention window can hold (e.g. P30D, PT1H).");
         }
 
         return parsed < TimeSpan.Zero

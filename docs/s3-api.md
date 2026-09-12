@@ -1,4 +1,4 @@
-﻿# Using ps-ps as an S3 endpoint
+# Using ps-ps as an S3 endpoint
 
 ps-ps speaks enough of the S3 API that ordinary S3 tools — rclone, the AWS CLI, Cyberduck, the AWS SDKs —
 can read and write your files without knowing anything about partitions. This page is the practical side of
