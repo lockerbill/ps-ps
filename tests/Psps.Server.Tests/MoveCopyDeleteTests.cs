@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using FluentAssertions;
 using Psps.Core.Domain;
+using Psps.Core.Jobs;
 using Psps.Server.Tests.Support;
 
 namespace Psps.Server.Tests;
@@ -52,7 +53,7 @@ public sealed class MoveCopyDeleteTests : IAsyncLifetime
 
         using var moveResponse = await client
             .PostAsJsonAsync("/v1/files/move", new { from = "/vol/movefolder", to = "/vol/movefolder2" }, ct);
-        moveResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        await JobsHttp.AwaitSuccessAsync(client, moveResponse, JobKinds.FolderMove, ct);
 
         (await client.GetBytesAsync("/vol/movefolder2/a.txt", ct)).Should().Equal(a);
         (await client.GetBytesAsync("/vol/movefolder2/sub/b.txt", ct)).Should().Equal(b);
@@ -79,7 +80,7 @@ public sealed class MoveCopyDeleteTests : IAsyncLifetime
 
         using var moveResponse = await client
             .PostAsJsonAsync("/v1/files/move", new { from = "/vol/movefolder-nested", to = "/vol/movefolder-nested2" }, ct);
-        moveResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        await JobsHttp.AwaitSuccessAsync(client, moveResponse, JobKinds.FolderMove, ct);
 
         var providerRoot = Path.Combine(_factory.PartitionDir("local-1"), "ps-ps");
         var oldDir = Path.Combine(providerRoot, "vol", "movefolder-nested");
@@ -134,7 +135,7 @@ public sealed class MoveCopyDeleteTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Delete_nonempty_folder_with_recursive_returns_204_and_removes_provider_dir()
+    public async Task Delete_nonempty_folder_with_recursive_returns_202_and_the_job_removes_the_provider_dir()
     {
         var ct = TestContext.Current.CancellationToken;
         using var client = _factory.CreateClient();
@@ -142,7 +143,7 @@ public sealed class MoveCopyDeleteTests : IAsyncLifetime
         using (await client.PutContentAsync("/vol/recdel/sub/b.txt", TestData.RandomBytes(8), ct: ct)) { }
 
         using var response = await client.DeleteAsync(HttpExtensions.DeleteUri("/vol/recdel", recursive: true), ct);
-        response.StatusCode.Should().Be(HttpStatusCode.NoContent);
+        await JobsHttp.AwaitSuccessAsync(client, response, JobKinds.FolderDelete, ct);
 
         var providerDir = Path.Combine(_factory.PartitionDir("local-1"), "ps-ps", "vol", "recdel");
         Directory.Exists(providerDir).Should().BeFalse();

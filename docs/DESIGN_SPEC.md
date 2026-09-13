@@ -424,9 +424,26 @@ Create folder (mkdir -p in one tx), move (file: index tx + adapter move, compens
 `JobService.EnsureNotLockedAsync(path)` call, before any read, adapter call or transaction, so a refused write
 changes nothing. A queued or running job's locked prefix refuses a write **at or under** it and a write to any
 of its **ancestors** — while `/a/b` is locked, `rm -r /a` is refused too, because it would delete the subtree
-the job is working in. Reads, listings and stat are never blocked (FS §3.3).
+the job is working in. Reads, listings and stat are never blocked (FS §3.3). One exception to the ancestor
+rule: `EnsureFolderAsync` on a folder that **already exists** writes no row and so is not checked at all —
+otherwise a folder job on `/photos/2024` would refuse every upload anywhere under `/photos`, because an upload
+does `mkdir -p` on its parents first.
 
-**Folder move detail**: in one transaction the job row is created with `locked_prefixes_json = [old, new]` and the subtree paths are rewritten. The `folder-move` job then, per file in path order with checkpointing: `adapter.MoveAsync(ref → new provider path)` and update `blobs.provider_ref` (for reference nodes there is nothing to move). Until a file's turn, its `provider_ref` still points at the old location, so reads keep working. Because both prefixes are locked, nothing can be written into the vacated old paths or the not-yet-populated new paths, so no clobbering or name conflicts are possible. The job finishes with `DeleteFolderIfEmptyAsync` on each old provider folder, deepest first, on every partition involved, then clears the locks. Folder copy and folder delete use the same lock mechanism (copy locks the destination; delete locks the source and removes folder rows as its final step). Rescan of a partition that has locked prefixes is refused (`JobConflict`).
+**Folder operations are jobs.** A folder move, copy or recursive delete over a subtree holding **at least one
+file** becomes a job and the caller is answered `202` with the job row (`DeleteOutcome(Job?)`,
+`MoveOutcome(NodeInfo?, Job?)`; REST `DELETE /v1/files?recursive=true`, `POST /v1/files/move|copy`). A subtree
+holding **no files at all** is pure index work with nothing to checkpoint, so it still happens synchronously
+and answers `204`/`200` with the node. The handlers live in `Psps.Core/Jobs/Handlers/Folder{Move,Copy,Delete}Job.cs`;
+`NamespaceService.Folders.cs` owns the decision, the enqueue and the index helpers they share. Each handler
+streams the subtree's live files in path order, checkpoints every 100 files
+(`FolderJobCheckpoint(lastPath, done, bytesDone)`), and checks the job's cancel flag between every one.
+`partition_ids` is the distinct set of `blobs.partition_id` under the subtree, read in one query at enqueue.
+
+**Folder move detail**: in one transaction the job row is created with `locked_prefixes_json = [old, new]` and the subtree paths are rewritten. The `folder-move` job then, per file in path order with checkpointing: `adapter.MoveAsync(ref → new provider path)` and update `blobs.provider_ref` (for reference nodes there is nothing to move). Until a file's turn, its `provider_ref` still points at the old location, so reads keep working. Because both prefixes are locked, nothing can be written into the vacated old paths or the not-yet-populated new paths, so no clobbering or name conflicts are possible. A resumed run probes the first 100 files after the checkpoint with `adapter.StatAsync` of their new provider path, so a file the dead attempt had already moved past its last checkpoint is skipped rather than moved onto itself. The job finishes with `DeleteFolderIfEmptyAsync` on each old provider folder, deepest first, on every partition involved, then clears the locks. An existing destination **file** is refused as `AlreadyExists` unless `overwrite`, in which case it goes to the trash before the rewrite; an existing destination **folder** is a `Conflict` either way, because merging two trees is not a move.
+
+**Folder delete detail**: `folder-delete` locks `[path]` and sends every file under it to the trash through `TrashService.TrashFileAsync` (reason `delete`) — or, with the admin-only `permanent` flag (authorised at the REST layer before the enqueue), through `BlobService`'s last-reference removal, which is the only path in the job that can delete a provider object (FS §7). Resume needs no bookkeeping: a file already trashed is no longer live, so the same "stream the live files under this path" query never hands it back twice. The folder rows go last, deepest-first in one transaction, and each removed folder path is then offered to `DeleteFolderIfEmptyAsync` on every partition involved.
+
+**Folder copy detail**: `folder-copy` locks `[to]` only — the source is read, never written. It mirrors the source's folder rows under the destination up front (so empty folders survive the copy) and then copies each file through the ordinary single-file `NamespaceService.CopyAsync`, which makes the copy dedup-aware for free: a reference and no bytes at all under `dedup.mode: reference`, a real placement-driven object copy with it off. A destination that already holds the source file's content is this job's own earlier work and is skipped. Rescan of a partition that has locked prefixes is refused (`JobConflict`).
 
 ### 8.3 BlobService / dedup
 
