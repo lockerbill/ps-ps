@@ -243,6 +243,40 @@ public sealed class FolderMoveJobTests
             NullLogger<FolderMoveJob>.Instance).Kind.Should().Be(JobKinds.FolderMove);
     }
 
+    /// <summary>M-1. A move reports the subtree's size in bytes as well as in files, and the two counters are
+    /// independent: part-way through, <c>bytesDone</c> is short of <c>bytesTotal</c> rather than equal to it.
+    /// The figure comes from the parameters, measured over the OLD paths at enqueue, so the rewrite that
+    /// happens in the same transaction cannot disturb it.</summary>
+    [Fact]
+    public async Task Byte_progress_reports_the_subtrees_size_and_reaches_it_across_a_resume()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _, out var adapter);
+        await SeedAsync(harness, FileCount);
+        var subtreeBytes = LiveBytesUnder(harness, From);
+        subtreeBytes.Should().BeGreaterThan(0);
+
+        adapter.ThrowOn = (operation, path) =>
+            operation == "move" && path.Value == "vol/src/f040.bin"
+                ? new StorageException("fake", "the provider said no")
+                : null;
+
+        var failed = await EnqueueAndRunAsync(harness, ct);
+        failed.Status.Should().Be(JobStatus.Failed);
+        Progress(failed).BytesTotal.Should().Be(subtreeBytes);
+        Progress(failed).BytesDone.Should().BeLessThan(subtreeBytes);
+
+        adapter.ThrowOn = null;
+        harness.Index.Jobs[failed.Id].Status = JobStatus.Queued;
+
+        var resumed = await harness.RunJobToCompletionAsync(failed.Id, ct);
+
+        resumed.Status.Should().Be(JobStatus.Succeeded, resumed.Error);
+        Progress(resumed).BytesTotal.Should().Be(subtreeBytes);
+        Progress(resumed).BytesDone.Should().Be(subtreeBytes);
+        Progress(resumed).Done.Should().Be(FileCount);
+    }
+
     private static ServiceTestHarness NewHarness(out Partition partition, out InMemoryAdapter adapter)
     {
         var harness = new ServiceTestHarness();
@@ -284,4 +318,14 @@ public sealed class FolderMoveJobTests
         [.. adapter.Calls
             .Where(c => c.StartsWith("delete-folder-if-empty ", StringComparison.Ordinal))
             .Select(c => c["delete-folder-if-empty ".Length..])];
+
+    private static long LiveBytesUnder(ServiceTestHarness harness, string root) =>
+        harness.Index.Nodes.Values
+            .Where(n => n.Kind == NodeKind.File
+                && n.State == NodeState.Live
+                && n.Path.StartsWith(root + "/", StringComparison.Ordinal))
+            .Sum(n => n.Size);
+
+    private static JobProgress Progress(Job job) =>
+        JsonSerializer.Deserialize<JobProgress>(job.ProgressJson!)!;
 }

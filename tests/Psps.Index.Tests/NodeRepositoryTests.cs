@@ -155,6 +155,39 @@ public sealed class NodeRepositoryTests(SqliteFixture fixture) : IClassFixture<S
         count.Should().Be(2);
     }
 
+    /// <summary>The oracle for a folder job's <c>bytesTotal</c> (FS §16): one SUM over the subtree's live
+    /// files, folders and trashed rows excluded, and an EF <c>SumAsync</c> that really translates.</summary>
+    [Fact]
+    public async Task SumLiveFileBytesUnderAsync_sums_only_live_files_recursively()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<INodeRepository>();
+
+        var root = NewNode(null, "bytes-root", "/bytes-root");
+        var folder = NewNode(root.Id, "sub", "/bytes-root/sub");
+        var file1 = NewNode(root.Id, "f1", "/bytes-root/f1", NodeKind.File);
+        file1.Size = 40;
+        var file2 = NewNode(folder.Id, "f2", "/bytes-root/sub/f2", NodeKind.File);
+        file2.Size = 2;
+        var trashed = NewNode(null, "f3", "/bytes-root/f3", NodeKind.File);
+        trashed.Size = 1000;
+        trashed.State = NodeState.Trashed;
+
+        await repo.AddAsync(root, CancellationToken.None);
+        await repo.AddAsync(folder, CancellationToken.None);
+        await repo.AddAsync(file1, CancellationToken.None);
+        await repo.AddAsync(file2, CancellationToken.None);
+        await repo.AddAsync(trashed, CancellationToken.None);
+
+        var bytes = await repo.SumLiveFileBytesUnderAsync(VirtualPath.Parse("/bytes-root"), CancellationToken.None);
+
+        bytes.Should().Be(42);
+
+        // An empty subtree is zero, not a NULL the provider cannot map onto a long.
+        (await repo.SumLiveFileBytesUnderAsync(VirtualPath.Parse("/bytes-root/sub/f2"), CancellationToken.None))
+            .Should().Be(0);
+    }
+
     [Fact]
     public async Task HasLiveChildrenAsync_reflects_live_children_only()
     {

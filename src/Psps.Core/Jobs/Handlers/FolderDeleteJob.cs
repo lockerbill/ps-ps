@@ -36,10 +36,15 @@ public sealed class FolderDeleteJob(
         var root = VirtualPath.Parse(parameters.Path);
 
         var checkpoint = ctx.Checkpoint<FolderJobCheckpoint>();
-        var bytesDone = checkpoint?.BytesDone ?? 0;
         string? lastPath = checkpoint?.LastPath;
 
         var remaining = await nodes.CountLiveFilesUnderAsync(root, ct).ConfigureAwait(false);
+        var remainingBytes = await nodes.SumLiveFileBytesUnderAsync(root, ct).ConfigureAwait(false);
+
+        // The size of the subtree in BYTES, measured once at enqueue and carried in the parameters, for the
+        // same reason `total` is carried in the checkpoint: a trashed file is out of the live set, so
+        // re-measuring here would only ever report what remains.
+        var bytesTotal = parameters.BytesTotal;
 
         // Total is the size of the whole job, measured once by the run that first saw it and carried in the
         // checkpoint from then on: trashing a file takes it OUT of the live set, so re-counting on a resume
@@ -51,6 +56,11 @@ public sealed class FolderDeleteJob(
         // that trusted checkpoint.Done would finish reporting fewer files than it actually deleted. What is
         // gone is exactly what is done.
         var done = total - remaining;
+
+        // Derived the same way, and for the same reason: the files trashed between the last checkpoint and a
+        // crash are out of both the live set and the checkpoint, so a resume that carried the checkpoint's own
+        // `bytesDone` would report fewer bytes than it really removed — and would disagree with `done`.
+        var bytesDone = bytesTotal - remainingBytes;
         var sinceCheckpoint = 0;
 
         // A run that finds no checkpoint is a FIRST attempt, and says so by writing one before it touches a
@@ -61,7 +71,7 @@ public sealed class FolderDeleteJob(
         {
             await ctx.CheckpointAsync(
                 new FolderJobCheckpoint(null, done, bytesDone, total),
-                new JobProgress(done, total, bytesDone, bytesDone, null),
+                new JobProgress(done, total, bytesDone, bytesTotal, null),
                 ct).ConfigureAwait(false);
         }
 
@@ -85,7 +95,7 @@ public sealed class FolderDeleteJob(
             {
                 await ctx.CheckpointAsync(
                     new FolderJobCheckpoint(lastPath, done, bytesDone, total),
-                    new JobProgress(done, total, bytesDone, bytesDone, lastPath),
+                    new JobProgress(done, total, bytesDone, bytesTotal, lastPath),
                     ct).ConfigureAwait(false);
                 sinceCheckpoint = 0;
             }
@@ -98,7 +108,7 @@ public sealed class FolderDeleteJob(
 
         await ctx.CheckpointAsync(
             new FolderJobCheckpoint(lastPath, done, bytesDone, total),
-            new JobProgress(done, total, bytesDone, bytesDone, null),
+            new JobProgress(done, total, bytesDone, bytesTotal, null),
             ct).ConfigureAwait(false);
 
         log.LogInformation(

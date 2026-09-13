@@ -58,6 +58,10 @@ public sealed class FolderMoveJob(
         // The subtree keeps every file it had — a move removes nothing — so the total is absolute, not
         // "what is left".
         var total = await nodes.CountLiveFilesUnderAsync(to, ct).ConfigureAwait(false);
+
+        // Measured at enqueue and carried in the parameters, so every folder job reports `bytesTotal` the
+        // same way. Nothing a move does changes it: the subtree keeps every file it had.
+        var bytesTotal = parameters.BytesTotal;
         var sinceCheckpoint = 0;
         var moved = 0;
 
@@ -71,7 +75,7 @@ public sealed class FolderMoveJob(
             probesLeft = 0;
             await ctx.CheckpointAsync(
                 new FolderJobCheckpoint(null, 0, 0, total),
-                new JobProgress(0, total, 0, 0, null),
+                new JobProgress(0, total, 0, bytesTotal, null),
                 ct).ConfigureAwait(false);
         }
 
@@ -101,7 +105,7 @@ public sealed class FolderMoveJob(
             {
                 await ctx.CheckpointAsync(
                     new FolderJobCheckpoint(lastPath, done, bytesDone, total),
-                    new JobProgress(done, total, bytesDone, bytesDone, lastPath),
+                    new JobProgress(done, total, bytesDone, bytesTotal, lastPath),
                     ct).ConfigureAwait(false);
                 sinceCheckpoint = 0;
             }
@@ -116,7 +120,7 @@ public sealed class FolderMoveJob(
 
         await ctx.CheckpointAsync(
             new FolderJobCheckpoint(lastPath, done, bytesDone, total),
-            new JobProgress(done, total, bytesDone, bytesDone, null),
+            new JobProgress(done, total, bytesDone, bytesTotal, null),
             ct).ConfigureAwait(false);
 
         log.LogInformation("Job {JobId} moved {MovedCount} object(s) of {FileCount} file(s)", ctx.Job.Id, moved, done);

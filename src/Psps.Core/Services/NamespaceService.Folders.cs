@@ -65,8 +65,13 @@ public sealed partial class NamespaceService
         }
 
         var partitionIds = await nodes.ListPartitionIdsUnderAsync(path, ct).ConfigureAwait(false);
+        var bytesTotal = await nodes.SumLiveFileBytesUnderAsync(path, ct).ConfigureAwait(false);
         var job = await jobs.EnqueueAsync(
-            new EnqueueJob(JobKinds.FolderDelete, new FolderDeleteParams(path.Value, permanent), partitionIds, [path]),
+            new EnqueueJob(
+                JobKinds.FolderDelete,
+                new FolderDeleteParams(path.Value, permanent, bytesTotal),
+                partitionIds,
+                [path]),
             ct).ConfigureAwait(false);
 
         log.LogInformation(
@@ -161,13 +166,21 @@ public sealed partial class NamespaceService
 
         var partitionIds = await nodes.ListPartitionIdsUnderAsync(from, ct).ConfigureAwait(false);
 
+        // Measured over the OLD paths, before the rewrite below moves them: a move keeps every file it had,
+        // so this is the size of the job either way.
+        var bytesTotal = await nodes.SumLiveFileBytesUnderAsync(from, ct).ConfigureAwait(false);
+
         Job? job = null;
         await uow.RunInTransactionAsync(
             async innerCt =>
             {
                 await RewriteSubtreeAsync(source, from, to, innerCt).ConfigureAwait(false);
                 job = await jobs.EnqueueAsync(
-                    new EnqueueJob(JobKinds.FolderMove, new FolderMoveParams(from.Value, to.Value), partitionIds, [from, to]),
+                    new EnqueueJob(
+                        JobKinds.FolderMove,
+                        new FolderMoveParams(from.Value, to.Value, bytesTotal),
+                        partitionIds,
+                        [from, to]),
                     innerCt).ConfigureAwait(false);
             },
             ct).ConfigureAwait(false);
@@ -197,8 +210,13 @@ public sealed partial class NamespaceService
         }
 
         var partitionIds = await nodes.ListPartitionIdsUnderAsync(from, ct).ConfigureAwait(false);
+        var bytesTotal = await nodes.SumLiveFileBytesUnderAsync(from, ct).ConfigureAwait(false);
         var job = await jobs.EnqueueAsync(
-            new EnqueueJob(JobKinds.FolderCopy, new FolderCopyParams(from.Value, to.Value), partitionIds, [to]),
+            new EnqueueJob(
+                JobKinds.FolderCopy,
+                new FolderCopyParams(from.Value, to.Value, bytesTotal),
+                partitionIds,
+                [to]),
             ct).ConfigureAwait(false);
 
         log.LogInformation(

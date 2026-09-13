@@ -37,6 +37,12 @@ public interface INodeRepository
 
     Task<int> CountLiveFilesUnderAsync(VirtualPath root, CancellationToken ct);
 
+    /// <summary>The total size of the live files under <paramref name="root"/>, in one <c>SUM</c> — the
+    /// <c>bytesTotal</c> a folder job reports (FS §16), measured once at enqueue. Counts a reference's size
+    /// like any other file's: what the progress bar is about is how much of the SUBTREE the job has got
+    /// through, not how many bytes cross a wire.</summary>
+    Task<long> SumLiveFileBytesUnderAsync(VirtualPath root, CancellationToken ct);
+
     /// <summary>The distinct <c>blobs.partition_id</c> of every live file under <paramref name="root"/>, in
     /// one query — what a folder job declares as the partitions it will perform I/O against (DS §8.9). A file
     /// with no blob of its own contributes nothing, because it has no object anywhere.</summary>

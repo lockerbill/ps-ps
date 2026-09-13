@@ -54,6 +54,10 @@ public sealed class FolderCopyJob(
         var total = checkpoint is { Total: > 0 }
             ? checkpoint.Total
             : await nodes.CountLiveFilesUnderAsync(from, ct).ConfigureAwait(false);
+
+        // Measured at enqueue and carried in the parameters, so every folder job reports `bytesTotal` the
+        // same way. A copy only READS the source, so this stays true for the life of the job.
+        var bytesTotal = parameters.BytesTotal;
         var sinceCheckpoint = 0;
         var copied = 0;
 
@@ -61,7 +65,7 @@ public sealed class FolderCopyJob(
         {
             await ctx.CheckpointAsync(
                 new FolderJobCheckpoint(null, 0, 0, total),
-                new JobProgress(0, total, 0, 0, null),
+                new JobProgress(0, total, 0, bytesTotal, null),
                 ct).ConfigureAwait(false);
         }
 
@@ -89,7 +93,7 @@ public sealed class FolderCopyJob(
             {
                 await ctx.CheckpointAsync(
                     new FolderJobCheckpoint(lastPath, done, bytesDone, total),
-                    new JobProgress(done, total, bytesDone, bytesDone, lastPath),
+                    new JobProgress(done, total, bytesDone, bytesTotal, lastPath),
                     ct).ConfigureAwait(false);
                 sinceCheckpoint = 0;
             }
@@ -97,7 +101,7 @@ public sealed class FolderCopyJob(
 
         await ctx.CheckpointAsync(
             new FolderJobCheckpoint(lastPath, done, bytesDone, total),
-            new JobProgress(done, total, bytesDone, bytesDone, null),
+            new JobProgress(done, total, bytesDone, bytesTotal, null),
             ct).ConfigureAwait(false);
 
         log.LogInformation("Job {JobId} copied {CopiedCount} file(s) of {FileCount}", ctx.Job.Id, copied, done);

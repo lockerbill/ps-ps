@@ -218,6 +218,50 @@ public sealed class FolderDeleteJobTests
             .Should().OnlyHaveUniqueItems();
     }
 
+    /// <summary>M-1/M-2. <c>bytesTotal</c> is the size of the whole subtree, measured once at enqueue and
+    /// carried in the parameters, so a client's byte progress bar is not pinned at 100 % from the first
+    /// checkpoint. <c>bytesDone</c> is DERIVED from what is left, exactly as <c>done</c> is: a resume that
+    /// carried the checkpoint's own figure would lose the files trashed between the last checkpoint and the
+    /// crash, and would end up disagreeing with <c>done</c>.</summary>
+    [Fact]
+    public async Task Byte_progress_counts_up_to_the_subtrees_size_across_a_resume()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _, out _, out var first, out var second);
+        await SeedAsync(harness, FileCount);
+        var subtreeBytes = LiveBytesUnder(harness, Root);
+        subtreeBytes.Should().BeGreaterThan(0);
+
+        Exception? Hook(string operation, ProviderPath path) =>
+            operation == "move" && path.Value == "vol/big/f119.bin"
+                ? new StorageException("fake", "the provider said no")
+                : null;
+
+        first.ThrowOn = Hook;
+        second.ThrowOn = Hook;
+        var failed = await EnqueueAndRunAsync(harness, permanent: false, ct);
+        failed.Status.Should().Be(JobStatus.Failed);
+
+        // Part-way through, and saying so: the whole point of a separate bytesTotal.
+        Progress(failed).BytesTotal.Should().Be(subtreeBytes);
+        Progress(failed).BytesDone.Should().BeGreaterThan(0).And.BeLessThan(subtreeBytes);
+
+        first.ThrowOn = null;
+        second.ThrowOn = null;
+        harness.Index.Jobs[failed.Id].Status = JobStatus.Queued;
+
+        var resumed = await harness.RunJobToCompletionAsync(failed.Id, ct);
+
+        resumed.Status.Should().Be(JobStatus.Succeeded, resumed.Error);
+
+        // The nineteen files trashed between the checkpoint at 100 and the failure at 119 are out of the live
+        // set and out of the checkpoint. Derived from what REMAINS, their bytes are counted; carried from the
+        // checkpoint, they would simply be missing.
+        Progress(resumed).BytesTotal.Should().Be(subtreeBytes);
+        Progress(resumed).BytesDone.Should().Be(subtreeBytes);
+        Progress(resumed).Done.Should().Be(FileCount);
+    }
+
     [Fact]
     public async Task A_cancel_stops_it_between_files_leaves_the_rest_live_and_releases_the_lock()
     {
@@ -316,6 +360,15 @@ public sealed class FolderDeleteJobTests
         [.. adapter.Calls
             .Where(c => c.StartsWith("delete-folder-if-empty ", StringComparison.Ordinal))
             .Select(c => c["delete-folder-if-empty ".Length..])];
+
+    /// <summary>The total size of the live files under <paramref name="root"/>, read straight off the fake
+    /// index — the oracle the job's <c>bytesTotal</c> is checked against.</summary>
+    private static long LiveBytesUnder(ServiceTestHarness harness, string root) =>
+        harness.Index.Nodes.Values
+            .Where(n => n.Kind == NodeKind.File
+                && n.State == NodeState.Live
+                && n.Path.StartsWith(root + "/", StringComparison.Ordinal))
+            .Sum(n => n.Size);
 
     private static FolderJobCheckpoint Checkpoint(Job job) =>
         JsonSerializer.Deserialize<FolderJobCheckpoint>(job.CheckpointJson!)!;

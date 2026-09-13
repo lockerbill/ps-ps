@@ -83,6 +83,9 @@ public sealed partial class InMemoryIndex :
     Task<int> INodeRepository.CountLiveFilesUnderAsync(VirtualPath root, CancellationToken ct) =>
         Task.FromResult(LiveDescendantsOf(root).Count(n => n.Kind == NodeKind.File));
 
+    Task<long> INodeRepository.SumLiveFileBytesUnderAsync(VirtualPath root, CancellationToken ct) =>
+        Task.FromResult(LiveDescendantsOf(root).Where(n => n.Kind == NodeKind.File).Sum(n => n.Size));
+
     Task<bool> INodeRepository.HasLiveChildrenAsync(string nodeId, CancellationToken ct) =>
         Task.FromResult(_nodes.Values.Any(n => n.State == NodeState.Live && n.ParentId == nodeId));
 

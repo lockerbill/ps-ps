@@ -443,7 +443,15 @@ and answers `204`/`200` with the node. The handlers live in `Psps.Core/Jobs/Hand
 `NamespaceService.Folders.cs` owns the decision, the enqueue and the index helpers they share. Each handler
 streams the subtree's live files in path order, checkpoints every 100 files
 (`FolderJobCheckpoint(lastPath, done, bytesDone)`), and checks the job's cancel flag between every one.
-`partition_ids` is the distinct set of `blobs.partition_id` under the subtree, read in one query at enqueue.
+`partition_ids` is the distinct set of `blobs.partition_id` under the subtree, read in one query at enqueue,
+and so is `bytesTotal` (`SUM(size)` over the subtree's live files). `bytesTotal` lives in the job's PARAMETERS
+rather than being measured by the handler, because a `folder-delete` can never re-measure it: a trashed file
+is out of the live set, so a handler that asked would only ever be told what remains. That is also why the
+delete's `bytesDone` is DERIVED (`bytesTotal - remaining bytes`) exactly as its `done` is, while move and copy
+accumulate theirs across the walk and carry them in the checkpoint. `progress.bytesTotal` is therefore the
+size of the job, not a copy of `bytesDone` (FS §16). Each handler also calls `IUnitOfWork.ResetTracking()` at
+every checkpoint: one DI scope, and therefore one `DbContext`, lives for the whole run of a job, and an
+untouched change tracker would grow by one entity per file and make each later write scan all of them.
 
 **Folder move detail**: in one transaction the job row is created with `locked_prefixes_json = [old, new]` and the subtree paths are rewritten. The `folder-move` job then, per file in path order with checkpointing: `adapter.MoveAsync(ref → new provider path)` and update `blobs.provider_ref` (for reference nodes there is nothing to move). Until a file's turn, its `provider_ref` still points at the old location, so reads keep working. Because both prefixes are locked, nothing can be written into the vacated old paths or the not-yet-populated new paths, so no clobbering or name conflicts are possible. A resumed run probes the first 100 files after the checkpoint with `adapter.StatAsync` of their new provider path, so a file the dead attempt had already moved past its last checkpoint is skipped rather than moved onto itself. The job finishes with `DeleteFolderIfEmptyAsync` on each old provider folder, deepest first, on every partition involved, then clears the locks. An existing destination **file** is refused as `AlreadyExists` unless `overwrite`, in which case it goes to the trash before the rewrite; an existing destination **folder** is a `Conflict` either way, because merging two trees is not a move.
 

@@ -117,6 +117,12 @@ internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
     public async Task<int> CountLiveFilesUnderAsync(VirtualPath root, CancellationToken ct) =>
         await LiveSubtreeQuery(root).CountAsync(n => n.Kind == NodeKind.File, ct).ConfigureAwait(false);
 
+    public async Task<long> SumLiveFileBytesUnderAsync(VirtualPath root, CancellationToken ct) =>
+        await LiveSubtreeQuery(root)
+            .Where(n => n.Kind == NodeKind.File)
+            .SumAsync(n => n.Size, ct)
+            .ConfigureAwait(false);
+
     /// <summary>One join, not a walk: the subtree's live files are matched against <c>blobs</c> and only the
     /// distinct partition ids come back, so enqueueing a folder job over a 5 000-file subtree costs one query
     /// rather than one blob lookup per file.</summary>
