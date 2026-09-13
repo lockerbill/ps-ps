@@ -36,11 +36,21 @@ public sealed class FolderDeleteJob(
         var root = VirtualPath.Parse(parameters.Path);
 
         var checkpoint = ctx.Checkpoint<FolderJobCheckpoint>();
-        var done = checkpoint?.Done ?? 0;
         var bytesDone = checkpoint?.BytesDone ?? 0;
         string? lastPath = checkpoint?.LastPath;
 
-        var total = done + await nodes.CountLiveFilesUnderAsync(root, ct).ConfigureAwait(false);
+        var remaining = await nodes.CountLiveFilesUnderAsync(root, ct).ConfigureAwait(false);
+
+        // Total is the size of the whole job, measured once by the run that first saw it and carried in the
+        // checkpoint from then on: trashing a file takes it OUT of the live set, so re-counting on a resume
+        // would only ever report what REMAINS.
+        var total = checkpoint is { Total: > 0 } ? checkpoint.Total : remaining;
+
+        // Done is DERIVED from those two rather than carried, because the files this job trashed between its
+        // last checkpoint and the crash are already out of the live set and out of the checkpoint: a resume
+        // that trusted checkpoint.Done would finish reporting fewer files than it actually deleted. What is
+        // gone is exactly what is done.
+        var done = total - remaining;
         var sinceCheckpoint = 0;
 
         // No `afterPath`: trashing (or permanently removing) a file takes it out of the live set, so the live
@@ -62,7 +72,7 @@ public sealed class FolderDeleteJob(
             if (++sinceCheckpoint >= CheckpointEvery)
             {
                 await ctx.CheckpointAsync(
-                    new FolderJobCheckpoint(lastPath, done, bytesDone),
+                    new FolderJobCheckpoint(lastPath, done, bytesDone, total),
                     new JobProgress(done, total, bytesDone, bytesDone, lastPath),
                     ct).ConfigureAwait(false);
                 sinceCheckpoint = 0;
@@ -75,7 +85,7 @@ public sealed class FolderDeleteJob(
         await names.CleanProviderFoldersAsync(JobService.PartitionIdsOf(ctx.Job), folderPaths, ct).ConfigureAwait(false);
 
         await ctx.CheckpointAsync(
-            new FolderJobCheckpoint(lastPath, done, bytesDone),
+            new FolderJobCheckpoint(lastPath, done, bytesDone, total),
             new JobProgress(done, total, bytesDone, bytesDone, null),
             ct).ConfigureAwait(false);
 

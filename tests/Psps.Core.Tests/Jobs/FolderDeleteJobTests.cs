@@ -84,6 +84,7 @@ public sealed class FolderDeleteJobTests
         job.Status.Should().Be(JobStatus.Succeeded);
         midRun.Should().NotBeNull();
         midRun!.Done.Should().Be(100);
+        midRun.Total.Should().Be(FileCount, "the size of the job is measured once and carried in the checkpoint");
         midRunFolderStillThere.Should().BeTrue("the folder rows go last, after every file underneath");
 
         harness.Index.Nodes.Values.Count(n => n.State == NodeState.Trashed).Should().Be(FileCount);
@@ -152,6 +153,15 @@ public sealed class FolderDeleteJobTests
         resumed.Status.Should().Be(JobStatus.Succeeded);
         harness.Index.Nodes.Values.Count(n => n.State == NodeState.Trashed).Should().Be(FileCount);
         harness.Index.Nodes.Values.Should().NotContain(n => n.Path.StartsWith(Root, StringComparison.Ordinal) && n.State == NodeState.Live);
+
+        // The 19 files trashed between the last checkpoint (100) and the failure (119) are out of the live
+        // set and out of the checkpoint, so a resume that simply added to checkpoint.Done would finish
+        // claiming 231 of 250. Total is carried, Done is derived from what is LEFT, so the count is right
+        // wherever the failure landed.
+        Progress(resumed).Total.Should().Be(FileCount);
+        Progress(resumed).Done.Should().Be(FileCount);
+        Checkpoint(resumed).Done.Should().Be(FileCount);
+        Checkpoint(resumed).Total.Should().Be(FileCount);
 
         // Trashing a file moves its object into a slot named after its own node id, so "nothing trashed
         // twice" is exactly "one slot per file and nothing left in the tree": the second attempt only ever

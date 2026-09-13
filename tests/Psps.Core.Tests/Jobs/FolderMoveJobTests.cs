@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Psps.Core.Abstractions.Storage;
@@ -152,6 +153,38 @@ public sealed class FolderMoveJobTests
         adapter.Calls.Should().Contain("stat vol/dst/f000.bin");
     }
 
+    /// <summary>The crash window inside one file: <c>adapter.MoveAsync</c> returned, and the
+    /// <c>blobs.provider_ref</c> update that should have followed it never committed. The object is at its
+    /// new path under a ref the row has never seen, and nothing is left where the row still points — so
+    /// re-issuing the move would call <c>MoveAsync(old ref → new path)</c> against a source that is gone, and
+    /// would do so on every attempt from here to eternity. The resumed run must ADOPT what is there
+    /// instead.</summary>
+    [Fact]
+    public async Task A_file_whose_object_moved_but_whose_blob_row_did_not_is_adopted_rather_than_moved_again()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _, out var adapter);
+        await SeedAsync(harness, FileCount);
+
+        var outcome = await harness.Namespace.MoveAsync(VirtualPath.Parse(From), VirtualPath.Parse(To), overwrite: false, ct);
+        var job = harness.Index.Jobs[outcome.Job!.Id];
+
+        // The provider half of the first file, without the index half — exactly what a crash between the two
+        // leaves behind. The checkpoint is the one a dead first attempt would have written, so the resumed
+        // run probes rather than assuming it is starting fresh.
+        await adapter.MoveAsync(new ProviderRef("vol/src/f000.bin"), ProviderPath.Parse("vol/dst/f000.bin"), ct);
+        job.CheckpointJson = JsonSerializer.Serialize(new FolderJobCheckpoint(null, 0, 0, FileCount));
+        adapter.Calls.Clear();
+
+        var resumed = await harness.RunJobToCompletionAsync(job.Id, ct);
+
+        resumed.Status.Should().Be(JobStatus.Succeeded, resumed.Error);
+        BlobRefOf(harness, $"{To}/f000.bin").Should().Be("vol/dst/f000.bin");
+        MoveCalls(adapter).Should().NotContain(m => m.StartsWith("vol/src/f000.bin", StringComparison.Ordinal));
+        adapter.Objects.Keys.Count(k => k.StartsWith("vol/dst/", StringComparison.Ordinal)).Should().Be(FileCount);
+        adapter.Objects.Keys.Should().NotContain(k => k.StartsWith("vol/src/", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task A_live_file_at_the_destination_needs_overwrite_and_is_trashed_before_the_rewrite()
     {
@@ -240,6 +273,12 @@ public sealed class FolderMoveJobTests
         [.. adapter.Calls
             .Where(c => c.StartsWith("move vol/src/", StringComparison.Ordinal) && c.Contains("-> vol/dst/", StringComparison.Ordinal))
             .Select(c => c["move ".Length..])];
+
+    private static string BlobRefOf(ServiceTestHarness harness, string nodePath)
+    {
+        var node = harness.Index.Nodes.Values.Single(n => n.Path == nodePath);
+        return harness.Index.Blobs[node.BlobId!].ProviderRef;
+    }
 
     private static List<string> FolderCleanups(InMemoryAdapter adapter) =>
         [.. adapter.Calls

@@ -28,5 +28,11 @@ public sealed record FolderCopyParams(
 /// <summary>Where a folder job got to (<c>checkpoint_json</c>, DS §8.9). <paramref name="LastPath"/> is the
 /// <c>nodes.path</c> of the last file the job finished, in the order the job walks the subtree, so a resumed
 /// run continues strictly after it; <paramref name="Done"/> and <paramref name="BytesDone"/> carry the
-/// progress counters across the restart so they do not reset to zero.</summary>
-public sealed record FolderJobCheckpoint(string? LastPath, long Done, long BytesDone);
+/// progress counters across the restart so they do not reset to zero.
+///
+/// <para><paramref name="Total"/> is the size of the whole job, fixed by the run that first measured it. A
+/// <c>folder-delete</c> cannot re-measure it on a resume — trashing a file takes it OUT of the live set, so
+/// counting what is left only ever reports what REMAINS — and it is what lets a resumed run work out how
+/// many files the dead attempt finished after its last checkpoint: <c>done = total - remaining</c>. Zero
+/// means "not measured yet".</para></summary>
+public sealed record FolderJobCheckpoint(string? LastPath, long Done, long BytesDone, long Total = 0);

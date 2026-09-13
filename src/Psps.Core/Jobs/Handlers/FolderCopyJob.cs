@@ -73,7 +73,7 @@ public sealed class FolderCopyJob(
             if (++sinceCheckpoint >= FolderDeleteJob.CheckpointEvery)
             {
                 await ctx.CheckpointAsync(
-                    new FolderJobCheckpoint(lastPath, done, bytesDone),
+                    new FolderJobCheckpoint(lastPath, done, bytesDone, total),
                     new JobProgress(done, total, bytesDone, bytesDone, lastPath),
                     ct).ConfigureAwait(false);
                 sinceCheckpoint = 0;
@@ -81,7 +81,7 @@ public sealed class FolderCopyJob(
         }
 
         await ctx.CheckpointAsync(
-            new FolderJobCheckpoint(lastPath, done, bytesDone),
+            new FolderJobCheckpoint(lastPath, done, bytesDone, total),
             new JobProgress(done, total, bytesDone, bytesDone, null),
             ct).ConfigureAwait(false);
 

@@ -23,8 +23,14 @@ namespace Psps.Core.Jobs.Handlers;
 /// it. At most <see cref="FolderDeleteJob.CheckpointEvery"/> files can have been moved past that point by the
 /// attempt that died, so exactly that many are probed with a <c>StatAsync</c> of their NEW provider path
 /// first: an object already there whose ref is the one the blob row records is a file this job already moved,
-/// and moving it again (onto itself) is precisely what a provider is entitled to treat as an
-/// error.</para></summary>
+/// and moving it again (onto itself) is precisely what a provider is entitled to treat as an error.
+///
+/// <para>The probe also covers the crash window INSIDE one file — <c>MoveAsync</c> returned, the
+/// <c>blobs.provider_ref</c> update that should have followed it did not. Then the object is at its new path
+/// under a ref the row has never seen, and nothing is left where the row still points; re-issuing the move
+/// would call <c>MoveAsync(old ref → new path)</c> against a source that is gone, and would keep doing so on
+/// every attempt for ever. So a new-path object plus an empty old path is read as this job's own unfinished
+/// work and ADOPTED into the blob row rather than moved again.</para></para></summary>
 public sealed class FolderMoveJob(
     NamespaceService names,
     INodeRepository nodes,
@@ -64,7 +70,7 @@ public sealed class FolderMoveJob(
         {
             probesLeft = 0;
             await ctx.CheckpointAsync(
-                new FolderJobCheckpoint(null, 0, 0),
+                new FolderJobCheckpoint(null, 0, 0, total),
                 new JobProgress(0, total, 0, 0, null),
                 ct).ConfigureAwait(false);
         }
@@ -82,7 +88,7 @@ public sealed class FolderMoveJob(
                 probesLeft--;
             }
 
-            if (await MoveOneAsync(file, probe, ct).ConfigureAwait(false))
+            if (await MoveOneAsync(ctx, file, from, to, probe, ct).ConfigureAwait(false))
             {
                 moved++;
             }
@@ -94,7 +100,7 @@ public sealed class FolderMoveJob(
             if (++sinceCheckpoint >= FolderDeleteJob.CheckpointEvery)
             {
                 await ctx.CheckpointAsync(
-                    new FolderJobCheckpoint(lastPath, done, bytesDone),
+                    new FolderJobCheckpoint(lastPath, done, bytesDone, total),
                     new JobProgress(done, total, bytesDone, bytesDone, lastPath),
                     ct).ConfigureAwait(false);
                 sinceCheckpoint = 0;
@@ -109,7 +115,7 @@ public sealed class FolderMoveJob(
         await names.CleanProviderFoldersAsync(JobService.PartitionIdsOf(ctx.Job), oldFolders, ct).ConfigureAwait(false);
 
         await ctx.CheckpointAsync(
-            new FolderJobCheckpoint(lastPath, done, bytesDone),
+            new FolderJobCheckpoint(lastPath, done, bytesDone, total),
             new JobProgress(done, total, bytesDone, bytesDone, null),
             ct).ConfigureAwait(false);
 
@@ -118,8 +124,8 @@ public sealed class FolderMoveJob(
 
     /// <summary>Moves one file's object to where its node now says it is. Returns true when a provider object
     /// actually moved — false for a reference, a node with no content, and a file a previous attempt had
-    /// already moved.</summary>
-    private async Task<bool> MoveOneAsync(Node file, bool probe, CancellationToken ct)
+    /// already moved (whether or not that attempt got as far as writing the blob row).</summary>
+    private async Task<bool> MoveOneAsync(JobContext ctx, Node file, VirtualPath from, VirtualPath to, bool probe, CancellationToken ct)
     {
         if (file.BlobId is null || !file.IsCanonical)
         {
@@ -143,14 +149,37 @@ public sealed class FolderMoveJob(
 
         if (probe)
         {
-            // An object at the new path whose ref is the one this blob row already records can only be this
-            // job's own earlier work: both prefixes have been locked since the job was created, so nothing
-            // else can have put it there. An object with a DIFFERENT ref is not ours and is overwritten by
-            // the move below, exactly as a normal move would.
             var existing = await adapter.StatAsync(newProviderPath, ct).ConfigureAwait(false);
-            if (existing is not null && string.Equals(existing.Ref.Json, blob.ProviderRef, StringComparison.Ordinal))
+            if (existing is not null)
             {
-                return false;
+                // An object at the new path whose ref is the one this blob row already records can only be
+                // this job's own earlier work, finished on both sides: both prefixes have been locked since
+                // the job was created, so nothing else can have put it there.
+                if (string.Equals(existing.Ref.Json, blob.ProviderRef, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                // A DIFFERENT ref, with nothing left where the row still points, is this job's own earlier
+                // work finished on ONE side: the provider move landed and the blob-row update did not. Adopt
+                // the object instead of re-issuing a move whose source no longer exists — that move would
+                // fail now and on every attempt after it. (The old path is where the object was before the
+                // subtree's paths were rewritten; files are stored as-is, mirroring the tree, so it is the
+                // one place the row's ref can be pointing.)
+                var oldProviderPath = NamespaceService.Remap(VirtualPath.Parse(file.Path), to, from).ToProviderPath();
+                if (await adapter.StatAsync(oldProviderPath, ct).ConfigureAwait(false) is null)
+                {
+                    blob.ProviderRef = existing.Ref.Json;
+                    if (existing.ProviderHash is not null)
+                    {
+                        blob.ProviderHash = existing.ProviderHash;
+                        blob.ProviderHashKind = existing.ProviderHashKind;
+                    }
+
+                    await blobs.UpdateAsync(blob, ct).ConfigureAwait(false);
+                    log.LogInformation("Job {JobId} adopted the already-moved object of blob {BlobId}", ctx.Job.Id, blob.Id);
+                    return false;
+                }
             }
         }
 
