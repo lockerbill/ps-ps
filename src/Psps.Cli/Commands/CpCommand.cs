@@ -38,12 +38,14 @@ public static class CpCommand
         var partitionOpt = new Option<string?>("--partition") { Description = "Target partition for uploads (sent as X-Psps-Partition)." };
         var sha256Opt = new Option<bool>("--sha256") { Description = "Verify content by SHA-256 (hashed locally before an upload; checked against X-Psps-Sha256 after a download)." };
         var singleShotMaxOpt = SingleShotMaxOption();
+        var noWaitOpt = FolderJobs.NoWaitOption();
         cmd.Arguments.Add(srcArg);
         cmd.Arguments.Add(dstArg);
         cmd.Options.Add(recursiveOpt);
         cmd.Options.Add(partitionOpt);
         cmd.Options.Add(sha256Opt);
         cmd.Options.Add(singleShotMaxOpt);
+        cmd.Options.Add(noWaitOpt);
 
         cmd.SetAction(async (parseResult, ct) =>
         {
@@ -70,7 +72,8 @@ public static class CpCommand
 
             if (srcIsRemote)
             {
-                return await CopyRemoteToRemoteAsync(ctx, client, RemotePath.Require(src), RemotePath.Require(dst), recursive, partition, verifySha, ct).ConfigureAwait(false);
+                return await CopyRemoteToRemoteAsync(
+                    ctx, parseResult, client, RemotePath.Require(src), RemotePath.Require(dst), recursive, partition, verifySha, parseResult.GetValue(noWaitOpt), ct).ConfigureAwait(false);
             }
 
             throw new CliUsageException("cp requires at least one of <src>/<dst> to be a remote path (ps:/...); local-to-local copies are not part of ps-ps.");
@@ -336,7 +339,17 @@ public static class CpCommand
 
     // ---- remote -> remote ----
 
-    private static async Task<int> CopyRemoteToRemoteAsync(CliContext ctx, PspsClient client, RemotePath remoteSrc, RemotePath remoteDst, bool recursive, string? partition, bool verifySha, CancellationToken ct)
+    private static async Task<int> CopyRemoteToRemoteAsync(
+        CliContext ctx,
+        ParseResult parseResult,
+        PspsClient client,
+        RemotePath remoteSrc,
+        RemotePath remoteDst,
+        bool recursive,
+        string? partition,
+        bool verifySha,
+        bool noWait,
+        CancellationToken ct)
     {
         var srcNode = await client.StatAsync(remoteSrc.Path.Value, ct).ConfigureAwait(false);
 
@@ -345,6 +358,16 @@ public static class CpCommand
             if (!recursive)
             {
                 throw new CliUsageException($"'{remoteSrc.Path.Value}' is a folder; use -r to copy it recursively.");
+            }
+
+            // Both ends are the same server, so the copy belongs ON it: `POST /v1/files/copy` is one request
+            // that moves no bytes over the wire at all — with dedup on (FS §8.1) it moves no bytes ANYWHERE,
+            // because each copy is a reference — and comes back as a folder-copy job (FS §3.3). The one thing
+            // the server-side copy cannot honour is --partition, which names where an UPLOAD should land; a
+            // run that asks for it keeps the file-by-file path below, which really does upload.
+            if (partition is null)
+            {
+                return await CopyFolderOnTheServerAsync(ctx, parseResult, client, remoteSrc, remoteDst, srcNode.Name, noWait, ct).ConfigureAwait(false);
             }
 
             var destRoot = await ResolveUploadFolderRootAsync(client, remoteDst, srcNode.Name, ct).ConfigureAwait(false);
@@ -370,6 +393,35 @@ public static class CpCommand
         var target = await ResolveUploadFileTargetAsync(client, remoteDst, srcNode.Name, ct).ConfigureAwait(false);
         var node2 = await CopyRemoteFileAsync(ctx, client, remoteSrc.Path, target, partition, verifySha, ct).ConfigureAwait(false);
         ctx.Env.Out.WriteLine($"copied {remoteSrc.Path.Value} to {node2.Path}");
+        return ExitCodes.Ok;
+    }
+
+    /// <summary>A whole folder copied by the server (FS §3.3): the destination is resolved the way an upload
+    /// would resolve it — copying <c>ps:/a</c> onto an existing folder <c>ps:/b</c> means <c>ps:/b/a</c> — but
+    /// it is NOT created first, because an existing destination folder is exactly what the server refuses to
+    /// merge into.</summary>
+    private static async Task<int> CopyFolderOnTheServerAsync(
+        CliContext ctx,
+        ParseResult parseResult,
+        PspsClient client,
+        RemotePath remoteSrc,
+        RemotePath remoteDst,
+        string sourceName,
+        bool noWait,
+        CancellationToken ct)
+    {
+        var existing = await TryStatAsync(client, remoteDst.Path, ct).ConfigureAwait(false);
+        var destRoot = existing is { Kind: "folder" } ? remoteDst.Path.Append(sourceName) : remoteDst.Path;
+
+        var outcome = await client.CopyAsync(remoteSrc.Path.Value, destRoot.Value, overwrite: false, ct).ConfigureAwait(false);
+        var line = $"copied {remoteSrc.Path.Value} to {destRoot.Value}";
+
+        if (outcome.Job is not null)
+        {
+            return await FolderJobs.FinishAsync(ctx, parseResult, client, outcome.Job, noWait, line, ct).ConfigureAwait(false);
+        }
+
+        ctx.Env.Out.WriteLine(line);
         return ExitCodes.Ok;
     }
 
