@@ -301,12 +301,18 @@ public sealed class TrashService(
         await PurgeNodeAsync(await RequireTrashedAsync(trashNodeId, ct).ConfigureAwait(false), ct).ConfigureAwait(false);
 
     /// <summary>Bulk purge of everything trashed before <c>now - olderThan</c>, in pages. Each entry is
-    /// purged on its own, so one provider that refuses a delete does not stop the rest; the return value
-    /// counts what actually went.</summary>
-    public async Task<int> PurgeOlderThanAsync(TimeSpan olderThan, CancellationToken ct)
+    /// purged on its own, so one provider that refuses a delete does not stop the rest — and so that an
+    /// entry whose promote target is under a job lock is SKIPPED rather than turned into a failed sweep
+    /// (FS §7): it stays in the trash, and the next sweep, once the job has finished, purges it. The return
+    /// value says how many went and how many were left.</summary>
+    public async Task<TrashPurgeSummary> PurgeOlderThanAsync(TimeSpan olderThan, CancellationToken ct)
     {
         var cutoff = clock.UtcNow - olderThan;
         var purged = 0;
+
+        // By id, not a counter: a page that made progress is re-read, and a skipped entry is still in it, so
+        // a plain counter would report the same entry once per pass.
+        var skipped = new HashSet<string>(StringComparer.Ordinal);
 
         while (true)
         {
@@ -326,6 +332,15 @@ public sealed class TrashService(
                     await PurgeNodeAsync(node, ct).ConfigureAwait(false);
                     purged++;
                 }
+                catch (JobConflictException ex)
+                {
+                    // Not a failure: this entry's object would have to be promoted onto a LIVE path a job
+                    // holds. Information, not Warning — a sweep meeting a running folder job is ordinary.
+                    if (skipped.Add(node.Id))
+                    {
+                        log.LogInformation("Skipped trash entry {NodeId} for now: {Reason}", node.Id, ex.Message);
+                    }
+                }
                 catch (Exception ex) when (ex is StorageException or NotFoundException)
                 {
                     log.LogWarning(ex, "Failed to purge trash entry {NodeId}; it stays in the trash", node.Id);
@@ -339,13 +354,18 @@ public sealed class TrashService(
             }
         }
 
-        log.LogInformation("Purged {Count} trash entries older than {OlderThan}", purged, olderThan);
-        return purged;
+        log.LogInformation(
+            "Purged {Count} trash entries older than {OlderThan}; {SkippedCount} skipped",
+            purged,
+            olderThan,
+            skipped.Count);
+        return new TrashPurgeSummary(purged, skipped.Count);
     }
 
     /// <summary>What the scheduled <c>trash-purge</c> job runs: <see cref="PurgeOlderThanAsync"/> with the
     /// configured <c>trash.retention</c> (FS §7, default 30 days).</summary>
-    public Task<int> PurgeExpiredAsync(CancellationToken ct) => PurgeOlderThanAsync(settings.Trash.Retention, ct);
+    public Task<TrashPurgeSummary> PurgeExpiredAsync(CancellationToken ct) =>
+        PurgeOlderThanAsync(settings.Trash.Retention, ct);
 
     private async Task PurgeNodeAsync(Node node, CancellationToken ct)
     {

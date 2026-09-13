@@ -97,8 +97,8 @@ internal sealed class ServiceTestHarness : IDisposable
     {
         Factories = [.. (factories.Length > 0 ? factories : [new FakeAdapterFactory()])];
         Registry = new AdapterRegistry(Factories, Protector, NullLogger<AdapterRegistry>.Instance);
-        Blobs = new BlobService(Index, Index, Index, Registry, Index, Clock, NullLogger<BlobService>.Instance);
         Jobs = new JobService(Index, Clock, Signal, CurrentJob);
+        Blobs = new BlobService(Index, Index, Index, Registry, Index, Clock, Jobs, NullLogger<BlobService>.Instance);
         Dispatcher = new JobDispatcher(
             () => new FakeJobScope(this), Index, JobKinds.Singletons, Settings, Clock, NullLogger<JobDispatcher>.Instance);
         Trash = new TrashService(

@@ -1,6 +1,8 @@
 using System.Text.Json;
 using FluentAssertions;
 using Psps.Core.Domain;
+using Psps.Core.Errors;
+using Psps.Core.Jobs;
 using Psps.Core.Paths;
 using Psps.Core.Services;
 using Psps.Core.Tests.Fakes;
@@ -228,10 +230,57 @@ public sealed class TrashDedupCasesTests
 
         var purged = await harness.Trash.PurgeOlderThanAsync(TimeSpan.FromHours(1), ct);
 
-        purged.Should().Be(1);
+        purged.Purged.Should().Be(1);
+        purged.Skipped.Should().Be(0);
         harness.Index.Nodes.Should().NotContainKey(old.Node.Node.Id);
         harness.Index.Nodes[recent.Node.Node.Id].State.Should().Be(NodeState.Trashed);
         harness.Index.Partitions[partition.Id].UsedBytes.Should().Be("recent"u8.ToArray().Length);
+    }
+
+    /// <summary>I-8. Purging a trashed HOLDER whose blob still has a live reference promotes the object onto
+    /// that live node's PATH — a write, to a path a <c>folder-move</c> may be rewriting and whose object the
+    /// job is about to move to the same place. So the sweep leaves that entry alone (the next sweep purges it,
+    /// once the job has finished) and gets on with the rest, while a single purge — which a client asked for
+    /// by name — surfaces the 409.
+    ///
+    /// <para>The shape is built directly on the index. Every route Core has today leaves the blob's holder
+    /// LIVE: trashing a holder with live references moves the object to one of them (case (a)), so a trashed
+    /// holder beside a live reference is what a crash, a rescan or (in M7) a migration leaves behind rather
+    /// than something a client can ask for. The branch it lands in is real code, and this is what pins
+    /// it.</para></summary>
+    [Fact]
+    public async Task PurgeOlderThanAsync_skips_an_entry_whose_promote_target_is_locked()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _, out _);
+
+        var content = "shared bytes"u8.ToArray();
+        var live = await TestSupport.UploadAsync(harness, "/vol/live/ref.bin", content);
+        var doomed = await TestSupport.UploadAsync(harness, "/vol/doomed.bin", content);
+        var other = await TestSupport.UploadAsync(harness, "/vol/other.bin", "other bytes"u8.ToArray());
+
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/doomed.bin"), recursive: false, permanent: false, ct);
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/other.bin"), recursive: false, permanent: false, ct);
+
+        var doomedId = doomed.Node.Node.Id;
+        harness.Index.Nodes[doomedId].IsCanonical = true;
+        harness.Index.Nodes[live.Node.Node.Id].IsCanonical = false;
+        harness.Index.Blobs[live.Node.Blob!.Id].HolderNodeId = doomedId;
+
+        await harness.Jobs.EnqueueAsync(
+            new EnqueueJob(JobKinds.FolderMove, new { }, [], [VirtualPath.Parse("/vol/live")]),
+            ct);
+
+        harness.Clock.Advance(TimeSpan.FromHours(2));
+        var summary = await harness.Trash.PurgeOlderThanAsync(TimeSpan.FromHours(1), ct);
+
+        summary.Purged.Should().Be(1);
+        summary.Skipped.Should().Be(1);
+        harness.Index.Nodes.Should().NotContainKey(other.Node.Node.Id);
+        harness.Index.Nodes[doomedId].State.Should().Be(NodeState.Trashed);
+
+        var single = () => harness.Trash.PurgeAsync(doomedId, ct);
+        await single.Should().ThrowAsync<JobConflictException>();
     }
 
     [Fact]

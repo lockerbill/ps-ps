@@ -540,9 +540,18 @@ a process that has been down for a day resumes at the next occurrence instead of
 it missed, which is right for housekeeping sweeps where one run does the work of all the skipped ones. Every
 scheduled kind is a `JobKinds.Singletons` kind, so an occurrence arriving while the previous run is still
 queued or running is dropped (`JobConflictException`) rather than queued behind it, and the baseline advances
-either way — a suppressed occurrence is skipped, never retried a second later. Scheduled jobs declare no
-partitions and no locked prefixes: they touch temporaries and trashed rows only, so they never conflict with
-a folder job. A cron expression that cannot be parsed is logged once per distinct bad value and that kind is
+either way — a suppressed occurrence is skipped, never retried a second later. `SchedulerService` is a
+singleton that more than one caller can tick, so the baseline claim (read, compare, write) is taken under a
+lock and exactly one caller per kind per boundary enqueues; the enqueue itself stays outside it.
+
+Scheduled jobs declare no partitions and no locked prefixes, because they select temporaries and trashed
+rows only. That is **not** the same as never conflicting with a folder job: purging a trashed HOLDER whose
+blob still has a live reference promotes the object onto that live node's PATH (§8.3), which a `folder-move`
+may be rewriting. `BlobService.PromoteAsync` therefore takes `EnsureNotLockedAsync` on the target path before
+it moves anything; the bulk sweep catches the `JobConflictException`, logs at Information and leaves that
+entry for the next sweep (reported as `TrashPurgeSummary.Skipped`, and as the gap between `done` and `total`
+in the job's progress), while a single `TrashService.PurgeAsync` surfaces the 409 to the client that asked
+for it by name. A cron expression that cannot be parsed is logged once per distinct bad value and that kind is
 skipped; nothing the tick does is allowed to take the runner loop down. `SettingsCatalog` validates every
 cron setting on write (`PATCH /v1/config` → 400 `Validation`), so a broken schedule is refused at the API
 rather than discovered by a background loop.

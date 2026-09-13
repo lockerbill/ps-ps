@@ -6,6 +6,7 @@ using Psps.Core.Adapters;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Ids;
+using Psps.Core.Jobs;
 using Psps.Core.Paths;
 using Psps.Core.Time;
 
@@ -35,6 +36,7 @@ public sealed class BlobService(
     IAdapterRegistry adapters,
     IUnitOfWork uow,
     IClock clock,
+    JobService jobs,
     ILogger<BlobService> log) : IDedupPolicy
 {
     private const string DefaultContentType = "application/octet-stream";
@@ -425,8 +427,16 @@ public sealed class BlobService(
         // adapter-specific JSON (a Drive file id, say), not necessarily a location. The holder rule says the
         // object is at the removed node's own location, which is exactly what a move back needs.
         var from = LocationOf(node);
-        var to = VirtualPath.Parse(newCanonical.Path).ToProviderPath();
+        var target = VirtualPath.Parse(newCanonical.Path);
+        var to = target.ToProviderPath();
         var now = clock.UtcNow;
+
+        // A promote WRITES to a live node's path, and that path can be anywhere in the tree — it is wherever
+        // a dedup reference happens to live, not under whatever the caller is deleting. A `folder-move`
+        // rewriting that subtree is about to move the same object to the same place, and one of the two
+        // `MoveAsync` calls would then find no source. Checked before anything moves, so a refusal changes
+        // nothing; a job's own handler is exempt from its own locks (FS §3.3).
+        await jobs.EnsureNotLockedAsync(target, ct).ConfigureAwait(false);
 
         await MoveHolderAsync(
             blob,

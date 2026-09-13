@@ -20,9 +20,17 @@ public sealed class TrashPurgeJob(TrashService trash, ILogger<TrashPurgeJob> log
     {
         ArgumentNullException.ThrowIfNull(ctx);
 
-        var purged = await trash.PurgeExpiredAsync(ct).ConfigureAwait(false);
+        var summary = await trash.PurgeExpiredAsync(ct).ConfigureAwait(false);
 
-        await ctx.ProgressAsync(new JobProgress(purged, purged, 0, 0, null), ct).ConfigureAwait(false);
-        log.LogInformation("The scheduled trash purge removed {PurgedCount} entries", purged);
+        // `total` is everything the sweep could have removed; `done` is what actually went. The difference is
+        // the entries skipped because a job holds the live path their object would have been promoted onto —
+        // still in the trash, and purged by the next sweep.
+        await ctx.ProgressAsync(
+            new JobProgress(summary.Purged, summary.Purged + summary.Skipped, 0, 0, null),
+            ct).ConfigureAwait(false);
+        log.LogInformation(
+            "The scheduled trash purge removed {PurgedCount} entries and skipped {SkippedCount}",
+            summary.Purged,
+            summary.Skipped);
     }
 }

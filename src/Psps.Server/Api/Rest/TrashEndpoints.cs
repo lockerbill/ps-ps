@@ -77,8 +77,8 @@ public static class TrashEndpoints
 
     private static async Task<IResult> PurgeAsync(PurgeRequestJson? body, TrashService trash, CancellationToken ct)
     {
-        var purged = await trash.PurgeOlderThanAsync(ParseOlderThan(body?.OlderThan), ct).ConfigureAwait(false);
-        return Results.Ok(new PurgeResultJson(purged));
+        var summary = await trash.PurgeOlderThanAsync(ParseOlderThan(body?.OlderThan), ct).ConfigureAwait(false);
+        return Results.Ok(new PurgeResultJson(summary.Purged));
     }
 
     private static string? NormalisePrefix(string? pathPrefix) => pathPrefix switch

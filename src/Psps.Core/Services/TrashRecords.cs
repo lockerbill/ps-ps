@@ -28,3 +28,11 @@ public sealed record TrashListOptions(string? Cursor = null, int Limit = 100, st
 /// <c>trash_original_path</c>"; <paramref name="Overwrite"/> lets the restore trash whatever live file is in
 /// the way instead of failing with <c>409</c>.</summary>
 public sealed record RestoreRequest(string TrashNodeId, VirtualPath? ToPath = null, bool Overwrite = false);
+
+/// <summary>What a bulk purge did (FS §7). <paramref name="Purged"/> entries are gone for good;
+/// <paramref name="Skipped"/> were left where they are because purging them right now would have written to
+/// a path a queued or running job holds — a trashed holder whose object has to be promoted onto a LIVE
+/// node's path that a folder job is rewriting. Skipping is the right answer for a sweep: the next one purges
+/// them once the job has finished. A single <c>PurgeAsync</c>, which a client asked for by name, surfaces the
+/// <c>JobConflictException</c> instead.</summary>
+public sealed record TrashPurgeSummary(int Purged, int Skipped);
