@@ -113,10 +113,11 @@ public static class TrashCommands
 
     /// <summary>A bulk purge needs the window said out loud: <c>--older-than P30D</c>, or <c>--all</c> for
     /// everything. There is no default, because the obvious one (the configured retention) would delete
-    /// content the user never named and the other one (everything) is worse.</summary>
+    /// content the user never named and the other one (everything) is worse. It also needs an <b>admin</b>
+    /// key (FS §7, §13) — unlike <c>trash delete &lt;id&gt;</c>, which purges one named entry with <c>rw</c>.</summary>
     private static Command BuildPurge(CliContext ctx)
     {
-        var cmd = new Command("purge", "Permanently delete trash entries older than a window.");
+        var cmd = new Command("purge", "Permanently delete trash entries older than a window (admin key).");
         var olderThanOpt = new Option<string?>("--older-than") { Description = "ISO-8601 duration, e.g. P30D or PT1H." };
         var allOpt = new Option<bool>("--all") { Description = "Purge every entry, however recent." };
         cmd.Options.Add(olderThanOpt);

@@ -325,11 +325,13 @@ What the trash means in practice:
 - **Recovery is through the REST API**, not this one: `GET /v1/trash` lists what was deleted (newest first,
   with the original path and the reason — `delete` or `overwrite`), `POST /v1/trash/{id}/restore` puts it
   back, `DELETE /v1/trash/{id}` and `POST /v1/trash/purge {"olderThan":"P30D"}` get rid of it for good. On
-  the command line that is `psps trash list|restore|delete|purge`. Listing needs a `ro` key; everything else
-  needs `rw`.
-- **The only way to skip the trash** is `DELETE /v1/files?path=...&permanent=true` with an **admin** key.
-  There is no S3 spelling of it — no header, no query parameter — so a tool driving the S3 API can never
-  destroy content outright.
+  the command line that is `psps trash list|restore|delete|purge`. Listing needs a `ro` key; restoring and
+  purging one named entry need `rw`; the bulk `POST /v1/trash/purge` needs **admin**, because it destroys
+  entries the caller never named.
+- **Destroying content outright always needs an admin key.** `DELETE /v1/files?path=...&permanent=true` skips
+  the trash, and the bulk purge empties it; both are admin-only. There is no S3 spelling of either — no
+  header, no query parameter — so a tool driving the S3 API can never destroy content outright, and an `rw`
+  key cannot either.
 
 So `aws s3 rm`, `aws s3 rb --force` and `rclone sync --delete` against ps-ps are recoverable for 30 days.
 Treat them as a move to a recycle bin, and remember that the bin is not free: purge it when you need the

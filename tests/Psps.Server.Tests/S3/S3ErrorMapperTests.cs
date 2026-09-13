@@ -19,6 +19,7 @@ public sealed class S3ErrorMapperTests
         { new InvalidPathException("Control", "bad name"), 400, "InvalidArgument" },
         { new AlreadyExistsException("exists"), 409, "BucketAlreadyExists" },
         { new ConflictException("not empty"), 409, "BucketNotEmpty" },
+        { new JobConflictException("locked by job j_1"), 409, "OperationAborted" },
         { new PreconditionFailedException("no"), 412, "PreconditionFailed" },
         { new ChecksumMismatchException("bad"), 400, "BadDigest" },
         { new LengthRequiredException("need length"), 411, "MissingContentLength" },

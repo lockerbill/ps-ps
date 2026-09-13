@@ -364,17 +364,31 @@ public sealed class TrashService(
     /// this entry stands for is unreachable — in practice the partition was force-removed out from under it
     /// (FS §4.2, ADR-0019). The row is still a real trash entry (it lists, and it purges index-only), but
     /// there is nothing to restore FROM, and a live node pointing at no content would be a worse answer than
-    /// a 503. Called before the destination is touched, so a refused restore changes nothing.</summary>
+    /// a 503. Called before the destination is touched, so a refused restore changes nothing.
+    ///
+    /// <para>The partition's STATE is checked here for the same reason (FS §4.2, §7). A restore moves an
+    /// object that already exists, on the partition it is already on, and adds not one byte — so
+    /// <c>readonly</c> is no obstacle, the same reading that lets a reference copy dedup onto an
+    /// <c>active|readonly</c> partition (FS §8.1). Every other state is: <c>disabled</c> does no I/O at all,
+    /// <c>unreachable</c> cannot be asked, and <c>draining</c> is being emptied, so putting a file back on it
+    /// is the opposite of what the operator asked for. All three answer 503 <c>PartitionUnavailable</c>.</para></summary>
     private async Task<(Blob Blob, Partition Partition)> RequireReachableContentAsync(Node node, CancellationToken ct)
     {
         var blob = node.BlobId is null ? null : await blobs.GetByIdAsync(node.BlobId, ct).ConfigureAwait(false);
         var partition = blob is null ? null : await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
 
-        return blob is null || partition is null
-            ? throw new PartitionUnavailableException(
+        if (blob is null || partition is null)
+        {
+            throw new PartitionUnavailableException(
                 partition?.Name ?? "(removed)",
-                $"The content of '{node.TrashOriginalPath ?? node.Path}' is on a partition that is no longer registered; the entry can be purged but not restored.")
-            : (blob, partition);
+                $"The content of '{node.TrashOriginalPath ?? node.Path}' is on a partition that is no longer registered; the entry can be purged but not restored.");
+        }
+
+        return partition.State is PartitionState.Active or PartitionState.ReadOnly
+            ? (blob, partition)
+            : throw new PartitionUnavailableException(
+                partition.Name,
+                $"Partition '{partition.Name}' is {partition.State}, so the content of '{node.TrashOriginalPath ?? node.Path}' cannot be restored right now.");
     }
 
     private async Task<Node> RequireTrashedAsync(string trashNodeId, CancellationToken ct) =>

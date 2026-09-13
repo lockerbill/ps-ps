@@ -204,13 +204,24 @@ public sealed partial class UploadSessionService(
 
     /// <summary>FS §6.2 <c>POST /v1/uploads/{id}/complete</c>: check every part is forwarded, finish the
     /// provider session, finalise the hash state, verify the expected SHA-256, then run DS §6.1 steps 7-10
-    /// through the shared committer.</summary>
+    /// through the shared committer.
+    ///
+    /// <para>The path lock is checked HERE as well as in <see cref="BeginAsync"/> (DS §8.2). A session lives
+    /// for <c>upload.sessionTtl</c> — a day by default — so it can easily have been begun before the folder
+    /// job that now locks its subtree existed, and this is the call that actually puts a live file there. A
+    /// <c>folder-delete</c> would then hit the <c>parent_id</c> RESTRICT FK when its folder rows go; a
+    /// <c>folder-copy</c> would find something in the way at a destination path and fail identically on
+    /// every re-queue. 409 <c>JobConflict</c> is the right answer: the session stays, and the client can
+    /// complete it once the job has finished. The part writes are deliberately not checked — they forward
+    /// bytes to a provider temporary and put nothing in the locked tree.</para></summary>
     public async Task<PutOutcome> CompleteAsync(string uploadId, string? sha256, CancellationToken ct)
     {
         using var handle = await locks.AcquireAsync(uploadId, ct).ConfigureAwait(false);
 
         var row = await LoadAsync(uploadId, ct).ConfigureAwait(false);
         EnsureNotExpired(row);
+
+        await EnsureWritableAsync(VirtualPath.Parse(row.Path), ct).ConfigureAwait(false);
 
         var parts = await uploads.GetPartsAsync(uploadId, ct).ConfigureAwait(false);
         var forwarded = parts.Where(p => IsForwarded(p)).OrderBy(p => p.PartNumber).ToList();

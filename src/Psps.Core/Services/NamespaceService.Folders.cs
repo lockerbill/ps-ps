@@ -89,13 +89,21 @@ public sealed partial class NamespaceService
     /// <see cref="ConflictException"/> — which is what closes the window a check-then-act
     /// <c>DeleteAsync(recursive: true)</c> left open, where a file created between the caller's check and
     /// the delete was destroyed. It makes no provider call at all — see the note at the end of the
-    /// method.</para></summary>
+    /// method.</para>
+    ///
+    /// <para>The emptiness test is not enough on its own, which is why the path lock is taken too (DS §8.2).
+    /// A <c>folder-copy</c> into this volume has its destination folder rows but not yet a single file, and
+    /// a <c>folder-delete</c> that has trashed everything has none left — both count zero live files while
+    /// being anything but finished with the volume. The ancestor rule then refuses the <c>rb</c> while a job
+    /// holds a prefix anywhere underneath.</para></summary>
     public async Task DeleteVolumeIfNoFilesAsync(VirtualPath volume, CancellationToken ct)
     {
         if (!volume.IsVolume)
         {
             throw new InvalidPathException("NotAVolume", "Only a top-level volume can be deleted this way.");
         }
+
+        await EnsureWritableAsync(volume, ct).ConfigureAwait(false);
 
         var node = await nodes.GetLiveByPathAsync(volume, ct).ConfigureAwait(false)
             ?? throw new NotFoundException($"'{volume}' does not exist.");

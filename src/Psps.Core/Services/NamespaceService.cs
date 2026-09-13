@@ -351,8 +351,11 @@ public sealed partial class NamespaceService(
         }
         catch
         {
-            // Nothing at `to` was disturbed: its object is still there and its index rows were never
-            // purged, so the destination is exactly as it was before the copy started.
+            // Nothing is lost, but the destination is NOT where it was: for an overwrite, the block above
+            // has already put its previous content in the trash (FS §7 — in the trash before the new object
+            // is committed), so `to` is now empty and that content is recoverable as a trash entry. The
+            // temp object is the only thing to clean up; the index rows of the destination were never
+            // purged, so nothing dangles either way.
             await TempObjectCleanup.DeleteBestEffortAsync(adapter, tempPath).ConfigureAwait(false);
             throw;
         }

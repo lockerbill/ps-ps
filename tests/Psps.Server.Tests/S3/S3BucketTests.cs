@@ -2,7 +2,10 @@ using System.Net;
 using Amazon.S3;
 using Amazon.S3.Model;
 using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
 using Psps.Core.Domain;
+using Psps.Core.Jobs;
+using Psps.Core.Paths;
 using Psps.Server.Tests.Support;
 
 namespace Psps.Server.Tests.S3;
@@ -149,6 +152,46 @@ public sealed class S3BucketTests : IAsyncLifetime
         var error = await Assert.ThrowsAsync<AmazonS3Exception>(() => _s3.DeleteBucketAsync("full-one", ct));
         error.StatusCode.Should().Be(HttpStatusCode.Conflict);
         error.ErrorCode.Should().Be("BucketNotEmpty");
+    }
+
+    /// <summary>An empty bucket is not enough on its own (I-4): while a folder job holds a locked prefix
+    /// anywhere under the volume, <c>rb</c> is refused rather than deleting the bucket out from under a job
+    /// that would silently recreate it on its next folder <c>EnsureAsync</c>. The Core
+    /// <c>JobConflictException</c> reads on the S3 surface as a retryable 409 <c>OperationAborted</c>, not as
+    /// <c>BucketNotEmpty</c> — nothing is in the bucket; something is busy with it.</summary>
+    [Fact]
+    public async Task DeleteBucket_is_refused_while_a_job_locks_a_prefix_under_it()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var gate = new TaskCompletionSource();
+        var handler = new TestJobHandler(TestJobHandler.TestKind) { Body = async (_, _) => await gate.Task };
+        await using var factory = await PspsFactory.CreateAsync(o =>
+        {
+            o.UseKestrel = true;
+            o.ConfigureServices = services => services.AddSingleton<IJobHandler>(handler);
+        });
+
+        var (accessKeyId, secret) = await factory.CreateS3CredentialAsync(ApiScope.Rw);
+        using var s3 = S3TestClient.Create(factory, accessKeyId, secret);
+        await s3.PutBucketAsync("locked-bucket", ct);
+
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<JobService>().EnqueueAsync(
+                new EnqueueJob(TestJobHandler.TestKind, new { }, [], [VirtualPath.Parse("/locked-bucket/x")]),
+                ct);
+        }
+
+        try
+        {
+            var error = await Assert.ThrowsAsync<AmazonS3Exception>(() => s3.DeleteBucketAsync("locked-bucket", ct));
+            error.StatusCode.Should().Be(HttpStatusCode.Conflict);
+            error.ErrorCode.Should().Be("OperationAborted");
+        }
+        finally
+        {
+            gate.SetResult();
+        }
     }
 
     /// <summary>"Empty" is measured in objects, not in nodes (FS §14.1). A client that uploads

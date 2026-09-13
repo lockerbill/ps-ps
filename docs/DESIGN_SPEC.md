@@ -420,9 +420,15 @@ Implements FS §5.4 exactly. `PartitionSnapshot` is an immutable copy (id, name,
 Create folder (mkdir -p in one tx), move (file: index tx + adapter move, compensating index rollback if the adapter fails; folder: see below), copy, delete, list, stat. Every operation is written so that it is safe to re-run (idempotent) because jobs may be retried.
 
 **Path locks.** `EnsureFolderAsync`, `MoveAsync` (both ends), `CopyAsync` (destination), `DeleteAsync`,
-`UploadService.PutAsync` and `UploadSessionService.BeginAsync` each start with one
+`DeleteVolumeIfNoFilesAsync` (the volume, i.e. S3 `DeleteBucket`), `UploadService.PutAsync`,
+`UploadSessionService.BeginAsync` and `UploadSessionService.CompleteAsync` each start with one
 `JobService.EnsureNotLockedAsync(path)` call, before any read, adapter call or transaction, so a refused write
-changes nothing. A queued or running job's locked prefix refuses a write **at or under** it and a write to any
+changes nothing. A resumable session is checked at both ends because `upload.sessionTtl` is a day: a session
+begun long before a folder job existed must not land a live file inside the subtree that job is deleting or
+copying into. The part writes are not checked — they forward bytes to a provider temporary and put nothing in
+the locked tree. `DeleteVolumeIfNoFilesAsync` needs the check even though it counts live files first: a
+`folder-copy` that has created its destination folder rows, and a `folder-delete` that has trashed everything
+but not yet removed its folder rows, both count zero. A queued or running job's locked prefix refuses a write **at or under** it and a write to any
 of its **ancestors** — while `/a/b` is locked, `rm -r /a` is refused too, because it would delete the subtree
 the job is working in. Reads, listings and stat are never blocked (FS §3.3). One exception to the ancestor
 rule: `EnsureFolderAsync` on a folder that **already exists** writes no row and so is not checked at all —

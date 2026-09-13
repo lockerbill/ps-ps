@@ -8,9 +8,13 @@ using Psps.Server.Hosting;
 namespace Psps.Server.Api.Rest;
 
 /// <summary><c>/v1/trash</c> (FS §7, §13): list what was deleted or overwritten, put it back, or get rid of
-/// it for good. Listing is a read (<c>ro</c>); restoring and purging change stored content, so they need
-/// <c>rw</c> — the same scope the delete that filled the trash needed. Only the <c>permanent=true</c> flag on
-/// <c>DELETE /v1/files</c> asks for <c>admin</c>, because that one skips the trash entirely.</summary>
+/// it for good. Listing is a read (<c>ro</c>); restoring and purging ONE NAMED entry change stored content,
+/// so they need <c>rw</c> — the same scope the delete that filled the trash needed.
+///
+/// <para>The BULK purge needs <c>admin</c>, alongside the <c>permanent=true</c> flag on
+/// <c>DELETE /v1/files</c>. It is unbounded, irreversible and destroys entries the caller never named: an
+/// <c>rw</c> key that could call it would be able to delete a file and then empty the whole trash behind it,
+/// which is strictly more destructive than the single operation the admin gate exists to protect.</para></summary>
 public static class TrashEndpoints
 {
     private const int DefaultLimit = 100;
@@ -23,7 +27,7 @@ public static class TrashEndpoints
         var group = app.MapGroup("/v1/trash").WithTags("trash");
 
         group.MapGet("/", ListAsync).RequireAuthorization(ScopePolicies.ReadOnly).WithName("ListTrash");
-        group.MapPost("/purge", PurgeAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithJsonBodySizeLimit().WithName("PurgeTrash");
+        group.MapPost("/purge", PurgeAsync).RequireAuthorization(ScopePolicies.Admin).WithJsonBodySizeLimit().WithName("PurgeTrash");
         group.MapPost("/{id}/restore", RestoreAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithJsonBodySizeLimit().WithName("RestoreTrashEntry");
         group.MapDelete("/{id}", DeleteAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithName("PurgeTrashEntry");
 

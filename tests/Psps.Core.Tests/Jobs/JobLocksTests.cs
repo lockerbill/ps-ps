@@ -230,6 +230,64 @@ public sealed class JobLocksTests
         outcome.Node.Node.Path.Should().Be("/photos/new.txt");
     }
 
+    /// <summary>I-1. A resumable session's TTL is 24 h, so a session can easily have been begun before the
+    /// folder job that now locks its subtree exists. Completing it would land a live file inside a subtree
+    /// the job is deleting (a RESTRICT FK failure when the folder rows go) or copying into (an
+    /// <c>AlreadyExists</c> that repeats on every re-queue), so the lock is checked at COMPLETE as well as
+    /// at BEGIN. The part writes are deliberately NOT checked: they forward bytes to a provider temp object
+    /// and touch nothing in the locked tree.</summary>
+    [Fact]
+    public async Task CompleteAsync_of_a_session_begun_before_the_lock_waits_for_the_job()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/photos/a.txt", "a"u8.ToArray());
+
+        var request = new BeginUploadRequest(
+            VirtualPath.Parse("/photos/new.bin"), 3, null, null, null, null, Overwrite: true, "k_test", "rest");
+        var begun = await harness.Sessions.BeginAsync(request, ct);
+
+        var job = await harness.Jobs.EnqueueAsync(
+            new EnqueueJob(JobKinds.FolderDelete, new { }, [], [VirtualPath.Parse(Locked)]),
+            ct);
+
+        using (var part = new MemoryStream("abc"u8.ToArray()))
+        {
+            var written = await harness.Sessions.WritePartAsync(begun.UploadId, 1, part, 3, ct);
+            written.BytesReceived.Should().Be(3);
+        }
+
+        var act = () => harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+        await act.Should().ThrowAsync<JobConflictException>();
+
+        await harness.Jobs.CancelAsync(job.Id, ct);
+
+        var outcome = await harness.Sessions.CompleteAsync(begun.UploadId, null, ct);
+        outcome.Node.Node.Path.Should().Be("/photos/new.bin");
+    }
+
+    /// <summary>I-4. <c>DeleteVolumeIfNoFilesAsync</c> (S3 <c>DeleteBucket</c>) counts live FILES, and a
+    /// <c>folder-copy</c> that has created its destination folder rows but not yet copied a file has none —
+    /// so without the lock check the bucket would be deleted underneath the job, which would then silently
+    /// recreate it on its next <c>EnsureAsync</c>.</summary>
+    [Fact]
+    public async Task DeleteVolumeIfNoFilesAsync_is_refused_while_a_job_locks_something_under_the_volume()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/x"), ct);
+
+        await harness.Jobs.EnqueueAsync(
+            new EnqueueJob(JobKinds.FolderCopy, new { }, [], [VirtualPath.Parse("/vol/x")]),
+            ct);
+
+        var act = () => harness.Namespace.DeleteVolumeIfNoFilesAsync(VirtualPath.Parse("/vol"), ct);
+
+        await act.Should().ThrowAsync<JobConflictException>();
+    }
+
     [Fact]
     public async Task Another_jobs_lock_still_refuses_the_running_job()
     {

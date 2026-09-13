@@ -178,6 +178,110 @@ public sealed class NamespaceServiceTrashTests
         stat.Blob!.ProviderRef.Should().Be("vol/other/place/b.txt");
     }
 
+    /// <summary>I-2. A restore MOVES an object that already exists and adds not one byte to the partition, so
+    /// read-only is no obstacle — the same reading that lets a reference copy dedup onto an `active|readonly`
+    /// partition (FS §8.1).</summary>
+    [Fact]
+    public async Task RestoreAsync_is_allowed_onto_a_read_only_partition()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+
+        var uploaded = await TestSupport.UploadAsync(harness, "/vol/a.txt", "content"u8.ToArray());
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.txt"), recursive: false, permanent: false, ct);
+        harness.Index.Partitions[partition.Id].State = PartitionState.ReadOnly;
+
+        var restored = await harness.Trash.RestoreAsync(new RestoreRequest(uploaded.Node.Node.Id), ct);
+
+        restored.Node.Path.Should().Be("/vol/a.txt");
+        restored.Node.State.Should().Be(NodeState.Live);
+        adapter.Objects["vol/a.txt"].Should().Equal("content"u8.ToArray());
+    }
+
+    /// <summary>I-2, the other half: a disabled partition does no I/O at all (FS §4.2), so a restore onto it
+    /// is refused BEFORE the destination is touched rather than attempted and half-done.</summary>
+    [Theory]
+    [InlineData(PartitionState.Disabled)]
+    [InlineData(PartitionState.Unreachable)]
+    [InlineData(PartitionState.Draining)]
+    public async Task RestoreAsync_refuses_a_partition_that_is_not_active_or_read_only(PartitionState state)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+
+        var uploaded = await TestSupport.UploadAsync(harness, "/vol/a.txt", "content"u8.ToArray());
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.txt"), recursive: false, permanent: false, ct);
+        harness.Index.Partitions[partition.Id].State = state;
+        adapter.Calls.Clear();
+
+        var act = () => harness.Trash.RestoreAsync(new RestoreRequest(uploaded.Node.Node.Id), ct);
+
+        await act.Should().ThrowAsync<PartitionUnavailableException>();
+
+        // Nothing was touched: the entry is still in the trash and its object is still in the slot.
+        harness.Index.Nodes[uploaded.Node.Node.Id].State.Should().Be(NodeState.Trashed);
+        adapter.Objects.Should().ContainKey($".psps-trash/{uploaded.Node.Node.Id}/a.txt");
+        adapter.Calls.Should().BeEmpty();
+    }
+
+    /// <summary>A restore onto a path an existing FOLDER occupies is a `Conflict` whether or not `overwrite`
+    /// is set: overwriting a folder with a file is not an overwrite, it is a different operation.</summary>
+    [Fact]
+    public async Task RestoreAsync_onto_an_existing_folder_path_is_a_conflict_even_with_overwrite()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+
+        var uploaded = await TestSupport.UploadAsync(harness, "/vol/a.txt", "content"u8.ToArray());
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.txt"), recursive: false, permanent: false, ct);
+        await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/folder"), ct);
+
+        var target = VirtualPath.Parse("/vol/folder");
+
+        var plain = () => harness.Trash.RestoreAsync(new RestoreRequest(uploaded.Node.Node.Id, target), ct);
+        (await plain.Should().ThrowAsync<ConflictException>()).WithMessage("*existing folder*");
+
+        var overwriting = () => harness.Trash.RestoreAsync(
+            new RestoreRequest(uploaded.Node.Node.Id, target, Overwrite: true), ct);
+        (await overwriting.Should().ThrowAsync<ConflictException>()).WithMessage("*existing folder*");
+
+        harness.Index.Nodes[uploaded.Node.Node.Id].State.Should().Be(NodeState.Trashed);
+    }
+
+    /// <summary>A restore never re-places a file: the object comes back out of the trash slot it is already
+    /// in, on the partition it is already on, whatever the placement rules would say about the destination
+    /// path today. So a second partition added in the meantime gains nothing, and neither partition's
+    /// `used_bytes` moves — trashed bytes already counted (FS §7).</summary>
+    [Fact]
+    public async Task RestoreAsync_leaves_the_object_on_its_own_partition()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new ServiceTestHarness(new FakeAdapterFactory(), new FakeAdapterFactory("fake-2"));
+        var first = harness.AddPartition("p1");
+        var uploaded = await TestSupport.UploadAsync(harness, "/vol/a.txt", "content"u8.ToArray());
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a.txt"), recursive: false, permanent: false, ct);
+
+        var second = harness.AddPartition("p2", provider: "fake-2");
+        var secondAdapter = harness.AdapterFor(second);
+        var usedOnFirst = harness.Index.Partitions[first.Id].UsedBytes;
+
+        var restored = await harness.Trash.RestoreAsync(
+            new RestoreRequest(uploaded.Node.Node.Id, VirtualPath.Parse("/vol/elsewhere/b.txt")), ct);
+
+        restored.Partition!.Id.Should().Be(first.Id);
+        restored.Blob!.PartitionId.Should().Be(first.Id);
+        harness.AdapterFor(first).Objects["vol/elsewhere/b.txt"].Should().Equal("content"u8.ToArray());
+        secondAdapter.Objects.Should().BeEmpty();
+
+        harness.Index.Partitions[first.Id].UsedBytes.Should().Be(usedOnFirst);
+        harness.Index.Partitions[second.Id].UsedBytes.Should().Be(0);
+    }
+
     [Fact]
     public async Task RestoreAsync_refuses_while_a_job_locks_the_destination()
     {

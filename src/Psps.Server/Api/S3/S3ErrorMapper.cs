@@ -36,6 +36,12 @@ public static class S3ErrorMapper
             InvalidPathException e => new S3Exception(400, PathCode(e, resource), e.Message, resource),
 
             AlreadyExistsException e => new S3Exception(409, "BucketAlreadyExists", e.Message, resource),
+
+            // A folder job holds a lock at, under or above this path (FS §3.3). OperationAborted is S3's own
+            // "a conflicting conditional operation is in progress; try again" — which is exactly the shape of
+            // this, and is retryable in a way BucketNotEmpty is not. The message names the job.
+            JobConflictException e => new S3Exception(409, "OperationAborted", e.Message, resource),
+
             ConflictException e => new S3Exception(409, "BucketNotEmpty", e.Message, resource),
             PreconditionFailedException e => new S3Exception(412, "PreconditionFailed", e.Message, resource),
             ChecksumMismatchException e => new S3Exception(400, "BadDigest", e.Message, resource),

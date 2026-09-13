@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
 using Psps.Core.Domain;
+using Psps.Server.Api.Json;
 using Psps.Server.Tests.Support;
 
 namespace Psps.Server.Tests.Api;
@@ -260,7 +261,10 @@ public sealed class TrashEndpointsTests : IAsyncLifetime
 
         (await EntriesUnderAsync(client, "/vol/trash-bulk/", ct)).Should().HaveCount(2);
 
-        using var response = await client.PostAsJsonAsync("/v1/trash/purge", new { olderThan = "PT0S" }, ct);
+        // The bulk purge is admin-only (FS §7, §13); the scope boundary itself is asserted in
+        // Bulk_purge_needs_admin_while_purging_one_named_entry_stays_rw.
+        using var admin = _factory.CreateClient();
+        using var response = await admin.PostAsJsonAsync("/v1/trash/purge", new { olderThan = "PT0S" }, ct);
         response.StatusCode.Should().Be(HttpStatusCode.OK);
         (await response.JsonAsync(ct)).GetProperty("purged").GetInt32().Should().BeGreaterThanOrEqualTo(2);
 
@@ -275,7 +279,8 @@ public sealed class TrashEndpointsTests : IAsyncLifetime
         await PutAsync(client, "/vol/trash-window/a.txt", TestData.RandomBytes(32, seed: 612), ct);
         using (await client.DeleteAsync("/v1/files?path=" + Uri.EscapeDataString("/vol/trash-window/a.txt"), ct)) { }
 
-        using var response = await client.PostAsJsonAsync("/v1/trash/purge", new { olderThan = "P30D" }, ct);
+        using var admin = _factory.CreateClient();
+        using var response = await admin.PostAsJsonAsync("/v1/trash/purge", new { olderThan = "P30D" }, ct);
         response.StatusCode.Should().Be(HttpStatusCode.OK);
         (await response.JsonAsync(ct)).GetProperty("purged").GetInt32().Should().Be(0);
 
@@ -293,7 +298,7 @@ public sealed class TrashEndpointsTests : IAsyncLifetime
     public async Task Bulk_purge_rejects_an_olderThan_that_is_not_a_positive_duration(string olderThan)
     {
         var ct = TestContext.Current.CancellationToken;
-        using var client = await RwClientAsync();
+        using var client = _factory.CreateClient();
 
         using var response = await client.PostAsJsonAsync("/v1/trash/purge", new { olderThan }, ct);
 
@@ -336,6 +341,41 @@ public sealed class TrashEndpointsTests : IAsyncLifetime
         File.Exists(Path.Combine(ProviderRoot, "vol", "trash-permanent", "a.txt")).Should().BeFalse();
     }
 
+    /// <summary>I-2 over HTTP: a restore onto a partition that is not `active|readonly` is a 503
+    /// `PartitionUnavailable`, refused before the destination is touched (FS §4.2).</summary>
+    [Fact]
+    public async Task Restoring_onto_a_disabled_partition_is_503()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var client = await RwClientAsync();
+        await PutAsync(client, "/vol/trash-disabled/a.txt", TestData.RandomBytes(48, seed: 617), ct);
+        using (await client.DeleteAsync("/v1/files?path=" + Uri.EscapeDataString("/vol/trash-disabled/a.txt"), ct)) { }
+        var id = (await EntriesUnderAsync(client, "/vol/trash-disabled/", ct)).Single().GetProperty("id").GetString()!;
+
+        using var admin = _factory.CreateClient();
+        try
+        {
+            using var disabled = await admin.PatchAsJsonAsync(
+                "/v1/partitions/local-1", new { state = "disabled" }, PspsJsonOptions.Web, ct);
+            disabled.IsSuccessStatusCode.Should().BeTrue();
+
+            using var refused = await client.PostAsJsonAsync($"/v1/trash/{id}/restore", new { }, ct);
+            refused.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+            (await refused.JsonAsync(ct)).GetProperty("error").GetProperty("code").GetString()
+                .Should().Be("PartitionUnavailable");
+        }
+        finally
+        {
+            using var back = await admin.PatchAsJsonAsync(
+                "/v1/partitions/local-1", new { state = "active" }, PspsJsonOptions.Web, ct);
+            back.IsSuccessStatusCode.Should().BeTrue();
+        }
+
+        // Still in the trash, and restorable again now the partition is back.
+        using var restored = await client.PostAsJsonAsync($"/v1/trash/{id}/restore", new { }, ct);
+        restored.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
     [Fact]
     public async Task A_read_only_key_may_list_the_trash_but_not_change_it()
     {
@@ -360,6 +400,46 @@ public sealed class TrashEndpointsTests : IAsyncLifetime
         purge.StatusCode.Should().Be(HttpStatusCode.Forbidden);
 
         (await EntriesUnderAsync(rw, "/vol/trash-ro/", ct)).Should().HaveCount(1);
+    }
+
+    /// <summary>I-3. The bulk purge destroys every entry older than a window, including ones the caller never
+    /// named, so it is gated like `permanent=true` rather than like the `rw` delete that filled the trash.
+    /// Purging ONE named entry stays `rw`: it is the exact mirror of that delete.</summary>
+    [Fact]
+    public async Task Bulk_purge_needs_admin_while_purging_one_named_entry_stays_rw()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var rw = await RwClientAsync();
+        await PutAsync(rw, "/vol/trash-purge-scope/a.txt", TestData.RandomBytes(32, seed: 618), ct);
+        await PutAsync(rw, "/vol/trash-purge-scope/b.txt", TestData.RandomBytes(32, seed: 619), ct);
+        using (await rw.DeleteAsync("/v1/files?path=" + Uri.EscapeDataString("/vol/trash-purge-scope/a.txt"), ct)) { }
+        using (await rw.DeleteAsync("/v1/files?path=" + Uri.EscapeDataString("/vol/trash-purge-scope/b.txt"), ct)) { }
+
+        var entries = await EntriesUnderAsync(rw, "/vol/trash-purge-scope/", ct);
+        entries.Should().HaveCount(2);
+
+        using (var refused = await rw.PostAsJsonAsync("/v1/trash/purge", new { olderThan = "PT0S" }, ct))
+        {
+            refused.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await refused.JsonAsync(ct)).GetProperty("error").GetProperty("code").GetString().Should().Be("Forbidden");
+        }
+
+        (await EntriesUnderAsync(rw, "/vol/trash-purge-scope/", ct)).Should().HaveCount(2, "the refused purge destroyed nothing");
+
+        var first = entries[0].GetProperty("id").GetString()!;
+        using (var deletedOne = await rw.DeleteAsync($"/v1/trash/{first}", ct))
+        {
+            deletedOne.StatusCode.Should().Be(HttpStatusCode.NoContent);
+        }
+
+        using var admin = _factory.CreateClient();
+        using (var purged = await admin.PostAsJsonAsync("/v1/trash/purge", new { olderThan = "PT0S" }, ct))
+        {
+            purged.StatusCode.Should().Be(HttpStatusCode.OK);
+            (await purged.JsonAsync(ct)).GetProperty("purged").GetInt32().Should().BeGreaterThanOrEqualTo(1);
+        }
+
+        (await EntriesUnderAsync(rw, "/vol/trash-purge-scope/", ct)).Should().BeEmpty();
     }
 
     [Fact]
