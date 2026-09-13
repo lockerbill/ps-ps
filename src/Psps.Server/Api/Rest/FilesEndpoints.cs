@@ -3,6 +3,7 @@ using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
+using Psps.Core.Jobs;
 using Psps.Core.Paths;
 using Psps.Core.Services;
 using Psps.Server.Hosting;
@@ -250,7 +251,7 @@ public static class FilesEndpoints
 
     private static async Task<IResult> ExecuteMoveOrCopyAsync(
         MoveCopyRequest? body,
-        Func<VirtualPath, VirtualPath, bool, CancellationToken, Task<NodeInfo>> operation,
+        Func<VirtualPath, VirtualPath, bool, CancellationToken, Task<MoveOutcome>> operation,
         CancellationToken ct)
     {
         if (body is null || string.IsNullOrEmpty(body.From) || string.IsNullOrEmpty(body.To))
@@ -260,8 +261,9 @@ public static class FilesEndpoints
 
         var from = VirtualPath.Parse(body.From);
         var to = VirtualPath.Parse(body.To);
-        var info = await operation(from, to, body.Overwrite ?? false, ct).ConfigureAwait(false);
-        return Results.Ok(NodeJson.From(info));
+        var outcome = await operation(from, to, body.Overwrite ?? false, ct).ConfigureAwait(false);
+
+        return outcome.Job is not null ? Accepted(outcome.Job) : Results.Ok(NodeJson.From(outcome.Node!));
     }
 
     private static async Task<IResult> DeleteAsync(HttpContext http, string? path, bool? recursive, bool? permanent, NamespaceService namespaceService, CancellationToken ct)
@@ -273,9 +275,15 @@ public static class FilesEndpoints
             return ScopeGuards.Forbidden(http, "admin");
         }
 
-        await namespaceService.DeleteAsync(vp, recursive ?? false, permanent == true, ct).ConfigureAwait(false);
-        return Results.NoContent();
+        var outcome = await namespaceService.DeleteAsync(vp, recursive ?? false, permanent == true, ct).ConfigureAwait(false);
+        return outcome.Job is not null ? Accepted(outcome.Job) : Results.NoContent();
     }
+
+    /// <summary>FS §3.3: a folder operation over a subtree that holds files is a job, and the API says so with
+    /// <c>202</c> plus the job row — the same shape <c>GET /v1/jobs/{id}</c> serves, so a client can poll the
+    /// <c>Location</c> it is handed without parsing anything new.</summary>
+    private static IResult Accepted(Job job) =>
+        Results.Accepted($"/v1/jobs/{job.Id}", JobsEndpoints.ToJson(job));
 
     private static string? NonEmpty(string? value) => string.IsNullOrEmpty(value) ? null : value;
 

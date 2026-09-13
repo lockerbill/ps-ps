@@ -232,7 +232,11 @@ public sealed class ObjectHandlers(
         {
             try
             {
-                result = await names.CopyAsync(from, to, overwrite: true, ctx.Ct).ConfigureAwait(false);
+                // An S3 key always names an object, never a folder, so this copy is always the synchronous
+                // single-file one — `CopyObject` can never become a folder-copy job.
+                var copied = await names.CopyAsync(from, to, overwrite: true, ctx.Ct).ConfigureAwait(false);
+                result = copied.Node
+                    ?? throw new S3Exception(409, "InvalidRequest", $"'{from}' is not an object.", ctx.Resource);
             }
             catch (ConflictException ex)
             {

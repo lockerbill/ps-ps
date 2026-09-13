@@ -253,11 +253,15 @@ public sealed class PspsClient(HttpClient http)
         }
     }
 
-    public Task<NodeModel> MoveAsync(string from, string to, bool overwrite, CancellationToken ct) =>
-        SendJsonAsync<NodeModel>(HttpMethod.Post, "v1/files/move", new { from, to, overwrite }, ct);
+    /// <summary>Moves a file or a folder. A folder move over a subtree that holds files is a JOB (FS §3.3):
+    /// the server answers <c>202</c> and the result carries <c>Job</c> instead of <c>Node</c>, which the
+    /// caller follows with <see cref="WaitForJobAsync"/> or <see cref="WatchJobAsync"/>.</summary>
+    public Task<NodeOrJobModel> MoveAsync(string from, string to, bool overwrite, CancellationToken ct) =>
+        SendNodeOrJobAsync("v1/files/move", new { from, to, overwrite }, ct);
 
-    public Task<NodeModel> CopyAsync(string from, string to, bool overwrite, CancellationToken ct) =>
-        SendJsonAsync<NodeModel>(HttpMethod.Post, "v1/files/copy", new { from, to, overwrite }, ct);
+    /// <inheritdoc cref="MoveAsync"/>
+    public Task<NodeOrJobModel> CopyAsync(string from, string to, bool overwrite, CancellationToken ct) =>
+        SendNodeOrJobAsync("v1/files/copy", new { from, to, overwrite }, ct);
 
     /// <summary>Creates a node at <paramref name="path"/> referencing content the server already stores
     /// (FS §8.1) — no bytes are transferred. Throws <c>PspsApiException</c> with code <c>BlobNotFound</c>
@@ -301,7 +305,10 @@ public sealed class PspsClient(HttpClient http)
         return (node, response.StatusCode == HttpStatusCode.Created);
     }
 
-    public async Task DeleteAsync(string path, bool recursive, bool permanent, CancellationToken ct)
+    /// <summary>Deletes a file or a folder. A recursive folder delete over a subtree that holds files is a JOB
+    /// (FS §3.3) and comes back as <c>202</c> with <c>Job</c> set; everything else is <c>204</c>, whose result
+    /// carries neither a node nor a job.</summary>
+    public async Task<NodeOrJobModel> DeleteAsync(string path, bool recursive, bool permanent, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(path);
 
@@ -311,6 +318,10 @@ public sealed class PspsClient(HttpClient http)
         {
             await ThrowApiExceptionAsync(response, ct).ConfigureAwait(false);
         }
+
+        return response.StatusCode == HttpStatusCode.Accepted
+            ? new NodeOrJobModel(null, await ReadJsonAsync<JobModel>(response, ct).ConfigureAwait(false))
+            : new NodeOrJobModel(null, null);
     }
 
     public Task<IReadOnlyList<PartitionModel>> ListPartitionsAsync(CancellationToken ct) =>
@@ -613,6 +624,26 @@ public sealed class PspsClient(HttpClient http)
 
             await Task.Delay(pollInterval, ct).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>One request whose answer is either a node (<c>200</c>) or a job (<c>202</c>) — the shape every
+    /// folder-capable operation has since M6.</summary>
+    private async Task<NodeOrJobModel> SendNodeOrJobAsync(string uri, object body, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, uri)
+        {
+            Content = JsonContent.Create(body, options: ClientJson.Options),
+        };
+
+        using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            await ThrowApiExceptionAsync(response, ct).ConfigureAwait(false);
+        }
+
+        return response.StatusCode == HttpStatusCode.Accepted
+            ? new NodeOrJobModel(null, await ReadJsonAsync<JobModel>(response, ct).ConfigureAwait(false))
+            : new NodeOrJobModel(await ReadJsonAsync<NodeModel>(response, ct).ConfigureAwait(false), null);
     }
 
     private async Task<T> SendJsonAsync<T>(HttpMethod method, string uri, object? body, CancellationToken ct)
