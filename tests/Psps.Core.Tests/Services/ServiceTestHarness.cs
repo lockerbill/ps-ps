@@ -126,8 +126,8 @@ internal sealed class ServiceTestHarness : IDisposable
         // The M6 folder handlers are part of the harness rather than something each test wires up: they are
         // what NamespaceService's move/copy/delete now enqueue, so a test that calls those and drives the
         // dispatcher should get the real work done without knowing the handler types exist.
-        Handlers.Add(new FolderDeleteJob(Namespace, Index, NullLogger<FolderDeleteJob>.Instance));
-        Handlers.Add(new FolderMoveJob(Namespace, Index, Index, Index, Registry, NullLogger<FolderMoveJob>.Instance));
+        Handlers.Add(new FolderDeleteJob(Namespace, Index, Index, NullLogger<FolderDeleteJob>.Instance));
+        Handlers.Add(new FolderMoveJob(Namespace, Index, Index, Index, Registry, Index, NullLogger<FolderMoveJob>.Instance));
         Handlers.Add(new FolderCopyJob(Namespace, Index, Index, Index, NullLogger<FolderCopyJob>.Instance));
     }
 

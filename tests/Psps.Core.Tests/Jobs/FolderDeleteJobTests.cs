@@ -310,11 +310,33 @@ public sealed class FolderDeleteJobTests
         harness.Index.Partitions[firstPartition.Id].UsedBytes.Should().Be(0);
     }
 
+    /// <summary>I-7. A job gets ONE scope, and therefore one DbContext, for its whole run. `DbSet.Update`
+    /// leaves the entity tracked, so without this the tracker would grow by a Node (and a Blob) per file and
+    /// every later write would scan the lot — per-file cost growing with how far in the job is, total cost
+    /// quadratic. The handler clears it at every checkpoint, which is the one moment it holds nothing it
+    /// still needs: the loop re-reads each row it touches.</summary>
+    [Fact]
+    public async Task The_tracker_is_reset_at_every_checkpoint()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _, out _, out _, out _);
+        await SeedAsync(harness, FileCount);
+
+        var job = await EnqueueAndRunAsync(harness, permanent: false, ct);
+
+        job.Status.Should().Be(JobStatus.Succeeded, job.Error);
+
+        // The marker checkpoint a first attempt writes, plus one per hundred files. The final checkpoint
+        // needs no reset: the scope is about to go.
+        const int expected = 1 + (FileCount / FolderDeleteJob.CheckpointEvery);
+        harness.Index.ResetTrackingCalls.Should().Be(expected);
+    }
+
     [Fact]
     public async Task The_handler_answers_to_the_folder_delete_kind()
     {
         using var harness = NewHarness(out _, out _, out _, out _);
-        new FolderDeleteJob(harness.Namespace, harness.Index, Microsoft.Extensions.Logging.Abstractions.NullLogger<FolderDeleteJob>.Instance)
+        new FolderDeleteJob(harness.Namespace, harness.Index, harness.Index, Microsoft.Extensions.Logging.Abstractions.NullLogger<FolderDeleteJob>.Instance)
             .Kind.Should().Be(JobKinds.FolderDelete);
     }
 

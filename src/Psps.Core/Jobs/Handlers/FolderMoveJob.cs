@@ -37,6 +37,7 @@ public sealed class FolderMoveJob(
     IBlobRepository blobs,
     IPartitionRepository partitions,
     IAdapterRegistry adapters,
+    IUnitOfWork uow,
     ILogger<FolderMoveJob> log) : IJobHandler
 {
     public string Kind => JobKinds.FolderMove;
@@ -77,6 +78,7 @@ public sealed class FolderMoveJob(
                 new FolderJobCheckpoint(null, 0, 0, total),
                 new JobProgress(0, total, 0, bytesTotal, null),
                 ct).ConfigureAwait(false);
+            uow.ResetTracking();
         }
 
         await foreach (var file in nodes.StreamLiveFilesUnderAsync(to, lastPath, ct).ConfigureAwait(false))
@@ -107,6 +109,11 @@ public sealed class FolderMoveJob(
                     new FolderJobCheckpoint(lastPath, done, bytesDone, total),
                     new JobProgress(done, total, bytesDone, bytesTotal, lastPath),
                     ct).ConfigureAwait(false);
+
+                // See FolderDeleteJob: one scope for the whole job means the change tracker would otherwise
+                // grow by a Node and a Blob per file, and every later write would scan them. Each file is
+                // re-read from the repository, so nothing tracked is needed across this point.
+                uow.ResetTracking();
                 sinceCheckpoint = 0;
             }
         }

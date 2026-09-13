@@ -19,6 +19,7 @@ namespace Psps.Core.Jobs.Handlers;
 public sealed class FolderDeleteJob(
     NamespaceService names,
     INodeRepository nodes,
+    IUnitOfWork uow,
     ILogger<FolderDeleteJob> log) : IJobHandler
 {
     /// <summary>Files between checkpoints. One row write per 100 files is cheap; the price of a crash is at
@@ -73,6 +74,7 @@ public sealed class FolderDeleteJob(
                 new FolderJobCheckpoint(null, done, bytesDone, total),
                 new JobProgress(done, total, bytesDone, bytesTotal, null),
                 ct).ConfigureAwait(false);
+            uow.ResetTracking();
         }
 
         // No `afterPath`: trashing (or permanently removing) a file takes it out of the live set, so the live
@@ -97,6 +99,12 @@ public sealed class FolderDeleteJob(
                     new FolderJobCheckpoint(lastPath, done, bytesDone, total),
                     new JobProgress(done, total, bytesDone, bytesTotal, lastPath),
                     ct).ConfigureAwait(false);
+
+                // One scope, and therefore one DbContext, lives for the whole run of a job. Every row this
+                // batch updated is still tracked, and each later write would scan all of them — so the cost
+                // of a file would grow with how far into the subtree the job is. Nothing tracked is needed
+                // across this point: the loop re-reads each row it touches.
+                uow.ResetTracking();
                 sinceCheckpoint = 0;
             }
         }

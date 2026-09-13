@@ -347,6 +347,11 @@ public sealed class TrashService(
                 }
             }
 
+            // One page done: a `trash-purge` runs on one scope like any other job, so the entities this page
+            // touched are forgotten before the next page is read (DS §8.2). Outside every transaction, and
+            // nothing tracked is needed across a page — the next page is a fresh query.
+            uow.ResetTracking();
+
             // Every entry in this page refused: re-reading it would hand back the same rows for ever.
             if (purged == before)
             {

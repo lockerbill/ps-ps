@@ -39,6 +39,8 @@ internal sealed class UnitOfWork(PspsDbContext db) : IUnitOfWork
         }
     }
 
+    public void ResetTracking() => db.ChangeTracker.Clear();
+
     public async Task RunInTransactionAsync(Func<CancellationToken, Task> work, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(work);

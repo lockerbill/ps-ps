@@ -517,6 +517,13 @@ public sealed partial class InMemoryIndex :
 
     // ---------------------------------------------------------------- IUnitOfWork
 
+    /// <summary>How many times <see cref="IUnitOfWork.ResetTracking"/> has been called. The fake tracks
+    /// nothing, so there is nothing to clear — but a long-running handler is supposed to call it at every
+    /// checkpoint, and this is what lets a test say so.</summary>
+    public int ResetTrackingCalls { get; private set; }
+
+    public void ResetTracking() => ResetTrackingCalls++;
+
     public Task<T> RunInTransactionAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken ct)
     {
         var injected = TakeInjectedTransactionFailure();

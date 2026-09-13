@@ -239,7 +239,7 @@ public sealed class FolderMoveJobTests
     {
         using var harness = NewHarness(out _, out _);
         new FolderMoveJob(
-            harness.Namespace, harness.Index, harness.Index, harness.Index, harness.Registry,
+            harness.Namespace, harness.Index, harness.Index, harness.Index, harness.Registry, harness.Index,
             NullLogger<FolderMoveJob>.Instance).Kind.Should().Be(JobKinds.FolderMove);
     }
 

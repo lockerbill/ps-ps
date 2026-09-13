@@ -67,6 +67,7 @@ public sealed class FolderCopyJob(
                 new FolderJobCheckpoint(null, 0, 0, total),
                 new JobProgress(0, total, 0, bytesTotal, null),
                 ct).ConfigureAwait(false);
+            uow.ResetTracking();
         }
 
         await foreach (var file in nodes.StreamLiveFilesUnderAsync(from, lastPath, ct).ConfigureAwait(false))
@@ -95,6 +96,10 @@ public sealed class FolderCopyJob(
                     new FolderJobCheckpoint(lastPath, done, bytesDone, total),
                     new JobProgress(done, total, bytesDone, bytesTotal, lastPath),
                     ct).ConfigureAwait(false);
+
+                // See FolderDeleteJob: one scope for the whole job, so the tracker is cleared at every
+                // checkpoint. The copy re-reads every row it touches on the next pass of the loop.
+                uow.ResetTracking();
                 sinceCheckpoint = 0;
             }
         }
