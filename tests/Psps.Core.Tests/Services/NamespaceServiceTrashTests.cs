@@ -23,7 +23,7 @@ public sealed class NamespaceServiceTrashTests
         var destination = await TestSupport.UploadAsync(harness, "/vol/a", "aaaaa"u8.ToArray());
         adapter.Calls.Clear();
 
-        await harness.Namespace.MoveAsync(VirtualPath.Parse("/vol/b"), VirtualPath.Parse("/vol/a"), overwrite: true, ct);
+        await harness.Namespace.MoveNodeAsync(VirtualPath.Parse("/vol/b"), VirtualPath.Parse("/vol/a"), overwrite: true, ct);
 
         var slot = $".psps-trash/{destination.Node.Node.Id}/a";
         var trashIndex = adapter.Calls.IndexOf($"move vol/a -> {slot}");
@@ -52,7 +52,7 @@ public sealed class NamespaceServiceTrashTests
         await TestSupport.UploadAsync(harness, "/vol/source", "source"u8.ToArray());
         adapter.Calls.Clear();
 
-        await harness.Namespace.MoveAsync(VirtualPath.Parse("/vol/source"), VirtualPath.Parse("/vol/zz"), overwrite: true, ct);
+        await harness.Namespace.MoveNodeAsync(VirtualPath.Parse("/vol/source"), VirtualPath.Parse("/vol/zz"), overwrite: true, ct);
 
         // The destination was a plain reference, so trashing it is index-only: the shared object never moves.
         adapter.Calls.Should().NotContain(c => c.Contains(".psps-trash", StringComparison.Ordinal));
@@ -79,7 +79,7 @@ public sealed class NamespaceServiceTrashTests
         var destination = await TestSupport.UploadAsync(harness, "/vol/dst", "dst bytes"u8.ToArray());
         adapter.Calls.Clear();
 
-        await harness.Namespace.CopyAsync(VirtualPath.Parse("/vol/src"), VirtualPath.Parse("/vol/dst"), overwrite: true, ct);
+        await harness.Namespace.CopyNodeAsync(VirtualPath.Parse("/vol/src"), VirtualPath.Parse("/vol/dst"), overwrite: true, ct);
 
         var slot = $".psps-trash/{destination.Node.Node.Id}/dst";
         var trashIndex = adapter.Calls.IndexOf($"move vol/dst -> {slot}");
@@ -103,7 +103,7 @@ public sealed class NamespaceServiceTrashTests
         var a = await TestSupport.UploadAsync(harness, "/vol/dir/a.txt", "a"u8.ToArray());
         var b = await TestSupport.UploadAsync(harness, "/vol/dir/sub/b.txt", "bb"u8.ToArray());
 
-        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/dir"), recursive: true, permanent: false, ct);
+        await harness.DeleteAndRunAsync("/vol/dir", recursive: true, permanent: false, ct);
 
         // The folder rows really go; the files keep their rows in the trash, detached from the tree so the
         // parent_id foreign key stays satisfied.
@@ -161,7 +161,7 @@ public sealed class NamespaceServiceTrashTests
         var adapter = harness.AdapterFor(partition);
 
         var uploaded = await TestSupport.UploadAsync(harness, "/vol/dir/sub/a.txt", "content"u8.ToArray());
-        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/dir"), recursive: true, permanent: false, ct);
+        await harness.DeleteAndRunAsync("/vol/dir", recursive: true, permanent: false, ct);
         harness.Index.Nodes.Values.Should().NotContain(n => n.Path == "/vol/dir/sub" && n.State == NodeState.Live);
 
         var restored = await harness.Trash.RestoreAsync(

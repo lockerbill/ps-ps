@@ -4,6 +4,7 @@ using Psps.Core.Adapters;
 using Psps.Core.Domain;
 using Psps.Core.Ids;
 using Psps.Core.Jobs;
+using Psps.Core.Jobs.Handlers;
 using Psps.Core.Paths;
 using Psps.Core.Placement;
 using Psps.Core.Services;
@@ -121,6 +122,34 @@ internal sealed class ServiceTestHarness : IDisposable
         Partitions = new PartitionService(Index, Index, Index, Registry, Protector, Index, Settings, Clock, HealthState, Index, Sessions);
         ApiKeys = new ApiKeyService(Index, Clock);
         Health = new HealthService(Index, Registry, Clock, HealthState, NullLogger<HealthService>.Instance);
+
+        // The M6 folder handlers are part of the harness rather than something each test wires up: they are
+        // what NamespaceService's move/copy/delete now enqueue, so a test that calls those and drives the
+        // dispatcher should get the real work done without knowing the handler types exist.
+        Handlers.Add(new FolderDeleteJob(Namespace, Index, NullLogger<FolderDeleteJob>.Instance));
+        Handlers.Add(new FolderMoveJob(Namespace, Index, Index, Index, Registry, NullLogger<FolderMoveJob>.Instance));
+        Handlers.Add(new FolderCopyJob(Namespace, Index, Index, Index, NullLogger<FolderCopyJob>.Instance));
+    }
+
+    /// <summary>Runs the dispatcher until it has nothing queued or running left, and returns the job row as it
+    /// now stands. One <c>RunOnceAsync</c> starts what it can; <c>DrainAsync</c> waits for those to finish;
+    /// the loop repeats because a job may only have become startable once another released its
+    /// partitions.</summary>
+    public async Task<Job> RunJobToCompletionAsync(string jobId, CancellationToken ct)
+    {
+        for (var pass = 0; pass < 50; pass++)
+        {
+            await Dispatcher.RunOnceAsync(ct);
+            await Dispatcher.DrainAsync();
+
+            var job = await ((IJobRepository)Index).GetByIdAsync(jobId, ct);
+            if (job is null || JobStatus.IsTerminal(job.Status))
+            {
+                return job ?? throw new InvalidOperationException($"job '{jobId}' vanished");
+            }
+        }
+
+        throw new InvalidOperationException($"job '{jobId}' never reached a terminal state");
     }
 
     /// <summary>Turns on real reference-mode dedup: the setting the namespace and committer read, plus the

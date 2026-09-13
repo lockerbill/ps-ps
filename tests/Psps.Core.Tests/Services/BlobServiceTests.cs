@@ -147,7 +147,7 @@ public sealed class BlobServiceTests
         var original = await TestSupport.UploadAsync(harness, "/vol/a.txt", content, contentType: "text/plain");
         adapter.Calls.Clear();
 
-        var copy = await harness.Namespace.CopyAsync(VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: false, ct);
+        var copy = await harness.Namespace.CopyNodeAsync(VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: false, ct);
 
         copy.Blob!.Id.Should().Be(original.Node.Blob!.Id, "FS §3.3: with dedup on, a copy references the existing blob");
         copy.Node.IsCanonical.Should().BeFalse();
@@ -170,7 +170,7 @@ public sealed class BlobServiceTests
 
         var original = await TestSupport.UploadAsync(harness, "/vol/a.txt", content);
 
-        var copy = await harness.Namespace.CopyAsync(VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: false, ct);
+        var copy = await harness.Namespace.CopyNodeAsync(VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: false, ct);
 
         copy.Blob!.Id.Should().NotBe(original.Node.Blob!.Id);
         copy.Node.IsCanonical.Should().BeTrue();
@@ -189,7 +189,7 @@ public sealed class BlobServiceTests
         var reference = await TestSupport.UploadAsync(harness, "/vol/b.bin", content);
         adapter.Calls.Clear();
 
-        var moved = await harness.Namespace.MoveAsync(
+        var moved = await harness.Namespace.MoveNodeAsync(
             VirtualPath.Parse("/vol/b.bin"), VirtualPath.Parse("/vol/sub/moved.bin"), overwrite: false, ct);
 
         moved.Node.Id.Should().Be(reference.Node.Node.Id);
@@ -213,7 +213,7 @@ public sealed class BlobServiceTests
         var reference = await TestSupport.UploadAsync(harness, "/vol/b.bin", content);
         adapter.Calls.Clear();
 
-        await harness.Namespace.MoveAsync(VirtualPath.Parse("/vol/a.bin"), VirtualPath.Parse("/vol/z.bin"), overwrite: false, ct);
+        await harness.Namespace.MoveNodeAsync(VirtualPath.Parse("/vol/a.bin"), VirtualPath.Parse("/vol/z.bin"), overwrite: false, ct);
 
         // FS §8.1: moving the canonical node moves the object with it and needs no promotion.
         adapter.Calls.Should().Contain("move vol/a.bin -> vol/z.bin");
@@ -408,7 +408,7 @@ public sealed class BlobServiceTests
         await TestSupport.UploadAsync(harness, "/vol/dir/a.bin", content);
         await TestSupport.UploadAsync(harness, "/vol/dir/sub/b.bin", content);
 
-        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/dir"), recursive: true, permanent: true, ct);
+        await harness.DeleteAndRunAsync("/vol/dir", recursive: true, permanent: true, ct);
 
         harness.Index.Nodes.Values.Select(n => n.Path).Should().NotContain(["/vol/dir", "/vol/dir/a.bin", "/vol/dir/sub", "/vol/dir/sub/b.bin"]);
         harness.Index.Blobs.Should().BeEmpty();
@@ -494,9 +494,9 @@ public sealed class BlobServiceTests
         await TestSupport.UploadAsync(harness, "/vol/a.bin", shared);
         var replaced = await TestSupport.UploadAsync(harness, "/vol/b.bin", doomed);
 
-        // The committer runs EnsureFolderAsync first; the removal's own transaction is the next one.
+        // The committer's EnsureFolderAsync finds /vol already there and opens no transaction of its own, so the
+        // removal's transaction is the very first one — and the one that fails.
         harness.Index.ThrowOnNextTransaction = new InvalidOperationException("index is busy");
-        harness.Index.TransactionsToSkipBeforeThrow = 1;
 
         var act = () => TestSupport.UploadAsync(harness, "/vol/b.bin", shared);
 
@@ -542,9 +542,9 @@ public sealed class BlobServiceTests
         var original = await TestSupport.UploadAsync(harness, "/vol/a.bin", content);
         var replaced = await TestSupport.UploadAsync(harness, "/vol/b.bin", other);
 
-        // LinkAsync runs EnsureFolderAsync first; the removal's own transaction is the next one.
+        // LinkAsync's EnsureFolderAsync finds /vol already there and opens no transaction of its own, so the
+        // removal's transaction is the very first one — and the one that fails.
         harness.Index.ThrowOnNextTransaction = new InvalidOperationException("index is busy");
-        harness.Index.TransactionsToSkipBeforeThrow = 1;
 
         var act = () => harness.Namespace.LinkAsync(
             VirtualPath.Parse("/vol/b.bin"), original.Node.Blob!.Sha256, content.Length, overwrite: true, mtime: null, contentType: null, ct);
@@ -570,7 +570,7 @@ public sealed class BlobServiceTests
 
         var nodesAtTrash = ObserveNodesWhenTrashing(harness, adapter, "vol/b.txt", "/vol/b.txt");
 
-        var copy = await harness.Namespace.CopyAsync(
+        var copy = await harness.Namespace.CopyNodeAsync(
             VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, ct);
 
         nodesAtTrash.Should().ContainSingle().Which.Id.Should().Be(destination.Node.Node.Id);
@@ -591,11 +591,11 @@ public sealed class BlobServiceTests
         await TestSupport.UploadAsync(harness, "/vol/a.txt", content);
         var destination = await TestSupport.UploadAsync(harness, "/vol/b.txt", other);
 
-        // CopyAsync runs EnsureFolderAsync first; the removal's own transaction is the next one.
+        // CopyAsync's EnsureFolderAsync finds /vol already there and opens no transaction of its own, so the
+        // removal's transaction is the very first one — and the one that fails.
         harness.Index.ThrowOnNextTransaction = new InvalidOperationException("index is busy");
-        harness.Index.TransactionsToSkipBeforeThrow = 1;
 
-        var act = () => harness.Namespace.CopyAsync(
+        var act = () => harness.Namespace.CopyNodeAsync(
             VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, ct);
 
         await act.Should().ThrowAsync<InvalidOperationException>();
@@ -625,7 +625,7 @@ public sealed class BlobServiceTests
         adapter.TransferProviderHash = "deadbeef";
         adapter.TransferProviderHashKind = "md5";
 
-        await harness.Namespace.MoveAsync(
+        await harness.Namespace.MoveNodeAsync(
             VirtualPath.Parse("/vol/a.bin"), VirtualPath.Parse("/vol/z.bin"), overwrite: false, ct);
 
         var blob = harness.Index.Blobs[uploaded.Node.Blob!.Id];
@@ -647,7 +647,7 @@ public sealed class BlobServiceTests
         adapter.ProviderHashKindOnPut = "composite-etag";
         var uploaded = await TestSupport.UploadAsync(harness, "/vol/a.bin", "rename me"u8.ToArray());
 
-        await harness.Namespace.MoveAsync(
+        await harness.Namespace.MoveNodeAsync(
             VirtualPath.Parse("/vol/a.bin"), VirtualPath.Parse("/vol/z.bin"), overwrite: false, ct);
 
         var blob = harness.Index.Blobs[uploaded.Node.Blob!.Id];

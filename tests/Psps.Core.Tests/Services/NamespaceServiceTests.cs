@@ -137,7 +137,7 @@ public sealed class NamespaceServiceTests
         var adapter = harness.AdapterFor(partition);
         var uploaded = await TestSupport.UploadAsync(harness, "/vol/a/file.txt", "x"u8.ToArray());
 
-        var moved = await harness.Namespace.MoveAsync(
+        var moved = await harness.Namespace.MoveNodeAsync(
             VirtualPath.Parse("/vol/a/file.txt"), VirtualPath.Parse("/vol/b/renamed.txt"), overwrite: false, TestContext.Current.CancellationToken);
 
         moved.Node.Path.Should().Be("/vol/b/renamed.txt");
@@ -160,7 +160,7 @@ public sealed class NamespaceServiceTests
         await TestSupport.UploadAsync(harness, "/vol/file.txt", "x"u8.ToArray());
         adapter.ThrowOn = (op, path) => op == "move" ? new IOException("boom") : null;
 
-        var act = () => harness.Namespace.MoveAsync(
+        var act = () => harness.Namespace.MoveNodeAsync(
             VirtualPath.Parse("/vol/file.txt"), VirtualPath.Parse("/vol/renamed.txt"), overwrite: false, TestContext.Current.CancellationToken);
 
         await act.Should().ThrowAsync<IOException>();
@@ -182,7 +182,7 @@ public sealed class NamespaceServiceTests
         var usedBytesBefore = partition.UsedBytes;
         adapter.ThrowOn = (op, path) => op == "move" ? new IOException("boom") : null;
 
-        var act = () => harness.Namespace.MoveAsync(
+        var act = () => harness.Namespace.MoveNodeAsync(
             VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
 
         await act.Should().ThrowAsync<IOException>();
@@ -226,7 +226,7 @@ public sealed class NamespaceServiceTests
             return new IOException("boom");
         };
 
-        var act = () => harness.Namespace.MoveAsync(
+        var act = () => harness.Namespace.MoveNodeAsync(
             VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
 
         // The caller sees why the move actually failed, not the secondary bookkeeping error that replaced it
@@ -247,8 +247,7 @@ public sealed class NamespaceServiceTests
         await TestSupport.UploadAsync(harness, "/vol/src/a.txt", "a"u8.ToArray());
         await TestSupport.UploadAsync(harness, "/vol/src/sub/b.txt", "b"u8.ToArray());
 
-        var moved = await harness.Namespace.MoveAsync(
-            VirtualPath.Parse("/vol/src"), VirtualPath.Parse("/vol/dst"), overwrite: false, TestContext.Current.CancellationToken);
+        var moved = await harness.MoveAndRunAsync("/vol/src", "/vol/dst", overwrite: false, TestContext.Current.CancellationToken);
 
         moved.Node.Path.Should().Be("/vol/dst");
         harness.Index.Nodes.Values.Select(n => n.Path).Should().Contain(["/vol/dst", "/vol/dst/a.txt", "/vol/dst/sub", "/vol/dst/sub/b.txt"]);
@@ -268,8 +267,7 @@ public sealed class NamespaceServiceTests
         await TestSupport.UploadAsync(harness, "/vol/a/x/y/f1", "1"u8.ToArray());
         await TestSupport.UploadAsync(harness, "/vol/a/x/f2", "2"u8.ToArray());
 
-        await harness.Namespace.MoveAsync(
-            VirtualPath.Parse("/vol/a"), VirtualPath.Parse("/vol/b"), overwrite: false, TestContext.Current.CancellationToken);
+        await harness.MoveAndRunAsync("/vol/a", "/vol/b", overwrite: false, TestContext.Current.CancellationToken);
 
         var deletes = adapter.Calls.Where(c => c.StartsWith("delete-folder-if-empty ", StringComparison.Ordinal)).ToList();
         deletes.Should().Equal(
@@ -287,8 +285,7 @@ public sealed class NamespaceServiceTests
         await TestSupport.UploadAsync(harness, "/vol/src/a.txt", "a"u8.ToArray());
         var destination = await TestSupport.UploadAsync(harness, "/vol/group/dst", "old file at dst"u8.ToArray());
 
-        var moved = await harness.Namespace.MoveAsync(
-            VirtualPath.Parse("/vol/src"), VirtualPath.Parse("/vol/group/dst"), overwrite: true, TestContext.Current.CancellationToken);
+        var moved = await harness.MoveAndRunAsync("/vol/src", "/vol/group/dst", overwrite: true, TestContext.Current.CancellationToken);
 
         moved.Node.Path.Should().Be("/vol/group/dst");
         moved.Node.Kind.Should().Be(NodeKind.Folder);
@@ -306,7 +303,7 @@ public sealed class NamespaceServiceTests
         harness.AddPartition("p1");
         await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/a"), TestContext.Current.CancellationToken);
 
-        var act = () => harness.Namespace.MoveAsync(
+        var act = () => harness.Namespace.MoveNodeAsync(
             VirtualPath.Parse("/vol/a"), VirtualPath.Parse("/vol/a/nested"), overwrite: false, TestContext.Current.CancellationToken);
 
         await act.Should().ThrowAsync<ConflictException>();
@@ -320,7 +317,7 @@ public sealed class NamespaceServiceTests
         var adapter = harness.AdapterFor(partition);
         var uploaded = await TestSupport.UploadAsync(harness, "/vol/file.txt", "keep me"u8.ToArray());
 
-        var act = () => harness.Namespace.MoveAsync(
+        var act = () => harness.Namespace.MoveNodeAsync(
             VirtualPath.Parse("/vol/file.txt"), VirtualPath.Parse("/vol/file.txt"), overwrite: true, TestContext.Current.CancellationToken);
 
         await act.Should().ThrowAsync<ConflictException>();
@@ -339,7 +336,7 @@ public sealed class NamespaceServiceTests
         await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/a"), TestContext.Current.CancellationToken);
         var uploaded = await TestSupport.UploadAsync(harness, "/vol/a/sub/target.txt", "x"u8.ToArray());
 
-        var act = () => harness.Namespace.MoveAsync(
+        var act = () => harness.Namespace.MoveNodeAsync(
             VirtualPath.Parse("/vol/a"), VirtualPath.Parse("/vol/a/sub/target.txt"), overwrite: true, TestContext.Current.CancellationToken);
 
         await act.Should().ThrowAsync<ConflictException>();
@@ -357,7 +354,7 @@ public sealed class NamespaceServiceTests
         await TestSupport.UploadAsync(harness, "/vol/a.txt", "a"u8.ToArray());
         await TestSupport.UploadAsync(harness, "/vol/b.txt", "b"u8.ToArray());
 
-        var act = () => harness.Namespace.MoveAsync(
+        var act = () => harness.Namespace.MoveNodeAsync(
             VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: false, TestContext.Current.CancellationToken);
 
         await act.Should().ThrowAsync<AlreadyExistsException>();
@@ -371,7 +368,7 @@ public sealed class NamespaceServiceTests
         await TestSupport.UploadAsync(harness, "/vol/a.txt", "a"u8.ToArray());
         await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/dir"), TestContext.Current.CancellationToken);
 
-        var act = () => harness.Namespace.MoveAsync(
+        var act = () => harness.Namespace.MoveNodeAsync(
             VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/dir"), overwrite: true, TestContext.Current.CancellationToken);
 
         await act.Should().ThrowAsync<ConflictException>();
@@ -386,7 +383,7 @@ public sealed class NamespaceServiceTests
         var source = await TestSupport.UploadAsync(harness, "/vol/a.txt", "source bytes"u8.ToArray());
         var destination = await TestSupport.UploadAsync(harness, "/vol/b.txt", "old destination"u8.ToArray());
 
-        var moved = await harness.Namespace.MoveAsync(
+        var moved = await harness.Namespace.MoveNodeAsync(
             VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
 
         moved.Node.Id.Should().Be(source.Node.Node.Id);
@@ -427,7 +424,7 @@ public sealed class NamespaceServiceTests
         // check trivially true regardless of whether THIS move's own move/delete are correctly ordered.
         sharedLog.Clear();
 
-        var moved = await harness.Namespace.MoveAsync(
+        var moved = await harness.Namespace.MoveNodeAsync(
             VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
 
         var trashSlot = $".psps-trash/{destination.Node.Node.Id}/b.txt";
@@ -486,7 +483,7 @@ public sealed class NamespaceServiceTests
         await TestSupport.UploadAsync(harness, "/vol/dir/a.txt", "a"u8.ToArray());
         await TestSupport.UploadAsync(harness, "/vol/dir/sub/b.txt", "bb"u8.ToArray());
 
-        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/dir"), recursive: true, permanent: true, TestContext.Current.CancellationToken);
+        await harness.DeleteAndRunAsync("/vol/dir", recursive: true, permanent: true, TestContext.Current.CancellationToken);
 
         harness.Index.Nodes.Values.Select(n => n.Path).Should().NotContain(["/vol/dir", "/vol/dir/a.txt", "/vol/dir/sub", "/vol/dir/sub/b.txt"]);
         adapter.Objects.Should().NotContainKey("vol/dir/a.txt");
@@ -595,7 +592,7 @@ public sealed class NamespaceServiceTests
         var content = "copy me"u8.ToArray();
         var original = await TestSupport.UploadAsync(harness, "/vol/a.txt", content);
 
-        var copy = await harness.Namespace.CopyAsync(VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: false, TestContext.Current.CancellationToken);
+        var copy = await harness.Namespace.CopyNodeAsync(VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: false, TestContext.Current.CancellationToken);
 
         copy.Node.Id.Should().NotBe(original.Node.Node.Id);
         copy.Blob!.Id.Should().NotBe(original.Node.Blob!.Id);
@@ -607,16 +604,21 @@ public sealed class NamespaceServiceTests
         stillThere.Node.Id.Should().Be(original.Node.Node.Id);
     }
 
+    /// <summary>M6 replaces M1's "folder copy arrives in M6" refusal: a folder with nothing under it is copied
+    /// on the spot (no job — there is nothing to checkpoint), and the empty subfolders come with it.</summary>
     [Fact]
-    public async Task CopyAsync_folder_throws_Validation()
+    public async Task CopyAsync_an_empty_folder_is_synchronous_and_reproduces_its_subfolders()
     {
+        var ct = TestContext.Current.CancellationToken;
         var harness = new ServiceTestHarness();
         harness.AddPartition("p1");
-        await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/dir"), TestContext.Current.CancellationToken);
+        await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/vol/dir/empty-sub"), ct);
 
-        var act = () => harness.Namespace.CopyAsync(VirtualPath.Parse("/vol/dir"), VirtualPath.Parse("/vol/dir2"), overwrite: false, TestContext.Current.CancellationToken);
+        var outcome = await harness.Namespace.CopyAsync(VirtualPath.Parse("/vol/dir"), VirtualPath.Parse("/vol/dir2"), overwrite: false, ct);
 
-        await act.Should().ThrowAsync<ValidationException>();
+        outcome.Job.Should().BeNull();
+        outcome.Node!.Node.Path.Should().Be("/vol/dir2");
+        harness.Index.Nodes.Values.Select(n => n.Path).Should().Contain(["/vol/dir2", "/vol/dir2/empty-sub"]);
     }
 
     [Fact]
@@ -628,7 +630,7 @@ public sealed class NamespaceServiceTests
         await TestSupport.UploadAsync(harness, "/vol/a.txt", "x"u8.ToArray());
         partition.State = PartitionState.ReadOnly;
 
-        var act = () => harness.Namespace.CopyAsync(VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: false, TestContext.Current.CancellationToken);
+        var act = () => harness.Namespace.CopyNodeAsync(VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: false, TestContext.Current.CancellationToken);
 
         await act.Should().ThrowAsync<PartitionReadOnlyException>();
     }
@@ -641,7 +643,7 @@ public sealed class NamespaceServiceTests
         await TestSupport.UploadAsync(harness, "/vol/a.txt", "x"u8.ToArray());
         partition.State = PartitionState.Disabled;
 
-        var act = () => harness.Namespace.CopyAsync(VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: false, TestContext.Current.CancellationToken);
+        var act = () => harness.Namespace.CopyNodeAsync(VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: false, TestContext.Current.CancellationToken);
 
         await act.Should().ThrowAsync<PartitionUnavailableException>();
     }
@@ -657,7 +659,7 @@ public sealed class NamespaceServiceTests
         await TestSupport.UploadAsync(harness, "/vol/a.txt", "x"u8.ToArray());
         adapter.ThrowOn = (op, path) => op == "move" ? new IOException("boom") : null;
 
-        var act = () => harness.Namespace.CopyAsync(VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: false, TestContext.Current.CancellationToken);
+        var act = () => harness.Namespace.CopyNodeAsync(VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: false, TestContext.Current.CancellationToken);
 
         await act.Should().ThrowAsync<IOException>();
         adapter.Objects.Should().NotContainKey("vol/b.txt");
@@ -675,7 +677,7 @@ public sealed class NamespaceServiceTests
         var destinationUpload = await TestSupport.UploadAsync(harness, "/vol/b.txt", "destination"u8.ToArray());
         adapter.ThrowOn = (op, path) => op == "copy" ? new IOException("boom") : null; // fails the server-side temp copy
 
-        var act = () => harness.Namespace.CopyAsync(VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
+        var act = () => harness.Namespace.CopyNodeAsync(VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
 
         await act.Should().ThrowAsync<IOException>();
         adapter.Objects["vol/b.txt"].Should().Equal("destination"u8.ToArray());
@@ -693,7 +695,7 @@ public sealed class NamespaceServiceTests
         await TestSupport.UploadAsync(harness, "/vol/a.txt", "source"u8.ToArray());
         var destination = await TestSupport.UploadAsync(harness, "/vol/b.txt", "old destination"u8.ToArray());
 
-        var copy = await harness.Namespace.CopyAsync(
+        var copy = await harness.Namespace.CopyNodeAsync(
             VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
 
         copy.Node.Path.Should().Be("/vol/b.txt");
@@ -719,7 +721,7 @@ public sealed class NamespaceServiceTests
         var usedBytesBefore = partition.UsedBytes;
         adapter.ThrowOn = (op, path) => op == "move" ? new IOException("boom") : null;
 
-        var act = () => harness.Namespace.CopyAsync(
+        var act = () => harness.Namespace.CopyNodeAsync(
             VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
 
         await act.Should().ThrowAsync<IOException>();
@@ -746,7 +748,7 @@ public sealed class NamespaceServiceTests
         await TestSupport.UploadAsync(harness, "/vol/b.txt", "destination"u8.ToArray());
         adapter.Calls.Clear();
 
-        await harness.Namespace.CopyAsync(
+        await harness.Namespace.CopyNodeAsync(
             VirtualPath.Parse("/vol/a.txt"), VirtualPath.Parse("/vol/b.txt"), overwrite: true, TestContext.Current.CancellationToken);
 
         // A same-partition overwrite needs no delete at all: the move replaces the destination atomically.

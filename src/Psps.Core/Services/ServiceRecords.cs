@@ -33,6 +33,17 @@ public sealed record PutRequest(
 /// <summary><see cref="Created"/> is false when the request overwrote an existing live node (HTTP 200 vs 201).</summary>
 public sealed record PutOutcome(NodeInfo Node, bool Created);
 
+/// <summary>What a delete did (FS §3.3): <see cref="Job"/> is non-null when the subtree held at least one
+/// file and the work became a <c>folder-delete</c> job, which the REST layer answers with <c>202</c>. A file
+/// delete, and a folder delete over a subtree with no files at all, are still synchronous and report
+/// <c>null</c>.</summary>
+public sealed record DeleteOutcome(Job? Job);
+
+/// <summary>What a move or a copy did (FS §3.3). Exactly one side is non-null: <see cref="Node"/> for the
+/// synchronous cases (a file, or a folder whose subtree holds no files), <see cref="Job"/> for the
+/// <c>folder-move</c>/<c>folder-copy</c> job the REST layer answers with <c>202</c>.</summary>
+public sealed record MoveOutcome(NodeInfo? Node, Job? Job);
+
 /// <summary><see cref="DisposeAsync"/> disposes <see cref="Content"/>.</summary>
 public sealed record DownloadResult(NodeInfo Node, Stream Content, long Start, long Length, long TotalSize, bool IsPartial) : IAsyncDisposable
 {

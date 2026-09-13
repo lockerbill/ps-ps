@@ -117,6 +117,17 @@ internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
     public async Task<int> CountLiveFilesUnderAsync(VirtualPath root, CancellationToken ct) =>
         await LiveSubtreeQuery(root).CountAsync(n => n.Kind == NodeKind.File, ct).ConfigureAwait(false);
 
+    /// <summary>One join, not a walk: the subtree's live files are matched against <c>blobs</c> and only the
+    /// distinct partition ids come back, so enqueueing a folder job over a 5 000-file subtree costs one query
+    /// rather than one blob lookup per file.</summary>
+    public async Task<IReadOnlyList<string>> ListPartitionIdsUnderAsync(VirtualPath root, CancellationToken ct) =>
+        await LiveSubtreeQuery(root)
+            .Where(n => n.Kind == NodeKind.File && n.BlobId != null)
+            .Join(db.Blobs.AsNoTracking(), n => n.BlobId, b => b.Id, (n, b) => b.PartitionId)
+            .Distinct()
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
     public async Task<bool> HasLiveChildrenAsync(string nodeId, CancellationToken ct) =>
         await db.Nodes.AsNoTracking()
             .AnyAsync(n => n.State == NodeState.Live && n.ParentId == nodeId, ct)
@@ -236,9 +247,9 @@ internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
             .ConfigureAwait(false);
     }
 
-    public async IAsyncEnumerable<Node> StreamLiveFilesUnderAsync(VirtualPath root, [EnumeratorCancellation] CancellationToken ct)
+    public async IAsyncEnumerable<Node> StreamLiveFilesUnderAsync(VirtualPath root, string? afterPath, [EnumeratorCancellation] CancellationToken ct)
     {
-        string? lastPath = null;
+        var lastPath = afterPath;
 
         while (true)
         {

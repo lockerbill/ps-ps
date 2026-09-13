@@ -226,7 +226,7 @@ public sealed class NodeRepositoryTests(SqliteFixture fixture) : IClassFixture<S
         await repo.AddAsync(NewNode(root.Id, "m", "/stream-root/m", NodeKind.File), CancellationToken.None);
 
         var paths = new List<string>();
-        await foreach (var node in repo.StreamLiveFilesUnderAsync(VirtualPath.Parse("/stream-root"), CancellationToken.None))
+        await foreach (var node in repo.StreamLiveFilesUnderAsync(VirtualPath.Parse("/stream-root"), null, CancellationToken.None))
         {
             paths.Add(node.Path);
         }

@@ -2,18 +2,35 @@ using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
+using Psps.Core.Jobs;
+using Psps.Core.Jobs.Handlers;
 using Psps.Core.Paths;
 
 namespace Psps.Core.Services;
 
-/// <summary>Folder move and (recursive) folder delete: the operations that touch more than one node.</summary>
+/// <summary>Folder move, copy and delete: the operations that touch more than one node, and therefore — since
+/// M6 — the operations that become JOBS (FS §3.3, DS §8.2).
+///
+/// <para>The rule is the same for all three: a subtree holding at least one file is turned into a queued job
+/// with the relevant prefixes locked, and the caller gets a <see cref="Job"/> back (REST answers <c>202</c>);
+/// a subtree holding no files at all is pure index work with nothing to checkpoint, so it still happens
+/// synchronously and the caller gets a node. What the jobs then DO lives in
+/// <c>Psps.Core/Jobs/Handlers/Folder*Job.cs</c>; this file owns the decision, the enqueue and the index
+/// helpers the handlers share with the synchronous paths.</para></summary>
 public sealed partial class NamespaceService
 {
+    /// <summary>How many folder rows one <c>ListSubtreeAsync</c> page collects while walking a subtree.</summary>
+    private const int SubtreePageSize = 5000;
+
     /// <summary>FS §7 delete. Each file underneath goes to the TRASH unless <paramref name="permanent"/> is
-    /// set, and the folder rows themselves go last — they are not content, so there is nothing to trash about
-    /// them. M6 turns a large subtree into a job (DS §8.2); the synchronous shape here stays for the small
-    /// ones.</summary>
-    public async Task DeleteAsync(VirtualPath path, bool recursive, bool permanent, CancellationToken ct)
+    /// set (admin only, authorised at the REST layer), and the folder rows themselves go last — they are not
+    /// content, so there is nothing to trash about them.
+    ///
+    /// <para>A file, and a folder whose subtree holds no files, are deleted here and now. Anything with files
+    /// under it becomes a <c>folder-delete</c> job locking <paramref name="path"/> (DS §8.2): an unbounded
+    /// number of provider round trips is exactly what a job exists for, and the lock is what stops a client
+    /// writing into a subtree that is half deleted.</para></summary>
+    public async Task<DeleteOutcome> DeleteAsync(VirtualPath path, bool recursive, bool permanent, CancellationToken ct)
     {
         if (path.IsRoot)
         {
@@ -28,7 +45,7 @@ public sealed partial class NamespaceService
         if (node.Kind == NodeKind.File)
         {
             await DeleteFileAsync(node, permanent, ct).ConfigureAwait(false);
-            return;
+            return new DeleteOutcome(null);
         }
 
         var hasChildren = await nodes.HasLiveChildrenAsync(node.Id, ct).ConfigureAwait(false);
@@ -37,72 +54,28 @@ public sealed partial class NamespaceService
             throw new ConflictException($"'{path}' is not empty.");
         }
 
-        var partitionsInvolved = new HashSet<string>(StringComparer.Ordinal);
-
-        await foreach (var file in nodes.StreamLiveFilesUnderAsync(path, ct).ConfigureAwait(false))
+        var fileCount = await nodes.CountLiveFilesUnderAsync(path, ct).ConfigureAwait(false);
+        if (fileCount == 0)
         {
-            if (file.BlobId is not null)
-            {
-                var blob = await blobs.GetByIdAsync(file.BlobId, ct).ConfigureAwait(false);
-                if (blob is not null)
-                {
-                    partitionsInvolved.Add(blob.PartitionId);
-                }
-            }
-
-            await DeleteFileAsync(file, permanent, ct).ConfigureAwait(false);
+            // Nothing to trash and nothing to ask a provider: the whole operation is the folder rows, which
+            // is one transaction. No object was ever attributed to a partition here, so no provider folder
+            // can be attributed to one either.
+            await DeleteFolderRowsAsync(path, ct).ConfigureAwait(false);
+            return new DeleteOutcome(null);
         }
 
-        // Folder rows deepest-first: ListSubtreeAsync is path-ordered shallow-to-deep, so reversing the
-        // collected pages gives deepest-first; the subtree root itself is deleted last of all.
-        var folderIds = new List<string>();
-        var folderPaths = new List<VirtualPath>();
-        string? cursor = null;
-        do
-        {
-            var page = await nodes.ListSubtreeAsync(path, cursor, 5000, ct).ConfigureAwait(false);
-            foreach (var descendant in page.Items)
-            {
-                if (descendant.Kind == NodeKind.Folder)
-                {
-                    folderIds.Add(descendant.Id);
-                    folderPaths.Add(VirtualPath.Parse(descendant.Path));
-                }
-            }
-
-            cursor = page.NextCursor;
-        }
-        while (cursor is not null);
-
-        folderIds.Reverse();
-        folderPaths.Reverse();
-        folderPaths.Add(path);
-
-        await uow.RunInTransactionAsync(
-            async innerCt =>
-            {
-                foreach (var folderId in folderIds)
-                {
-                    await nodes.DeleteAsync(folderId, innerCt).ConfigureAwait(false);
-                }
-
-                await nodes.DeleteAsync(node.Id, innerCt).ConfigureAwait(false);
-            },
+        var partitionIds = await nodes.ListPartitionIdsUnderAsync(path, ct).ConfigureAwait(false);
+        var job = await jobs.EnqueueAsync(
+            new EnqueueJob(JobKinds.FolderDelete, new FolderDeleteParams(path.Value, permanent), partitionIds, [path]),
             ct).ConfigureAwait(false);
 
-        foreach (var partitionId in partitionsInvolved)
-        {
-            var partition = await partitions.GetByIdAsync(partitionId, ct).ConfigureAwait(false);
-            if (partition is null)
-            {
-                continue;
-            }
+        log.LogInformation(
+            "Folder delete enqueued as job {JobId} over {FileCount} file(s) on {PartitionCount} partition(s)",
+            job.Id,
+            fileCount,
+            partitionIds.Count);
 
-            foreach (var folderPath in folderPaths)
-            {
-                await DeleteFolderIfEmptyBestEffortAsync(folderPath, partition, ct).ConfigureAwait(false);
-            }
-        }
+        return new DeleteOutcome(job);
     }
 
     /// <summary>Removes a volume that holds no objects, together with the folder rows underneath it — the
@@ -142,29 +115,7 @@ public sealed partial class NamespaceService
                     throw new ConflictException($"'{volume}' is not empty.");
                 }
 
-                // Folder rows deepest-first, exactly as DeleteAsync orders them: ListSubtreeAsync is
-                // path-ordered shallow-to-deep, so the collected pages reversed are deepest-first, and the
-                // volume row itself goes last.
-                var folderIds = new List<string>();
-                string? cursor = null;
-                do
-                {
-                    var page = await nodes.ListSubtreeAsync(volume, cursor, 5000, innerCt).ConfigureAwait(false);
-                    foreach (var descendant in page.Items)
-                    {
-                        if (descendant.Kind == NodeKind.Folder)
-                        {
-                            folderIds.Add(descendant.Id);
-                        }
-                    }
-
-                    cursor = page.NextCursor;
-                }
-                while (cursor is not null);
-
-                folderIds.Reverse();
-
-                foreach (var folderId in folderIds)
+                foreach (var folderId in await CollectFolderIdsDeepestFirstAsync(volume, innerCt).ConfigureAwait(false))
                 {
                     await nodes.DeleteAsync(folderId, innerCt).ConfigureAwait(false);
                 }
@@ -180,140 +131,240 @@ public sealed partial class NamespaceService
         // owns), and no delete of any kind reaches an adapter from here.
     }
 
-    /// <summary>M1 runs this synchronously and without checkpointing; a mid-move failure can leave some
-    /// files already moved on their provider while the index has already committed the new paths, and — if
-    /// this move overwrote a destination file — with no compensation for that purge either: unlike the
-    /// single-file <see cref="MoveFileAsync"/> path, restoring a potentially large already-rewritten subtree
-    /// on top of the failure isn't cheap enough to do inline here. M6 converts this whole synchronous path
-    /// into a checkpointed, resumable, lock-guarded job (DS §8.2) that can compensate correctly.</summary>
-    private async Task<NodeInfo> MoveFolderAsync(Node source, VirtualPath from, VirtualPath to, CancellationToken ct)
+    /// <summary>Enqueues the <c>folder-move</c> job (DS §8.2), or does the whole move here when the subtree
+    /// holds no files.
+    ///
+    /// <para>The job row and the subtree's path rewrite are ONE transaction, which is the heart of the
+    /// design: the moment the job exists, every read already sees the new tree, and every <c>provider_ref</c>
+    /// still points at the old objects, so downloads keep working while the job catches the objects up one at
+    /// a time. Both prefixes are locked, so nothing can be written into the vacated old paths or the
+    /// not-yet-populated new ones.</para></summary>
+    private async Task<MoveOutcome> MoveFolderAsync(Node source, VirtualPath from, VirtualPath to, CancellationToken ct)
     {
+        var fileCount = await nodes.CountLiveFilesUnderAsync(from, ct).ConfigureAwait(false);
+        if (fileCount == 0)
+        {
+            await uow.RunInTransactionAsync(
+                innerCt => RewriteSubtreeAsync(source, from, to, innerCt),
+                ct).ConfigureAwait(false);
+
+            return new MoveOutcome(await ToNodeInfoAsync(source, ct).ConfigureAwait(false), null);
+        }
+
+        var partitionIds = await nodes.ListPartitionIdsUnderAsync(from, ct).ConfigureAwait(false);
+
+        Job? job = null;
         await uow.RunInTransactionAsync(
             async innerCt =>
             {
-                await nodes.RewriteSubtreePathsAsync(from, to, innerCt).ConfigureAwait(false);
-
-                var parent = to.Parent.IsRoot ? null : await nodes.GetLiveByPathAsync(to.Parent, innerCt).ConfigureAwait(false);
-                source.ParentId = parent?.Id;
-                source.Name = to.Name;
-                source.Path = to.Value;
-                source.UpdatedAt = clock.UtcNow;
-                await nodes.UpdateAsync(source, innerCt).ConfigureAwait(false);
+                await RewriteSubtreeAsync(source, from, to, innerCt).ConfigureAwait(false);
+                job = await jobs.EnqueueAsync(
+                    new EnqueueJob(JobKinds.FolderMove, new FolderMoveParams(from.Value, to.Value), partitionIds, [from, to]),
+                    innerCt).ConfigureAwait(false);
             },
             ct).ConfigureAwait(false);
 
-        var partitionsInvolved = new HashSet<string>(StringComparer.Ordinal);
+        log.LogInformation(
+            "Folder move enqueued as job {JobId} over {FileCount} file(s) on {PartitionCount} partition(s)",
+            job!.Id,
+            fileCount,
+            partitionIds.Count);
 
-        // Old provider folder paths emptied by the move, grouped by partition, so each partition's now-empty
-        // folders can be cleaned up deepest-first below — every ancestor between the old source root
-        // (inclusive) and each moved file's old parent (inclusive), derived from the file's new path since the
-        // index rewrite above already replaced `from` with `to` on every row.
-        var emptiedFoldersByPartition = new Dictionary<string, HashSet<VirtualPath>>(StringComparer.Ordinal);
+        return new MoveOutcome(null, job);
+    }
 
-        try
+    /// <summary>Enqueues the <c>folder-copy</c> job, or copies the (file-less) subtree here and now. Only the
+    /// destination is locked: a copy reads the source and writes the destination, so there is no reason to
+    /// stop anyone writing at the source while it runs.</summary>
+    private async Task<MoveOutcome> CopyFolderAsync(VirtualPath from, VirtualPath to, CancellationToken ct)
+    {
+        var fileCount = await nodes.CountLiveFilesUnderAsync(from, ct).ConfigureAwait(false);
+        if (fileCount == 0)
         {
-            await foreach (var file in nodes.StreamLiveFilesUnderAsync(to, ct).ConfigureAwait(false))
+            var root = await uow.RunInTransactionAsync(
+                innerCt => CopyFolderRowsAsync(from, to, innerCt),
+                ct).ConfigureAwait(false);
+
+            return new MoveOutcome(new NodeInfo(root, null, null), null);
+        }
+
+        var partitionIds = await nodes.ListPartitionIdsUnderAsync(from, ct).ConfigureAwait(false);
+        var job = await jobs.EnqueueAsync(
+            new EnqueueJob(JobKinds.FolderCopy, new FolderCopyParams(from.Value, to.Value), partitionIds, [to]),
+            ct).ConfigureAwait(false);
+
+        log.LogInformation(
+            "Folder copy enqueued as job {JobId} over {FileCount} file(s) on {PartitionCount} partition(s)",
+            job.Id,
+            fileCount,
+            partitionIds.Count);
+
+        return new MoveOutcome(null, job);
+    }
+
+    // ---- shared with the job handlers (Psps.Core/Jobs/Handlers) ----
+
+    /// <summary>DS §8.2's index half of a folder move: every live path under <paramref name="from"/> is
+    /// rewritten to sit under <paramref name="to"/>, and the subtree root itself is re-parented and renamed.
+    /// Caller supplies the transaction — the whole point is that this and the job row commit together.</summary>
+    private async Task RewriteSubtreeAsync(Node source, VirtualPath from, VirtualPath to, CancellationToken ct)
+    {
+        await nodes.RewriteSubtreePathsAsync(from, to, ct).ConfigureAwait(false);
+
+        var parent = to.Parent.IsRoot ? null : await nodes.GetLiveByPathAsync(to.Parent, ct).ConfigureAwait(false);
+        source.ParentId = parent?.Id;
+        source.Name = to.Name;
+        source.Path = to.Value;
+        source.UpdatedAt = clock.UtcNow;
+        await nodes.UpdateAsync(source, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Mirrors the source subtree's FOLDER rows under <paramref name="to"/> (mkdir -p, idempotent),
+    /// so a folder copy reproduces empty folders too and every file the job copies already has a parent.
+    /// Returns the destination root node.</summary>
+    internal async Task<Node> CopyFolderRowsAsync(VirtualPath from, VirtualPath to, CancellationToken ct)
+    {
+        var root = (await FolderTree.EnsureAsync(nodes, clock, to, ct).ConfigureAwait(false))!;
+
+        string? cursor = null;
+        do
+        {
+            var page = await nodes.ListSubtreeAsync(from, cursor, SubtreePageSize, ct).ConfigureAwait(false);
+            foreach (var descendant in page.Items)
             {
-                if (file.BlobId is null)
+                if (descendant.Kind == NodeKind.Folder)
                 {
-                    continue;
+                    await FolderTree.EnsureAsync(nodes, clock, Remap(VirtualPath.Parse(descendant.Path), from, to), ct)
+                        .ConfigureAwait(false);
                 }
-
-                var blob = await blobs.GetByIdAsync(file.BlobId, ct).ConfigureAwait(false);
-                if (blob is null)
-                {
-                    continue;
-                }
-
-                var partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
-                if (partition is null)
-                {
-                    continue;
-                }
-
-                partitionsInvolved.Add(partition.Id);
-
-                var filePath = VirtualPath.Parse(file.Path);
-                var oldFilePath = RemapUnderOldRoot(filePath, to, from);
-
-                if (!emptiedFoldersByPartition.TryGetValue(partition.Id, out var folderSet))
-                {
-                    folderSet = new HashSet<VirtualPath>();
-                    emptiedFoldersByPartition[partition.Id] = folderSet;
-                }
-
-                CollectAncestorFolders(oldFilePath, from, folderSet);
-
-                // A non-canonical node's object is not the one at its path — the canonical node's is, and
-                // that node may well be outside this subtree — so a reference moves in the index only
-                // (FS §8.1). Its old provider folders are still collected above: the upload that created the
-                // reference created them.
-                if (!file.IsCanonical)
-                {
-                    continue;
-                }
-
-                var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
-                var moved = await adapter.MoveAsync(new ProviderRef(blob.ProviderRef), filePath.ToProviderPath(), ct).ConfigureAwait(false);
-                blob.ProviderRef = moved.Ref.Json;
-                moved.ApplyTo(blob);
-                await blobs.UpdateAsync(blob, ct).ConfigureAwait(false);
             }
+
+            cursor = page.NextCursor;
         }
-        catch (Exception ex)
+        while (cursor is not null);
+
+        return root;
+    }
+
+    /// <summary>Removes <paramref name="path"/>'s folder rows, deepest first, in one transaction, and reports
+    /// the paths removed (deepest first, the subtree root last) so the caller can offer each of them to the
+    /// providers involved. A subtree root that is already gone — a resumed job that got this far last time —
+    /// is not an error and reports nothing.</summary>
+    internal async Task<IReadOnlyList<VirtualPath>> DeleteFolderRowsAsync(VirtualPath path, CancellationToken ct)
+    {
+        var node = await nodes.GetLiveByPathAsync(path, ct).ConfigureAwait(false);
+        if (node is null || node.Kind != NodeKind.Folder)
         {
-            log.LogError(ex, "Folder move from {From} to {To} failed partway through", from, to);
-            throw;
+            return [];
         }
 
-        foreach (var partitionId in partitionsInvolved)
+        var folderPaths = await ListSubtreeFolderPathsAsync(path, ct).ConfigureAwait(false);
+
+        await uow.RunInTransactionAsync(
+            async innerCt =>
+            {
+                foreach (var folderId in await CollectFolderIdsDeepestFirstAsync(path, innerCt).ConfigureAwait(false))
+                {
+                    await nodes.DeleteAsync(folderId, innerCt).ConfigureAwait(false);
+                }
+
+                await nodes.DeleteAsync(node.Id, innerCt).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+
+        return folderPaths;
+    }
+
+    /// <summary>Every folder path in the subtree, deepest first, with <paramref name="root"/> itself last —
+    /// the order <c>DeleteFolderIfEmptyAsync</c> has to be offered them in (DS §5.2), since a parent is only
+    /// empty once its children are gone.</summary>
+    internal async Task<IReadOnlyList<VirtualPath>> ListSubtreeFolderPathsAsync(VirtualPath root, CancellationToken ct)
+    {
+        var paths = new List<VirtualPath>();
+        string? cursor = null;
+        do
+        {
+            var page = await nodes.ListSubtreeAsync(root, cursor, SubtreePageSize, ct).ConfigureAwait(false);
+            foreach (var descendant in page.Items)
+            {
+                if (descendant.Kind == NodeKind.Folder)
+                {
+                    paths.Add(VirtualPath.Parse(descendant.Path));
+                }
+            }
+
+            cursor = page.NextCursor;
+        }
+        while (cursor is not null);
+
+        // ListSubtreeAsync is path-ordered shallow-to-deep, so reversing gives deepest-first; the root goes
+        // last of all.
+        paths.Reverse();
+        paths.Add(root);
+        return paths;
+    }
+
+    /// <summary>Offers every folder in <paramref name="folderPaths"/> to every partition in
+    /// <paramref name="partitionIds"/>, best effort. A partition that never held anything under that folder
+    /// simply has nothing to remove, so the over-offer costs a no-op rather than a wrong delete — and
+    /// <c>DeleteFolderIfEmptyAsync</c> can never remove a folder that still has an object in it.</summary>
+    internal async Task CleanProviderFoldersAsync(
+        IReadOnlyCollection<string> partitionIds,
+        IReadOnlyList<VirtualPath> folderPaths,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(partitionIds);
+        ArgumentNullException.ThrowIfNull(folderPaths);
+
+        foreach (var partitionId in partitionIds)
         {
             var partition = await partitions.GetByIdAsync(partitionId, ct).ConfigureAwait(false);
-            if (partition is null || !emptiedFoldersByPartition.TryGetValue(partitionId, out var folders))
+            if (partition is null)
             {
                 continue;
             }
 
-            // Deepest-first, then ordinal, mirroring DeleteAsync's cleanup order (DS §5.2).
-            foreach (var folderPath in folders
-                .OrderByDescending(f => f.Segments.Length)
-                .ThenBy(f => f.Value, StringComparer.Ordinal))
+            foreach (var folderPath in folderPaths)
             {
                 await DeleteFolderIfEmptyBestEffortAsync(folderPath, partition, ct).ConfigureAwait(false);
             }
         }
-
-        return await ToNodeInfoAsync(source, ct).ConfigureAwait(false);
     }
 
-    /// <summary>Maps a path already rewritten under the destination subtree back to what it was under the
-    /// source subtree before <see cref="INodeRepository.RewriteSubtreePathsAsync"/> ran — same relative suffix,
-    /// old root instead of new root.</summary>
-    private static VirtualPath RemapUnderOldRoot(VirtualPath pathUnderNewRoot, VirtualPath newRoot, VirtualPath oldRoot)
+    /// <summary>Maps a path under <paramref name="oldRoot"/> onto the same relative position under
+    /// <paramref name="newRoot"/> — used both ways round: to find where a moved file's object still is, and to
+    /// find where a copied file's node should go.</summary>
+    internal static VirtualPath Remap(VirtualPath path, VirtualPath oldRoot, VirtualPath newRoot)
     {
-        var result = oldRoot;
-        for (var i = newRoot.Segments.Length; i < pathUnderNewRoot.Segments.Length; i++)
+        var result = newRoot;
+        for (var i = oldRoot.Segments.Length; i < path.Segments.Length; i++)
         {
-            result = result.Append(pathUnderNewRoot.Segments[i]);
+            result = result.Append(path.Segments[i]);
         }
 
         return result;
     }
 
-    /// <summary>Adds every folder path from <paramref name="root"/> (inclusive) down to
-    /// <paramref name="filePath"/>'s parent (inclusive) to <paramref name="folders"/>.</summary>
-    private static void CollectAncestorFolders(VirtualPath filePath, VirtualPath root, HashSet<VirtualPath> folders)
+    private async Task<List<string>> CollectFolderIdsDeepestFirstAsync(VirtualPath root, CancellationToken ct)
     {
-        var ancestor = filePath.Parent;
-        while (true)
+        var folderIds = new List<string>();
+        string? cursor = null;
+        do
         {
-            folders.Add(ancestor);
-            if (ancestor.Equals(root) || ancestor.IsRoot)
+            var page = await nodes.ListSubtreeAsync(root, cursor, SubtreePageSize, ct).ConfigureAwait(false);
+            foreach (var descendant in page.Items)
             {
-                break;
+                if (descendant.Kind == NodeKind.Folder)
+                {
+                    folderIds.Add(descendant.Id);
+                }
             }
 
-            ancestor = ancestor.Parent;
+            cursor = page.NextCursor;
         }
+        while (cursor is not null);
+
+        folderIds.Reverse();
+        return folderIds;
     }
 }

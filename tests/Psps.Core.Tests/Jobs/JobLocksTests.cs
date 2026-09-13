@@ -46,7 +46,7 @@ public sealed class JobLocksTests
         var ct = TestContext.Current.CancellationToken;
         using var harness = await LockedHarnessAsync(ct);
 
-        var act = () => harness.Namespace.MoveAsync(VirtualPath.Parse("/photos/a.txt"), VirtualPath.Parse("/other/moved.txt"), false, ct);
+        var act = () => harness.Namespace.MoveNodeAsync(VirtualPath.Parse("/photos/a.txt"), VirtualPath.Parse("/other/moved.txt"), false, ct);
 
         await act.Should().ThrowAsync<JobConflictException>();
     }
@@ -57,7 +57,7 @@ public sealed class JobLocksTests
         var ct = TestContext.Current.CancellationToken;
         using var harness = await LockedHarnessAsync(ct);
 
-        var act = () => harness.Namespace.MoveAsync(VirtualPath.Parse("/other/a.txt"), VirtualPath.Parse("/photos/b.txt"), false, ct);
+        var act = () => harness.Namespace.MoveNodeAsync(VirtualPath.Parse("/other/a.txt"), VirtualPath.Parse("/photos/b.txt"), false, ct);
 
         await act.Should().ThrowAsync<JobConflictException>();
     }
@@ -68,7 +68,7 @@ public sealed class JobLocksTests
         var ct = TestContext.Current.CancellationToken;
         using var harness = await LockedHarnessAsync(ct);
 
-        var act = () => harness.Namespace.CopyAsync(VirtualPath.Parse("/other/a.txt"), VirtualPath.Parse("/photos/copy.txt"), false, ct);
+        var act = () => harness.Namespace.CopyNodeAsync(VirtualPath.Parse("/other/a.txt"), VirtualPath.Parse("/photos/copy.txt"), false, ct);
 
         await act.Should().ThrowAsync<JobConflictException>();
     }
@@ -79,7 +79,7 @@ public sealed class JobLocksTests
         var ct = TestContext.Current.CancellationToken;
         using var harness = await LockedHarnessAsync(ct);
 
-        var copied = await harness.Namespace.CopyAsync(VirtualPath.Parse("/photos/a.txt"), VirtualPath.Parse("/other/copy.txt"), false, ct);
+        var copied = await harness.Namespace.CopyNodeAsync(VirtualPath.Parse("/photos/a.txt"), VirtualPath.Parse("/other/copy.txt"), false, ct);
 
         copied.Node.Path.Should().Be("/other/copy.txt");
     }
@@ -159,6 +159,47 @@ public sealed class JobLocksTests
         var outcome = await TestSupport.UploadAsync(harness, "/other/new.txt", "x"u8.ToArray());
 
         outcome.Node.Node.Path.Should().Be("/other/new.txt");
+    }
+
+    /// <summary>A folder job deep in a volume must not shut the whole volume for business. Every upload
+    /// does <c>mkdir -p</c> on its parents first, and a parent of the locked subtree is by definition an
+    /// ANCESTOR of a locked prefix — so without care, one <c>folder-delete</c> on <c>/photos/2024</c> would
+    /// refuse every upload anywhere under <c>/photos</c>. Creating a folder that is already there writes
+    /// nothing and so conflicts with nothing.</summary>
+    [Fact]
+    public async Task An_upload_beside_a_locked_subtree_is_allowed()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/photos/2024/a.txt", "a"u8.ToArray());
+        await harness.Jobs.EnqueueAsync(
+            new EnqueueJob(JobKinds.FolderDelete, new { }, [], [VirtualPath.Parse("/photos/2024")]),
+            ct);
+
+        var outcome = await TestSupport.UploadAsync(harness, "/photos/sibling.txt", "x"u8.ToArray());
+
+        outcome.Node.Node.Path.Should().Be("/photos/sibling.txt");
+    }
+
+    /// <summary>The other half of the rule above: creating a folder that does NOT yet exist above a locked
+    /// prefix is impossible anyway (the ancestor must exist for the descendant to), and creating one INSIDE
+    /// the locked subtree is still refused — see <c>EnsureFolderAsync_under_a_locked_prefix_is_refused</c>.
+    /// What stays refused above a lock is the destructive shape: deleting or moving the ancestor.</summary>
+    [Fact]
+    public async Task Mkdir_of_an_existing_ancestor_of_a_locked_prefix_is_allowed()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/photos/2024/a.txt", "a"u8.ToArray());
+        await harness.Jobs.EnqueueAsync(
+            new EnqueueJob(JobKinds.FolderDelete, new { }, [], [VirtualPath.Parse("/photos/2024")]),
+            ct);
+
+        var folder = await harness.Namespace.EnsureFolderAsync(VirtualPath.Parse("/photos"), ct);
+
+        folder.Path.Should().Be("/photos");
     }
 
     [Fact]

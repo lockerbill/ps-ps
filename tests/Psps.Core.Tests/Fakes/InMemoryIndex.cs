@@ -155,9 +155,26 @@ public sealed partial class InMemoryIndex :
         return Task.CompletedTask;
     }
 
-    async IAsyncEnumerable<Node> INodeRepository.StreamLiveFilesUnderAsync(VirtualPath root, [EnumeratorCancellation] CancellationToken ct)
+    Task<IReadOnlyList<string>> INodeRepository.ListPartitionIdsUnderAsync(VirtualPath root, CancellationToken ct)
     {
-        var items = LiveDescendantsOf(root).Where(n => n.Kind == NodeKind.File).OrderBy(n => n.Path, StringComparer.Ordinal).ToList();
+        var ids = LiveDescendantsOf(root)
+            .Where(n => n.Kind == NodeKind.File && n.BlobId is not null)
+            .Select(n => _blobs.GetValueOrDefault(n.BlobId!)?.PartitionId)
+            .Where(id => id is not null)
+            .Select(id => id!)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        return Task.FromResult<IReadOnlyList<string>>(ids);
+    }
+
+    async IAsyncEnumerable<Node> INodeRepository.StreamLiveFilesUnderAsync(VirtualPath root, string? afterPath, [EnumeratorCancellation] CancellationToken ct)
+    {
+        var items = LiveDescendantsOf(root)
+            .Where(n => n.Kind == NodeKind.File)
+            .Where(n => afterPath is null || string.CompareOrdinal(n.Path, afterPath) > 0)
+            .OrderBy(n => n.Path, StringComparer.Ordinal)
+            .ToList();
         foreach (var item in items)
         {
             ct.ThrowIfCancellationRequested();

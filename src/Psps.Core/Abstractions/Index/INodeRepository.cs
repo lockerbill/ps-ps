@@ -37,6 +37,11 @@ public interface INodeRepository
 
     Task<int> CountLiveFilesUnderAsync(VirtualPath root, CancellationToken ct);
 
+    /// <summary>The distinct <c>blobs.partition_id</c> of every live file under <paramref name="root"/>, in
+    /// one query — what a folder job declares as the partitions it will perform I/O against (DS §8.9). A file
+    /// with no blob of its own contributes nothing, because it has no object anywhere.</summary>
+    Task<IReadOnlyList<string>> ListPartitionIdsUnderAsync(VirtualPath root, CancellationToken ct);
+
     Task<bool> HasLiveChildrenAsync(string nodeId, CancellationToken ct);
 
     /// <summary>Every LIVE node referencing <paramref name="blobId"/>, ordered by path (ordinal/BINARY) —
@@ -73,6 +78,8 @@ public interface INodeRepository
     /// <summary>DS §3.3: UPDATE nodes SET path = new || substr(path, length(old)+1) WHERE path = old OR path LIKE old || '/%'.</summary>
     Task RewriteSubtreePathsAsync(VirtualPath oldRoot, VirtualPath newRoot, CancellationToken ct);
 
-    /// <summary>Path order, batched internally.</summary>
-    IAsyncEnumerable<Node> StreamLiveFilesUnderAsync(VirtualPath root, CancellationToken ct);
+    /// <summary>Path order, batched internally. <paramref name="afterPath"/> (a raw <c>nodes.path</c> value,
+    /// null for "from the beginning") resumes the stream strictly after that path — what a checkpointed
+    /// folder job picks up from, so a resumed run does not re-read the subtree it has already walked.</summary>
+    IAsyncEnumerable<Node> StreamLiveFilesUnderAsync(VirtualPath root, string? afterPath, CancellationToken ct);
 }

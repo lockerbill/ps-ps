@@ -1,0 +1,114 @@
+using Microsoft.Extensions.Logging;
+using Psps.Core.Abstractions.Index;
+using Psps.Core.Domain;
+using Psps.Core.Paths;
+using Psps.Core.Services;
+
+namespace Psps.Core.Jobs.Handlers;
+
+/// <summary>The <c>folder-copy</c> job (FS §3.3, DS §8.2): the source subtree's folder rows are mirrored under
+/// the destination, then every file is copied through the ordinary single-file
+/// <see cref="NamespaceService.CopyAsync"/> — so the copy is dedup-aware exactly the way a one-file copy is
+/// (a reference and no bytes at all in <c>dedup.mode: reference</c>, a real placement-driven object copy with
+/// it off), and placement, capacity and partition rules are the ones Core already has.
+///
+/// <para>Only the DESTINATION prefix is locked: the source is read, never written.</para>
+///
+/// <para><b>Resume.</b> The checkpoint records the last source file copied, and the walk restarts after it. A
+/// destination that already holds the source's content — the same blob with dedup on, the same digest and
+/// size without — is a file this job already copied, so it is skipped rather than refused as an
+/// <c>AlreadyExists</c>.</para></summary>
+public sealed class FolderCopyJob(
+    NamespaceService names,
+    INodeRepository nodes,
+    IBlobRepository blobs,
+    IUnitOfWork uow,
+    ILogger<FolderCopyJob> log) : IJobHandler
+{
+    public string Kind => JobKinds.FolderCopy;
+
+    public async Task RunAsync(JobContext ctx, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        var parameters = ctx.Params<FolderCopyParams>()
+            ?? throw new InvalidOperationException("folder-copy has no parameters");
+        var from = VirtualPath.Parse(parameters.From);
+        var to = VirtualPath.Parse(parameters.To);
+
+        var checkpoint = ctx.Checkpoint<FolderJobCheckpoint>();
+        var done = checkpoint?.Done ?? 0;
+        var bytesDone = checkpoint?.BytesDone ?? 0;
+        string? lastPath = checkpoint?.LastPath;
+
+        // Folder rows first, in one transaction, so an empty source folder is reproduced rather than lost and
+        // every file below already has a parent to be created under. Idempotent, so a resumed run just
+        // re-confirms them.
+        await uow.RunInTransactionAsync(innerCt => names.CopyFolderRowsAsync(from, to, innerCt), ct).ConfigureAwait(false);
+
+        var total = await nodes.CountLiveFilesUnderAsync(from, ct).ConfigureAwait(false);
+        var sinceCheckpoint = 0;
+        var copied = 0;
+
+        await foreach (var file in nodes.StreamLiveFilesUnderAsync(from, lastPath, ct).ConfigureAwait(false))
+        {
+            if (await ctx.IsCancelRequestedAsync(ct).ConfigureAwait(false))
+            {
+                throw new OperationCanceledException($"folder-copy cancelled after {done} file(s)");
+            }
+
+            var sourcePath = VirtualPath.Parse(file.Path);
+            var destinationPath = NamespaceService.Remap(sourcePath, from, to);
+
+            if (!await AlreadyCopiedAsync(file, destinationPath, ct).ConfigureAwait(false))
+            {
+                await names.CopyAsync(sourcePath, destinationPath, overwrite: false, ct).ConfigureAwait(false);
+                copied++;
+            }
+
+            done++;
+            bytesDone += file.Size;
+            lastPath = file.Path;
+
+            if (++sinceCheckpoint >= FolderDeleteJob.CheckpointEvery)
+            {
+                await ctx.CheckpointAsync(
+                    new FolderJobCheckpoint(lastPath, done, bytesDone),
+                    new JobProgress(done, total, bytesDone, bytesDone, lastPath),
+                    ct).ConfigureAwait(false);
+                sinceCheckpoint = 0;
+            }
+        }
+
+        await ctx.CheckpointAsync(
+            new FolderJobCheckpoint(lastPath, done, bytesDone),
+            new JobProgress(done, total, bytesDone, bytesDone, null),
+            ct).ConfigureAwait(false);
+
+        log.LogInformation("Job {JobId} copied {CopiedCount} file(s) of {FileCount}", ctx.Job.Id, copied, done);
+    }
+
+    /// <summary>True when the destination already holds this source file's content, which — the destination
+    /// being locked for the life of the job — can only be this job's own earlier work.</summary>
+    private async Task<bool> AlreadyCopiedAsync(Node file, VirtualPath destinationPath, CancellationToken ct)
+    {
+        var existing = await nodes.GetLiveByPathAsync(destinationPath, ct).ConfigureAwait(false);
+        if (existing is null || existing.Kind != NodeKind.File || existing.BlobId is null || file.BlobId is null)
+        {
+            return false;
+        }
+
+        if (string.Equals(existing.BlobId, file.BlobId, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        var sourceBlob = await blobs.GetByIdAsync(file.BlobId, ct).ConfigureAwait(false);
+        var destinationBlob = await blobs.GetByIdAsync(existing.BlobId, ct).ConfigureAwait(false);
+
+        return sourceBlob is not null
+            && destinationBlob is not null
+            && sourceBlob.Size == destinationBlob.Size
+            && string.Equals(sourceBlob.Sha256, destinationBlob.Sha256, StringComparison.OrdinalIgnoreCase);
+    }
+}

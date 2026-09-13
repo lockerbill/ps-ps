@@ -121,6 +121,18 @@ public sealed partial class NamespaceService(
             throw new InvalidPathException("Root", "Cannot create the root folder.");
         }
 
+        // A folder that is already there is nothing to create: mkdir -p writes no row, so it cannot conflict
+        // with a job's lock and is not asked to. This matters because every upload does mkdir -p on its
+        // parents first, and the parent of a locked subtree is an ANCESTOR of a locked prefix — which
+        // EnsureNotLockedAsync refuses, rightly, for the destructive shapes (deleting or moving it out from
+        // under the job). Without this, one folder job on /photos/2024 would refuse every upload anywhere
+        // under /photos.
+        var existing = await nodes.GetLiveByPathAsync(path, ct).ConfigureAwait(false);
+        if (existing is { Kind: NodeKind.Folder })
+        {
+            return existing;
+        }
+
         await EnsureWritableAsync(path, ct).ConfigureAwait(false);
 
         return await uow.RunInTransactionAsync(
@@ -128,7 +140,10 @@ public sealed partial class NamespaceService(
             ct).ConfigureAwait(false);
     }
 
-    public async Task<NodeInfo> MoveAsync(VirtualPath from, VirtualPath to, bool overwrite, CancellationToken ct)
+    /// <summary>FS §3.3 move. A file move is synchronous and reports the moved node; a folder move over a
+    /// subtree that holds at least one file becomes a <c>folder-move</c> job and reports that instead (REST
+    /// answers <c>202</c>) — see <c>NamespaceService.Folders.cs</c>.</summary>
+    public async Task<MoveOutcome> MoveAsync(VirtualPath from, VirtualPath to, bool overwrite, CancellationToken ct)
     {
         await EnsureWritableAsync(from, ct).ConfigureAwait(false);
         await EnsureWritableAsync(to, ct).ConfigureAwait(false);
@@ -191,21 +206,22 @@ public sealed partial class NamespaceService(
         }
 
         return source.Kind == NodeKind.File
-            ? await MoveFileAsync(source, to, ct).ConfigureAwait(false)
+            ? new MoveOutcome(await MoveFileAsync(source, to, ct).ConfigureAwait(false), null)
             : await MoveFolderAsync(source, from, to, ct).ConfigureAwait(false);
     }
 
-    public async Task<NodeInfo> CopyAsync(VirtualPath from, VirtualPath to, bool overwrite, CancellationToken ct)
+    /// <summary>FS §3.3 copy. A file copy is synchronous; a folder copy over a subtree that holds at least one
+    /// file becomes a <c>folder-copy</c> job with the DESTINATION subtree locked.</summary>
+    public async Task<MoveOutcome> CopyAsync(VirtualPath from, VirtualPath to, bool overwrite, CancellationToken ct)
     {
         await EnsureWritableAsync(to, ct).ConfigureAwait(false);
 
         var source = await nodes.GetLiveByPathAsync(from, ct).ConfigureAwait(false)
             ?? throw new NotFoundException($"'{from}' does not exist.");
 
-        // M1: folder copy is out of scope; NamespaceService.CopyAsync only ever streams a single blob.
-        if (source.Kind != NodeKind.File)
+        if (source.Kind == NodeKind.Folder)
         {
-            throw new ValidationException("folder copy arrives in M6");
+            return await CopyFolderRequestAsync(from, to, overwrite, ct).ConfigureAwait(false);
         }
 
         if (to.IsRoot || to.IsVolume)
@@ -266,7 +282,9 @@ public sealed partial class NamespaceService(
 
         if (!copiesBytes)
         {
-            return await CopyAsReferenceAsync(source, sourceBlob, sourcePartition, to, destination, ct).ConfigureAwait(false);
+            return new MoveOutcome(
+                await CopyAsReferenceAsync(source, sourceBlob, sourcePartition, to, destination, ct).ConfigureAwait(false),
+                null);
         }
 
         var adapter = await adapters.GetAsync(sourcePartition, ct).ConfigureAwait(false);
@@ -405,7 +423,54 @@ public sealed partial class NamespaceService(
             },
             ct).ConfigureAwait(false);
 
-        return new NodeInfo(newNode!, newBlob, sourcePartition);
+        return new MoveOutcome(new NodeInfo(newNode!, newBlob, sourcePartition), null);
+    }
+
+    /// <summary>The folder half of <see cref="CopyAsync"/>: the path rules a folder destination has (which are
+    /// not a file's — a folder may be copied to a whole new volume), then the enqueue decision in
+    /// <c>NamespaceService.Folders.cs</c>.</summary>
+    private async Task<MoveOutcome> CopyFolderRequestAsync(VirtualPath from, VirtualPath to, bool overwrite, CancellationToken ct)
+    {
+        if (to.IsRoot)
+        {
+            throw new InvalidPathException("Root", "Cannot copy to the root.");
+        }
+
+        if (from.Equals(to))
+        {
+            throw new ConflictException($"'{from}' and '{to}' are the same path.");
+        }
+
+        if (from.IsAncestorOf(to))
+        {
+            throw new ConflictException($"Cannot copy '{from}' into its own subtree.");
+        }
+
+        var destination = await nodes.GetLiveByPathAsync(to, ct).ConfigureAwait(false);
+        if (destination is not null)
+        {
+            // Merging two folders is not a copy, it is a reconciliation, and nothing in FS §3.3 says which
+            // side wins per file — so it is refused rather than guessed at.
+            if (destination.Kind == NodeKind.Folder)
+            {
+                throw new ConflictException($"'{to}' is an existing folder.");
+            }
+
+            if (!overwrite)
+            {
+                throw new AlreadyExistsException($"'{to}' already exists.");
+            }
+
+            // FS §7: the file standing where the folder is about to be goes to the trash first.
+            await trash.TrashFileAsync(destination, TrashReasons.Overwrite, ct).ConfigureAwait(false);
+        }
+
+        if (!to.Parent.IsRoot)
+        {
+            await EnsureFolderAsync(to.Parent, ct).ConfigureAwait(false);
+        }
+
+        return await CopyFolderAsync(from, to, ct).ConfigureAwait(false);
     }
 
     /// <summary>M1 runs this synchronously and without checkpointing. The index path is rewritten first, then
@@ -510,6 +575,23 @@ public sealed partial class NamespaceService(
     /// paths FS §7 enumerates.</para></summary>
     private async Task DeleteFileAsync(Node fileNode, bool permanent, CancellationToken ct)
     {
+        var parentPath = VirtualPath.Parse(fileNode.Path).Parent;
+        var partition = await RemoveFileAsync(fileNode, permanent, ct).ConfigureAwait(false);
+
+        if (partition is not null)
+        {
+            await DeleteFolderIfEmptyBestEffortAsync(parentPath, partition, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Removes ONE file from the live tree and reports the partition its content lived on (null when
+    /// it had none). Shared with <c>FolderDeleteJob</c>, which must not pay a
+    /// <c>DeleteFolderIfEmptyAsync</c> round trip per file: a folder job cleans the whole subtree's provider
+    /// folders once, at the end, deepest-first.</summary>
+    internal async Task<Partition?> RemoveFileAsync(Node fileNode, bool permanent, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(fileNode);
+
         var blob = fileNode.BlobId is null
             ? null
             : await blobs.GetByIdAsync(fileNode.BlobId, ct).ConfigureAwait(false);
@@ -534,11 +616,7 @@ public sealed partial class NamespaceService(
                 ct).ConfigureAwait(false);
         }
 
-        if (partition is not null)
-        {
-            var parentPath = VirtualPath.Parse(fileNode.Path).Parent;
-            await DeleteFolderIfEmptyBestEffortAsync(parentPath, partition, ct).ConfigureAwait(false);
-        }
+        return partition;
     }
 
     private async Task DeleteFolderIfEmptyBestEffortAsync(VirtualPath folderPath, Partition partition, CancellationToken ct)
