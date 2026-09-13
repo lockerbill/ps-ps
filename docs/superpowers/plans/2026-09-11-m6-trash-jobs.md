@@ -253,12 +253,14 @@ REST (FS §13/§16): `GET /v1/jobs?status=&kind=&cursor=&limit=` (ro) → `Page<
 
 | Criterion (IP M6 / FS §20.5) | Evidence |
 |---|---|
-| Scenario 5: overwrite → trash list → restore --to → purge after retention | |
-| Trashed bytes counted in used_bytes | |
-| Overwrite is crash-safe: previous content in trash before commit; failed commit cannot destroy it | |
-| Folder delete of 5 000 files runs as a job and resumes after restart | |
-| S3 DeleteObject → trash; conformance 5/5 | |
-| MD5-rejected overwrite leaves the previous content untouched | |
+| Scenario 5: overwrite → trash list → restore --to → purge after retention | `Acceptance/Scenario5TrashTests.Overwrite_lists_in_the_trash_restores_elsewhere_and_is_purged_after_the_retention` — `psps trash list --json` shows the previous content with `reason: overwrite`, `psps trash restore --to ps:/vol/doc-old.txt` gives it back byte for byte, and with `trash.retention = 00:00:02` and `trash.purgeSchedule = "* * * * *"` a hand-driven `SchedulerService.RunOnceAsync` tick enqueues a `trash-purge` that the real runner finishes `succeeded`, emptying the `.psps-trash/<nodeId>/` slot (2 files → 0). 4.4 s. |
+| Trashed bytes counted in used_bytes | `Acceptance/Scenario5TrashTests.Trashed_bytes_stay_in_used_bytes_until_the_purge_and_a_restore_never_counts_twice` — 1 MiB upload, delete, restore, delete again: `GET /v1/status` reports the same `usedBytes` throughout, and only the purge returns it to the pre-upload figure. 4.5 s. Unit-level: `Jobs/TrashPurgeJobTests` (Core). |
+| Overwrite is crash-safe: previous content in trash before commit; failed commit cannot destroy it | `Acceptance/OverwriteCrashSafetyTests.An_overwrite_whose_final_move_fails_leaves_the_previous_content_recoverable_in_the_trash` — a `localfs-faulty` partition faulted on the step-10 move only (the `.psps-trash/…` destination still succeeds): the overwrite is `503 ProviderError`, `stat` is 404, `GET /v1/trash` holds the previous content and restores it byte for byte, and an `upload-cleanup` run removes the orphaned `.psps-upload-*` and nothing else on the partition. 4.4 s. The index-commit half of the seam is not reachable over HTTP and is pinned by `Psps.Core.Tests/Services/UploadCommitterTrashTests.An_overwrite_whose_commit_fails_keeps_the_old_content_in_the_trash_and_deletes_the_new_object`. |
+| Folder delete of 5 000 files runs as a job and resumes after restart | `Acceptance/FolderJobsTests.Five_thousand_files_deleted_through_a_restart_finish_exactly_once` (`[Trait("Category","Perf")]`, task 5) — the delete is driven entirely over HTTP, the factory is disposed and restarted once the job reports ≥ 1 000 done and still `running`, and the resumed job finishes each file exactly once. 6 / 6 in `FolderJobsTests`, 2 m 31 s with the Perf fact. |
+| S3 DeleteObject → trash; conformance 5/5 | `S3/S3ObjectTests.DeleteObject_puts_the_content_in_the_trash`, `…DeleteObjects_puts_every_key_it_actually_deleted_in_the_trash`, `…PutObject_over_an_existing_key_puts_the_previous_content_in_the_trash` (task 4). `dotnet test tests/Psps.S3Conformance -- --filter-trait Category=Conformance` → 5 / 5 passed, 2 m 04 s (Docker). |
+| MD5-rejected overwrite leaves the previous content untouched | `Acceptance/RejectedDigestOverwriteTests.An_s3_overwrite_with_a_wrong_content_md5_is_BadDigest_and_trashes_nothing` — 400 `BadDigest`, the previous bytes and ETag unchanged, and the trash EMPTY (the digest is checked as the bytes arrive, before DS §6.1 step 8). Its REST twin `…A_rest_overwrite_with_a_wrong_sha256_is_ChecksumMismatch_and_trashes_nothing` is 422 `ChecksumMismatch` with the same two consequences. 3.0 s for both. |
+
+Gate at M6's close: `dotnet build -warnaserror` clean; `dotnet test -- --filter-not-trait Category=Conformance --filter-not-trait Category=Perf` → **1840 total / 1805 passed / 0 failed / 35 skipped** (Live, no credentials), 2 m 06 s.
 
 ## Rulings made while writing this plan (the executor's ledger records execution rulings)
 
