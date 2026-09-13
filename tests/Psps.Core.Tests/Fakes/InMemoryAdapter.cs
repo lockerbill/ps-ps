@@ -204,6 +204,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
 
         var path = ProviderPath.Parse(state.Path);
         Record($"resume-upload {path}");
+        CheckThrow("resume-upload", path);
 
         // The object may hold MORE than the state records — ADR-0017's crash window, straightened out by the
         // caller with RewindAsync. Fewer bytes than the state records is unrecoverable.

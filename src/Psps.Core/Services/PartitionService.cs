@@ -12,7 +12,7 @@ using Psps.Core.Time;
 
 namespace Psps.Core.Services;
 
-public sealed class PartitionService(
+public sealed partial class PartitionService(
     IPartitionRepository partitions,
     INodeRepository nodes,
     IBlobRepository blobs,
@@ -23,7 +23,9 @@ public sealed class PartitionService(
     IClock clock,
     HealthState healthState,
     IUploadRepository uploads,
-    IUploadSessionAborter uploadAborter)
+    IUploadSessionAborter uploadAborter,
+    OAuthStateStore oauthStates,
+    IHealthProbe healthProbe)
 {
     public async Task<IReadOnlyList<Partition>> ListAsync(CancellationToken ct) =>
         await partitions.GetAllAsync(ct).ConfigureAwait(false);

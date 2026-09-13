@@ -184,17 +184,31 @@ public sealed class BlobService(
     /// the new location and at <paramref name="newHolderNodeId"/>. A failure anywhere after the move — the
     /// optional <paramref name="afterMove"/> side effect (a sidecar write) or the commit itself — restores the
     /// caller's blob snapshot and moves the object back to <paramref name="from"/>, then rethrows the original
-    /// exception.</summary>
+    /// exception.
+    ///
+    /// <para><paramref name="targetLivePath"/> is the destination as a LIVE virtual path, or null when the
+    /// object is going into a trash slot (which no job ever locks). When it is set, a queued or running job
+    /// holding a lock there refuses the whole operation before anything is moved (FS §3.3): every re-homing
+    /// that lands on a live path — promoting on a purge, promoting on a trash (DS §8.3 (a)), restoring out of
+    /// a slot — writes to a path a <c>folder-move</c> may be rewriting to the same place, and one of the two
+    /// <c>MoveAsync</c> calls would then find no source. A job's own handler is exempt from its own
+    /// locks.</para></summary>
     internal async Task MoveHolderAsync(
         Blob blob,
         Partition partition,
         ProviderPath from,
         ProviderPath to,
+        VirtualPath? targetLivePath,
         string newHolderNodeId,
         Func<IStorageAdapter, CancellationToken, Task>? afterMove,
         Func<CancellationToken, Task> commit,
         CancellationToken ct)
     {
+        if (targetLivePath is { } target)
+        {
+            await jobs.EnsureNotLockedAsync(target, ct).ConfigureAwait(false);
+        }
+
         var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
 
         // Outside every transaction, and BEFORE any index write: if the provider refuses, nothing has
@@ -277,6 +291,7 @@ public sealed class BlobService(
             partition,
             from,
             to,
+            targetLivePath: null,
             newHolder.Id,
             (adapter, innerCt) => WriteSidecarAsync(adapter, newHolder.Id, sidecar, innerCt),
             async innerCt =>
@@ -432,17 +447,14 @@ public sealed class BlobService(
         var now = clock.UtcNow;
 
         // A promote WRITES to a live node's path, and that path can be anywhere in the tree — it is wherever
-        // a dedup reference happens to live, not under whatever the caller is deleting. A `folder-move`
-        // rewriting that subtree is about to move the same object to the same place, and one of the two
-        // `MoveAsync` calls would then find no source. Checked before anything moves, so a refusal changes
-        // nothing; a job's own handler is exempt from its own locks (FS §3.3).
-        await jobs.EnsureNotLockedAsync(target, ct).ConfigureAwait(false);
-
+        // a dedup reference happens to live, not under whatever the caller is deleting. MoveHolderAsync takes
+        // the job-lock check for it.
         await MoveHolderAsync(
             blob,
             partition,
             from,
             to,
+            target,
             newCanonical.Id,
             afterMove: null,
             async innerCt =>

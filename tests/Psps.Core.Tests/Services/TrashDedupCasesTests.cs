@@ -62,6 +62,32 @@ public sealed class TrashDedupCasesTests
         harness.Index.Partitions[partition.Id].UsedBytes.Should().Be("shared bytes"u8.ToArray().Length);
     }
 
+    /// <summary>DS §8.3 (a) is a WRITE to the surviving reference's path, so it is refused while a job holds
+    /// a lock over that path — the same guard the promote-on-purge path takes, and for the same reason: a
+    /// <c>folder-move</c> rewriting <c>/vol/b</c> is about to move this very object to this very place, and
+    /// one of the two moves would then find no source. Refused before the provider is touched at all.</summary>
+    [Fact]
+    public async Task Case_a_is_refused_while_a_job_locks_the_promote_target()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _, out var adapter);
+
+        var content = "shared bytes"u8.ToArray();
+        await TestSupport.UploadAsync(harness, "/vol/a/x", content);
+        await TestSupport.UploadAsync(harness, "/vol/b/x", content);
+
+        await harness.Jobs.EnqueueAsync(
+            new EnqueueJob(JobKinds.FolderMove, new { }, [], [VirtualPath.Parse("/vol/b")]),
+            ct);
+
+        adapter.Calls.Clear();
+        var act = () => harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/a/x"), recursive: false, permanent: false, ct);
+
+        await act.Should().ThrowAsync<JobConflictException>();
+        adapter.Calls.Should().BeEmpty("nothing may reach the provider before the lock is checked");
+        harness.Index.Nodes.Values.Should().OnlyContain(n => n.State != NodeState.Trashed);
+    }
+
     [Fact]
     public async Task Case_b_trashing_the_last_live_reference_moves_the_object_into_its_trash_slot()
     {

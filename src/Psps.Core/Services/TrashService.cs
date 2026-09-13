@@ -116,11 +116,14 @@ public sealed class TrashService(
             // DS §8.3 (a): the object stays live, under whichever reference takes over.
             var newCanonical = BlobService.SelectHolder(liveSurvivors)!;
 
+            var promoteTo = VirtualPath.Parse(newCanonical.Path);
+
             await blobService.MoveHolderAsync(
                 blob,
                 partition,
                 from,
-                VirtualPath.Parse(newCanonical.Path).ToProviderPath(),
+                promoteTo.ToProviderPath(),
+                promoteTo,
                 newCanonical.Id,
                 afterMove: null,
                 async innerCt =>
@@ -155,6 +158,7 @@ public sealed class TrashService(
             partition,
             from,
             slot,
+            targetLivePath: null,
             fileNode.Id,
             (adapter, innerCt) => BlobService.WriteSidecarAsync(adapter, fileNode.Id, sidecar, innerCt),
             async innerCt =>
@@ -267,6 +271,7 @@ public sealed class TrashService(
             partition,
             BlobService.LocationOf(vacated),
             destination.ToProviderPath(),
+            destination,
             node.Id,
             afterMove: null,
             async innerCt =>

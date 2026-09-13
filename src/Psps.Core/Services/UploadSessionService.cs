@@ -261,10 +261,17 @@ public sealed partial class UploadSessionService(
         var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
 
         PutResult putResult;
-        var session = await ResumeAsync(row, adapter, ct).ConfigureAwait(false);
-        await using (session.ConfigureAwait(false))
+        try
         {
-            putResult = await session.CompleteAsync(new CompleteOptions(), ct).ConfigureAwait(false);
+            var session = await ResumeAsync(row, adapter, ct).ConfigureAwait(false);
+            await using (session.ConfigureAwait(false))
+            {
+                putResult = await session.CompleteAsync(new CompleteOptions(), ct).ConfigureAwait(false);
+            }
+        }
+        catch (StorageSessionLostException ex)
+        {
+            throw await AbandonSessionLostAsync(row, adapter, ex).ConfigureAwait(false);
         }
 
         // The hash, the recorded size and the object the provider actually assembled must agree; if they do
@@ -492,6 +499,16 @@ public sealed partial class UploadSessionService(
                 throw;
             }
         }
+        catch (StorageSessionLostException)
+        {
+            // The provider has forgotten the session outright. Distinguished from the state mismatch below
+            // because the answer differs: UploadCorrupted (409) says the recorded state no longer matches
+            // what the provider holds, while this says the session itself is gone — 410 UploadExpired, the
+            // same answer an expired row gets, which is what tells a client to start a new upload. Rethrown
+            // as itself so the ONE caller-level handler tears the session down (this method is called from
+            // inside an `await using`, where a teardown would race the dispose).
+            throw;
+        }
         catch (StorageException ex) when (ex is not (StorageAuthException
             or StorageRateLimitedException
             or StorageUnavailableException
@@ -504,6 +521,23 @@ public sealed partial class UploadSessionService(
             throw await AbandonCorruptedAsync(row, adapter, "the provider no longer matches the recorded session state", ex)
                 .ConfigureAwait(false);
         }
+    }
+
+    /// <summary>Teardown for a session the PROVIDER has dropped (<see cref="StorageSessionLostException"/>):
+    /// the row, its parts, its buffer files and its reservation all go, the temporary object is discarded
+    /// best effort, and the caller is told the upload expired. The provider session itself is NOT aborted —
+    /// it is what the provider just said it no longer has. Returns the error so callers read as
+    /// <c>throw await AbandonSessionLostAsync(...)</c>.</summary>
+    private async Task<UploadExpiredException> AbandonSessionLostAsync(Upload row, IStorageAdapter? adapter, StorageSessionLostException cause)
+    {
+        log.LogWarning(cause, "The provider dropped the session for upload {UploadId}", row.Id);
+
+        // CancellationToken.None for the same reason as every other teardown here: the caller's token may
+        // already be cancelled, and the row must not survive a session nobody can resume.
+        await DiscardSessionAsync(row, adapter, abortProviderSession: false, CancellationToken.None).ConfigureAwait(false);
+
+        return new UploadExpiredException(
+            $"Upload '{row.Id}' is no longer known to the provider; start the upload again.");
     }
 
     /// <summary>Tears an unrecoverable session down and returns the error to throw. Never itself throws the

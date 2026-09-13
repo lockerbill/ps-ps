@@ -10,14 +10,16 @@ public sealed class FakeAdapterFactory(string providerKind = "fake", IStorageAda
 
     public IStorageAdapter Adapter { get; set; } = adapter ?? new InMemoryAdapter();
 
-    public ConfigSchema ConfigSchema { get; } = new(
+    public ConfigSchema ConfigSchema { get; set; } = new(
     [
         new ConfigField("path", "string", Required: true, Secret: false),
         new ConfigField("secret", "string", Required: false, Secret: true),
         new ConfigField("capacityBytes", "integer", Required: false, Secret: false),
     ]);
 
-    public IOAuthFlow? OAuth => null;
+    /// <summary>Null (no OAuth) unless a test gives the factory a <see cref="FakeOAuthFlow"/> — which is what
+    /// makes it an "OAuth provider" as far as <c>PartitionService</c> is concerned (DS §5).</summary>
+    public IOAuthFlow? OAuth { get; set; }
 
     public List<PartitionConfig> CreateCalls { get; } = [];
 

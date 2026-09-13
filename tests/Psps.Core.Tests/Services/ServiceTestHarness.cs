@@ -48,6 +48,9 @@ internal sealed class ServiceTestHarness : IDisposable
 
     public HealthService Health { get; }
 
+    /// <summary>The pending OAuth flows <see cref="Partitions"/> hands states out of (DS §7.3).</summary>
+    public OAuthStateStore OAuthStates { get; }
+
     public FakePspsSettings Settings { get; } = new();
 
     /// <summary>Scratch <c>dataDir</c> for the part buffer; only ever created on disk when a test actually
@@ -96,6 +99,7 @@ internal sealed class ServiceTestHarness : IDisposable
     public ServiceTestHarness(params FakeAdapterFactory[] factories)
     {
         Factories = [.. (factories.Length > 0 ? factories : [new FakeAdapterFactory()])];
+        OAuthStates = new OAuthStateStore(Clock);
         Registry = new AdapterRegistry(Factories, Protector, NullLogger<AdapterRegistry>.Instance);
         Jobs = new JobService(Index, Clock, Signal, CurrentJob);
         Blobs = new BlobService(Index, Index, Index, Registry, Index, Clock, Jobs, NullLogger<BlobService>.Instance);
@@ -119,9 +123,10 @@ internal sealed class ServiceTestHarness : IDisposable
             PartBuffer, Locks, Jobs, Settings, NullLogger<UploadSessionService>.Instance);
         Upload = new UploadService(Index, Namespace, Preparer, Committer, Jobs, NullLogger<UploadService>.Instance);
         Download = new DownloadService(Index, Index, Index, Registry, Clock, NullLogger<DownloadService>.Instance);
-        Partitions = new PartitionService(Index, Index, Index, Registry, Protector, Index, Settings, Clock, HealthState, Index, Sessions);
         ApiKeys = new ApiKeyService(Index, Clock);
         Health = new HealthService(Index, Registry, Clock, HealthState, NullLogger<HealthService>.Instance);
+        Partitions = new PartitionService(
+            Index, Index, Index, Registry, Protector, Index, Settings, Clock, HealthState, Index, Sessions, OAuthStates, Health);
 
         // The M6 folder handlers are part of the harness rather than something each test wires up: they are
         // what NamespaceService's move/copy/delete now enqueue, so a test that calls those and drives the

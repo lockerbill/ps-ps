@@ -38,3 +38,9 @@ public sealed class StorageUnavailableException(string provider, string message,
 /// <summary>Capability missing. Core reaction: takes the fallback path.</summary>
 public sealed class StorageNotSupportedException(string provider, string message, int? providerStatus = null, string? providerMessage = null, Exception? inner = null)
     : StorageException(provider, message, providerStatus, providerMessage, inner);
+
+/// <summary>The provider dropped a resumable upload session (the session URI expired, or the provider no
+/// longer knows it). Core reaction: the session cannot be resumed by anyone, so it is torn down and the
+/// client is told to start again — 410 <c>UploadExpired</c> on REST, <c>NoSuchUpload</c> on S3.</summary>
+public sealed class StorageSessionLostException(string provider, string message, int? providerStatus = null, string? providerMessage = null, Exception? inner = null)
+    : StorageException(provider, message, providerStatus, providerMessage, inner);

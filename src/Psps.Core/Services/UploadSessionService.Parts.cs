@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Hashing;
@@ -101,15 +102,25 @@ public sealed partial class UploadSessionService
         string sessionJson;
         long written;
 
-        var session = await ResumeAsync(row, adapter, ct).ConfigureAwait(false);
-        await using (session.ConfigureAwait(false))
+        try
         {
-            // The per-part MD5 observes exactly the bytes the whole-object hash state sees, so the composite
-            // ETag and the blob hash can never disagree about what was forwarded.
-            var hashing = new HashStateStream(new Md5ObservingStream(content, partMd5), state);
-            var result = await session.WritePartAsync(partNumber, hashing, length, ct).ConfigureAwait(false);
-            written = result.Size;
-            sessionJson = session.Serialize();
+            var session = await ResumeAsync(row, adapter, ct).ConfigureAwait(false);
+            await using (session.ConfigureAwait(false))
+            {
+                // The per-part MD5 observes exactly the bytes the whole-object hash state sees, so the
+                // composite ETag and the blob hash can never disagree about what was forwarded.
+                var hashing = new HashStateStream(new Md5ObservingStream(content, partMd5), state);
+                var result = await session.WritePartAsync(partNumber, hashing, length, ct).ConfigureAwait(false);
+                written = result.Size;
+                sessionJson = session.Serialize();
+            }
+        }
+        catch (StorageSessionLostException ex)
+        {
+            // The provider has forgotten the session — on rehydration or on the part write itself. Nothing
+            // below has run, so the index still describes a session that can never be finished: tear it down
+            // and tell the client to start again (410, DS §6.2).
+            throw await AbandonSessionLostAsync(row, adapter, ex).ConfigureAwait(false);
         }
 
         var md5Hex = Convert.ToHexStringLower(partMd5.Finish());

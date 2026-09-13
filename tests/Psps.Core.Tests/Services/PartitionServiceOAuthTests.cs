@@ -1,0 +1,280 @@
+using System.Text.Json.Nodes;
+using FluentAssertions;
+using Psps.Core.Abstractions.Storage;
+using Psps.Core.Domain;
+using Psps.Core.Errors;
+using Psps.Core.Services;
+using Psps.Core.Tests.Fakes;
+
+namespace Psps.Core.Tests.Services;
+
+/// <summary>The server-mediated OAuth flow (FS §4.2, DS §7.3, ADR-0020): the server hands out the consent
+/// URL, exchanges the authorisation code itself, and only then runs the ordinary add. A grant that does not
+/// work never becomes a partition, and the refresh token is at rest encrypted like every other secret config
+/// field.</summary>
+public sealed class PartitionServiceOAuthTests
+{
+    private const string Redirect = "http://127.0.0.1:53101/callback/";
+
+    private static readonly ConfigSchema OAuthSchema = new(
+    [
+        new ConfigField("path", "string", Required: true, Secret: false),
+        new ConfigField("refreshToken", "string", Required: true, Secret: true),
+        new ConfigField("accountEmail", "string", Required: false, Secret: false),
+        new ConfigField("clientId", "string", Required: false, Secret: false),
+        new ConfigField("clientSecret", "string", Required: false, Secret: true),
+    ]);
+
+    /// <summary>A harness whose only provider is an OAuth one. <paramref name="providerKind"/> picks between
+    /// the two client-resolution branches: "fake" has no server-wide settings at all (so the credentials must
+    /// come from the request), "gdrive" reads <c>providers.gdrive.*</c>.</summary>
+    private static ServiceTestHarness NewHarness(out FakeOAuthFlow flow, string providerKind = "fake")
+    {
+        flow = new FakeOAuthFlow(providerKind);
+        var factory = new FakeAdapterFactory(providerKind) { ConfigSchema = OAuthSchema, OAuth = flow };
+        return new ServiceTestHarness(factory);
+    }
+
+    private static JsonObject ClientConfig() => new() { ["clientId"] = "cid", ["clientSecret"] = "csecret" };
+
+    private static PartitionCreate Create(string name, string providerKind = "fake") =>
+        new(name, providerKind, null, new JsonObject { ["path"] = "/mnt/x" }, null, null);
+
+    [Fact]
+    public async Task BeginOAuthAsync_returns_the_providers_url_with_the_state_embedded()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _);
+
+        var start = await harness.Partitions.BeginOAuthAsync("fake", Redirect, ClientConfig(), ct);
+
+        start.State.Should().HaveLength(43);
+        start.AuthorizationUrl.Should().StartWith("https://fake.example/authorize?");
+        start.AuthorizationUrl.Should().Contain("state=" + Uri.EscapeDataString(start.State));
+        start.AuthorizationUrl.Should().Contain("redirect=" + Uri.EscapeDataString(Redirect));
+    }
+
+    [Fact]
+    public async Task BeginOAuthAsync_rejects_an_unknown_provider()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _);
+
+        var act = () => harness.Partitions.BeginOAuthAsync("nope", Redirect, ClientConfig(), ct);
+
+        (await act.Should().ThrowAsync<ValidationException>()).Which.Message.Should().Contain("nope");
+    }
+
+    [Fact]
+    public async Task BeginOAuthAsync_rejects_a_provider_without_an_oauth_flow()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new ServiceTestHarness();
+
+        var act = () => harness.Partitions.BeginOAuthAsync("fake", Redirect, null, ct);
+
+        (await act.Should().ThrowAsync<ValidationException>()).Which.Message.Should().Contain("has no OAuth flow");
+    }
+
+    [Fact]
+    public async Task BeginOAuthAsync_rejects_a_redirect_uri_that_is_not_an_absolute_http_url()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _);
+
+        var act = () => harness.Partitions.BeginOAuthAsync("fake", "/callback/", ClientConfig(), ct);
+
+        (await act.Should().ThrowAsync<ValidationException>()).Which.Message.Should().Contain("redirectUri");
+    }
+
+    [Fact]
+    public async Task BeginOAuthAsync_without_a_client_id_anywhere_names_the_setting_key()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _, "gdrive");
+
+        var act = () => harness.Partitions.BeginOAuthAsync("gdrive", Redirect, null, ct);
+
+        (await act.Should().ThrowAsync<ValidationException>())
+            .Which.Message.Should().Contain("providers.gdrive.clientId");
+    }
+
+    [Fact]
+    public async Task BeginOAuthAsync_falls_back_to_the_server_wide_provider_client()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out var flow, "gdrive");
+        harness.Settings.Current.Providers.Gdrive.ClientId = "server-cid";
+        harness.Settings.Current.Providers.Gdrive.ClientSecret = "server-csecret";
+
+        await harness.Partitions.BeginOAuthAsync("gdrive", Redirect, null, ct);
+
+        flow.Clients.Should().ContainSingle().Which.ClientId.Should().Be("server-cid");
+    }
+
+    [Fact]
+    public async Task AddWithOAuthAsync_stores_the_exchanged_refresh_token_encrypted()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _);
+
+        var start = await harness.Partitions.BeginOAuthAsync("fake", Redirect, ClientConfig(), ct);
+        var partition = await harness.Partitions.AddWithOAuthAsync(Create("acct"), start.State, FakeOAuthFlow.GoodCode, ct);
+
+        partition.HealthOk.Should().BeTrue("the ordinary add path still runs the health probe");
+
+        var stored = JsonNode.Parse(partition.ConfigJson)!.AsObject();
+        stored["refreshToken"]!.GetValue<string>().Should().StartWith("enc:v1:");
+        harness.Protector.Unprotect(stored["refreshToken"]!.GetValue<string>()).Should().Be("rt-ok");
+        stored["accountEmail"]!.GetValue<string>().Should().Be("user@example.com");
+
+        // The client the flow ran as travels with the partition, so a later token refresh uses it too.
+        stored["clientId"]!.GetValue<string>().Should().Be("cid");
+        stored["clientSecret"]!.GetValue<string>().Should().StartWith("enc:v1:");
+
+        harness.Partitions.Redact(partition)["refreshToken"]!.GetValue<string>().Should().Be("***");
+    }
+
+    [Fact]
+    public async Task AddWithOAuthAsync_refuses_an_unknown_state()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _);
+
+        var act = () => harness.Partitions.AddWithOAuthAsync(Create("acct"), "not-a-state", FakeOAuthFlow.GoodCode, ct);
+
+        (await act.Should().ThrowAsync<ValidationException>()).Which.Message.Should().Contain("unknown or expired");
+    }
+
+    [Fact]
+    public async Task AddWithOAuthAsync_refuses_an_expired_state()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _);
+        var start = await harness.Partitions.BeginOAuthAsync("fake", Redirect, ClientConfig(), ct);
+
+        harness.Clock.Advance(TimeSpan.FromMinutes(11));
+        var act = () => harness.Partitions.AddWithOAuthAsync(Create("acct"), start.State, FakeOAuthFlow.GoodCode, ct);
+
+        await act.Should().ThrowAsync<ValidationException>();
+    }
+
+    [Fact]
+    public async Task AddWithOAuthAsync_refuses_a_reused_state()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _);
+        var start = await harness.Partitions.BeginOAuthAsync("fake", Redirect, ClientConfig(), ct);
+        await harness.Partitions.AddWithOAuthAsync(Create("first"), start.State, FakeOAuthFlow.GoodCode, ct);
+
+        var act = () => harness.Partitions.AddWithOAuthAsync(Create("second"), start.State, FakeOAuthFlow.GoodCode, ct);
+
+        await act.Should().ThrowAsync<ValidationException>();
+    }
+
+    [Fact]
+    public async Task AddWithOAuthAsync_refuses_a_state_started_for_another_provider()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var flow = new FakeOAuthFlow("fake");
+        var fake = new FakeAdapterFactory("fake") { ConfigSchema = OAuthSchema, OAuth = flow };
+        var other = new FakeAdapterFactory("other") { ConfigSchema = OAuthSchema, OAuth = new FakeOAuthFlow("other") };
+        using var harness = new ServiceTestHarness(fake, other);
+
+        var start = await harness.Partitions.BeginOAuthAsync("fake", Redirect, ClientConfig(), ct);
+        var act = () => harness.Partitions.AddWithOAuthAsync(Create("acct", "other"), start.State, FakeOAuthFlow.GoodCode, ct);
+
+        await act.Should().ThrowAsync<ValidationException>();
+    }
+
+    [Fact]
+    public async Task AddWithOAuthAsync_creates_no_partition_when_the_exchange_fails()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _);
+        var start = await harness.Partitions.BeginOAuthAsync("fake", Redirect, ClientConfig(), ct);
+
+        var act = () => harness.Partitions.AddWithOAuthAsync(Create("acct"), start.State, "bad", ct);
+
+        await act.Should().ThrowAsync<StorageAuthException>();
+        harness.Index.Partitions.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task BeginReauthAsync_refuses_a_partition_whose_provider_has_no_oauth_flow()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("plain");
+
+        var act = () => harness.Partitions.BeginReauthAsync(partition.Id, Redirect, ct);
+
+        (await act.Should().ThrowAsync<ValidationException>()).Which.Message.Should().Contain("has no OAuth flow");
+    }
+
+    [Fact]
+    public async Task CompleteReauthAsync_replaces_the_token_and_restores_the_previous_state()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out var flow);
+        var added = await AddViaOAuthAsync(harness, "acct", ct);
+
+        // What a revoked grant leaves behind: the breaker has moved the partition to unreachable with
+        // auth_failure set, remembering the state to come back to (FS §4.3).
+        await ((Psps.Core.Abstractions.Index.IPartitionRepository)harness.Index)
+            .RecordHealthAsync(added.Id, ok: false, "auth", harness.Clock.UtcNow, false, authFailure: true, ct);
+        await ((Psps.Core.Abstractions.Index.IPartitionRepository)harness.Index)
+            .SetStateAsync(added.Id, PartitionState.Unreachable, "readonly", ct);
+
+        harness.Clock.Advance(TimeSpan.FromMinutes(1));
+        var before = harness.Index.Partitions[added.Id].UpdatedAt;
+
+        var start = await harness.Partitions.BeginReauthAsync(added.Id, Redirect, ct);
+        var reauthorised = await harness.Partitions.CompleteReauthAsync(added.Id, start.State, FakeOAuthFlow.GoodCode, ct);
+
+        flow.ExchangeCalls.Should().Be(2, "once for the add, once for the reauth");
+        var stored = JsonNode.Parse(harness.Index.Partitions[added.Id].ConfigJson)!.AsObject();
+        harness.Protector.Unprotect(stored["refreshToken"]!.GetValue<string>()).Should().Be("rt-ok");
+        stored["path"]!.GetValue<string>().Should().Be("/mnt/x", "the rest of the config is left alone");
+
+        harness.Index.Partitions[added.Id].UpdatedAt.Should().BeAfter(before, "the adapter registry re-keys on updated_at");
+        reauthorised.State.Should().Be(PartitionState.ReadOnly);
+        reauthorised.HealthOk.Should().BeTrue();
+        reauthorised.AuthFailure.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task CompleteReauthAsync_refuses_a_state_issued_for_another_partition()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _);
+        var one = await AddViaOAuthAsync(harness, "one", ct);
+        var two = await AddViaOAuthAsync(harness, "two", ct);
+
+        var start = await harness.Partitions.BeginReauthAsync(one.Id, Redirect, ct);
+        var act = () => harness.Partitions.CompleteReauthAsync(two.Id, start.State, FakeOAuthFlow.GoodCode, ct);
+
+        (await act.Should().ThrowAsync<ValidationException>()).Which.Message.Should().Contain("does not belong");
+    }
+
+    [Fact]
+    public async Task CompleteReauthAsync_leaves_the_stored_token_alone_when_the_exchange_fails()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _);
+        var added = await AddViaOAuthAsync(harness, "acct", ct);
+        var before = harness.Index.Partitions[added.Id].ConfigJson;
+
+        var start = await harness.Partitions.BeginReauthAsync(added.Id, Redirect, ct);
+        var act = () => harness.Partitions.CompleteReauthAsync(added.Id, start.State, "bad", ct);
+
+        await act.Should().ThrowAsync<StorageAuthException>();
+        harness.Index.Partitions[added.Id].ConfigJson.Should().Be(before);
+    }
+
+    private static async Task<Partition> AddViaOAuthAsync(ServiceTestHarness harness, string name, CancellationToken ct)
+    {
+        var start = await harness.Partitions.BeginOAuthAsync("fake", Redirect, ClientConfig(), ct);
+        return await harness.Partitions.AddWithOAuthAsync(Create(name), start.State, FakeOAuthFlow.GoodCode, ct);
+    }
+}

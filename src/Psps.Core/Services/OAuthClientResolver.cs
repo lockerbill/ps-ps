@@ -1,0 +1,79 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Psps.Core.Abstractions.Security;
+using Psps.Core.Abstractions.Storage;
+using Psps.Core.Errors;
+using Psps.Core.Options;
+
+namespace Psps.Core.Services;
+
+/// <summary>Works out which OAuth client a flow runs as (DS §7.3): the partition's own
+/// <c>clientId</c>/<c>clientSecret</c> when it has them, otherwise the server-wide
+/// <c>providers.&lt;kind&gt;.*</c> settings (FS §18). A missing value is a <see cref="ValidationException"/>
+/// naming the setting key, because "add a Drive partition without ever configuring an OAuth client" is a
+/// setup mistake the user can fix, not a provider failure.
+///
+/// <para>Config values may be stored encrypted (<c>clientSecret</c> is a secret field), so anything that
+/// looks protected is decrypted on the way out. The plaintext lives in an
+/// <see cref="OAuthClientCredentials"/> for the length of one flow and is never logged.</para></summary>
+internal sealed class OAuthClientResolver(IPspsSettings settings, ISecretProtector protector)
+{
+    public OAuthClientCredentials Resolve(string providerKind, JsonObject? config)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(providerKind);
+
+        var (settingId, settingSecret) = FromSettings(providerKind);
+
+        var clientId = ReadString(config, "clientId") ?? settingId;
+        var clientSecret = ReadString(config, "clientSecret") ?? settingSecret;
+
+        if (string.IsNullOrEmpty(clientId))
+        {
+            throw new ValidationException(
+                $"no OAuth client id for '{providerKind}': set providers.{providerKind}.clientId or pass 'clientId' in the partition config.");
+        }
+
+        if (string.IsNullOrEmpty(clientSecret))
+        {
+            throw new ValidationException(
+                $"no OAuth client secret for '{providerKind}': set providers.{providerKind}.clientSecret or pass 'clientSecret' in the partition config.");
+        }
+
+        return new OAuthClientCredentials(clientId, clientSecret);
+    }
+
+    private (string? ClientId, string? ClientSecret) FromSettings(string providerKind)
+    {
+        var providers = settings.Current.Providers;
+
+        return providerKind switch
+        {
+            "gdrive" => (providers.Gdrive.ClientId, providers.Gdrive.ClientSecret),
+            // OneDrive and Dropbox register only a public application identifier server-wide (FS §18); their
+            // secret, where the flow needs one, travels with the partition config. Any other kind is
+            // config-only.
+            "onedrive" => (providers.Onedrive.ClientId, null),
+            "dropbox" => (providers.Dropbox.AppKey, null),
+            _ => (null, null),
+        };
+    }
+
+    private string? ReadString(JsonObject? config, string name)
+    {
+        if (config is null ||
+            !config.TryGetPropertyValue(name, out var node) ||
+            node is null ||
+            node.GetValueKind() != JsonValueKind.String)
+        {
+            return null;
+        }
+
+        var value = node.GetValue<string>();
+        if (string.IsNullOrEmpty(value))
+        {
+            return null;
+        }
+
+        return protector.IsProtected(value) ? protector.Unprotect(value) : value;
+    }
+}

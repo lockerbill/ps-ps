@@ -268,6 +268,10 @@ public static class PspsServer
         builder.Services.AddScoped<DownloadService>();
         builder.Services.AddScoped<S3KeyLister>();
         builder.Services.AddScoped<PartitionService>();
+
+        // Pending OAuth flows are process-wide and short-lived (DS §7.3): a flow starts on one request and
+        // finishes on another, so the store cannot be scoped to either.
+        builder.Services.AddSingleton<OAuthStateStore>();
         builder.Services.AddScoped<ApiKeyService>();
         builder.Services.AddScoped<S3CredentialService>();
         builder.Services.AddScoped<SigV4Verifier>();

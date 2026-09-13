@@ -1,0 +1,186 @@
+using System.Text.Json.Nodes;
+using Psps.Core.Abstractions.Storage;
+using Psps.Core.Domain;
+using Psps.Core.Errors;
+
+namespace Psps.Core.Services;
+
+/// <summary>The server-mediated OAuth half of <see cref="PartitionService"/> (FS §4.2, DS §7.3, ADR-0020).
+/// The server holds the OAuth client secret and exchanges the authorisation code; the CLI only opens the
+/// browser and relays the code back, so no client secret ever has to leave the server.
+///
+/// <para>Two flows, one shape: <c>add</c> starts without a partition and ends in the ordinary
+/// <see cref="PartitionService.AddAsync"/> path with <c>refreshToken</c> filled in, and <c>reauth</c> starts
+/// from an existing partition and ends by replacing that one field. Both hand out a single-use
+/// <c>state</c> from <see cref="OAuthStateStore"/> and refuse a callback that does not present it.</para></summary>
+public sealed partial class PartitionService
+{
+    /// <summary>The config fields that carry the OAuth client itself, as opposed to what a grant produces.</summary>
+    private static readonly string[] ClientFields = ["clientId", "clientSecret"];
+
+    /// <summary><c>POST /v1/partitions/oauth/start</c>: the consent URL to open and the state its callback
+    /// must echo. <paramref name="partialConfig"/> carries the <c>clientId</c>/<c>clientSecret</c> the caller
+    /// supplied, if any; it is kept with the pending flow (in memory only) so the exchange resolves the very
+    /// client the URL was built for.</summary>
+    public Task<OAuthStart> BeginOAuthAsync(string providerKind, string redirectUri, JsonObject? partialConfig, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(providerKind);
+        RequireRedirectUri(redirectUri);
+        ct.ThrowIfCancellationRequested();
+
+        var flow = RequireOAuthFlow(providerKind);
+        var client = Clients.Resolve(providerKind, partialConfig);
+        var pending = oauthStates.Create(providerKind, redirectUri, partitionId: null, partialConfig);
+
+        return Task.FromResult(flow.Start(client, redirectUri, pending.State));
+    }
+
+    /// <summary><c>POST /v1/partitions</c> with an <c>oauth</c> block: consume the state, exchange the code
+    /// for a refresh token, then add the partition exactly as any other add — the health probe, the root
+    /// folder and the quota read all still happen, so a grant that does not actually work never becomes a
+    /// partition row.</summary>
+    public async Task<Partition> AddWithOAuthAsync(PartitionCreate create, string state, string code, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(create);
+        ArgumentException.ThrowIfNullOrEmpty(code);
+
+        var pending = TakePending(state);
+        if (pending.PartitionId is not null || !string.Equals(pending.ProviderKind, create.Provider, StringComparison.Ordinal))
+        {
+            throw new ValidationException("oauth state does not belong to this request.");
+        }
+
+        var flow = RequireOAuthFlow(create.Provider);
+        var client = Clients.Resolve(create.Provider, pending.PartialConfig);
+        var result = await flow.ExchangeCodeAsync(client, pending.RedirectUri, code, ct).ConfigureAwait(false);
+
+        var factory = adapters.Factories[create.Provider];
+        var config = MergeOAuthConfig(create.Config, pending.PartialConfig, result, factory.ConfigSchema);
+
+        return await AddAsync(create with { Config = config }, ct).ConfigureAwait(false);
+    }
+
+    /// <summary><c>POST /v1/partitions/{id}/reauth</c>: a consent URL for a partition that already exists,
+    /// built with the client its own config names (falling back to the server-wide settings).</summary>
+    public async Task<OAuthStart> BeginReauthAsync(string partitionId, string redirectUri, CancellationToken ct)
+    {
+        RequireRedirectUri(redirectUri);
+
+        var partition = await GetAsync(partitionId, ct).ConfigureAwait(false);
+        var flow = RequireOAuthFlow(partition.Provider);
+        var client = Clients.Resolve(partition.Provider, ParseConfig(partition));
+        var pending = oauthStates.Create(partition.Provider, redirectUri, partition.Id, partialConfig: null);
+
+        return flow.Start(client, redirectUri, pending.State);
+    }
+
+    /// <summary><c>POST /v1/partitions/{id}/reauth/complete</c>: exchange the code, replace
+    /// <c>config.refreshToken</c> (encrypted) and move <c>updated_at</c> so the adapter registry rebuilds the
+    /// adapter, then run a health check — which is what clears an <c>unreachable (authFailure)</c> partition
+    /// back to the state it was in before the grant lapsed (FS §4.3).</summary>
+    public async Task<Partition> CompleteReauthAsync(string partitionId, string state, string code, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(code);
+
+        var partition = await GetAsync(partitionId, ct).ConfigureAwait(false);
+        var pending = TakePending(state);
+        if (!string.Equals(pending.PartitionId, partition.Id, StringComparison.Ordinal))
+        {
+            throw new ValidationException("oauth state does not belong to this partition.");
+        }
+
+        var flow = RequireOAuthFlow(partition.Provider);
+        var factory = adapters.Factories[partition.Provider];
+        var stored = ParseConfig(partition);
+        var client = Clients.Resolve(partition.Provider, stored);
+        var result = await flow.ExchangeCodeAsync(client, pending.RedirectUri, code, ct).ConfigureAwait(false);
+
+        // Only the fields the grant produced are rewritten: every other value in the stored config — the
+        // client secret among them — keeps the ciphertext it already has rather than being decrypted and
+        // re-encrypted for nothing.
+        var replacement = EncryptConfig(OAuthFields(result, factory.ConfigSchema), factory.ConfigSchema);
+        foreach (var (name, value) in replacement)
+        {
+            stored[name] = value?.DeepClone();
+        }
+
+        partition.ConfigJson = stored.ToJsonString();
+        partition.UpdatedAt = clock.UtcNow;
+        await partitions.UpdateAsync(partition, ct).ConfigureAwait(false);
+
+        return await healthProbe.CheckAsync(partition.Id, ct).ConfigureAwait(false);
+    }
+
+    private OAuthClientResolver Clients => new(settings, protector);
+
+    private static void RequireRedirectUri(string redirectUri)
+    {
+        if (string.IsNullOrEmpty(redirectUri) ||
+            !Uri.TryCreate(redirectUri, UriKind.Absolute, out var uri) ||
+            uri.Scheme is not ("http" or "https"))
+        {
+            throw new ValidationException("'redirectUri' must be an absolute http or https URI.");
+        }
+    }
+
+    /// <summary>The config fields an exchange produces, filtered to what the provider's schema actually
+    /// declares — an adapter that does not record the account would otherwise fail validation on a field it
+    /// never asked for.</summary>
+    private static JsonObject OAuthFields(OAuthResult result, ConfigSchema schema)
+    {
+        var fields = new JsonObject { ["refreshToken"] = result.RefreshToken };
+
+        if (result.AccountEmail is { Length: > 0 } email && schema.Fields.Any(f => f.Name == "accountEmail"))
+        {
+            fields["accountEmail"] = email;
+        }
+
+        return fields;
+    }
+
+    /// <summary>The config the partition is created with: what the caller submitted, plus the client
+    /// credentials the flow ran as (so a later refresh uses the same client), plus what the exchange
+    /// yielded. Submitted values win — the caller was explicit.</summary>
+    private static JsonObject MergeOAuthConfig(JsonObject submitted, JsonObject? partialConfig, OAuthResult result, ConfigSchema schema)
+    {
+        var config = JsonNode.Parse(submitted.ToJsonString()) as JsonObject ?? [];
+
+        if (partialConfig is not null)
+        {
+            foreach (var name in ClientFields)
+            {
+                if (!config.ContainsKey(name) && partialConfig.TryGetPropertyValue(name, out var value) && value is not null)
+                {
+                    config[name] = value.DeepClone();
+                }
+            }
+        }
+
+        foreach (var (name, value) in OAuthFields(result, schema))
+        {
+            config[name] = value?.DeepClone();
+        }
+
+        return config;
+    }
+
+    private static JsonObject ParseConfig(Partition partition) =>
+        JsonNode.Parse(partition.ConfigJson) as JsonObject ?? [];
+
+    private IOAuthFlow RequireOAuthFlow(string providerKind)
+    {
+        if (!adapters.Factories.TryGetValue(providerKind, out var factory))
+        {
+            throw new ValidationException($"Unknown provider '{providerKind}'.");
+        }
+
+        return factory.OAuth ?? throw new ValidationException($"provider '{providerKind}' has no OAuth flow.");
+    }
+
+    private PendingOAuth TakePending(string state)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(state);
+
+        return oauthStates.Take(state) ?? throw new ValidationException("oauth state unknown or expired.");
+    }
+}
