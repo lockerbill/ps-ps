@@ -46,9 +46,24 @@ public sealed class FolderCopyJob(
         // re-confirms them.
         await uow.RunInTransactionAsync(innerCt => names.CopyFolderRowsAsync(from, to, innerCt), ct).ConfigureAwait(false);
 
-        var total = await nodes.CountLiveFilesUnderAsync(from, ct).ConfigureAwait(false);
+        // A copy never shrinks the subtree it is counting — the SOURCE is only read — so re-measuring on a
+        // resume would give the same answer. The checkpoint is still the authority once it exists, and a
+        // first attempt still writes the marker before its first file, so that all three folder jobs record
+        // the size of the job the same way and a reader of `checkpoint_json` need not know which kind wrote
+        // it.
+        var total = checkpoint is { Total: > 0 }
+            ? checkpoint.Total
+            : await nodes.CountLiveFilesUnderAsync(from, ct).ConfigureAwait(false);
         var sinceCheckpoint = 0;
         var copied = 0;
+
+        if (checkpoint is null)
+        {
+            await ctx.CheckpointAsync(
+                new FolderJobCheckpoint(null, 0, 0, total),
+                new JobProgress(0, total, 0, 0, null),
+                ct).ConfigureAwait(false);
+        }
 
         await foreach (var file in nodes.StreamLiveFilesUnderAsync(from, lastPath, ct).ConfigureAwait(false))
         {

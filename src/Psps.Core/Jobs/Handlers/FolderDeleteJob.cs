@@ -53,6 +53,18 @@ public sealed class FolderDeleteJob(
         var done = total - remaining;
         var sinceCheckpoint = 0;
 
+        // A run that finds no checkpoint is a FIRST attempt, and says so by writing one before it touches a
+        // single file — the marker whose only real cargo is `total`. Without it a crash before the hundredth
+        // file would leave no checkpoint at all, and the resumed run would re-measure the job from a live set
+        // this attempt had already shrunk: the files it really trashed would vanish from both counters.
+        if (checkpoint is null)
+        {
+            await ctx.CheckpointAsync(
+                new FolderJobCheckpoint(null, done, bytesDone, total),
+                new JobProgress(done, total, bytesDone, bytesDone, null),
+                ct).ConfigureAwait(false);
+        }
+
         // No `afterPath`: trashing (or permanently removing) a file takes it out of the live set, so the live
         // stream IS the "not done yet" list, and a resumed run picks up exactly where the last one stopped
         // without trusting the checkpoint to be the truth about what got done.

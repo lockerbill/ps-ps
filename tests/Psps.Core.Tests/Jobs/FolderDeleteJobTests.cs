@@ -177,6 +177,47 @@ public sealed class FolderDeleteJobTests
             .Should().OnlyHaveUniqueItems();
     }
 
+    /// <summary>The crash that lands BEFORE the first periodic checkpoint. Without a marker checkpoint
+    /// written up front, the resumed run finds no checkpoint at all, re-measures the job from a live set the
+    /// dead attempt has already shrunk, and finishes reporting 220 of 220 rather than 250 of 250 — the
+    /// thirty it really trashed simply vanish from the count.</summary>
+    [Fact]
+    public async Task A_crash_before_the_first_periodic_checkpoint_still_reports_the_whole_job()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _, out _, out var first, out var second);
+        await SeedAsync(harness, FileCount);
+
+        Exception? Hook(string operation, ProviderPath path) =>
+            operation == "move" && path.Value == "vol/big/f030.bin"
+                ? new StorageException("fake", "the provider said no")
+                : null;
+
+        first.ThrowOn = Hook;
+        second.ThrowOn = Hook;
+
+        var failed = await EnqueueAndRunAsync(harness, permanent: false, ct);
+        failed.Status.Should().Be(JobStatus.Failed);
+        harness.Index.Nodes.Values.Count(n => n.State == NodeState.Trashed).Should().Be(30);
+        Checkpoint(failed).LastPath.Should().BeNull("no periodic checkpoint can have landed yet");
+        Checkpoint(failed).Total.Should().Be(FileCount, "the marker checkpoint records the size of the job");
+
+        first.ThrowOn = null;
+        second.ThrowOn = null;
+        harness.Index.Jobs[failed.Id].Status = JobStatus.Queued;
+
+        var resumed = await harness.RunJobToCompletionAsync(failed.Id, ct);
+
+        resumed.Status.Should().Be(JobStatus.Succeeded, resumed.Error);
+        Progress(resumed).Total.Should().Be(FileCount);
+        Progress(resumed).Done.Should().Be(FileCount);
+        harness.Index.Nodes.Values.Count(n => n.State == NodeState.Trashed).Should().Be(FileCount);
+        harness.Index.Nodes.Values
+            .Where(n => n.State == NodeState.Trashed)
+            .Select(n => n.TrashOriginalPath)
+            .Should().OnlyHaveUniqueItems();
+    }
+
     [Fact]
     public async Task A_cancel_stops_it_between_files_leaves_the_rest_live_and_releases_the_lock()
     {
