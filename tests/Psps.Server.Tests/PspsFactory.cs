@@ -294,6 +294,17 @@ public sealed class PspsFactory : IAsyncDisposable
                 var config = new Dictionary<string, string?>
                 {
                     ["Server:AllowInsecure"] = _options.AllowInsecure ? "true" : "false",
+
+                    // Scheduled work is OPT-IN per test. The production defaults are `*/10 * * * *` for the
+                    // upload cleanup and `0 4 * * *` for the trash purge, and SchedulerService enqueues on
+                    // the first tick that has crossed an occurrence since its baseline — so any test process
+                    // alive across a ten-minute wall-clock boundary would enqueue a real `upload-cleanup`
+                    // job, which is a full recursive provider listing of every partition and a job row that
+                    // a fact asserting on an empty job list does not expect. "At midnight on 1 January" is
+                    // far enough off that no test run crosses it; a test that wants a schedule sets its own
+                    // through ExtraConfig, which is applied below and wins.
+                    ["Upload:CleanupSchedule"] = "0 0 1 1 *",
+                    ["Trash:PurgeSchedule"] = "0 0 1 1 *",
                 };
 
                 foreach (var (key, value) in _options.ExtraConfig)

@@ -21,7 +21,13 @@ namespace Psps.Core.Jobs;
 /// suppressed occurrence is skipped, never retried a second later.</para>
 ///
 /// <para><b>Never throws.</b> A bad cron expression, a refused enqueue or an unreachable index must not take
-/// the runner loop down with them; each is logged and the tick moves on to the next kind.</para></summary>
+/// the runner loop down with them; each is logged and the tick moves on to the next kind.</para>
+///
+/// <para><b>Thread-safe.</b> This is a singleton, and the runner loop is not the only thing that ticks it —
+/// an acceptance test drives <see cref="RunOnceAsync"/> in its own loop on the same instance. Every read and
+/// write of the mutable state below is therefore taken under <see cref="_state"/>, including the
+/// check-then-set that claims an occurrence, so exactly one caller per kind per boundary enqueues. The
+/// enqueue itself stays OUTSIDE the lock: it is I/O, and the claim has already been made.</para></summary>
 public sealed class SchedulerService(
     Func<EnqueueJob, CancellationToken, Task> enqueue,
     IPspsSettings settings,
@@ -34,6 +40,11 @@ public sealed class SchedulerService(
         (JobKinds.TrashPurge, options => options.Trash.PurgeSchedule),
         (JobKinds.UploadCleanup, options => options.Upload.CleanupSchedule),
     ];
+
+    /// <summary>Guards <see cref="_lastTick"/> and <see cref="_warned"/>. Concurrent writes to a plain
+    /// <see cref="Dictionary{TKey,TValue}"/> can corrupt a bucket chain and leave a later lookup spinning for
+    /// ever, so this is correctness, not just tidiness.</summary>
+    private readonly Lock _state = new();
 
     private readonly Dictionary<string, DateTimeOffset> _lastTick = new(StringComparer.Ordinal);
 
@@ -57,20 +68,38 @@ public sealed class SchedulerService(
                 continue;
             }
 
+            if (!TryClaim(kind, expression, now))
+            {
+                continue;
+            }
+
+            await EnqueueAsync(kind, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Claims this kind's occurrence at <paramref name="now"/>, or reports that there is nothing to
+    /// claim. The whole read-compare-write is one critical section: two callers that both read the previous
+    /// baseline would both decide the boundary had been crossed and both enqueue, which is exactly the
+    /// double-run the singleton rule exists to prevent. The FIRST call for a kind only establishes the
+    /// baseline (DS §8.9's no-catch-up rule) and claims nothing.</summary>
+    private bool TryClaim(string kind, CronExpression expression, DateTimeOffset now)
+    {
+        lock (_state)
+        {
             if (!_lastTick.TryGetValue(kind, out var lastTick))
             {
                 _lastTick[kind] = now;
-                continue;
+                return false;
             }
 
             var next = expression.GetNextOccurrence(lastTick.UtcDateTime, inclusive: false);
             if (next is null || next > now.UtcDateTime)
             {
-                continue;
+                return false;
             }
 
             _lastTick[kind] = now;
-            await EnqueueAsync(kind, ct).ConfigureAwait(false);
+            return true;
         }
     }
 
@@ -101,7 +130,13 @@ public sealed class SchedulerService(
         }
         catch (CronFormatException ex)
         {
-            if (_warned.Add($"{kind}|{schedule}"))
+            bool first;
+            lock (_state)
+            {
+                first = _warned.Add($"{kind}|{schedule}");
+            }
+
+            if (first)
             {
                 log.LogWarning(
                     ex,

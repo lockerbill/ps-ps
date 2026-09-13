@@ -171,6 +171,57 @@ public sealed class SchedulerServiceTests
         job.LockedPrefixesJson.Should().Be("[]");
     }
 
+    /// <summary>I-5. The scheduler is a singleton, and the runner loop is not the only thing that ticks it:
+    /// the Scenario 5 acceptance test drives <c>RunOnceAsync</c> in a tight loop on the very instance the
+    /// hosted loop is ticking once a second. Concurrent writes to a plain <c>Dictionary</c> do not merely
+    /// lose an entry — they can corrupt a bucket chain and leave a later <c>TryGetValue</c> spinning for
+    /// ever, which reads in CI as a hung run rather than a failure. So the boundary claim is taken under a
+    /// lock and exactly one caller per kind wins it; the enqueue itself stays outside the lock.</summary>
+    [Fact]
+    public async Task Concurrent_ticks_never_throw_and_claim_each_boundary_once()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var gate = new Lock();
+        var enqueued = new List<string>();
+
+        // The enqueue is this test's own delegate rather than the in-memory index, so what is under test is
+        // the scheduler's state and nothing else.
+        var scheduler = new SchedulerService(
+            (request, _) =>
+            {
+                lock (gate)
+                {
+                    enqueued.Add(request.Kind);
+                }
+
+                return Task.CompletedTask;
+            },
+            new FakePspsSettings(),
+            new CapturingLogger<SchedulerService>());
+
+        await scheduler.RunOnceAsync(Start, ct);
+
+        // Ten boundaries, fifty callers each, all released at the same instant: without the lock the
+        // check-then-set is a plain read-modify-write and several callers claim the same occurrence.
+        for (var boundary = 1; boundary <= 10; boundary++)
+        {
+            var crossed = Start.AddMinutes(10 * boundary).AddSeconds(1);
+            using var start = new Barrier(50);
+            await Task.WhenAll(Enumerable.Range(0, 50).Select(_ => Task.Run(
+                () =>
+                {
+                    start.SignalAndWait(ct);
+                    return scheduler.RunOnceAsync(crossed, ct);
+                },
+                ct)));
+        }
+
+        lock (gate)
+        {
+            enqueued.Should().HaveCount(10).And.OnlyContain(kind => kind == JobKinds.UploadCleanup);
+        }
+    }
+
     private static Fixture NewFixture()
     {
         var index = new InMemoryIndex();
