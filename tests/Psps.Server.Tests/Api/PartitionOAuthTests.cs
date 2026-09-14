@@ -2,7 +2,6 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
-using Microsoft.Extensions.DependencyInjection;
 using Psps.Adapters.Contract.Fakes;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
@@ -29,7 +28,7 @@ public sealed class PartitionOAuthTests : IAsyncLifetime
     public async ValueTask InitializeAsync() =>
         _factory = await PspsFactory.CreateAsync(options =>
             options.ConfigureServices = services =>
-                services.AddSingleton<IStorageAdapterFactory>(new FakeOAuthAdapterFactory()));
+                services.ReplaceAdapterFactory(new FakeOAuthAdapterFactory()));
 
     public async ValueTask DisposeAsync() => await _factory.DisposeAsync();
 

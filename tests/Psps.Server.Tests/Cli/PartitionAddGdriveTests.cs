@@ -1,8 +1,6 @@
 using System.Net;
 using FluentAssertions;
-using Microsoft.Extensions.DependencyInjection;
 using Psps.Cli;
-using Psps.Core.Abstractions.Storage;
 using Psps.Server.Tests.Fakes;
 
 namespace Psps.Server.Tests.Cli;
@@ -23,7 +21,7 @@ public sealed class PartitionAddGdriveTests : IAsyncLifetime
     {
         _factory = await PspsFactory.CreateAsync(options =>
             options.ConfigureServices = services =>
-                services.AddSingleton<IStorageAdapterFactory>(new FakeOAuthAdapterFactory("gdrive")));
+                services.ReplaceAdapterFactory(new FakeOAuthAdapterFactory("gdrive")));
 
         _cli = new CliRunner(_factory);
     }
