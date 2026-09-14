@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
+using Psps.Adapters.Contract.Fakes;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Server.Tests.Fakes;
@@ -136,6 +137,40 @@ public sealed class PartitionOAuthTests : IAsyncLifetime
         using var list = await client.GetAsync("/v1/partitions", ct);
         var partitions = await list.JsonAsync(ct);
         partitions.EnumerateArray().Select(p => p.GetProperty("name").GetString()).Should().NotContain("refused");
+    }
+
+    [Fact]
+    public async Task An_auth_failure_after_the_exchange_stays_a_provider_error()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const string name = "scope-denied";
+
+        // The code exchange succeeds; the health probe that follows it is refused — an app the account's
+        // admin revoked, or a grant missing a scope. Re-running the flow cannot fix that, so calling it
+        // "authorisation failed: the provider refused the authorisation code" would be a lie that sends the
+        // admin round the same loop, and it would demote a real provider failure to a client error.
+        FaultyAdapterControl.For(name).FaultInjector = (op, _) =>
+            op == FaultyAdapter.OpHealth ? new StorageAuthException(Provider, "the grant is missing a scope") : null;
+
+        try
+        {
+            using var client = _factory.CreateClient();
+            var (state, _) = await StartAsync(client, ct);
+
+            using var response = await client.PostAsJsonAsync(
+                "/v1/partitions",
+                new { name, provider = Provider, oauth = new { state, code = FakeOAuthFlow.GoodCode } },
+                ct);
+
+            response.StatusCode.Should().Be(HttpStatusCode.BadGateway);
+            var envelope = await Envelope.ReadAsync(response, ct);
+            envelope.Code.Should().Be("ProviderError");
+            envelope.Message.Should().NotContain("authorisation failed");
+        }
+        finally
+        {
+            FaultyAdapterControl.Reset(name);
+        }
     }
 
     [Fact]

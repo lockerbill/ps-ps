@@ -1,14 +1,15 @@
 using System.Text.Json.Nodes;
-using Psps.Core.Abstractions.Storage;
 using Psps.Core.Errors;
 using Psps.Core.Services;
 using Psps.Server.Hosting;
 
 namespace Psps.Server.Api.Rest;
 
-/// <summary>The two OAuth routes of FS §13 — <c>POST /v1/partitions/oauth/start</c> and
-/// <c>POST /v1/partitions/{id}/reauth</c> (+ <c>/complete</c>) — plus the shared rule for what an OAuth
-/// failure looks like on the wire. All admin, like every other partition mutation.
+/// <summary>The OAuth routes of FS §13 — <c>POST /v1/partitions/oauth/start</c> and
+/// <c>POST /v1/partitions/{id}/reauth</c> (+ <c>/complete</c>). All admin, like every other partition
+/// mutation. What an OAuth failure looks like on the wire is decided in Core, not here: a refused
+/// authorisation code is already a <c>ValidationException</c> by the time it leaves
+/// <c>PartitionService</c>.
 ///
 /// <para>An add's own callback half lives on the existing <c>POST /v1/partitions</c> route (a body with an
 /// <c>oauth</c> block), so a client has one way to create a partition whatever the provider.</para></summary>
@@ -28,23 +29,6 @@ public static class PartitionOAuthEndpoints
             .RequireAuthorization(ScopePolicies.Admin).WithJsonBodySizeLimit().WithName("CompletePartitionReauth");
 
         return app;
-    }
-
-    /// <summary>An OAuth exchange that the provider refuses is the CLIENT's problem, not a provider outage:
-    /// the user declined consent, the code was already used, the clock is wrong, the redirect does not match
-    /// the registered one. So it is a 400 <c>Validation</c> rather than the 502 a bare
-    /// <see cref="StorageAuthException"/> would otherwise map to (FS §15) — and deliberately without the
-    /// provider's own text, which can carry the client id back out.</summary>
-    internal static async Task<T> MapAuthFailureAsync<T>(Func<Task<T>> action)
-    {
-        try
-        {
-            return await action().ConfigureAwait(false);
-        }
-        catch (StorageAuthException)
-        {
-            throw new ValidationException("authorisation failed: the provider refused the authorisation code.");
-        }
     }
 
     private static async Task<IResult> StartAsync(
@@ -90,9 +74,7 @@ public static class PartitionOAuthEndpoints
             throw new ValidationException("'state' and 'code' are required.");
         }
 
-        var partition = await MapAuthFailureAsync(() =>
-            partitionService.CompleteReauthAsync(id, body.State, body.Code, ct)).ConfigureAwait(false);
-
+        var partition = await partitionService.CompleteReauthAsync(id, body.State, body.Code, ct).ConfigureAwait(false);
         return Results.Ok(PartitionJson.From(partition, partitionService.Redact(partition)));
     }
 

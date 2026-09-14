@@ -52,7 +52,7 @@ public sealed partial class PartitionService
 
         var flow = RequireOAuthFlow(create.Provider);
         var client = Clients.Resolve(create.Provider, pending.PartialConfig);
-        var result = await flow.ExchangeCodeAsync(client, pending.RedirectUri, code, ct).ConfigureAwait(false);
+        var result = await ExchangeAsync(flow, client, pending.RedirectUri, code, ct).ConfigureAwait(false);
 
         var factory = adapters.Factories[create.Provider];
         var config = MergeOAuthConfig(create.Config, pending.PartialConfig, result, factory.ConfigSchema);
@@ -93,7 +93,7 @@ public sealed partial class PartitionService
         var factory = adapters.Factories[partition.Provider];
         var stored = ParseConfig(partition);
         var client = Clients.Resolve(partition.Provider, stored);
-        var result = await flow.ExchangeCodeAsync(client, pending.RedirectUri, code, ct).ConfigureAwait(false);
+        var result = await ExchangeAsync(flow, client, pending.RedirectUri, code, ct).ConfigureAwait(false);
 
         // Only the fields the grant produced are rewritten: every other value in the stored config — the
         // client secret among them — keeps the ciphertext it already has rather than being decrypted and
@@ -112,6 +112,35 @@ public sealed partial class PartitionService
     }
 
     private OAuthClientResolver Clients => new(settings, protector);
+
+    /// <summary>Exchanges the code, and answers a refusal as a VALIDATION failure rather than a provider
+    /// one: a declined consent, a code already spent, a redirect that does not match the registered one —
+    /// all of them are the caller's request being wrong, and none of them is the provider being down (so
+    /// 400, not the 502 a <see cref="StorageAuthException"/> otherwise maps to).
+    ///
+    /// <para>The conversion is deliberately confined to this one call. An auth failure AFTER the exchange —
+    /// the health probe refused for want of a scope, an app the account's admin revoked — means the code was
+    /// accepted and re-running the flow would change nothing, so it stays a <see cref="StorageAuthException"/>
+    /// and is reported as the provider failure it is.</para>
+    ///
+    /// <para>The provider's own text is dropped, not relayed: an OAuth error body can carry the client id
+    /// back out with it.</para></summary>
+    private static async Task<OAuthResult> ExchangeAsync(
+        IOAuthFlow flow,
+        OAuthClientCredentials client,
+        string redirectUri,
+        string code,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await flow.ExchangeCodeAsync(client, redirectUri, code, ct).ConfigureAwait(false);
+        }
+        catch (StorageAuthException)
+        {
+            throw new ValidationException("authorisation failed: the provider refused the authorisation code.");
+        }
+    }
 
     private static void RequireRedirectUri(string redirectUri)
     {

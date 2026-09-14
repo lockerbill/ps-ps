@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Psps.Adapters.Contract.Fakes;
 using Psps.Adapters.LocalFs;
 using Psps.Core.Abstractions.Storage;
 
@@ -6,8 +7,9 @@ namespace Psps.Server.Tests.Fakes;
 
 /// <summary>A LocalFs partition that pretends to be an OAuth provider: a <see cref="FakeOAuthFlow"/> for
 /// <see cref="OAuth"/>, a config schema shaped like a real one (a secret <c>refreshToken</c>, an optional
-/// client pair, an <c>accountEmail</c> the exchange fills in) and a real directory underneath, so a test can
-/// drive the whole add/reauth flow — routes, client, CLI, health probe — before any provider SDK exists.
+/// client pair, an <c>accountEmail</c> the exchange fills in) and a real directory underneath — wrapped in a
+/// <see cref="FaultyAdapter"/> so any provider call can be made to fail — so a test can drive the whole
+/// add/reauth flow (routes, client, CLI, health probe) before any provider SDK exists.
 ///
 /// <para>Registered through <c>PspsFactoryOptions.ConfigureServices</c>. The provider kind is a constructor
 /// argument so one test can use a neutral kind (<c>fake</c>, whose client credentials can only come from the
@@ -37,7 +39,7 @@ public sealed class FakeOAuthAdapterFactory(string providerKind = "fake") : ISto
 
     public IOAuthFlow? OAuth { get; } = new FakeOAuthFlow(providerKind);
 
-    public Task<IStorageAdapter> CreateAsync(PartitionConfig config, CancellationToken ct)
+    public async Task<IStorageAdapter> CreateAsync(PartitionConfig config, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(config);
 
@@ -49,6 +51,11 @@ public sealed class FakeOAuthAdapterFactory(string providerKind = "fake") : ISto
             backing = new JsonObject { ["path"] = directory };
         }
 
-        return _inner.CreateAsync(config with { Config = backing }, ct);
+        var adapter = await _inner.CreateAsync(config with { Config = backing }, ct).ConfigureAwait(false);
+
+        // Wrapped like localfs-faulty is, and behaviourally identical until a test asks for trouble through
+        // FaultyAdapterControl.For(<partition name>) — which is how a provider call made AFTER a successful
+        // code exchange (the add-time health probe) can be made to fail.
+        return new FaultyAdapter(adapter, FaultyAdapterControl.For(config.Name));
     }
 }

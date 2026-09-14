@@ -53,7 +53,10 @@ partition's own config, encrypted. It is never returned by the API and never log
 
 An exchange the provider refuses maps to `400 Validation` ("authorisation failed"), not to the `502` a bare
 `StorageAuthException` gets: a declined consent, a reused code or a mismatched redirect is a client error,
-not a provider outage.
+not a provider outage. The conversion is confined to the `ExchangeCodeAsync` call itself. Step 5 continues
+into the ordinary add path, whose health probe, root-folder create and quota read can raise a
+`StorageAuthException` of their own — insufficient scope, an app the account's admin revoked — and those keep
+their `502`, because the code *was* accepted and sending the admin back to re-run the flow would be a lie.
 
 ## Consequences
 

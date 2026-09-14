@@ -196,7 +196,10 @@ public sealed class PartitionServiceOAuthTests
 
         var act = () => harness.Partitions.AddWithOAuthAsync(Create("acct"), start.State, "bad", ct);
 
-        await act.Should().ThrowAsync<StorageAuthException>();
+        // A refused code is the request being wrong, not the provider being down, so the adapter's
+        // StorageAuthException becomes a ValidationException here rather than at the HTTP edge - and the
+        // conversion is confined to the exchange itself, so a LATER auth failure keeps its own type.
+        (await act.Should().ThrowAsync<ValidationException>()).Which.Message.Should().Contain("authorisation failed");
         harness.Index.Partitions.Should().BeEmpty();
     }
 
@@ -268,7 +271,7 @@ public sealed class PartitionServiceOAuthTests
         var start = await harness.Partitions.BeginReauthAsync(added.Id, Redirect, ct);
         var act = () => harness.Partitions.CompleteReauthAsync(added.Id, start.State, "bad", ct);
 
-        await act.Should().ThrowAsync<StorageAuthException>();
+        (await act.Should().ThrowAsync<ValidationException>()).Which.Message.Should().Contain("authorisation failed");
         harness.Index.Partitions[added.Id].ConfigJson.Should().Be(before);
     }
 

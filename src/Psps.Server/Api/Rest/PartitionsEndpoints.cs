@@ -81,8 +81,7 @@ public static class PartitionsEndpoints
             throw new ValidationException("'oauth.state' and 'oauth.code' are required.");
         }
 
-        return PartitionOAuthEndpoints.MapAuthFailureAsync(
-            () => partitionService.AddWithOAuthAsync(create, oauth.State, oauth.Code, ct));
+        return partitionService.AddWithOAuthAsync(create, oauth.State, oauth.Code, ct);
     }
 
     /// <summary><c>PATCH /v1/partitions/{id}</c> (FS §4.1–4.2). The body is bound as a raw
