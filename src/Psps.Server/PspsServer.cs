@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Psps.Adapters.GoogleDrive;
 using Psps.Adapters.LocalFs;
 using Psps.Adapters.S3;
 using Psps.Core.Abstractions.Index;
@@ -190,6 +191,12 @@ public static class PspsServer
         builder.Services.AddSingleton<IClock, Psps.Core.Time.SystemClock>();
         builder.Services.AddSingleton<IStorageAdapterFactory, LocalFsAdapterFactory>();
         builder.Services.AddSingleton<IStorageAdapterFactory, S3AdapterFactory>();
+
+        // Drive's request quota is per USER and shared by every partition configured with the same OAuth
+        // client, so the token buckets live in one process-wide registry rather than one per adapter
+        // (DS §7.3): n partitions on one client must spend one allowance between them, not n.
+        builder.Services.AddSingleton<GoogleDriveRateLimiters>();
+        builder.Services.AddSingleton<IStorageAdapterFactory, GoogleDriveAdapterFactory>();
         builder.Services.AddSingleton<IAdapterRegistry, AdapterRegistry>();
         builder.Services.AddSingleton<ReadinessState>();
         builder.Services.AddSingleton<IPspsSettings, MonitorPspsSettings>();
