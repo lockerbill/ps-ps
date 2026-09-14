@@ -59,8 +59,30 @@ public static class PartitionsEndpoints
 
         var config = body.Config ?? [];
         var create = new PartitionCreate(body.Name, body.Provider, body.Root, config, body.Tags, body.Priority);
-        var partition = await partitionService.AddAsync(create, ct).ConfigureAwait(false);
+
+        // An `oauth` block turns this into the callback half of the flow POST /v1/partitions/oauth/start
+        // began (FS §4.2): the server consumes the state, exchanges the code and fills in config.refreshToken
+        // before running the same AddAsync path every other provider takes.
+        var partition = body.OAuth is { } oauth
+            ? await CreateWithOAuthAsync(partitionService, create, oauth, ct).ConfigureAwait(false)
+            : await partitionService.AddAsync(create, ct).ConfigureAwait(false);
+
         return Results.Json(ToJson(partitionService, partition), statusCode: StatusCodes.Status201Created);
+    }
+
+    private static Task<Partition> CreateWithOAuthAsync(
+        PartitionService partitionService,
+        PartitionCreate create,
+        OAuthCompleteRequest oauth,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(oauth.State) || string.IsNullOrEmpty(oauth.Code))
+        {
+            throw new ValidationException("'oauth.state' and 'oauth.code' are required.");
+        }
+
+        return PartitionOAuthEndpoints.MapAuthFailureAsync(
+            () => partitionService.AddWithOAuthAsync(create, oauth.State, oauth.Code, ct));
     }
 
     /// <summary><c>PATCH /v1/partitions/{id}</c> (FS §4.1–4.2). The body is bound as a raw

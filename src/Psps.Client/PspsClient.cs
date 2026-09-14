@@ -339,6 +339,91 @@ public sealed class PspsClient(HttpClient http)
         return SendJsonAsync<PartitionModel>(HttpMethod.Post, "v1/partitions", create, ct);
     }
 
+    /// <summary><c>POST /v1/partitions/oauth/start</c> (FS §13, DS §7.3): the consent URL to open and the
+    /// state its callback must echo. <paramref name="clientId"/>/<paramref name="clientSecret"/> are
+    /// optional — omit them and the server uses its own <c>providers.&lt;kind&gt;.*</c> settings. The secret
+    /// never comes back out: the SERVER exchanges the code (ADR-0020).</summary>
+    public Task<OAuthStartModel> BeginPartitionOAuthAsync(
+        string provider,
+        string redirectUri,
+        string? clientId,
+        string? clientSecret,
+        CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(provider);
+        ArgumentException.ThrowIfNullOrEmpty(redirectUri);
+
+        var body = new OAuthStartBody(provider, redirectUri, clientId, clientSecret);
+        return SendJsonAsync<OAuthStartModel>(HttpMethod.Post, "v1/partitions/oauth/start", body, ct);
+    }
+
+    /// <summary><c>POST /v1/partitions</c> carrying the <c>oauth</c> block: the same create body as
+    /// <see cref="AddPartitionAsync"/> plus the state and the authorisation code the provider redirected
+    /// back with (FS §4.2).</summary>
+    public Task<PartitionModel> AddPartitionWithOAuthAsync(PartitionCreateModel create, string state, string code, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(create);
+        ArgumentException.ThrowIfNullOrEmpty(state);
+        ArgumentException.ThrowIfNullOrEmpty(code);
+
+        var body = new PartitionCreateWithOAuthBody(
+            create.Name,
+            create.Provider,
+            create.Root,
+            create.Config,
+            create.Tags,
+            create.Priority,
+            new OAuthCallbackBody(state, code));
+
+        return SendJsonAsync<PartitionModel>(HttpMethod.Post, "v1/partitions", body, ct);
+    }
+
+    /// <summary><c>POST /v1/partitions/{id}/reauth</c> (FS §4.3): a fresh consent URL for a partition whose
+    /// grant has lapsed, built with the OAuth client its own config names.</summary>
+    public Task<OAuthStartModel> BeginReauthAsync(string idOrName, string redirectUri, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(idOrName);
+        ArgumentException.ThrowIfNullOrEmpty(redirectUri);
+
+        return SendJsonAsync<OAuthStartModel>(
+            HttpMethod.Post,
+            $"v1/partitions/{Uri.EscapeDataString(idOrName)}/reauth",
+            new ReauthStartBody(redirectUri),
+            ct);
+    }
+
+    /// <summary><c>POST /v1/partitions/{id}/reauth/complete</c>: hands the code back, and gets the partition
+    /// as it stands after the token has been replaced and a health check re-run.</summary>
+    public Task<PartitionModel> CompleteReauthAsync(string idOrName, string state, string code, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(idOrName);
+        ArgumentException.ThrowIfNullOrEmpty(state);
+        ArgumentException.ThrowIfNullOrEmpty(code);
+
+        return SendJsonAsync<PartitionModel>(
+            HttpMethod.Post,
+            $"v1/partitions/{Uri.EscapeDataString(idOrName)}/reauth/complete",
+            new OAuthCallbackBody(state, code),
+            ct);
+    }
+
+    // The OAuth request bodies are private: they exist only to put the right JSON on the wire, and every one
+    // of their shapes is already public as a method parameter.
+    private sealed record OAuthStartBody(string Provider, string RedirectUri, string? ClientId, string? ClientSecret);
+
+    private sealed record ReauthStartBody(string RedirectUri);
+
+    private sealed record OAuthCallbackBody(string State, string Code);
+
+    private sealed record PartitionCreateWithOAuthBody(
+        string Name,
+        string Provider,
+        string? Root,
+        JsonObject Config,
+        IReadOnlyList<string>? Tags,
+        int? Priority,
+        OAuthCallbackBody OAuth);
+
     /// <summary><c>PATCH /v1/partitions/{id}</c>. The body is assembled by hand so an omitted field is
     /// genuinely absent from the JSON — the server distinguishes "leave alone" from "set to null" by
     /// property presence (FS §4.1).</summary>

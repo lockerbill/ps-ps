@@ -21,3 +21,4 @@ Decisions from the design interview of 2026-09-03. Add new ADRs with the next nu
 - [ADR-0017: A crash between forwarding a part and committing its row ends the upload session](0017-crash-window-between-part-forward-and-index-commit.md) — superseded in M4 by `IUploadSession.RewindAsync`
 - [ADR-0018: The S3 adapter represents a folder with an empty marker object](0018-s3-folder-markers.md)
 - [ADR-0019: Force-removing a partition keeps its trash rows trashed](0019-force-removed-partition-keeps-trash-rows.md)
+- [ADR-0020: The server runs both halves of an OAuth flow; the CLI only relays the code](0020-server-mediated-oauth.md)

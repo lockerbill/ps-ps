@@ -56,7 +56,33 @@ public sealed record UploadStatusJson(
 /// <summary>Response of <c>GET /v1/uploads</c>.</summary>
 public sealed record UploadListJson(IReadOnlyList<UploadStatusJson> Items);
 
-public sealed record PartitionCreateRequest(string? Name, string? Provider, string? Root, JsonObject? Config, List<string>? Tags, int? Priority);
+/// <summary>Request body for <c>POST /v1/partitions</c>. A body carrying <c>oauth</c> takes the OAuth path
+/// (FS §4.2): the server consumes the state, exchanges the code and fills <c>config.refreshToken</c> in
+/// itself, so the caller never has to hold a token or the OAuth client secret.</summary>
+public sealed record PartitionCreateRequest(
+    string? Name,
+    string? Provider,
+    string? Root,
+    JsonObject? Config,
+    List<string>? Tags,
+    int? Priority,
+    OAuthCompleteRequest? OAuth = null);
+
+/// <summary>Request body for <c>POST /v1/partitions/oauth/start</c> (FS §13). <c>clientId</c>/<c>clientSecret</c>
+/// are optional: without them the server-wide <c>providers.&lt;kind&gt;.*</c> settings are used.</summary>
+public sealed record OAuthStartRequest(string? Provider, string? RedirectUri, string? ClientId, string? ClientSecret);
+
+/// <summary>Request body for <c>POST /v1/partitions/{id}/reauth</c>.</summary>
+public sealed record ReauthStartRequest(string? RedirectUri);
+
+/// <summary>The callback half of a flow, as the <c>oauth</c> block of a partition create and as the body of
+/// <c>POST /v1/partitions/{id}/reauth/complete</c>: the state the server issued and the authorisation code
+/// the provider redirected back with.</summary>
+public sealed record OAuthCompleteRequest(string? State, string? Code);
+
+/// <summary>Response of <c>POST /v1/partitions/oauth/start</c> and <c>POST /v1/partitions/{id}/reauth</c>:
+/// the URL to open in a browser and the single-use state its callback must echo.</summary>
+public sealed record OAuthStartJson(string State, string AuthorizationUrl);
 
 public sealed record ApiKeyCreateRequest(string? Name, string? Scope);
 

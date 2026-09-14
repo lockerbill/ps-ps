@@ -1,17 +1,20 @@
 using System.CommandLine;
 using System.Globalization;
 using System.Text.Json.Nodes;
+using Psps.Cli.OAuth;
 using Psps.Client;
 using Psps.Core.Placement;
 using Psps.Core.Services;
 
 namespace Psps.Cli.Commands;
 
-/// <summary><c>psps partition add localfs|s3|list|show|set-state|tag|set|health|remove</c> (FS §17, §4).
-/// <c>add</c> has one subcommand per provider that ships; the OAuth providers (Drive, OneDrive, Dropbox) and
-/// <c>drain</c>, <c>rescan</c> and <c>reauth</c> arrive with the milestones that implement them.</summary>
+/// <summary><c>psps partition add localfs|s3|gdrive|list|show|set-state|tag|set|health|reauth|remove</c>
+/// (FS §17, §4). <c>add</c> has one subcommand per provider that ships; OneDrive and Dropbox, and
+/// <c>drain</c> and <c>rescan</c>, arrive with the milestones that implement them.</summary>
 public static class PartitionCommands
 {
+    private const string Gdrive = "gdrive";
+
     public static Command Build(CliContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
@@ -21,6 +24,7 @@ public static class PartitionCommands
         var add = new Command("add", "Add a partition.");
         add.Subcommands.Add(BuildAddLocalFs(ctx));
         add.Subcommands.Add(BuildAddS3(ctx));
+        add.Subcommands.Add(BuildAddGdrive(ctx));
         root.Subcommands.Add(add);
 
         root.Subcommands.Add(BuildList(ctx));
@@ -29,6 +33,7 @@ public static class PartitionCommands
         root.Subcommands.Add(BuildTag(ctx));
         root.Subcommands.Add(BuildSet(ctx));
         root.Subcommands.Add(BuildHealth(ctx));
+        root.Subcommands.Add(BuildReauth(ctx));
         root.Subcommands.Add(BuildRemove(ctx));
 
         return root;
@@ -316,6 +321,123 @@ public static class PartitionCommands
         });
 
         return cmd;
+    }
+
+    /// <summary><c>psps partition add gdrive</c> (FS §17, §4.2; DS §7.3). The CLI opens a loopback listener,
+    /// asks the SERVER for a consent URL, sends the user to it and relays the authorisation code back: the
+    /// OAuth client secret never leaves the server and the CLI never handles a refresh token (ADR-0020).
+    /// <c>--client-secret</c> may arrive in <c>PSPS_GDRIVE_CLIENT_SECRET</c> instead, so it stays out of
+    /// shell history; with neither, the server falls back to <c>providers.gdrive.clientId/clientSecret</c>.
+    ///
+    /// <para>The grant asks for the full Drive scope, not <c>drive.file</c>: rescan has to see content that
+    /// other tools put in the folder, and <c>drive.file</c> would only ever show what ps-ps created.</para></summary>
+    private static Command BuildAddGdrive(CliContext ctx)
+    {
+        var cmd = new Command(Gdrive, "Add a Google Drive partition (authorises in a browser).");
+        var nameOpt = new Option<string>("--name") { Description = "Partition name.", Required = true };
+        var rootOpt = new Option<string?>("--root") { Description = "Folder inside the account (default 'ps-ps')." };
+        var clientIdOpt = new Option<string?>("--client-id") { Description = "OAuth client id; defaults to the server's providers.gdrive.clientId." };
+        var clientSecretOpt = new Option<string?>("--client-secret") { Description = "OAuth client secret; defaults to the PSPS_GDRIVE_CLIENT_SECRET environment variable, then to the server's providers.gdrive.clientSecret." };
+        var noBrowserOpt = NoBrowserOption();
+        var priorityOpt = new Option<int?>("--priority") { Description = "Placement tie-breaker; higher wins." };
+        var tagOpt = new Option<string[]>("--tag") { Description = "Placement tag (repeatable).", Arity = ArgumentArity.ZeroOrMore };
+
+        cmd.Options.Add(nameOpt);
+        cmd.Options.Add(rootOpt);
+        cmd.Options.Add(clientIdOpt);
+        cmd.Options.Add(clientSecretOpt);
+        cmd.Options.Add(noBrowserOpt);
+        cmd.Options.Add(priorityOpt);
+        cmd.Options.Add(tagOpt);
+
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var clientSecret = parseResult.GetValue(clientSecretOpt);
+            if (string.IsNullOrEmpty(clientSecret)
+                && ctx.Env.EnvironmentVariables.TryGetValue("PSPS_GDRIVE_CLIENT_SECRET", out var fromEnv)
+                && !string.IsNullOrEmpty(fromEnv))
+            {
+                clientSecret = fromEnv;
+            }
+
+            var client = ctx.CreateClient(parseResult);
+
+            // The listener is opened first: its URL is the redirect the consent URL is built around.
+            using var listener = new LoopbackListener();
+            var start = await client
+                .BeginPartitionOAuthAsync(Gdrive, listener.RedirectUri, parseResult.GetValue(clientIdOpt), clientSecret, ct)
+                .ConfigureAwait(false);
+
+            var code = await AuthoriseAsync(ctx, listener, start, parseResult.GetValue(noBrowserOpt), ct).ConfigureAwait(false);
+
+            // No config: the client credentials this flow ran as are already held with the pending state on
+            // the server, which merges them into the partition itself. Sending them again would put the
+            // secret on the wire twice for nothing.
+            var tags = parseResult.GetValue(tagOpt) ?? [];
+            var create = new PartitionCreateModel(
+                parseResult.GetValue(nameOpt)!,
+                Gdrive,
+                parseResult.GetValue(rootOpt),
+                [],
+                tags.Length == 0 ? null : tags,
+                parseResult.GetValue(priorityOpt));
+
+            var partition = await client.AddPartitionWithOAuthAsync(create, start.State, code, ct).ConfigureAwait(false);
+
+            return WriteResult(ctx, parseResult, partition, $"added partition '{partition.Name}' ({partition.Id}).");
+        });
+
+        return cmd;
+    }
+
+    /// <summary><c>psps partition reauth &lt;name|id&gt;</c> (FS §4.3): the same loopback flow against a
+    /// partition that already exists. Only <c>config.refreshToken</c> is replaced, and the server runs a
+    /// health check afterwards — which is what clears an <c>unreachable (authFailure)</c> partition.</summary>
+    private static Command BuildReauth(CliContext ctx)
+    {
+        var cmd = new Command("reauth", "Re-authorise a partition whose OAuth grant has expired or been revoked (FS 4.3).");
+        var idArg = new Argument<string>("idOrName");
+        var noBrowserOpt = NoBrowserOption();
+        cmd.Arguments.Add(idArg);
+        cmd.Options.Add(noBrowserOpt);
+
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var idOrName = parseResult.GetValue(idArg)!;
+            var client = ctx.CreateClient(parseResult);
+
+            using var listener = new LoopbackListener();
+            var start = await client.BeginReauthAsync(idOrName, listener.RedirectUri, ct).ConfigureAwait(false);
+            var code = await AuthoriseAsync(ctx, listener, start, parseResult.GetValue(noBrowserOpt), ct).ConfigureAwait(false);
+            var partition = await client.CompleteReauthAsync(idOrName, start.State, code, ct).ConfigureAwait(false);
+
+            return WriteResult(ctx, parseResult, partition, $"re-authorised partition '{partition.Name}'.");
+        });
+
+        return cmd;
+    }
+
+    private static Option<bool> NoBrowserOption() =>
+        new("--no-browser") { Description = "Print the authorisation URL instead of opening a browser (headless hosts, SSH sessions)." };
+
+    /// <summary>Sends the user to the consent URL and waits for the provider to redirect the browser back to
+    /// <paramref name="listener"/>. The prompt goes to STDERR, not stdout: it is interaction rather than
+    /// result, and keeping it off stdout leaves <c>--json</c> parseable.</summary>
+    private static async Task<string> AuthoriseAsync(
+        CliContext ctx,
+        LoopbackListener listener,
+        OAuthStartModel start,
+        bool noBrowser,
+        CancellationToken ct)
+    {
+        var err = ctx.Env.Err;
+        err.WriteLine(!noBrowser && BrowserLauncher.TryOpen(start.AuthorizationUrl)
+            ? "Opening your browser to authorise ps-ps. If nothing opens, use this URL:"
+            : "Open this URL in a browser to authorise ps-ps:");
+        err.WriteLine(start.AuthorizationUrl);
+        err.WriteLine("Waiting for the authorisation to come back...");
+
+        return await listener.WaitForCodeAsync(start.State, LoopbackListener.DefaultTimeout, ct).ConfigureAwait(false);
     }
 
     private static Command BuildList(CliContext ctx)

@@ -76,6 +76,11 @@ public sealed record PartitionPatchModel(
     double? HeadroomPercent = null,
     Optional<long?> CapacityOverrideBytes = default);
 
+/// <summary>Mirrors <c>OAuthStartJson</c>, the answer to <c>POST /v1/partitions/oauth/start</c> and
+/// <c>POST /v1/partitions/{id}/reauth</c> (FS §13, DS §7.3): the provider consent URL to open in a browser
+/// and the single-use state the loopback callback must echo back.</summary>
+public sealed record OAuthStartModel(string State, string AuthorizationUrl);
+
 // ---- Resumable uploads (FS §6.2) ----
 
 /// <summary>Request body for <c>POST /v1/uploads</c>. <see cref="Size"/> null means the length is not known

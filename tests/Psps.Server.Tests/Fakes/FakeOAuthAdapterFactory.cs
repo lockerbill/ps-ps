@@ -1,0 +1,54 @@
+using System.Text.Json.Nodes;
+using Psps.Adapters.LocalFs;
+using Psps.Core.Abstractions.Storage;
+
+namespace Psps.Server.Tests.Fakes;
+
+/// <summary>A LocalFs partition that pretends to be an OAuth provider: a <see cref="FakeOAuthFlow"/> for
+/// <see cref="OAuth"/>, a config schema shaped like a real one (a secret <c>refreshToken</c>, an optional
+/// client pair, an <c>accountEmail</c> the exchange fills in) and a real directory underneath, so a test can
+/// drive the whole add/reauth flow — routes, client, CLI, health probe — before any provider SDK exists.
+///
+/// <para>Registered through <c>PspsFactoryOptions.ConfigureServices</c>. The provider kind is a constructor
+/// argument so one test can use a neutral kind (<c>fake</c>, whose client credentials can only come from the
+/// request) and another can stand in for <c>gdrive</c> (whose credentials may also come from
+/// <c>providers.gdrive.*</c>) — the two branches of the client resolver. The CLI needs the second, because
+/// <c>psps partition add gdrive</c> names its provider itself.</para>
+///
+/// <para><c>path</c> is optional: a CLI <c>partition add</c> for an OAuth provider names no directory, so an
+/// omitted one becomes a temp directory named after the partition ID — deterministic, because the registry
+/// rebuilds the adapter whenever <c>updated_at</c> moves and a fresh directory each time would lose the
+/// partition's content.</para></summary>
+public sealed class FakeOAuthAdapterFactory(string providerKind = "fake") : IStorageAdapterFactory
+{
+    private readonly LocalFsAdapterFactory _inner = new();
+
+    public string ProviderKind { get; } = providerKind;
+
+    public ConfigSchema ConfigSchema { get; } = new(
+    [
+        new ConfigField("refreshToken", "string", Required: true, Secret: true, Description: "OAuth refresh token."),
+        new ConfigField("accountEmail", "string", Required: false, Secret: false, Description: "The account the grant belongs to."),
+        new ConfigField("clientId", "string", Required: false, Secret: false, Description: "OAuth client id; falls back to the server-wide one."),
+        new ConfigField("clientSecret", "string", Required: false, Secret: true, Description: "OAuth client secret; falls back to the server-wide one."),
+        new ConfigField("path", "string", Required: false, Secret: false, Description: "Test-only: the directory standing in for the account."),
+        new ConfigField("capacityBytes", "integer", Required: false, Secret: false),
+    ]);
+
+    public IOAuthFlow? OAuth { get; } = new FakeOAuthFlow(providerKind);
+
+    public Task<IStorageAdapter> CreateAsync(PartitionConfig config, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        var backing = config.Config;
+        if (!backing.ContainsKey("path"))
+        {
+            var directory = Path.Combine(Path.GetTempPath(), "psps-tests", ProviderKind, config.PartitionId);
+            Directory.CreateDirectory(directory);
+            backing = new JsonObject { ["path"] = directory };
+        }
+
+        return _inner.CreateAsync(config with { Config = backing }, ct);
+    }
+}
