@@ -22,3 +22,4 @@ Decisions from the design interview of 2026-09-03. Add new ADRs with the next nu
 - [ADR-0018: The S3 adapter represents a folder with an empty marker object](0018-s3-folder-markers.md)
 - [ADR-0019: Force-removing a partition keeps its trash rows trashed](0019-force-removed-partition-keeps-trash-rows.md)
 - [ADR-0020: The server runs both halves of an OAuth flow; the CLI only relays the code](0020-server-mediated-oauth.md)
+- [ADR-0021: The Drive adapter clears the destination name before a move or a copy](0021-gdrive-move-copy-clear-destination.md)

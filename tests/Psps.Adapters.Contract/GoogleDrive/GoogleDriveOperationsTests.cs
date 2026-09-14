@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using FluentAssertions;
 using Psps.Adapters.GoogleDrive;
@@ -245,6 +246,52 @@ public sealed class GoogleDriveOperationsTests
             ProviderPath.Parse("a.bin"), new MemoryStream(payload), payload.Length, new PutOptions(), CancellationToken.None);
 
         (await act.Should().ThrowAsync<StorageException>()).Which.Message.Should().Contain("md5Checksum does not match");
+    }
+
+    /// <summary>The global constraint: a Drive call throws only <see cref="StorageException"/> subtypes.
+    /// Reading the upload's response body happens AFTER the pipeline has returned, so it needs mapping of its
+    /// own — and a 2xx carrying something that is not Drive's JSON is exactly the proxy/captive-portal case
+    /// the scrubber exists for.</summary>
+    [Fact]
+    public async Task PutAsync_maps_a_success_response_whose_body_is_not_json()
+    {
+        var handler = new ScriptedHandler().WithToken().WithRoot();
+        handler.Always(
+            GoogleDriveTestClient.IsMultipartUpload,
+            _ => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("<html><body>You are behind a captive portal.</body></html>", Encoding.UTF8, "text/html"),
+            });
+
+        await using var adapter = GoogleDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.PutAsync(
+            ProviderPath.Parse("a.bin"), new MemoryStream(new byte[16]), 16, new PutOptions(), CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageException>()).Which;
+        thrown.Provider.Should().Be("gdrive");
+        thrown.Message.Should().Contain("put object");
+    }
+
+    /// <summary>Same rule on the download: the body is opened after the pipeline has returned, so a
+    /// connection that dies between the headers and the first byte must still surface as a
+    /// <see cref="StorageException"/> — and the response must not be left holding a connection.</summary>
+    [Fact]
+    public async Task OpenReadAsync_maps_a_body_that_cannot_be_opened()
+    {
+        var content = new FaultingContent();
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(GoogleDriveTestClient.IsMedia, _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+
+        await using var adapter = GoogleDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.OpenReadAsync(GoogleDriveRefs.ToRef("id-file"), null, CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageException>()).Which;
+        thrown.Provider.Should().Be("gdrive");
+        thrown.Message.Should().Contain("open object");
+        content.Disposed.Should().BeTrue("a response whose body never opened still owns a connection");
     }
 
     /// <summary>Above 5 MiB the resumable protocol is the right answer, and it arrives with the upload
@@ -604,6 +651,28 @@ public sealed class GoogleDriveOperationsTests
     private sealed class DisposeTrackingContent(byte[] payload) : ByteArrayContent(payload)
     {
         public bool Disposed { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>A response body that cannot be opened at all: the connection died between the headers and
+    /// the first byte.</summary>
+    private sealed class FaultingContent : HttpContent
+    {
+        public bool Disposed { get; private set; }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            throw new IOException("the connection dropped before the body arrived.");
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
 
         protected override void Dispose(bool disposing)
         {

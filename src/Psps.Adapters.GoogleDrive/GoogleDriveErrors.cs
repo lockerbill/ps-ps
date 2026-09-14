@@ -98,6 +98,17 @@ internal static class GoogleDriveErrors
 
         return ex switch
         {
+            // A Google exception carrying no status did not come from a response the service REFUSED: it is
+            // the library failing to read a response it did get — a 2xx whose body is not Drive's JSON, which
+            // is the captive portal / proxy error page the scrubber exists for. The request happened and the
+            // answer was unusable, so it is a plain failure (502, not retryable) rather than an outage: for a
+            // body-carrying call there is nothing a second attempt could send anyway.
+            GoogleApiException { HttpStatusCode: 0 } unreadable => new StorageException(
+                Provider,
+                $"{operation} failed: the provider's response could not be read.",
+                providerStatus: null,
+                Scrub(unreadable.Message),
+                SafeInner(unreadable)),
             GoogleApiException api => MapService(
                 (int)api.HttpStatusCode,
                 Reason(api),

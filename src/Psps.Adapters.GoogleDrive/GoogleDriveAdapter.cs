@@ -182,7 +182,26 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
             "open object",
             ct).ConfigureAwait(false);
 
-        var body = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        // Opening the body happens after the pipeline has returned, so it is outside the pipeline's mapping
+        // and needs its own: a connection that dies between the headers and the first byte would otherwise
+        // leave a raw transport exception — and a response still holding that connection — escaping an
+        // adapter that is only ever allowed to throw StorageException (DS §5.4).
+        Stream body;
+        try
+        {
+            body = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not StorageException && !(ex is OperationCanceledException && ct.IsCancellationRequested))
+        {
+            response.Dispose();
+            throw GoogleDriveErrors.Map(ex, "open object");
+        }
+        catch
+        {
+            response.Dispose();
+            throw;
+        }
+
         return new GoogleDriveResponseStream(response, body);
     }
 
@@ -250,10 +269,21 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
             throw body.Translate(ex, "content");
         }
 
+        // Reading the answer happens after the pipeline has returned, so it is outside the pipeline's mapping
+        // and needs its own: a 2xx whose body is not Drive's JSON — a captive portal, a proxy error page —
+        // would otherwise throw a raw Google/JSON exception out of an adapter that is only ever allowed to
+        // throw StorageException (DS §5.4), and one quoting a body nothing had scrubbed.
         DriveFile created;
         using (response)
         {
-            created = await _client.Service.DeserializeResponse<DriveFile>(response).ConfigureAwait(false);
+            try
+            {
+                created = await _client.Service.DeserializeResponse<DriveFile>(response).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not StorageException && !(ex is OperationCanceledException && ct.IsCancellationRequested))
+            {
+                throw GoogleDriveErrors.Map(ex, "put object");
+            }
         }
 
         if (body.BytesRead != length)
