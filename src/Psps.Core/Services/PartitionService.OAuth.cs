@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
@@ -52,7 +53,7 @@ public sealed partial class PartitionService
 
         var flow = RequireOAuthFlow(create.Provider);
         var client = Clients.Resolve(create.Provider, pending.PartialConfig);
-        var result = await ExchangeAsync(flow, client, pending.RedirectUri, code, ct).ConfigureAwait(false);
+        var result = await ExchangeAsync(flow, client, pending.RedirectUri, code, create.Provider, ct).ConfigureAwait(false);
 
         var factory = adapters.Factories[create.Provider];
         var config = MergeOAuthConfig(create.Config, pending.PartialConfig, result, factory.ConfigSchema);
@@ -93,7 +94,7 @@ public sealed partial class PartitionService
         var factory = adapters.Factories[partition.Provider];
         var stored = ParseConfig(partition);
         var client = Clients.Resolve(partition.Provider, stored);
-        var result = await ExchangeAsync(flow, client, pending.RedirectUri, code, ct).ConfigureAwait(false);
+        var result = await ExchangeAsync(flow, client, pending.RedirectUri, code, partition.Provider, ct).ConfigureAwait(false);
 
         // Only the fields the grant produced are rewritten: every other value in the stored config — the
         // client secret among them — keeps the ciphertext it already has rather than being decrypted and
@@ -124,20 +125,26 @@ public sealed partial class PartitionService
     /// and is reported as the provider failure it is.</para>
     ///
     /// <para>The provider's own text is dropped, not relayed: an OAuth error body can carry the client id
-    /// back out with it.</para></summary>
-    private static async Task<OAuthResult> ExchangeAsync(
+    /// back out with it. Dropped from the ANSWER, that is — it is written to the log first, at warning level
+    /// and with the provider's exception attached, because otherwise a refused exchange leaves a bare 400
+    /// behind and nothing anywhere saying which provider refused or what it said. The template names the
+    /// provider kind and nothing else: this is the one call with the authorisation code and the OAuth client
+    /// secret in scope, and the adapter's error mapping has already scrubbed the exception it hands over.</para></summary>
+    private async Task<OAuthResult> ExchangeAsync(
         IOAuthFlow flow,
         OAuthClientCredentials client,
         string redirectUri,
         string code,
+        string providerKind,
         CancellationToken ct)
     {
         try
         {
             return await flow.ExchangeCodeAsync(client, redirectUri, code, ct).ConfigureAwait(false);
         }
-        catch (StorageAuthException)
+        catch (StorageAuthException ex)
         {
+            log.LogWarning(ex, "OAuth code exchange refused for {ProviderKind}", providerKind);
             throw new ValidationException("authorisation failed: the provider refused the authorisation code.");
         }
     }

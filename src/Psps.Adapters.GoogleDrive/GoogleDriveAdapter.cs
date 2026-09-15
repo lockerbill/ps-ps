@@ -338,7 +338,7 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
         var destinationParent = await RequireFolderAsync(to.Parent, ct).ConfigureAwait(false);
         var current = await GetFileAsync(fileId, "id,parents", "move object", ct).ConfigureAwait(false);
 
-        await ClearDestinationAsync(destinationParent, to.Name, fileId, ct).ConfigureAwait(false);
+        await ClearDestinationAsync(destinationParent, to.Name, fileId, "move object", ct).ConfigureAwait(false);
 
         var oldParents = string.Join(
             ',',
@@ -374,7 +374,7 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
         // explicitly or the partition would quietly stop honouring PreservesMtime.
         var source = await GetFileAsync(fileId, "id,modifiedTime", "copy object", ct).ConfigureAwait(false);
 
-        await ClearDestinationAsync(destinationParent, to.Name, exceptFileId: null, ct).ConfigureAwait(false);
+        await ClearDestinationAsync(destinationParent, to.Name, exceptFileId: null, "copy object", ct).ConfigureAwait(false);
 
         var copied = await _pipeline.ExecuteAsync(
             token =>
@@ -584,15 +584,25 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
             operation,
             ct).ConfigureAwait(false);
 
-    /// <summary>Makes room at a destination name. Every same-named sibling goes, not just the oldest: the
-    /// point of the call is that after it, the name identifies exactly one object — the one about to be put
-    /// there.</summary>
-    private async Task ClearDestinationAsync(string parentId, string name, string? exceptFileId, CancellationToken ct)
+    /// <summary>Makes room at a destination name. Every same-named FILE goes, not just the oldest: the point
+    /// of the call is that after it, the name identifies exactly one object — the one about to be put there.
+    ///
+    /// <para>A same-named FOLDER is never cleared, and the transfer is refused instead. ADR-0021 authorises
+    /// deleting the objects already carrying the destination name — a name collision — and on Drive
+    /// <c>files.delete</c> of a folder permanently deletes the folder AND its entire subtree, which is an
+    /// unbounded amount of content the caller's "overwrite this name" never asked about. Refusing is the only
+    /// answer that cannot destroy data: Core's own sibling rules mean a live folder and a live file never
+    /// share a path, so reaching this is a provider-side conflict a rescan has to reconcile.</para>
+    ///
+    /// <para>The whole listing is judged before the first delete goes out, so a refused destination costs no
+    /// deletes at all — not even of the files beside the folder.</para></summary>
+    private async Task ClearDestinationAsync(string parentId, string name, string? exceptFileId, string operation, CancellationToken ct)
     {
         var occupants = await _folders
             .ListAsync(GoogleDriveQueries.ChildNamed(parentId, name), pageSize: _limits.PageSize, pageToken: null, "list destination", ct)
             .ConfigureAwait(false);
 
+        var clearable = new List<string>();
         foreach (var occupant in occupants.Files ?? [])
         {
             if (occupant.Id is not { Length: > 0 } id || string.Equals(id, exceptFileId, StringComparison.Ordinal))
@@ -600,6 +610,20 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
                 continue;
             }
 
+            if (string.Equals(occupant.MimeType, GoogleDriveLimits.FolderMime, StringComparison.Ordinal))
+            {
+                // Never the name and never the path: this message travels out to the API surface, and the
+                // conflict is fully described without it.
+                throw new StorageException(
+                    Provider,
+                    $"{operation} failed: a folder already occupies the destination name, and a folder is never cleared (ADR-0021).");
+            }
+
+            clearable.Add(id);
+        }
+
+        foreach (var id in clearable)
+        {
             await DeleteAsync(GoogleDriveRefs.ToRef(id), ct).ConfigureAwait(false);
         }
     }

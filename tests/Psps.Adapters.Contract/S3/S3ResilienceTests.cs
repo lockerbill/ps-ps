@@ -21,9 +21,22 @@ public sealed class S3ResilienceTests
     private static readonly S3ResilienceOptions RetryOnly =
         new(MaxAttempts: 6, TimeSpan.Zero, TimeSpan.Zero, ConcurrencyLimit: 16, BreakerFailures: 1000, S3ErrorMappingTests.MinBreakDuration);
 
+    /// <summary>A break nothing here ever waits out: a test that opens the circuit asserts that it STAYS
+    /// open, so the duration only has to outlast the test. The 500 ms floor is shorter than the gap between
+    /// opening the circuit and asserting on it (five awaited assertions, JIT-ing on the first run after a
+    /// build), which lets the breaker half-open and the next call reach the provider — a failure with nothing
+    /// to do with the breaker. The one test that genuinely waits for the circuit to CLOSE declares its own
+    /// short break below.</summary>
+    private static readonly TimeSpan LongBreakDuration = TimeSpan.FromSeconds(30);
+
     /// <summary>One attempt per call, so every failure the breaker sees is a whole exhausted call: breaker
     /// under test.</summary>
     private static readonly S3ResilienceOptions BreakerOnly =
+        new(MaxAttempts: 1, TimeSpan.Zero, TimeSpan.Zero, ConcurrencyLimit: 16, BreakerFailures: 5, LongBreakDuration);
+
+    /// <summary>The same breaker, but with a break short enough to be waited out on purpose — the only test
+    /// in the suite that wants the circuit to close again while it watches.</summary>
+    private static readonly S3ResilienceOptions BreakerThatReopens =
         new(MaxAttempts: 1, TimeSpan.Zero, TimeSpan.Zero, ConcurrencyLimit: 16, BreakerFailures: 5, S3ErrorMappingTests.MinBreakDuration);
 
     [Fact]
@@ -88,7 +101,7 @@ public sealed class S3ResilienceTests
 
         // Retries AND a breaker that would trip after two whole calls: both are under test at once.
         var options = new S3ResilienceOptions(
-            MaxAttempts: 6, TimeSpan.Zero, TimeSpan.Zero, ConcurrencyLimit: 16, BreakerFailures: 2, S3ErrorMappingTests.MinBreakDuration);
+            MaxAttempts: 6, TimeSpan.Zero, TimeSpan.Zero, ConcurrencyLimit: 16, BreakerFailures: 2, LongBreakDuration);
         await using var adapter = S3ErrorMappingTests.Adapter(client, options);
 
         for (var i = 1; i <= 4; i++)
@@ -181,9 +194,9 @@ public sealed class S3ResilienceTests
                 ? Task.FromResult(Head(size: 7))
                 : throw S3ErrorMappingTests.S3Failure("InternalError", 500));
 
-        await using var adapter = S3ErrorMappingTests.Adapter(client, BreakerOnly);
+        await using var adapter = S3ErrorMappingTests.Adapter(client, BreakerThatReopens);
 
-        for (var i = 0; i < BreakerOnly.BreakerFailures; i++)
+        for (var i = 0; i < BreakerThatReopens.BreakerFailures; i++)
         {
             var failing = async () => await adapter.StatAsync(Path, CancellationToken.None);
             await failing.Should().ThrowAsync<StorageUnavailableException>();
@@ -474,6 +487,41 @@ public sealed class S3ResilienceTests
         health.Error.Should().NotBeNullOrEmpty();
         health.Quota.Should().BeNull();
         calls.Should().Be(1, "a health probe samples once; the next check is the retry");
+    }
+
+    /// <summary>The probe's exception policy, mirroring Drive's (DS §7.2, §7.3): a refused CREDENTIAL is
+    /// thrown, every other provider failure is a report.
+    ///
+    /// <para>The distinction is <c>HealthService</c>'s. A returned <c>HealthResult(Ok: false)</c> counts
+    /// towards the three-strikes breaker with <c>authFailure: false</c>; only a THROWN
+    /// <see cref="StorageAuthException"/> records <c>authFailure: true</c> and moves the partition to
+    /// <c>unreachable</c> on the first failed sweep (FS §4.3). Revoked or rotated S3 keys are exactly that
+    /// case — no later sample fixes them and the user has to supply new ones — so flattening them into a
+    /// report would leave an S3 partition retrying a credential that will never work again, and FS §4.2's
+    /// `authFailure` would simply never be true for S3.</para></summary>
+    [Theory]
+    [InlineData("InvalidAccessKeyId")]
+    [InlineData("SignatureDoesNotMatch")]
+    [InlineData("AccessDenied")]
+    public async Task CheckHealthAsync_throws_a_refused_credential_rather_than_reporting_it(string errorCode)
+    {
+        var calls = 0;
+        var client = Substitute.For<IAmazonS3>();
+        client.ListObjectsV2Async(Arg.Any<ListObjectsV2Request>(), Arg.Any<CancellationToken>())
+            .Returns<Task<ListObjectsV2Response>>(_ =>
+            {
+                calls++;
+                throw S3ErrorMappingTests.S3Failure(errorCode, 403);
+            });
+
+        await using var adapter = S3ErrorMappingTests.Adapter(client, RetryOnly);
+
+        var act = async () => await adapter.CheckHealthAsync(CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageAuthException>()).Which;
+        thrown.Message.Should().Contain(errorCode);
+        S3ErrorMappingTests.AssertNoCredentialsLeaked(thrown);
+        calls.Should().Be(1, "the probe's no-retry policy is unchanged: a refusal is not retried either");
     }
 
     private static GetObjectMetadataResponse Head(long size) => new()

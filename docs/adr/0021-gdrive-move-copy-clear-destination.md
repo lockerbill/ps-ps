@@ -32,7 +32,13 @@ object is committed), so the occupant here is not unsaved data.
 1. `files.list` the destination parent for children called `to.Name` (`trashed = false`).
 2. `files.delete` every match — all of them, not just the oldest: the point of the step is that afterwards
    the name identifies exactly one object. A move skips the file being moved, so a rename onto itself is not a
-   self-delete.
+   self-delete. **Folders are never cleared:** what this ADR authorises is deleting the objects already
+   carrying the destination name — a name *collision* — and on Drive `files.delete` of a folder permanently
+   deletes the folder *and its entire subtree*, which is an unbounded amount of content the caller's
+   overwrite never asked about; a folder at the destination name fails the move or the copy loudly instead
+   (a `StorageException` naming the conflict, with no path or token in the message), and because the whole
+   listing is judged before the first delete goes out, a destination holding a file *and* a folder of that
+   name costs no deletes at all.
 3. `files.update(id, addParents, removeParents, name)` — or `files.copy(id, {name, parents, modifiedTime})`.
 
 FS §7's closed list of code paths allowed to delete a provider object gains this clause. It is a

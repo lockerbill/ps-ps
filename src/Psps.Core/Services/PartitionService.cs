@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Security;
 using Psps.Core.Abstractions.Storage;
@@ -25,7 +26,8 @@ public sealed partial class PartitionService(
     IUploadRepository uploads,
     IUploadSessionAborter uploadAborter,
     OAuthStateStore oauthStates,
-    IHealthProbe healthProbe)
+    IHealthProbe healthProbe,
+    ILogger<PartitionService> log)
 {
     public async Task<IReadOnlyList<Partition>> ListAsync(CancellationToken ct) =>
         await partitions.GetAllAsync(ct).ConfigureAwait(false);

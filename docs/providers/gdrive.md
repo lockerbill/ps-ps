@@ -199,10 +199,22 @@ adapter does not advertise `ProviderSha256`.
   stores ever ends up in the Drive bin.
 - **Move and copy clear the destination name first.** Drive has no atomic rename-over: `files.update` would
   happily leave a second file of the same name in the folder, and "oldest wins" would then keep answering with
-  the object that was supposed to be replaced. So any occupant of the destination name is deleted and the
+  the object that was supposed to be replaced. So any FILE occupying the destination name is deleted and the
   update or copy follows (ADR-0021). Core never moves onto a live path without trashing it first, so what is
   deleted here is already a dead name; a crash inside the window leaves the destination missing rather than
   wrong.
+- **A folder occupying the destination name is never cleared — the move or copy fails instead.**
+  `files.delete` of a Drive folder permanently deletes the folder *and everything under it*, which is not
+  what "overwrite this name" asked for, so the adapter refuses and deletes nothing at all (ADR-0021). If you
+  see this, something outside ps-ps put a folder where a file belongs; move or rename it in the Drive UI and
+  retry.
+- **`PutAsync` does not clear a same-named occupant, and does not need to.** Only move and copy clear. An
+  upload never lands on its final name: Core writes it to `.psps-upload-<ulid>-<name>` in the destination
+  folder (`UploadPreparer`) and `UploadCommitter.CommitNewObjectAsync` then calls `MoveAsync` to put it in
+  place — and whatever the path held was trashed one step earlier (FS §7, `CommitNewObjectAsync`: "whatever
+  used to be at the path is already in the trash by now"). So the clearing happens exactly once, in the move,
+  on a name that is already dead. A `PutAsync` that did its own clearing would be a second provider-delete
+  path deleting live content, which FS §7 does not permit.
 - **Case.** Drive matches names case-insensitively in its UI and allows duplicates outright, so the adapter
   does not advertise `CaseSensitive` and Core applies its own sibling check.
 

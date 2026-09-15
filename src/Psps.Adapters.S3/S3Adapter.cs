@@ -79,7 +79,15 @@ internal sealed partial class S3Adapter : IStorageAdapter
     /// <c>HealthService</c>'s own timeout, while telling us nothing the next sample would not. Three
     /// consecutive failed samples are what marks a partition unreachable (FS §4.3), so a single blip is
     /// already tolerated at that level. The circuit breaker still observes the probe, so a bucket that is
-    /// failing everything keeps its circuit open.</para></summary>
+    /// failing everything keeps its circuit open.</para>
+    ///
+    /// <para>An outage is a report, but a refused CREDENTIAL is thrown — the same policy as the Drive probe
+    /// (DS §7.2, §7.3). The distinction is <c>HealthService</c>'s, not this adapter's: a returned
+    /// <c>HealthResult(Ok: false)</c> is counted with <c>authFailure: false</c> and needs three consecutive
+    /// samples to mark the partition unreachable, while a THROWN <see cref="StorageAuthException"/> records
+    /// <c>authFailure: true</c> and flips it on the first failed sweep (FS §4.3). Revoked or rotated keys are
+    /// exactly that case: no further sample can fix them, and the user has to supply new ones. Flattening
+    /// them into a report would keep the partition retrying a credential that will never work again.</para></summary>
     public async Task<HealthResult> CheckHealthAsync(CancellationToken ct)
     {
         try
@@ -91,6 +99,10 @@ internal sealed partial class S3Adapter : IStorageAdapter
                 ct).ConfigureAwait(false);
 
             return new HealthResult(true, null, new QuotaInfo(_capacityBytes, null));
+        }
+        catch (StorageAuthException)
+        {
+            throw;
         }
         catch (StorageException ex)
         {

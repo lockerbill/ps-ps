@@ -418,6 +418,77 @@ public sealed class GoogleDriveOperationsTests
         JsonDocument.Parse(update.DecodedBody).RootElement.GetProperty("name").GetString().Should().Be("there.bin");
     }
 
+    /// <summary>ADR-0021 authorises clearing a name COLLISION, not a tree. <c>files.delete</c> of a Drive
+    /// folder permanently deletes the folder and everything under it, which is not something the caller's
+    /// "overwrite this name" ever asked for — so a folder occupying the destination is refused, loudly, and
+    /// nothing is deleted at all. The listing is judged in full before the first delete goes out, so a
+    /// destination holding a file AND a folder of the same name costs no deletes either.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MoveAsync_refuses_a_folder_occupant_and_deletes_nothing(bool alsoAFile)
+    {
+        var occupants = alsoAFile
+            ? new[]
+            {
+                GoogleDriveTestClient.FileJson("id-occupant-file", "there.bin", size: 1),
+                GoogleDriveTestClient.FileJson("id-occupant-folder", "there.bin", GoogleDriveLimits.FolderMime),
+            }
+            : [GoogleDriveTestClient.FileJson("id-occupant-folder", "there.bin", GoogleDriveLimits.FolderMime)];
+
+        var handler = new ScriptedHandler().WithToken().WithRoot();
+        handler.WithFolder(RootId, "dest", "fldr-dest", times: int.MaxValue);
+        handler.On(GoogleDriveTestClient.IsGet, _ => Scripted.Json(
+            "{\"kind\":\"drive#file\",\"id\":\"id-src\",\"parents\":[\"fldr-src\"]}"));
+        handler.On(
+            GoogleDriveTestClient.ListNamedIn("fldr-dest", "there.bin"),
+            _ => Scripted.Json(GoogleDriveTestClient.FileListJson(occupants)));
+        handler.Always(GoogleDriveTestClient.IsDelete, _ => Scripted.Empty(HttpStatusCode.NoContent));
+        handler.On(GoogleDriveTestClient.IsUpdate, _ => Scripted.Json(GoogleDriveTestClient.FileJson("id-src", "there.bin")));
+
+        await using var adapter = GoogleDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.MoveAsync(
+            GoogleDriveRefs.ToRef("id-src"), ProviderPath.Parse("dest/there.bin"), CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageException>()).Which;
+        thrown.Message.Should().Contain("folder");
+        thrown.Message.Should().NotContain(GoogleDriveTestClient.AccessToken)
+            .And.NotContain(GoogleDriveTestClient.RefreshToken)
+            .And.NotContain(GoogleDriveTestClient.ClientSecret);
+        thrown.Message.Should().NotContain("there.bin", "a refusal names the conflict, not the user's path");
+
+        handler.RequestsMatching(GoogleDriveTestClient.WasDelete).Should()
+            .BeEmpty("files.delete of a folder would take its whole subtree with it");
+        handler.RequestsMatching(r => r.Method == HttpMethod.Patch).Should()
+            .BeEmpty("the move failed rather than leaving two children of one name");
+    }
+
+    /// <summary>The copy half of the same rule.</summary>
+    [Fact]
+    public async Task CopyAsync_refuses_a_folder_occupant_and_deletes_nothing()
+    {
+        var handler = new ScriptedHandler().WithToken().WithRoot();
+        handler.On(GoogleDriveTestClient.IsGet, _ => Scripted.Json(
+            GoogleDriveTestClient.FileJson("id-src", "src.bin", modified: Modified)));
+        handler.On(
+            GoogleDriveTestClient.ListNamedIn(RootId, "copy.bin"),
+            _ => Scripted.Json(GoogleDriveTestClient.FileListJson(
+                [GoogleDriveTestClient.FileJson("id-occupant-folder", "copy.bin", GoogleDriveLimits.FolderMime)])));
+        handler.Always(GoogleDriveTestClient.IsDelete, _ => Scripted.Empty(HttpStatusCode.NoContent));
+        handler.On(GoogleDriveTestClient.IsCopy, _ => Scripted.Json(GoogleDriveTestClient.FileJson("id-copy", "copy.bin")));
+
+        await using var adapter = GoogleDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.CopyAsync(
+            GoogleDriveRefs.ToRef("id-src"), ProviderPath.Parse("copy.bin"), CancellationToken.None);
+
+        (await act.Should().ThrowAsync<StorageException>()).Which.Message.Should().Contain("folder");
+
+        handler.RequestsMatching(GoogleDriveTestClient.WasDelete).Should().BeEmpty();
+        handler.RequestsMatching(r => r.Path.EndsWith("/copy", StringComparison.Ordinal)).Should().BeEmpty();
+    }
+
     [Fact]
     public async Task CopyAsync_uses_files_copy_and_carries_the_source_mtime_over()
     {

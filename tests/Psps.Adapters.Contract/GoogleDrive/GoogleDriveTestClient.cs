@@ -24,8 +24,18 @@ internal static class GoogleDriveTestClient
     public const string RootFolderId = "fldr-root-psps";
 
     /// <summary>Polly validates <c>BreakDuration</c> against a 500 ms floor, so that is the shortest a
-    /// fast-running resilience test can use. Declared first: static initialisers run in textual order.</summary>
+    /// fast-running resilience test can use. Declared first: static initialisers run in textual order.
+    ///
+    /// <para>Only for options whose breaker CANNOT trip. A test that actually opens the circuit must use
+    /// <see cref="LongBreakDuration"/>: 500 ms is shorter than the gap between opening the circuit and
+    /// asserting on it (five awaited assertions, JIT-ing on the first run after a build), so the breaker
+    /// half-opens, the next call reaches the provider, and the test fails for reasons that have nothing to do
+    /// with the breaker.</para></summary>
     public static readonly TimeSpan MinBreakDuration = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>A break nothing in the suite ever waits out: a test that opens the circuit asserts that it
+    /// STAYS open, so the duration only has to outlast the test.</summary>
+    public static readonly TimeSpan LongBreakDuration = TimeSpan.FromSeconds(30);
 
     /// <summary>One attempt, no backoff, a breaker that cannot trip inside a single test: whatever is under
     /// test is not the pipeline.</summary>

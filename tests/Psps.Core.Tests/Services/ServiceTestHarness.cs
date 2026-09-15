@@ -34,6 +34,11 @@ internal sealed class ServiceTestHarness : IDisposable
 
     public PartitionService Partitions { get; }
 
+    /// <summary>What <see cref="Partitions"/> logged. Most services get a <c>NullLogger</c> here; this one
+    /// is captured because a diagnostic the OAuth exchange is REQUIRED to emit is only provable by reading
+    /// it back — as is the requirement that it carries no code, secret or token.</summary>
+    public CapturingLogger<PartitionService> PartitionLog { get; } = new();
+
     public ApiKeyService ApiKeys { get; }
 
     public PlacementService Placement { get; }
@@ -126,7 +131,8 @@ internal sealed class ServiceTestHarness : IDisposable
         ApiKeys = new ApiKeyService(Index, Clock);
         Health = new HealthService(Index, Registry, Clock, HealthState, NullLogger<HealthService>.Instance);
         Partitions = new PartitionService(
-            Index, Index, Index, Registry, Protector, Index, Settings, Clock, HealthState, Index, Sessions, OAuthStates, Health);
+            Index, Index, Index, Registry, Protector, Index, Settings, Clock, HealthState, Index, Sessions, OAuthStates, Health,
+            PartitionLog);
 
         // The M6 folder handlers are part of the harness rather than something each test wires up: they are
         // what NamespaceService's move/copy/delete now enqueue, so a test that calls those and drives the

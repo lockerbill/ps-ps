@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using FluentAssertions;
+using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
@@ -201,6 +202,48 @@ public sealed class PartitionServiceOAuthTests
         // conversion is confined to the exchange itself, so a LATER auth failure keeps its own type.
         (await act.Should().ThrowAsync<ValidationException>()).Which.Message.Should().Contain("authorisation failed");
         harness.Index.Partitions.Should().BeEmpty();
+    }
+
+    /// <summary>The conversion to <see cref="ValidationException"/> drops the provider's own exception, which
+    /// is the right thing to hand the caller and the wrong thing to leave nowhere: without a log line, a
+    /// refused exchange — a redirect URI that does not match the registered one, a consent the user declined,
+    /// a client the project disabled — is a bare 400 with nothing anywhere saying which provider refused or
+    /// why. The warning is the only record, so it has to exist; and because it sits on the one code path that
+    /// has the authorisation code and the client secret in scope, it must carry neither.</summary>
+    [Fact]
+    public async Task AddWithOAuthAsync_warns_when_the_exchange_is_refused_without_logging_the_code()
+    {
+        const string BadCode = "CANARY-authorisation-code-4tGv";
+
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _, "gdrive");
+        var start = await harness.Partitions.BeginOAuthAsync("gdrive", Redirect, ClientConfig(), ct);
+
+        var act = () => harness.Partitions.AddWithOAuthAsync(Create("acct", "gdrive"), start.State, BadCode, ct);
+
+        await act.Should().ThrowAsync<ValidationException>();
+
+        var warning = harness.PartitionLog.Entries.Should().ContainSingle(e => e.Level == LogLevel.Warning).Which.Message;
+        warning.Should().Contain("gdrive", "the diagnostic is worthless without naming which provider refused");
+        warning.Should().NotContain(BadCode);
+        warning.Should().NotContain("csecret", "the client secret is in scope on this path and must never reach a sink");
+    }
+
+    [Fact]
+    public async Task CompleteReauthAsync_warns_when_the_exchange_is_refused()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _);
+        var added = await AddViaOAuthAsync(harness, "acct", ct);
+        harness.PartitionLog.Entries.Clear();
+
+        var start = await harness.Partitions.BeginReauthAsync(added.Id, Redirect, ct);
+        var act = () => harness.Partitions.CompleteReauthAsync(added.Id, start.State, "bad", ct);
+
+        await act.Should().ThrowAsync<ValidationException>();
+
+        harness.PartitionLog.Entries.Should().ContainSingle(e => e.Level == LogLevel.Warning)
+            .Which.Message.Should().Contain("fake");
     }
 
     [Fact]
