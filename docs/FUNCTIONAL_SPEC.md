@@ -501,3 +501,14 @@ Sources in precedence order: runtime overrides stored in the index `settings` ta
 9. Corrupt a file directly in a provider UI → next `metadata` scrub flags `hash-mismatch`; `psps integrity list` shows it.
 10. Create a share with `--max-downloads 1` → first anonymous download succeeds with correct bytes and `Content-Disposition`; second returns `404`.
 11. Revoke the Google OAuth grant in the Google account → partition goes `unreachable (authFailure)` within one health interval; reads of its files fail fast with `503 PartitionUnavailable`; other partitions unaffected; `reauth` restores it.
+
+Scenario 11 is the one scenario no automated test can run end to end: nothing in a test can revoke a real OAuth
+grant. It is verified in two halves. Its **mechanics** are covered in CI by
+`tests/Psps.Server.Tests/Acceptance/Scenario11RevokedGrantTests.cs`, which faults a Drive-kinded partition's
+health probe with the same `StorageAuthException` that Google's `invalid_grant` maps to and asserts every
+clause: the background sweep flips the partition to `unreachable` with `authFailure: true` within one
+`health.interval` (in `GET /v1/partitions/{id}` and in `GET /v1/status`, which is what `psps status` prints),
+reads of its files answer `503 PartitionUnavailable`, a second Drive partition keeps serving reads and keeps
+taking new uploads, and `reauth` + `reauth/complete` return it to `active`. The **manual procedure** against a
+real Google account — the steps, and a table to record the observed timings in — is in
+`docs/providers/gdrive.md` ("FS §20 scenario 11 — revoked grant").

@@ -119,6 +119,27 @@ Steps:
 
 Acceptance: live contract suite green against two real Gmail accounts; a 2 GiB resumable upload survives a forced server restart after 30 % and completes with matching SHA-256; FS §20 scenario 11 (revoked grant) verified manually and documented.
 
+**Evidence.** Criterion by criterion, the Acceptance table in `docs/superpowers/plans/2026-09-13-m7-google-drive.md`.
+The recorded/scripted-HTTP edge cases are green in CI (`tests/Psps.Adapters.Contract/GoogleDrive`: 308 with
+`Range`, 5xx mid-upload, 404/410 on a session URI → `StorageSessionLostException` → 410 `UploadExpired`,
+and the probe-rewind skip-ahead of ADR-0017). Scenario 11's mechanics are green in CI as
+`tests/Psps.Server.Tests/Acceptance/Scenario11RevokedGrantTests.cs`: a Drive-kinded partition whose health
+probe is faulted with the `StorageAuthException` that `invalid_grant` maps to flips to
+`unreachable`/`authFailure: true` on the background sweep within one `health.interval` (in
+`GET /v1/partitions/{id}` and in `GET /v1/status`), its reads answer `503 PartitionUnavailable`, a second Drive
+partition keeps serving and keeps taking uploads, and `reauth` + `reauth/complete` restore it to `active`.
+`docs/providers/gdrive.md` covers the OAuth client, the scopes and why publishing matters, and carries the
+manual half of scenario 11 with a table to record the observed timings in. Gate:
+`dotnet build -warnaserror` clean, `dotnet test -- --filter-not-trait Category=Conformance
+--filter-not-trait Category=Perf` 2116 / 2038 passed / 78 Live-gated skips.
+
+**Gap.** The two live criteria — the contract suite against a real account
+(`tests/Psps.Adapters.Live/GoogleDrive/GdriveLiveContractTests.cs`) and the 2 GiB restart-resume
+(`tests/Psps.Server.Tests/Live/GdriveRestartResumeTests.cs`) — are written, compile and skip cleanly, but no
+Google credentials exist in the environment M7 was built in, so neither has been run. Both are gated on
+`PSPS_LIVE_GDRIVE_CONFIG`; the commands and the JSON shape are in `docs/providers/gdrive.md`
+("Live verification"). Scenario 11 against a really revoked grant is likewise still to be run by hand.
+
 ## M8 — Migration, drain, rebalance, integrity scrub, index snapshot/restore/rescan
 
 Steps:

@@ -38,6 +38,9 @@ dotnet test                                   # unit + index + contract(LocalFs;
 dotnet test tests/Psps.S3Conformance -- --filter-trait Category=Conformance   # rclone/aws-cli/TransferUtility; needs Docker, or rclone+aws on PATH
 dotnet test -- --filter-not-trait Category=Conformance --filter-not-trait Category=Perf   # what CI's main test step runs
 # A trait filter must name one project: an assembly the filter matches nothing in reports "zero tests ran", which fails the run.
+PSPS_LIVE_S3_CONFIG='{...}' dotnet test tests/Psps.Adapters.Live                          # live adapter contract; PSPS_LIVE_GDRIVE_CONFIG for Drive (docs/providers/gdrive.md)
+PSPS_LIVE_GDRIVE_CONFIG='{...}' dotnet test tests/Psps.Server.Tests -- --filter-trait Category=Live   # the 2 GiB Drive restart-resume acceptance
+# Both skip cleanly when the variable is unset, which is why Live needs no CI exclusion. Never commit credentials.
 dotnet run --project src/Psps.Cli -- serve --data-dir ./.data --listen http://localhost:8080
 dotnet run --project src/Psps.Cli -- --server http://localhost:8080 --key psps_... status
 docker compose -f deploy/docker-compose.yml --profile dev up      # server + caddy + minio + seeded localfs partitions
