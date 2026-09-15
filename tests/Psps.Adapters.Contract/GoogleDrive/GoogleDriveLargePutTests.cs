@@ -23,15 +23,26 @@ public sealed class GoogleDriveLargePutTests
 
     private static readonly ProviderPath Path = ProviderPath.Parse("big.bin");
 
+    /// <summary>The 8 MiB-grid chunk PUTs a <see cref="Payload"/>-sized object makes, each answered with the
+    /// range Drive would hold after it. The completing PUT is scripted per test.</summary>
+    private static ScriptedHandler AcceptDefaultChunks(ScriptedHandler handler)
+    {
+        for (var sent = 0; sent < Payload; sent += ChunkSize)
+        {
+            var at = Math.Min(sent + ChunkSize, Payload);
+            handler.On(GoogleDriveTestClient.IsSession(HttpMethod.Put, SessionUri), _ => Scripted.Incomplete(at));
+        }
+
+        return handler;
+    }
+
     [Fact]
     public async Task A_put_above_the_multipart_limit_streams_the_object_as_resumable_chunks()
     {
         var payload = TestBytes(Payload, seed: 41);
         var md5 = Convert.ToHexStringLower(MD5.HashData(payload));
 
-        var handler = Script();
-        handler.On(GoogleDriveTestClient.IsSession(HttpMethod.Put, SessionUri), _ => Scripted.Incomplete(ChunkSize));
-        handler.On(GoogleDriveTestClient.IsSession(HttpMethod.Put, SessionUri), _ => Scripted.Incomplete(2 * ChunkSize));
+        var handler = AcceptDefaultChunks(Script());
         handler.On(
             GoogleDriveTestClient.IsSession(HttpMethod.Put, SessionUri),
             _ => Scripted.Json(GoogleDriveTestClient.FileJson("id-big", "big.bin", size: Payload, md5: md5)));
@@ -48,9 +59,8 @@ public sealed class GoogleDriveLargePutTests
 
         var puts = handler.RequestsMatching(GoogleDriveTestClient.WasSession(HttpMethod.Put, SessionUri));
         puts.Select(put => put.ContentRange).Should().Equal(
-            "bytes 0-8388607/*",
-            "bytes 8388608-16777215/*",
-            "bytes 16777216-20971519/20971520");
+            ["bytes 0-8388607/*", "bytes 8388608-16777215/*", "bytes 16777216-20971519/*", $"bytes */{Payload}"],
+            "chunks never quote the total; only the completing PUT does");
         puts.SelectMany(put => put.Body).Should().Equal(payload, "the object goes up byte for byte, in order");
 
         result.Size.Should().Be(Payload);
@@ -67,9 +77,7 @@ public sealed class GoogleDriveLargePutTests
     {
         var payload = TestBytes(Payload, seed: 42);
 
-        var handler = Script();
-        handler.On(GoogleDriveTestClient.IsSession(HttpMethod.Put, SessionUri), _ => Scripted.Incomplete(ChunkSize));
-        handler.On(GoogleDriveTestClient.IsSession(HttpMethod.Put, SessionUri), _ => Scripted.Incomplete(2 * ChunkSize));
+        var handler = AcceptDefaultChunks(Script());
         handler.On(
             GoogleDriveTestClient.IsSession(HttpMethod.Put, SessionUri),
             _ => Scripted.Json(GoogleDriveTestClient.FileJson("id-big", "big.bin", size: Payload, md5: new string('0', 32))));

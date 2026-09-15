@@ -275,6 +275,136 @@ public sealed class GoogleDriveUploadSessionTests
         State(resumed).GetProperty("skip").GetInt64().Should().Be(0, "the skip is spent by the part that re-sent those bytes");
     }
 
+    /// <summary>The whole round trip for an object whose DECLARED size lands exactly on the 256 KiB grid —
+    /// 8 MiB, 256 MiB, 1 GiB, every "round" file a client uploads. Core re-hydrates and rewinds on EVERY
+    /// request, so the last part and the completion are separated by a serialise / resume / rewind; a session
+    /// that let a chunk quote the total would have finished the object during the part write and met a spent
+    /// session URI here. Nothing but <c>CompleteAsync</c> may declare the total.</summary>
+    [Fact]
+    public async Task An_aligned_declared_total_completes_after_a_rehydration()
+    {
+        var payload = TestBytes(Aligned, seed: 51);
+        var handler = Script().AcceptChunks(Aligned);
+
+        await using var adapter = Adapter(handler);
+
+        string state;
+        await using (var live = await adapter.BeginUploadAsync(TargetPath, Aligned, new PutOptions(), Ct))
+        {
+            await live.WritePartAsync(1, new MemoryStream(payload), payload.Length, Ct);
+            state = live.Serialize();
+        }
+
+        SessionPuts(handler).Select(put => put.ContentRange).Should().Equal(
+            ["bytes 0-4194303/*", "bytes 4194304-5242879/*"],
+            "even the chunk carrying the object's last byte quotes '*', or the object would be finished here");
+
+        // The probe Core's rewind issues, then the completion — two more requests, a rehydration apart.
+        handler.On(GoogleDriveTestClient.IsSession(HttpMethod.Put, SessionUri), _ => Scripted.Incomplete(Aligned));
+        handler.On(
+            GoogleDriveTestClient.IsSession(HttpMethod.Put, SessionUri),
+            _ => Scripted.Json(GoogleDriveTestClient.FileJson("id-aligned", "big.bin", size: Aligned)));
+
+        await using var resumed = await adapter.ResumeUploadAsync(state, Ct);
+        await resumed.RewindAsync(Aligned, 2, Ct);
+
+        var result = await resumed.CompleteAsync(new CompleteOptions(), Ct);
+
+        result.Size.Should().Be(Aligned);
+        GoogleDriveRefs.FromRef(result.Ref).Should().Be("id-aligned");
+        SessionPuts(handler).Last().ContentRange.Should().Be($"bytes */{Aligned}");
+    }
+
+    /// <summary>The far end of ADR-0017's window: the completing PUT landed and its answer was lost, so on the
+    /// next request the probe finds the object already finished. Drive answers a status query on a completed
+    /// upload with the resource, and the session adopts it — a good upload must never be reported as corrupt.</summary>
+    [Fact]
+    public async Task A_probe_that_finds_the_upload_already_complete_adopts_it()
+    {
+        var payload = TestBytes(Aligned, seed: 52);
+        var handler = Script().AcceptChunks(Aligned);
+
+        await using var adapter = Adapter(handler);
+
+        string state;
+        await using (var live = await adapter.BeginUploadAsync(TargetPath, Aligned, new PutOptions(), Ct))
+        {
+            await live.WritePartAsync(1, new MemoryStream(payload), payload.Length, Ct);
+            state = live.Serialize();
+        }
+
+        handler.On(
+            GoogleDriveTestClient.IsSession(HttpMethod.Put, SessionUri),
+            _ => Scripted.Json(GoogleDriveTestClient.FileJson("id-already-there", "big.bin", size: Aligned)));
+
+        await using var resumed = await adapter.ResumeUploadAsync(state, Ct);
+        await resumed.RewindAsync(Aligned, 2, Ct);
+
+        resumed.BytesAccepted.Should().Be(Aligned, "the rewind still lands on the position Core asked for");
+        resumed.NextPartNumber.Should().Be(2);
+
+        var before = handler.Requests.Count;
+        var result = await resumed.CompleteAsync(new CompleteOptions(), Ct);
+
+        GoogleDriveRefs.FromRef(result.Ref).Should().Be("id-already-there");
+        result.Size.Should().Be(Aligned);
+        handler.Requests.Count.Should().Be(before, "the session URI is spent; asking it again would 404");
+    }
+
+    /// <summary>A part cannot be written once the probe has found the object finished — that is Core and the
+    /// provider disagreeing about whether the upload is over, and the answer is never "send more bytes".</summary>
+    [Fact]
+    public async Task A_session_the_probe_found_complete_refuses_another_part()
+    {
+        var payload = TestBytes(Aligned, seed: 53);
+        var handler = Script().AcceptChunks(Aligned);
+
+        await using var adapter = Adapter(handler);
+
+        string state;
+        await using (var live = await adapter.BeginUploadAsync(TargetPath, Aligned, new PutOptions(), Ct))
+        {
+            await live.WritePartAsync(1, new MemoryStream(payload), payload.Length, Ct);
+            state = live.Serialize();
+        }
+
+        handler.On(
+            GoogleDriveTestClient.IsSession(HttpMethod.Put, SessionUri),
+            _ => Scripted.Json(GoogleDriveTestClient.FileJson("id-already-there", "big.bin", size: Aligned)));
+
+        await using var resumed = await adapter.ResumeUploadAsync(state, Ct);
+        await resumed.RewindAsync(Aligned, 2, Ct);
+
+        var act = async () => await resumed.WritePartAsync(2, new MemoryStream(new byte[8]), 8, Ct);
+
+        (await act.Should().ThrowAsync<StorageException>()).Which.Message.Should().Contain("already completed");
+    }
+
+    /// <summary>A part re-sent SHORTER than the one whose bytes the provider took. The client re-sends the
+    /// same part on every provider, so this needs an S3-kind session picking its own sizes to reach — but the
+    /// aligner would raise an <see cref="ArgumentOutOfRangeException"/> for it, and an adapter may only ever
+    /// throw <see cref="StorageException"/> (DS §5.4).</summary>
+    [Fact]
+    public async Task A_part_too_short_to_cover_the_skip_is_a_StorageException()
+    {
+        const int Extra = 256 * 1024;
+
+        var handler = Script().AcceptChunks(Aligned);
+        var (adapter, session) = await ResumedAsync(handler, probeCommitted: Aligned + Extra);
+        await using var owner = adapter;
+        await using var resumed = session;
+
+        await resumed.RewindAsync(PartSize, 2, Ct);
+
+        var before = handler.Requests.Count;
+        var act = async () => await resumed.WritePartAsync(2, new MemoryStream(new byte[1000]), 1000, Ct);
+
+        var thrown = (await act.Should().ThrowAsync<StorageException>()).Which;
+        thrown.GetType().Should().Be(typeof(StorageException));
+        thrown.Message.Should().Contain("too short");
+        handler.Requests.Count.Should().Be(before, "nothing went out");
+    }
+
     /// <summary>The case a rewind cannot fix: Drive holds FEWER bytes than the index recorded, so the hash
     /// state describes bytes that are not there. Fail closed — Core answers 409 <c>UploadCorrupted</c>.</summary>
     [Fact]

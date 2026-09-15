@@ -54,9 +54,13 @@ internal sealed class GoogleDriveUploadSession : IUploadSession
     private int _nextPart;
     private bool _finished;
 
-    /// <summary>The resource Drive answered a chunk with, when that chunk carried the last byte of a
-    /// DECLARED total and so completed the upload on the spot (see <see cref="SendChunkAsync"/>). Held so
-    /// <see cref="CompleteAsync"/> reports it instead of asking a session URI that is already spent.</summary>
+    /// <summary>The finished resource, when the probe found that Drive had ALREADY completed this upload —
+    /// the final PUT landed and its answer was lost on the way back (a crash, a dropped connection).
+    /// <see cref="CompleteAsync"/> then reports it instead of asking a session URI that is spent.
+    ///
+    /// <para>In memory only, and correct to leave out of the serialised state precisely because it is
+    /// re-derived: every rehydration goes through <see cref="RewindAsync"/>, whose probe asks Drive the same
+    /// question again (DS §6.2). A field that could NOT be re-derived would have to be persisted.</para></summary>
     private DriveFile? _completed;
 
     private GoogleDriveUploadSession(
@@ -203,10 +207,25 @@ internal sealed class GoogleDriveUploadSession : IUploadSession
             throw new StorageException(Provider, $"expected part {Text(_nextPart)} but got {Text(partNumber)}.");
         }
 
+        if (_completed is not null)
+        {
+            throw new StorageException(Provider, "the provider has already completed this upload; no more parts can be written.");
+        }
+
+        // A re-sent part has to be long enough to cover the bytes the provider took before the index lost
+        // track of them (see RewindAsync). It always is when the client re-sends the same part, but an S3
+        // session picks its own part sizes, so a shorter one is reachable — and must not leave the aligner to
+        // raise an ArgumentOutOfRangeException out of an adapter that may only throw StorageException.
+        if (_skip > _tail.Length + length)
+        {
+            throw new StorageException(
+                Provider,
+                $"part {Text(partNumber)} is {Text(length)} bytes, too short to re-send the {Text(_skip)} the provider already holds.");
+        }
+
         var body = new GoogleDriveBodyStream(content, length, _md5);
         var aligner = new ChunkAligner(_tail, body, length, _skip, _limits.ChunkAlignment, _limits.ChunkSize);
         var sent = _sent;
-        DriveFile? completed = null;
         byte[] tail;
 
         try
@@ -217,9 +236,7 @@ internal sealed class GoogleDriveUploadSession : IUploadSession
 
             while (aligner.NextChunk() is { } chunk)
             {
-                var ack = await SendChunkAsync(sent, chunk, ct).ConfigureAwait(false);
-                sent = ack.Committed;
-                completed ??= ack.Finished;
+                sent = await SendChunkAsync(sent, chunk, ct).ConfigureAwait(false);
             }
 
             tail = await aligner.FinishAsync(ct).ConfigureAwait(false);
@@ -240,7 +257,6 @@ internal sealed class GoogleDriveUploadSession : IUploadSession
         _tail = tail;
         _skip = 0;
         _nextPart = partNumber + 1;
-        _completed = completed;
         return new PartResult(partNumber, length, null);
     }
 
@@ -248,12 +264,15 @@ internal sealed class GoogleDriveUploadSession : IUploadSession
     /// what it actually holds: a <c>Content-Length: 0</c> PUT with <c>Content-Range: bytes */…</c>, which
     /// Drive answers with the committed range.
     ///
-    /// <para>Three answers, three meanings. Equal to what the state recorded — the ordinary resume, and a
+    /// <para>Four answers, four meanings. Equal to what the state recorded — the ordinary resume, and a
     /// no-op. MORE than the state recorded — the crash window: a chunk reached Drive and its index commit was
     /// lost, so the session skips forward instead of throwing the upload away, and the bytes the client is
     /// about to re-send are read from it (Core hashes them) but not forwarded a second time. FEWER —
     /// corruption: the hash state describes bytes the provider does not have, which no rewind can fix, so it
-    /// fails closed and Core answers 409 <c>UploadCorrupted</c>.</para>
+    /// fails closed and Core answers 409 <c>UploadCorrupted</c>. And <c>200</c>/<c>201</c> with the resource —
+    /// the far end of the same crash window, where the completing PUT landed and its answer was lost: the
+    /// session adopts the finished object so <see cref="CompleteAsync"/> can report it, rather than calling a
+    /// good upload corrupt.</para>
     ///
     /// <para>Like S3's session this accepts only the serialised position. Core writes
     /// <c>provider_session_json</c>, <c>bytes_received</c> and <c>next_part</c> in one transaction and rewinds
@@ -271,7 +290,18 @@ internal sealed class GoogleDriveUploadSession : IUploadSession
                 $"unreachable boundary: this upload session stands at {Text(BytesAccepted)} bytes, not {Text(bytesAccepted)}.");
         }
 
-        var committed = await ProbeAsync(ct).ConfigureAwait(false);
+        var probe = await ProbeAsync(ct).ConfigureAwait(false);
+
+        if (probe.Finished is { } finished)
+        {
+            // Drive has the whole object already. Nothing moves — BytesAccepted must still be the position
+            // Core asked for — and CompleteAsync reports this resource instead of PUTting to a spent URI.
+            _completed = finished;
+            _nextPart = nextPartNumber;
+            return;
+        }
+
+        var committed = probe.Committed!.Value;
 
         if (committed < _sent)
         {
@@ -289,7 +319,10 @@ internal sealed class GoogleDriveUploadSession : IUploadSession
 
     /// <summary>Finishes the object: one last PUT carrying the tail and, for the first time, the real total.
     /// With an empty tail that is the status probe's own shape (<c>bytes */total</c>), which Drive answers
-    /// with the finished resource — the same request that completes a zero-byte upload.</summary>
+    /// with the finished resource — the same request that completes a zero-byte upload. This is the ONLY
+    /// request that ever declares the total, so an object is finished here and nowhere else: a chunk that
+    /// quoted the total would finish it mid-part, and Core's completion — a separate request, after a
+    /// rehydration — would then arrive at a session URI Drive had already spent.</summary>
     public async Task<PutResult> CompleteAsync(CompleteOptions options, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -307,8 +340,8 @@ internal sealed class GoogleDriveUploadSession : IUploadSession
             ? $"bytes */{Text(total)}"
             : $"bytes {Text(_sent)}-{Text(total - 1)}/{Text(total)}";
 
-        // A part whose last chunk carried the declared total already finished the object, and the session URI
-        // is spent: asking it again would answer 404 and turn a good upload into a lost session.
+        // Unless the probe already found the object finished (see RewindAsync): that session URI is spent,
+        // and asking it again would answer 404 and turn a good upload into a lost session.
         var created = _completed ?? await _pipeline.ExecuteAsync(
             async token =>
             {
@@ -472,50 +505,42 @@ internal sealed class GoogleDriveUploadSession : IUploadSession
     /// <summary>Sends one aligned chunk and returns what Drive holds after it. The chunk is the caller's
     /// forward-only body, so it enters the pipeline with the retry off (DS §5.3) — Core re-sends the part,
     /// and the probe on the next resume reconciles whatever did land.</summary>
-    private async Task<ChunkAck> SendChunkAsync(long offset, ChunkAligner.Chunk chunk, CancellationToken ct)
+    private async Task<long> SendChunkAsync(long offset, ChunkAligner.Chunk chunk, CancellationToken ct)
     {
         var end = offset + chunk.Length - 1;
 
-        // A chunk that carries the last byte of a DECLARED total is the final one, and Drive's protocol wants
-        // the total there rather than '*': it finishes the object and answers with the resource instead of a
-        // 308. That resource is kept, because the session URI is spent once it has been given.
-        var finishes = _total == end + 1;
-        var range = $"bytes {Text(offset)}-{Text(end)}/{(finishes ? Text(end + 1) : "*")}";
-
+        // Always '*', never the total, even for the chunk that happens to carry the object's last byte:
+        // quoting the total would finish the object HERE, and the completion Core records separately would
+        // then arrive at a session URI Drive has already spent. Only CompleteAsync declares the total.
         var content = new StreamContent(chunk.Body);
         content.Headers.ContentLength = chunk.Length;
-        content.Headers.TryAddWithoutValidation("Content-Range", range);
+        content.Headers.TryAddWithoutValidation("Content-Range", $"bytes {Text(offset)}-{Text(end)}/*");
 
         using var request = new HttpRequestMessage(HttpMethod.Put, _uri) { Content = content };
 
-        var ack = await _pipeline.ExecuteAsync(
+        var committed = await _pipeline.ExecuteAsync(
             async token =>
             {
                 using var message = await _client.Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
 
                 if ((int)message.StatusCode == ResumeIncomplete)
                 {
-                    return new ChunkAck(CommittedBytes(message, "write part"), null);
+                    return CommittedBytes(message, "write part");
                 }
 
-                if (!message.IsSuccessStatusCode)
-                {
-                    throw await GoogleDriveErrors.FromSessionResponseAsync(message, "write part", token).ConfigureAwait(false);
-                }
-
-                return finishes
-                    ? new ChunkAck(end + 1, await ResourceAsync(message, "write part", token).ConfigureAwait(false))
-                    : throw new StorageException(Provider, "write part failed: the provider closed the upload before it was complete.");
+                throw message.IsSuccessStatusCode
+                    ? new StorageException(Provider, "write part failed: the provider closed the upload before it was complete.")
+                    : await GoogleDriveErrors.FromSessionResponseAsync(message, "write part", token).ConfigureAwait(false);
             },
             retry: false,
             "write part",
             ct).ConfigureAwait(false);
 
-        return ack.Committed == end + 1
-            ? ack
+        return committed == end + 1
+            ? committed
             : throw new StorageUnavailableException(
                 Provider,
-                $"write part failed: the provider committed {Text(ack.Committed)} bytes, not the {Text(end + 1)} the chunk filled.");
+                $"write part failed: the provider committed {Text(committed)} bytes, not the {Text(end + 1)} the chunk filled.");
     }
 
     /// <summary>Drive's file resource out of a response. Reading it is outside the client library's own error
@@ -534,13 +559,10 @@ internal sealed class GoogleDriveUploadSession : IUploadSession
         }
     }
 
-    /// <summary>What one chunk PUT settled: how much Drive holds, and the finished resource when that chunk
-    /// completed the object.</summary>
-    private sealed record ChunkAck(long Committed, DriveFile? Finished);
 
     /// <summary>Asks Drive how much of the object it holds. A body-less request, so unlike a chunk it is safe
     /// for the pipeline to retry.</summary>
-    private async Task<long> ProbeAsync(CancellationToken ct)
+    private async Task<Probe> ProbeAsync(CancellationToken ct)
     {
         var range = $"bytes */{(_total is { } total ? Text(total) : "*")}";
 
@@ -552,22 +574,25 @@ internal sealed class GoogleDriveUploadSession : IUploadSession
 
                 if ((int)message.StatusCode == ResumeIncomplete)
                 {
-                    return CommittedBytes(message, "probe upload session");
+                    return new Probe(CommittedBytes(message, "probe upload session"), null);
                 }
 
-                if (message.IsSuccessStatusCode)
-                {
-                    // The probe completed an upload that was already whole. Nothing can be written to the
-                    // session now, and this one has bytes it still means to send: fail closed.
-                    throw new StorageException(Provider, "probe upload session failed: the provider has already completed this upload.");
-                }
-
-                throw await GoogleDriveErrors.FromSessionResponseAsync(message, "probe upload session", token).ConfigureAwait(false);
+                // 200/201: Drive answers a status query on an upload it has already finished with the
+                // resource itself. That is the other half of the crash window — the completing PUT landed and
+                // its answer was lost — so the session ADOPTS the object instead of calling a good upload
+                // corrupt.
+                return message.IsSuccessStatusCode
+                    ? new Probe(null, await ResourceAsync(message, "probe upload session", token).ConfigureAwait(false))
+                    : throw await GoogleDriveErrors.FromSessionResponseAsync(message, "probe upload session", token).ConfigureAwait(false);
             },
             retry: true,
             "probe upload session",
             ct).ConfigureAwait(false);
     }
+
+    /// <summary>What the status probe found: how much Drive holds, or the finished resource when Drive has
+    /// already completed the upload.</summary>
+    private sealed record Probe(long? Committed, DriveFile? Finished);
 
     private void EnsureOpen()
     {
