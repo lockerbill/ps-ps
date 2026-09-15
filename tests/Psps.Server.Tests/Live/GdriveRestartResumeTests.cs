@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using FluentAssertions;
@@ -65,36 +66,37 @@ public sealed class GdriveRestartResumeTests
                 ct);
         }
 
-        string uploadId;
-        int nextPart;
-
-        using (var http = CreateHttp(factory))
-        {
-            var client = new PspsClient(http);
-            var begun = await client.BeginUploadAsync(new BeginUploadModel(remotePath, FileSize), ct);
-            begun.PartSize.Should().Be(PartSize, "the session must honour the configured part size, or the part numbering below is wrong");
-
-            uploadId = begun.UploadId;
-            nextPart = begun.NextPart;
-            nextPart.Should().Be(1);
-
-            for (; nextPart <= RestartAfterPart; nextPart++)
-            {
-                using var part = PartStream(nextPart);
-                (await client.UploadPartAsync(uploadId, nextPart, part, PartSize, ct)).NextPart.Should().Be(nextPart + 1);
-            }
-        }
-
-        // The forced restart: the process that held the session object in memory is gone, so the resumed
-        // upload has nothing but the index row and Drive's own idea of where the object ends.
-        await factory.RestartAsync();
-
+        // The try starts here, before the first part goes out, so a failure on either side of the restart
+        // still cleans up after itself.
         try
         {
-            using var http = CreateHttp(factory);
-            var client = new PspsClient(http);
+            string uploadId;
 
-            var status = await client.GetUploadAsync(uploadId, ct);
+            using (var http = CreateHttp(factory))
+            {
+                var client = new PspsClient(http);
+                var begun = await client.BeginUploadAsync(new BeginUploadModel(remotePath, FileSize), ct);
+                begun.PartSize.Should().Be(PartSize, "the session must honour the configured part size, or the part numbering below is wrong");
+
+                uploadId = begun.UploadId;
+                var nextPart = begun.NextPart;
+                nextPart.Should().Be(1);
+
+                for (; nextPart <= RestartAfterPart; nextPart++)
+                {
+                    using var part = PartStream(nextPart);
+                    (await client.UploadPartAsync(uploadId, nextPart, part, PartSize, ct)).NextPart.Should().Be(nextPart + 1);
+                }
+            }
+
+            // The forced restart: the process that held the session object in memory is gone, so the resumed
+            // upload has nothing but the index row and Drive's own idea of where the object ends.
+            await factory.RestartAsync();
+
+            using var resumed = CreateHttp(factory);
+            var client2 = new PspsClient(resumed);
+
+            var status = await client2.GetUploadAsync(uploadId, ct);
             status.NextPart.Should().Be(RestartAfterPart + 1, "the session must come back pointing at the part after the last committed one");
             status.BytesReceived.Should().Be((long)RestartAfterPart * PartSize);
             status.DeclaredSize.Should().Be(FileSize);
@@ -102,21 +104,39 @@ public sealed class GdriveRestartResumeTests
             for (var part = status.NextPart; part <= TotalParts; part++)
             {
                 using var content = PartStream(part);
-                await client.UploadPartAsync(uploadId, part, content, PartSize, ct);
+                await client2.UploadPartAsync(uploadId, part, content, PartSize, ct);
             }
 
-            var completed = await client.CompleteUploadAsync(uploadId, sha256: null, ct);
+            var completed = await client2.CompleteUploadAsync(uploadId, sha256: null, ct);
             completed.Node.Size.Should().Be(FileSize);
 
-            var stat = await client.StatAsync(remotePath, ct);
+            var stat = await client2.StatAsync(remotePath, ct);
             stat.Size.Should().Be(FileSize);
             stat.Sha256.Should().Be(expectedSha256, "the bytes that survived the restart must hash to the same object");
             stat.Partition!.Name.Should().Be("gdrive-live");
         }
         finally
         {
-            using var http = CreateHttp(factory);
-            await new PspsClient(http).DeleteAsync(remotePath, recursive: false, permanent: true, CancellationToken.None);
+            await DeleteIfPresentAsync(factory, remotePath);
+        }
+    }
+
+    /// <summary>Removes the object the fact uploaded, tolerating "it was never committed". Anything the
+    /// upload failed at leaves no node at <paramref name="path"/>, and a delete that threw <c>404</c> here
+    /// would surface INSTEAD of the assertion failure that brought us into the <c>finally</c> — hiding the
+    /// very thing the run was for. Every other status still throws: a cleanup that silently fails would leave
+    /// 2 GiB in the operator's Drive with nothing said about it.</summary>
+    private static async Task DeleteIfPresentAsync(PspsFactory factory, string path)
+    {
+        using var http = CreateHttp(factory);
+
+        try
+        {
+            await new PspsClient(http).DeleteAsync(path, recursive: false, permanent: true, CancellationToken.None);
+        }
+        catch (PspsApiException ex) when (ex.Status == HttpStatusCode.NotFound)
+        {
+            // Nothing was committed, so there is nothing to clean up.
         }
     }
 

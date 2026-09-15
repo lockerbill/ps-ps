@@ -124,8 +124,10 @@ The recorded/scripted-HTTP edge cases are green in CI (`tests/Psps.Adapters.Cont
 `Range`, 5xx mid-upload, 404/410 on a session URI → `StorageSessionLostException` → 410 `UploadExpired`,
 and the probe-rewind skip-ahead of ADR-0017). Scenario 11's mechanics are green in CI as
 `tests/Psps.Server.Tests/Acceptance/Scenario11RevokedGrantTests.cs`: a Drive-kinded partition whose health
-probe is faulted with the `StorageAuthException` that `invalid_grant` maps to flips to
-`unreachable`/`authFailure: true` on the background sweep within one `health.interval` (in
+probe THROWS the `StorageAuthException` that `invalid_grant` maps to — which is what
+`GoogleDriveAdapter.CheckHealthAsync` now does with a refused credential, every other failure still being
+reported as `HealthResult(Ok: false)` — flips to `unreachable`/`authFailure: true` on the first failed
+background sweep, within one `health.interval` (in
 `GET /v1/partitions/{id}` and in `GET /v1/status`), its reads answer `503 PartitionUnavailable`, a second Drive
 partition keeps serving and keeps taking uploads, and `reauth` + `reauth/complete` restore it to `active`.
 `docs/providers/gdrive.md` covers the OAuth client, the scopes and why publishing matters, and carries the

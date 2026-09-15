@@ -612,12 +612,17 @@ public sealed class GoogleDriveOperationsTests
             .Should().ContainSingle().Which.QueryValue("fields").Should().Be("storageQuota,user");
     }
 
-    /// <summary>Health is a report, not a failure — and it is a cadence-driven sample, so it never spends a
-    /// retry ladder: against a dead account the backoff would dominate the whole check and tell us nothing
-    /// the next sample would not. Three consecutive failed samples are what mark a partition unreachable
-    /// (FS §4.3).</summary>
+    /// <summary>A REFUSED CREDENTIAL is thrown, not reported. <c>HealthService</c> records a returned
+    /// <c>HealthResult(Ok: false)</c> with <c>authFailure: false</c> and needs three consecutive failures to
+    /// mark the partition unreachable; only a thrown <see cref="StorageAuthException"/> sets
+    /// <c>authFailure: true</c> and flips it on the first failed sweep. A revoked or expired grant is exactly
+    /// that — no later sample can fix it and the user must re-authorise — which is what FS §20 scenario 11
+    /// promises. Flattening it into a report would make a revoked Drive grant take three sweeps and read as a
+    /// plain outage.
+    ///
+    /// <para>Still one sample, not a ladder, and still without the access token in the message.</para></summary>
     [Fact]
-    public async Task CheckHealthAsync_reports_a_refused_credential_without_retrying_and_without_the_token()
+    public async Task CheckHealthAsync_throws_a_refused_credential_without_retrying_and_without_the_token()
     {
         var handler = new ScriptedHandler().WithToken();
         handler.Always(
@@ -628,13 +633,37 @@ public sealed class GoogleDriveOperationsTests
         var resilience = GoogleDriveTestClient.NoResilience with { MaxAttempts = 6, BaseDelay = TimeSpan.Zero, MaxDelay = TimeSpan.Zero };
         await using var adapter = GoogleDriveTestClient.Adapter(handler, resilience);
 
+        var act = async () => await adapter.CheckHealthAsync(CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageAuthException>()).Which;
+        thrown.Message.Should().Contain("authError");
+        thrown.Message.Should().NotContain(GoogleDriveTestClient.AccessToken);
+        thrown.ProviderMessage.Should().NotContain(GoogleDriveTestClient.AccessToken);
+
+        handler.RequestsMatching(r => r.Path.EndsWith("/drive/v3/about", StringComparison.Ordinal))
+            .Should().ContainSingle("a health probe is one sample, not a ladder");
+    }
+
+    /// <summary>Every other failure stays a report: the credential is fine and the provider may well be back
+    /// next sample, so a 503 counts once towards the three-strikes breaker rather than flipping the partition
+    /// on its own. Still one sample — the probe never spends a retry ladder.</summary>
+    [Fact]
+    public async Task CheckHealthAsync_reports_an_outage_without_retrying()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            GoogleDriveTestClient.IsAbout,
+            _ => Scripted.Error(HttpStatusCode.ServiceUnavailable, "backendError", "the backend is unavailable"));
+
+        var resilience = GoogleDriveTestClient.NoResilience with { MaxAttempts = 6, BaseDelay = TimeSpan.Zero, MaxDelay = TimeSpan.Zero };
+        await using var adapter = GoogleDriveTestClient.Adapter(handler, resilience);
+
         var health = await adapter.CheckHealthAsync(CancellationToken.None);
 
         health.Ok.Should().BeFalse();
         health.Quota.Should().BeNull();
         health.Error.Should().NotBeNullOrEmpty();
-        health.Error.Should().Contain("authError");
-        health.Error.Should().NotContain(GoogleDriveTestClient.AccessToken);
+        health.Error.Should().Contain("backendError");
 
         handler.RequestsMatching(r => r.Path.EndsWith("/drive/v3/about", StringComparison.Ordinal))
             .Should().ContainSingle("a health probe is one sample, not a ladder");

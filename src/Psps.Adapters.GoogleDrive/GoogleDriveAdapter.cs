@@ -84,14 +84,23 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
         | AdapterCapabilities.PreservesMtime;
 
     /// <summary>One <c>about.get</c> (DS §7.3): it proves the refresh token, the OAuth client and Drive's
-    /// availability in a single cheap call, and brings the quota back with it. Never throws — health is a
-    /// report, not a failure.
+    /// availability in a single cheap call, and brings the quota back with it. An outage is a report, not a
+    /// failure — but a refused credential is thrown.
+    ///
+    /// <para>The distinction is <c>HealthService</c>'s, not this adapter's: a returned
+    /// <c>HealthResult(Ok: false)</c> is counted towards the three-strikes breaker with
+    /// <c>authFailure: false</c>, and only a THROWN <see cref="StorageAuthException"/> records
+    /// <c>authFailure: true</c> and moves the partition to <c>unreachable</c> on the first failed sweep
+    /// (FS §4.3, FS §20 scenario 11). A revoked grant is exactly that case — no number of further samples
+    /// will fix it, and the user has to re-authorise — so it must propagate rather than be flattened into a
+    /// report. Every other failure is a report: the account is fine and the provider may be back next
+    /// sample.</para>
     ///
     /// <para>The probe runs with <c>retry: false</c>. A health check is a cadence-driven sample, not a
     /// request a user is waiting on: against a dead account the retry ladder's backoff dominates the whole
     /// check, which makes <c>partition add</c> crawl and pushes the check towards <c>HealthService</c>'s own
-    /// timeout, while telling us nothing the next sample would not. Three consecutive failed samples are what
-    /// marks a partition unreachable (FS §4.3). The circuit breaker still observes the probe.</para></summary>
+    /// timeout, while telling us nothing the next sample would not. The circuit breaker still observes the
+    /// probe.</para></summary>
     public async Task<HealthResult> CheckHealthAsync(CancellationToken ct)
     {
         try
@@ -108,6 +117,10 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
                 ct).ConfigureAwait(false);
 
             return new HealthResult(true, null, ToQuota(about));
+        }
+        catch (StorageAuthException)
+        {
+            throw;
         }
         catch (StorageException ex)
         {

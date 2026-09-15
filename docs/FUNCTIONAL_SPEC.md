@@ -504,8 +504,10 @@ Sources in precedence order: runtime overrides stored in the index `settings` ta
 
 Scenario 11 is the one scenario no automated test can run end to end: nothing in a test can revoke a real OAuth
 grant. It is verified in two halves. Its **mechanics** are covered in CI by
-`tests/Psps.Server.Tests/Acceptance/Scenario11RevokedGrantTests.cs`, which faults a Drive-kinded partition's
-health probe with the same `StorageAuthException` that Google's `invalid_grant` maps to and asserts every
+`tests/Psps.Server.Tests/Acceptance/Scenario11RevokedGrantTests.cs`, which makes a Drive-kinded partition's
+health probe **throw** the same `StorageAuthException` that Google's `invalid_grant` maps to — the Drive
+adapter's probe propagates a refused credential rather than flattening it into a health report, which is what
+makes §4.3's `authFailure` rule apply on the first failed sweep instead of the third — and asserts every
 clause: the background sweep flips the partition to `unreachable` with `authFailure: true` within one
 `health.interval` (in `GET /v1/partitions/{id}` and in `GET /v1/status`, which is what `psps status` prints),
 reads of its files answer `503 PartitionUnavailable`, a second Drive partition keeps serving reads and keeps

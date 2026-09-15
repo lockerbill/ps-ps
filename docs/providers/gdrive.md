@@ -106,12 +106,22 @@ on any machine, the redirect goes to `127.0.0.1` on the machine running the CLI.
 
 One `about.get` asking for `storageQuota,user`: it proves the refresh token, the OAuth client and Drive's
 availability in a single cheap call, and brings the quota back with it. It runs with retry off — a health check
-is a cadence-driven sample, not a request a user is waiting on — and never throws: a failure becomes a health
-report with the error.
+is a cadence-driven sample, not a request a user is waiting on, and against a dead account the retry ladder's
+backoff would dominate the whole check while telling us nothing the next sample would not.
 
-An **auth** failure trips the breaker immediately rather than after three strikes, because no amount of waiting
-fixes a revoked grant (FS §4.3). `invalid_grant` in particular is marked permanent: it is never retried, and
-the answer is "re-authorise", not "try again later".
+The probe answers two different ways on purpose, because that is how the health service tells the two cases
+apart (FS §4.3):
+
+- **A refused credential is thrown** (`StorageAuthException`: a `401`, a `403` whose reason is an auth one, or
+  a token endpoint answering `invalid_grant`). A thrown auth failure is recorded with `authFailure: true` and
+  moves the partition to `unreachable` **on the first failed sweep** — no amount of waiting fixes a revoked
+  grant, and the user has to re-authorise. `invalid_grant` is additionally marked permanent, so it is never
+  retried anywhere in the adapter.
+- **Every other failure is a report**, not an exception: an outage, a rate limit, a transport error all come
+  back as a health result with `ok: false`, `authFailure: false`. Those count towards the breaker's three
+  consecutive failures, because the account is fine and the provider may well be back next sample.
+
+The circuit breaker observes the probe either way.
 
 ## Rate limiting and retries
 
@@ -199,8 +209,10 @@ adapter does not advertise `ProviderSha256`.
 ## FS §20 scenario 11 — revoked grant (manual procedure)
 
 Nothing automated can revoke a real OAuth grant, so this scenario is run by hand. The mechanics are covered in
-CI by `tests/Psps.Server.Tests/Acceptance/Scenario11RevokedGrantTests.cs`, which faults a Drive-kinded
-partition's health probe with the same `StorageAuthException` that `invalid_grant` maps to.
+CI by `tests/Psps.Server.Tests/Acceptance/Scenario11RevokedGrantTests.cs`, which makes a Drive-kinded
+partition's health probe throw the same `StorageAuthException` that `invalid_grant` maps to — the same shape
+the real probe raises (see "Health check" above), which is what makes the partition flip on the first failed
+sweep with `authFailure: true` rather than after three.
 
 With two partitions configured (one Drive partition `drive-1` holding at least one file, and any second
 partition) and `health.interval` at its default of 5 minutes:
