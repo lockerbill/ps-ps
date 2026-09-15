@@ -93,7 +93,7 @@ internal sealed class ScriptedHandler : HttpMessageHandler
             request.RequestUri ?? new Uri("about:blank"),
             Snapshot(request.Headers),
             request.Content?.Headers.ContentType?.ToString(),
-            request.Content?.Headers.ContentRange?.ToString(),
+            Raw(request.Content?.Headers, "Content-Range"),
             body);
 
         Rule? rule = null;
@@ -122,6 +122,13 @@ internal sealed class ScriptedHandler : HttpMessageHandler
 
     private static IReadOnlyDictionary<string, string> Snapshot(HttpRequestHeaders headers) =>
         headers.ToDictionary(h => h.Key, h => string.Join(", ", h.Value), StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>A content header exactly as it goes on the wire. Read raw rather than through the typed
+    /// accessor because the resumable protocol sends <c>Content-Range: bytes */*</c>, which
+    /// <see cref="System.Net.Http.Headers.ContentRangeHeaderValue"/> cannot even represent — the typed
+    /// accessor answers null for it, and an assertion would silently pass against nothing.</summary>
+    private static string? Raw(HttpHeaders? headers, string name) =>
+        headers is not null && headers.TryGetValues(name, out var values) ? string.Join(", ", values) : null;
 
     private sealed class Rule(Func<HttpRequestMessage, bool> match, Func<HttpRequestMessage, Task<HttpResponseMessage>> respond, int times)
     {
@@ -310,6 +317,29 @@ internal static class Scripted
     }
 
     public static HttpResponseMessage Empty(HttpStatusCode status) => new(status) { Content = new StringContent("") };
+
+    /// <summary>Drive's "resume incomplete" answer to a resumable chunk or a status probe: <c>308</c> with
+    /// the committed range, or no <c>Range</c> header at all when it holds nothing yet. <c>Range</c> is a
+    /// REQUEST header, so it only goes on a response unvalidated — which is exactly how Drive sends it.</summary>
+    public static HttpResponseMessage Incomplete(long committedBytes)
+    {
+        var response = new HttpResponseMessage((HttpStatusCode)308) { Content = new StringContent("") };
+        if (committedBytes > 0)
+        {
+            response.Headers.TryAddWithoutValidation("Range", $"bytes=0-{(committedBytes - 1).ToString(CultureInfo.InvariantCulture)}");
+        }
+
+        return response;
+    }
+
+    /// <summary>The answer to a resumable <c>initiate</c>: an empty 200 whose <c>Location</c> is the session
+    /// URI every later chunk is PUT to.</summary>
+    public static HttpResponseMessage Session(string sessionUri)
+    {
+        var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("") };
+        response.Headers.Location = new Uri(sessionUri);
+        return response;
+    }
 
     /// <summary>Drive's own error envelope.</summary>
     public static HttpResponseMessage Error(HttpStatusCode status, string? reason = null, string message = "the provider said no")

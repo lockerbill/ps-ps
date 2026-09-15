@@ -294,33 +294,26 @@ public sealed class GoogleDriveOperationsTests
         content.Disposed.Should().BeTrue("a response whose body never opened still owns a connection");
     }
 
-    /// <summary>Above 5 MiB the resumable protocol is the right answer, and it arrives with the upload
-    /// session (M7 task 3). Until then the capability is honestly absent, so Core takes a fallback path
-    /// rather than being told a lie.</summary>
+    /// <summary>Above <see cref="GoogleDriveLimits.MultipartMax"/> the put hands over to the resumable
+    /// protocol — <see cref="GoogleDriveLargePutTests"/> has the wire traffic; the point here is only that
+    /// the multipart POST is no longer the one that goes out.</summary>
     [Fact]
-    public async Task PutAsync_above_the_multipart_limit_is_not_supported_yet()
+    public async Task PutAsync_above_the_multipart_limit_takes_the_resumable_path()
     {
-        var handler = new ScriptedHandler().WithToken().WithRoot();
+        var handler = new ScriptedHandler().WithToken().WithRoot()
+            .WithResumableSession(DriveSession.SessionUri);
+        handler.Always(GoogleDriveTestClient.IsSession(HttpMethod.Put, DriveSession.SessionUri), _ => Scripted.Incomplete(0));
+        handler.Always(GoogleDriveTestClient.IsSession(HttpMethod.Delete, DriveSession.SessionUri), _ => Scripted.Empty(HttpStatusCode.NoContent));
+
         await using var adapter = GoogleDriveTestClient.Adapter(handler);
 
         var size = GoogleDriveLimits.Default.MultipartMax + 1;
         var act = async () => await adapter.PutAsync(
             ProviderPath.Parse("big.bin"), new MemoryStream(), size, new PutOptions(), CancellationToken.None);
 
-        await act.Should().ThrowAsync<StorageNotSupportedException>();
-    }
-
-    [Fact]
-    public async Task The_resumable_session_is_not_supported_yet()
-    {
-        var handler = new ScriptedHandler().WithToken();
-        await using var adapter = GoogleDriveTestClient.Adapter(handler);
-
-        var begin = async () => await adapter.BeginUploadAsync(ProviderPath.Parse("a.bin"), 1, new PutOptions(), CancellationToken.None);
-        var resume = async () => await adapter.ResumeUploadAsync("{}", CancellationToken.None);
-
-        await begin.Should().ThrowAsync<StorageNotSupportedException>();
-        await resume.Should().ThrowAsync<StorageNotSupportedException>();
+        await act.Should().ThrowAsync<StorageException>("the content stream is empty, so the part is short");
+        handler.RequestsMatching(GoogleDriveTestClient.WasResumableInitiate).Should().ContainSingle();
+        handler.RequestsMatching(GoogleDriveTestClient.WasMultipartUpload).Should().BeEmpty();
     }
 
     // ---- read ---------------------------------------------------------------

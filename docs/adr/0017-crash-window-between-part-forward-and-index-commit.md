@@ -4,6 +4,8 @@ Date: 2026-09-06 · Status: Superseded (M4) — closed by `IUploadSession.Rewind
 
 > M4.1 added `IUploadSession.RewindAsync(bytesAccepted, nextPartNumber, ct)` and `UploadSessionService.ResumeAsync` now calls it with `bytes_received`/`next_part` right after `ResumeUploadAsync`, so a resumed session is put back on the recorded boundary instead of being abandoned.
 > The fail-closed decision below still stands for the case a rewind cannot fix — a provider object *shorter* than the row — which is still `409 UploadCorrupted`; a crash in the forward/commit window now costs one resent part.
+>
+> **M7 note — Drive closes the window without losing anything.** Google Drive's resumable protocol cannot truncate a session's object, so the Drive adapter reconciles in the other direction: `RewindAsync` probes the session URI (`PUT`, `Content-Length: 0`, `Content-Range: bytes */<total or *>`), and when the `308` reports MORE committed bytes than the index recorded — exactly this window — it moves its own `sent` forward to the provider's offset and remembers `skip = committed - recorded`. The client re-sends the same part as on every other provider; the session reads its first `skip` bytes from the caller so Core's hashing stream still observes them, and simply does not forward them again. On Drive the crash window therefore costs one *re-sent* part and zero re-uploaded bytes. A probe reporting FEWER bytes is still the fail-closed case below, and a `404`/`410` on the session URI is `StorageSessionLostException` → `410 UploadExpired` (a session Drive has forgotten cannot be resumed by anyone). See `GoogleDriveUploadSessionTests.RewindAsync_skips_ahead_when_Drive_holds_a_chunk_the_index_never_recorded`.
 
 ## Context
 

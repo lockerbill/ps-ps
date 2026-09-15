@@ -177,6 +177,32 @@ internal static class GoogleDriveTestClient
             && uri.Query.Contains("uploadType=multipart", StringComparison.Ordinal);
     }
 
+    /// <summary>The <c>POST …?uploadType=resumable</c> that opens an upload session.</summary>
+    public static bool IsResumableInitiate(HttpRequestMessage request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return request.Method == HttpMethod.Post
+            && request.RequestUri is { } uri
+            && uri.AbsolutePath.Contains("/upload/drive/v3/files", StringComparison.Ordinal)
+            && uri.Query.Contains("uploadType=resumable", StringComparison.Ordinal);
+    }
+
+    /// <summary>Matches a request of one method against the session URI itself — a chunk PUT, the status
+    /// probe, the final PUT, or the abort's DELETE.</summary>
+    public static Func<HttpRequestMessage, bool> IsSession(HttpMethod method, string sessionUri)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        return request => request.Method == method
+            && string.Equals(request.RequestUri?.ToString(), sessionUri, StringComparison.Ordinal);
+    }
+
+    /// <summary>Answers the resumable <c>initiate</c> with <paramref name="sessionUri"/>.</summary>
+    public static ScriptedHandler WithResumableSession(this ScriptedHandler handler, string sessionUri, int times = 1)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return handler.On(IsResumableInitiate, _ => Scripted.Session(sessionUri), times);
+    }
+
     public static bool IsGet(HttpRequestMessage request)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -251,6 +277,21 @@ internal static class GoogleDriveTestClient
     {
         ArgumentNullException.ThrowIfNull(request);
         return request.Method == HttpMethod.Delete;
+    }
+
+    public static bool WasResumableInitiate(RecordedRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return request.Method == HttpMethod.Post
+            && request.Path.Contains("/upload/drive/v3/files", StringComparison.Ordinal)
+            && request.Query.Contains("uploadType=resumable", StringComparison.Ordinal);
+    }
+
+    /// <summary>The <see cref="RecordedRequest"/> twin of <see cref="IsSession"/>.</summary>
+    public static Func<RecordedRequest, bool> WasSession(HttpMethod method, string sessionUri)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        return request => request.Method == method && string.Equals(request.Uri.ToString(), sessionUri, StringComparison.Ordinal);
     }
 
     // ---- response builders -------------------------------------------------

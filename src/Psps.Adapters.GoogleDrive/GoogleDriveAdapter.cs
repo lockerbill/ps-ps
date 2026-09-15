@@ -211,8 +211,8 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
     /// <para>It is written by hand rather than through <c>FilesResource.Create(file, stream, type)</c>,
     /// because that helper always speaks the RESUMABLE protocol — it would turn a 1 MiB put into a session
     /// handshake plus a chunk, and it insists on a seekable stream. Above
-    /// <see cref="GoogleDriveLimits.MultipartMax"/> the resumable protocol IS the right answer and arrives
-    /// with the upload session (M7 task 3).</para>
+    /// <see cref="GoogleDriveLimits.MultipartMax"/> the resumable protocol IS the right answer, and the put
+    /// hands over to <see cref="GoogleDriveUploadSession"/> (see <c>GoogleDriveAdapter.Upload.cs</c>).</para>
     ///
     /// <para><see cref="PutOptions.UserMeta"/> is deliberately not persisted (DS §7.3 ruling): Drive's
     /// <c>appProperties</c> cap a key and value at 124 bytes together and the whole map at 30 entries, so a
@@ -231,9 +231,7 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
 
         if (length > _limits.MultipartMax)
         {
-            throw new StorageNotSupportedException(
-                Provider,
-                $"put object failed: {GoogleDriveQueries.Format(length)} bytes needs Drive's resumable upload, which this adapter does not implement yet (M7 task 3).");
+            return await PutResumableAsync(path, content, length, options, ct).ConfigureAwait(false);
         }
 
         var parentId = await RequireFolderAsync(path.Parent, ct).ConfigureAwait(false);
@@ -314,18 +312,6 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
             providerHash,
             ETag: null,
             ProviderHashKind: providerHash is null ? null : Md5Kind);
-    }
-
-    public Task<IUploadSession> BeginUploadAsync(ProviderPath path, long? totalLength, PutOptions options, CancellationToken ct)
-    {
-        ct.ThrowIfCancellationRequested();
-        throw new StorageNotSupportedException(Provider, "resumable upload is not implemented yet (M7 task 3).");
-    }
-
-    public Task<IUploadSession> ResumeUploadAsync(string serializedState, CancellationToken ct)
-    {
-        ct.ThrowIfCancellationRequested();
-        throw new StorageNotSupportedException(Provider, "resumable upload is not implemented yet (M7 task 3).");
     }
 
     /// <summary>Drive has no atomic rename-over: <c>files.update</c> happily leaves a second file with the
@@ -558,21 +544,14 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
 
     private static async Task<StorageException> FailureAsync(HttpResponseMessage response, string operation, CancellationToken ct)
     {
-        string? body = null;
-
         try
         {
-            body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            return await GoogleDriveErrors.FromResponseAsync(response, operation, ct).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException)
+        finally
         {
-            // A body we cannot read tells us nothing; the status still does.
+            response.Dispose();
         }
-
-        var status = response.StatusCode;
-        response.Dispose();
-
-        return GoogleDriveErrors.MapResponse(status, body, operation);
     }
 
     private async Task<string> RequireFolderAsync(ProviderPath folder, CancellationToken ct) =>

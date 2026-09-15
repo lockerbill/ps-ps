@@ -139,6 +139,60 @@ internal static class GoogleDriveErrors
         return MapService((int)status, reason, message, operation, sdkException: null);
     }
 
+    /// <summary>The mapping for a response to a request against a RESUMABLE SESSION URI. Identical to
+    /// <see cref="MapResponse"/> except for <c>404</c>/<c>410</c>, which on a session URI never mean "no such
+    /// object": they mean the session itself is gone — expired (Drive keeps one for a week), cancelled, or
+    /// already completed. Nobody can resume it, so it is <see cref="StorageSessionLostException"/> rather
+    /// than a not-found, and Core tears the upload down and answers 410 <c>UploadExpired</c> (DS §6.2).</summary>
+    public static StorageException MapSessionResponse(HttpStatusCode status, string? body, string operation)
+    {
+        if (status is not (HttpStatusCode.NotFound or HttpStatusCode.Gone))
+        {
+            return MapResponse(status, body, operation);
+        }
+
+        var (_, message) = ParseErrorBody(body);
+        return new StorageSessionLostException(
+            Provider,
+            $"{operation} failed: the provider no longer knows this upload session.",
+            (int)status,
+            Scrub(message));
+    }
+
+    /// <summary>Turns a failed raw response into the adapter's exception, reading the provider's message out
+    /// of the body first. Does NOT dispose the response — the caller owns it.</summary>
+    public static Task<StorageException> FromResponseAsync(HttpResponseMessage response, string operation, CancellationToken ct) =>
+        ReadAndMapAsync(response, operation, MapResponse, ct);
+
+    /// <inheritdoc cref="FromResponseAsync"/>
+    /// <summary>The same, for a request against a resumable session URI (see
+    /// <see cref="MapSessionResponse"/>).</summary>
+    public static Task<StorageException> FromSessionResponseAsync(HttpResponseMessage response, string operation, CancellationToken ct) =>
+        ReadAndMapAsync(response, operation, MapSessionResponse, ct);
+
+    private static async Task<StorageException> ReadAndMapAsync(
+        HttpResponseMessage response,
+        string operation,
+        Func<HttpStatusCode, string?, string, StorageException> map,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+        ArgumentNullException.ThrowIfNull(map);
+
+        string? body = null;
+
+        try
+        {
+            body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException)
+        {
+            // A body we cannot read tells us nothing; the status still does.
+        }
+
+        return map(response.StatusCode, body, operation);
+    }
+
     /// <summary>Whether the pipeline may retry a failure. Only ever applied to requests without a body: the
     /// caller's content stream is forward-only, so a multipart POST or a resumable chunk can never be
     /// replayed (DS §5.3).
