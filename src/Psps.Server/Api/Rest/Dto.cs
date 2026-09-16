@@ -227,6 +227,57 @@ public sealed record RebalancePlanJson(
     DateTimeOffset? ExpiresAt,
     string? AppliedJobId);
 
+// ---- Integrity (FS §8.2, §13) ----
+
+/// <summary>Request body for <c>POST /v1/integrity/scrub</c>. <c>level</c> is <c>metadata</c> or
+/// <c>full</c>; <c>partition</c> is a partition id or name (absent = every partition); <c>samplePercent</c>
+/// (0–100) applies to a full scrub only.</summary>
+public sealed record ScrubRequestJson(string? Level, string? Partition, double? SamplePercent);
+
+/// <summary>One row of <c>GET /v1/integrity/issues</c>. <c>paths</c> holds every reference to the damaged
+/// blob — live paths as they are, a trashed one as the path it used to have marked <c>(trash)</c> — because
+/// a blob id names nothing an operator can go and look at.</summary>
+public sealed record IntegrityIssueJson(
+    string BlobId,
+    string Sha256,
+    long Size,
+    PartitionRefJson? Partition,
+    string VerifyStatus,
+    string? VerifyDetail,
+    DateTimeOffset? LastVerifiedAt,
+    IReadOnlyList<string> Paths)
+{
+    public static IntegrityIssueJson From(IntegrityIssue issue)
+    {
+        ArgumentNullException.ThrowIfNull(issue);
+
+        return new IntegrityIssueJson(
+            issue.Blob.Id,
+            issue.Blob.Sha256,
+            issue.Blob.Size,
+            issue.Partition is null ? null : new PartitionRefJson(issue.Partition.Id, issue.Partition.Name),
+            NodeJson.ToIntegrityText(issue.Blob.VerifyStatus),
+            issue.Blob.VerifyDetail,
+            issue.Blob.LastVerifiedAt,
+            issue.Paths);
+    }
+}
+
+public sealed record IntegrityIssuesJson(IReadOnlyList<IntegrityIssueJson> Items, string? NextCursor);
+
+/// <summary>The <c>integrity</c> block of <c>GET /v1/status</c> (FS §13): how many blobs carry each
+/// verification verdict, zeroes included.</summary>
+public sealed record IntegrityCountsJson(int Ok, int Missing, int SizeMismatch, int HashMismatch, int Unverifiable)
+{
+    public static IntegrityCountsJson From(IntegrityCounts counts)
+    {
+        ArgumentNullException.ThrowIfNull(counts);
+
+        return new IntegrityCountsJson(
+            counts.Ok, counts.Missing, counts.SizeMismatch, counts.HashMismatch, counts.Unverifiable);
+    }
+}
+
 // ---- Shared response shapes (contracts.md "REST shapes") ----
 
 public sealed record ListResponseJson(IReadOnlyList<NodeJson> Items, string? NextCursor);
@@ -338,7 +389,11 @@ public sealed record StatusPartitionJson(
     long? FreeBytes,
     PartitionHealthJson Health);
 
-public sealed record StatusJson(string Version, StatusTotalsJson Totals, IReadOnlyList<StatusPartitionJson> Partitions);
+public sealed record StatusJson(
+    string Version,
+    StatusTotalsJson Totals,
+    IReadOnlyList<StatusPartitionJson> Partitions,
+    IntegrityCountsJson Integrity);
 
 // ---- Error envelope (FS §15) ----
 

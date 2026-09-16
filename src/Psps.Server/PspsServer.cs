@@ -267,11 +267,13 @@ public static class PspsServer
         builder.Services.AddScoped<IJobHandler, MigrateJob>();
         builder.Services.AddScoped<IJobHandler, DrainJob>();
         builder.Services.AddScoped<IJobHandler, RebalanceJob>();
+        builder.Services.AddScoped<IJobHandler, ScrubJob>();
 
         builder.Services.AddScoped<BlobService>();
         builder.Services.AddScoped<BlobMigrator>();
         builder.Services.AddScoped<MigrationService>();
         builder.Services.AddScoped<RebalanceService>();
+        builder.Services.AddScoped<IntegrityService>();
         builder.Services.AddScoped<TrashService>();
         builder.Services.AddScoped<NamespaceService>();
         builder.Services.AddScoped<UploadPreparer>();
@@ -399,6 +401,7 @@ public static class PspsServer
         app.MapAuthS3Endpoints();
         app.MapRulesEndpoints();
         app.MapRebalanceEndpoints();
+        app.MapIntegrityEndpoints();
         app.MapConfigEndpoints();
         app.MapJobsEndpoints();
         app.MapTrashEndpoints();

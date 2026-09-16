@@ -10,6 +10,9 @@ public static class StatusCommand
         ArgumentNullException.ThrowIfNull(ctx);
 
         var cmd = new Command("status", "Show totals and per-partition status.");
+        var integrityOpt = new Option<bool>("--integrity") { Description = "Also show what the last scrub found (FS §8.2)." };
+        cmd.Options.Add(integrityOpt);
+
         cmd.SetAction(async (parseResult, ct) =>
         {
             var client = ctx.CreateClient(parseResult);
@@ -31,6 +34,16 @@ public static class StatusCommand
             foreach (var p in status.Partitions)
             {
                 w.WriteLine($"{p.Name,-20} {p.Provider,-10} {p.State,-10} {p.UsedBytes,14} {Output.FormatOptionalSize(p.CapacityBytes),14}  {(p.Health.Ok ? "ok" : "error: " + p.Health.Error)}");
+            }
+
+            // Off by default: the counts are always in the JSON, but a plain `psps status` is about space.
+            if (parseResult.GetValue(integrityOpt))
+            {
+                var i = status.Integrity;
+                w.WriteLine();
+                w.WriteLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"integrity: ok {i.Ok}, missing {i.Missing}, size-mismatch {i.SizeMismatch}, hash-mismatch {i.HashMismatch}, unverifiable {i.Unverifiable}"));
             }
 
             return ExitCodes.Ok;

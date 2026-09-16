@@ -513,7 +513,42 @@ Three properties make it safe to run concurrently with everything else. **The co
 
 ### 8.7 IntegrityService
 
-`Scrub(level, partition?, samplePercent)` job iterates blobs in id order with checkpoint = last blob id. Metadata: `StatAsync` → compare size, provider hash by capability. Full: `OpenReadAsync` → compute all hashes → compare SHA-256. Writes `last_verified_at`, `verify_status`, `verify_detail`. Never deletes/modifies.
+`IntegrityService` owns the JUDGEMENT about one blob; `ScrubJob` owns the walk.
+
+`VerifyMetadataAsync(blob, holder, partition, adapter)` stats `BlobService.LocationOf(holder)` — the mirrored
+live path, or the holder's `.psps-trash/<nodeId>/` slot — and decides: absent → `missing` (`object not found at
+<location>`); a different size → `size-mismatch` (`expected <n>, provider reports <m>`); a provider hash that
+disagrees, when BOTH sides have one and name the same kind (ADR-0016) → `hash-mismatch` (`<kind> expected <a>
+got <b>`); anything else → `ok`, with the detail `size only` when no comparable hash existed. A
+`StorageNotFoundException` is `missing`; any other `StorageException` is `unverifiable` carrying the
+provider's own message (adapters scrub credentials out of those before they raise).
+
+`VerifyFullAsync` streams `OpenReadAsync` past a 256 KiB buffer, recomputing SHA-256 and — when the blob has
+no `provider_hash_kind` yet — the partition's own hash through `ProviderHasher`, so a full pass can LEARN a
+provider hash the blob never had. That value is recorded only when the bytes verified: storing a hash computed
+over content already known to be wrong would make the corruption the new baseline. Short read →
+`size-mismatch`; SHA-256 that differs → `hash-mismatch` (`sha256 expected <a> got <b>`).
+
+The verdict is written onto a RE-READ blob row inside one transaction: a scrub runs for hours and
+`IBlobRepository.UpdateAsync` writes every column but `ref_count`, so stamping the caller's snapshot would
+silently undo an overwrite or a migration that committed while the blob was being read.
+
+`ScrubJob` walks `StreamAllAsync(afterId)` (or `StreamByPartitionAsync` for a partition-scoped run) and
+checkpoints `ScrubCheckpoint(LastBlobId, …counts)` after every blob, polling `IsCancelRequestedAsync` between
+them and calling `uow.ResetTracking()` at each checkpoint. Adapters are resolved once per partition. A
+partition that is not `active`/`readonly`/`draining`, or whose adapter will not build, yields no adapter and
+its blobs are counted as skipped with their rows untouched; a blob whose holder node is gone is skipped and
+logged rather than failing the sweep. A sampled `full` scrub draws per blob from a `Random` seeded with an
+FNV-1a over the JOB id and the BLOB id — not `string.GetHashCode()`, which is randomised per process — so a
+job re-queued after a crash resumes on the same sample it started with. The job declares no partitions and no
+locked prefixes: it only ever reads, and `JobKinds.Singletons` is what keeps two scrubs apart.
+
+`ListIssuesAsync` pages the non-`ok` blobs (`ListByVerifyStatusAsync`, cursor = base64url of the last id) and
+resolves each one's references through `INodeRepository.ListByBlobAsync`, reporting live paths as they are and
+a trashed one as its `originalPath` marked `(trash)` — a blob id names nothing an operator can go and look at.
+`CountsAsync` is the `integrity` block of `GET /v1/status`. `EnqueueScrubAsync` is what
+`POST /v1/integrity/scrub` calls: it refuses an unknown level or a `samplePercent` outside 0–100 with
+`Validation`, and an unknown partition with `NotFound`, before any job exists.
 
 ### 8.8 IndexService
 
@@ -567,10 +602,21 @@ recovery runs after that reconciliation for that reason.
 list|show|cancel|watch`.
 
 **Scheduler.** `Psps.Core.Jobs.SchedulerService` evaluates the cron settings with the `Cronos` package
-(standard five-field crontab syntax, no seconds column) and enqueues the scheduled kinds: `trash-purge`
-(`trash.purgeSchedule`, default `0 4 * * *`) and `upload-cleanup` (`upload.cleanupSchedule`, default
-`*/10 * * * *`) today; `index-snapshot`, `scrub(metadata)`, `scrub(full, sample)` and `health-check` join the
-list as their handlers land. `RunOnceAsync(now, ct)` is called on every pass of the runner loop, so an
+(standard five-field crontab syntax, no seconds column) and enqueues the scheduled ENTRIES. An entry is
+`(Entry, Kind, Schedule, Params)` and is not the same thing as a kind — two entries can enqueue the same kind
+with different parameters — so the last-tick baseline and the "bad cron" warning are keyed by `Entry`. Keying
+them by kind would let whichever entry is evaluated first consume the other's occurrence, and the second would
+silently never run. `Params` is read at tick time, so a `PATCH /v1/config` takes effect on the next
+occurrence. The entries today:
+
+| Entry | Kind | Schedule setting (default) | Params |
+|---|---|---|---|
+| `trash-purge` | `trash-purge` | `trash.purgeSchedule` (`0 4 * * *`) | none |
+| `upload-cleanup` | `upload-cleanup` | `upload.cleanupSchedule` (`*/10 * * * *`) | none |
+| `scrub-metadata` | `scrub` | `integrity.metadataScrubSchedule` (`0 3 * * 0`) | `ScrubParams("metadata", null, null)` |
+| `scrub-full` | `scrub` | `integrity.fullScrubSchedule` (`0 4 * * 0`) | `ScrubParams("full", null, integrity.fullScrubSamplePercent)` |
+
+`index-snapshot` and `health-check` join the list as their handlers land. `RunOnceAsync(now, ct)` is called on every pass of the runner loop, so an
 occurrence is noticed within a second and the job it enqueues is dispatched by the same pass. Cronos is the
 one third-party package `Psps.Core` takes beyond the logging abstractions: it is a dependency-free parser, not
 a framework or a provider SDK, and *when* a sweep runs is a domain decision.

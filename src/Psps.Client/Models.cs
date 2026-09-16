@@ -197,8 +197,16 @@ public sealed record StatusPartitionModel(
     long? FreeBytes,
     PartitionHealthModel Health);
 
+/// <summary>Mirrors <c>IntegrityCountsJson</c> (FS §8.2, §13): how many blobs carry each verification
+/// verdict, zeroes included.</summary>
+public sealed record IntegrityCountsModel(int Ok, int Missing, int SizeMismatch, int HashMismatch, int Unverifiable);
+
 /// <summary>Mirrors <c>StatusJson</c>.</summary>
-public sealed record StatusModel(string Version, StatusTotalsModel Totals, IReadOnlyList<StatusPartitionModel> Partitions);
+public sealed record StatusModel(
+    string Version,
+    StatusTotalsModel Totals,
+    IReadOnlyList<StatusPartitionModel> Partitions,
+    IntegrityCountsModel Integrity);
 
 /// <summary>Mirrors the FS §15 error envelope's inner <c>error</c> object.</summary>
 public sealed record ErrorEnvelope(ErrorBodyModel Error);
@@ -268,6 +276,20 @@ public sealed record RebalancePlanModel(
     long EstimatedBytes,
     DateTimeOffset? ExpiresAt,
     string? AppliedJobId);
+
+// ---- Integrity (FS §8.2) ----
+
+/// <summary>Mirrors the server's <c>IntegrityIssueJson</c>. <see cref="Paths"/> holds every reference to the
+/// damaged blob; a trashed one is the path it used to have, marked <c>(trash)</c>.</summary>
+public sealed record IntegrityIssueModel(
+    string BlobId,
+    string Sha256,
+    long Size,
+    PartitionRefModel? Partition,
+    string VerifyStatus,
+    string? VerifyDetail,
+    DateTimeOffset? LastVerifiedAt,
+    IReadOnlyList<string> Paths);
 
 // ---- Jobs (FS §16) ----
 

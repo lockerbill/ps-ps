@@ -1,7 +1,9 @@
+using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Jobs;
+using Psps.Core.Jobs.Handlers;
 using Psps.Core.Tests.Fakes;
 
 namespace Psps.Core.Tests.Jobs;
@@ -222,6 +224,85 @@ public sealed class SchedulerServiceTests
         }
     }
 
+    [Fact]
+    public async Task The_metadata_scrub_entry_enqueues_a_metadata_scrub()
+    {
+        var fixture = NewFixture();
+        var ct = TestContext.Current.CancellationToken;
+        fixture.Settings.Current.Integrity.MetadataScrubSchedule = "* * * * *";
+
+        await fixture.Scheduler.RunOnceAsync(Start, ct);
+        await fixture.Scheduler.RunOnceAsync(Start.AddMinutes(1).AddSeconds(1), ct);
+
+        var parameters = await fixture.ScrubParamsAsync(ct);
+        parameters.Should().ContainSingle().Which.Level.Should().Be(ScrubLevels.Metadata);
+        parameters[0].SamplePercent.Should().BeNull("a metadata sweep is cheap enough to do in full");
+        parameters[0].PartitionId.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task The_full_scrub_entry_carries_the_configured_sample_percentage()
+    {
+        var fixture = NewFixture();
+        var ct = TestContext.Current.CancellationToken;
+        fixture.Settings.Current.Integrity.FullScrubSchedule = "* * * * *";
+
+        await fixture.Scheduler.RunOnceAsync(Start, ct);
+        await fixture.Scheduler.RunOnceAsync(Start.AddMinutes(1).AddSeconds(1), ct);
+
+        var parameters = await fixture.ScrubParamsAsync(ct);
+        var scrub = parameters.Should().ContainSingle().Subject;
+        scrub.Level.Should().Be(ScrubLevels.Full);
+        scrub.SamplePercent.Should().Be(2, "the default integrity.fullScrubSamplePercent");
+    }
+
+    /// <summary>Two entries of the SAME kind. Keying the baseline by kind would let whichever entry is
+    /// evaluated first consume the other's occurrence, so the weekly full scrub would silently never run.</summary>
+    [Fact]
+    public async Task The_two_scrub_entries_keep_their_own_baselines()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var enqueued = new List<EnqueueJob>();
+        var settings = new FakePspsSettings();
+        settings.Current.Integrity.MetadataScrubSchedule = "*/10 * * * *";
+        settings.Current.Integrity.FullScrubSchedule = "*/15 * * * *";
+
+        // The enqueue is a plain delegate rather than the job table, so the singleton rule does not hide the
+        // second claim: what is under test is the scheduler's own state.
+        var scheduler = new SchedulerService(
+            (request, _) =>
+            {
+                enqueued.Add(request);
+                return Task.CompletedTask;
+            },
+            settings,
+            new CapturingLogger<SchedulerService>());
+
+        await scheduler.RunOnceAsync(Start, ct);
+
+        // 00:15:01 is past BOTH the metadata entry's :10 and the full entry's :15.
+        await scheduler.RunOnceAsync(Start.AddMinutes(15).AddSeconds(1), ct);
+
+        enqueued.Where(job => job.Kind == JobKinds.Scrub).Select(job => ((ScrubParams)job.Params).Level)
+            .Should().BeEquivalentTo([ScrubLevels.Metadata, ScrubLevels.Full]);
+    }
+
+    [Fact]
+    public async Task A_scrub_that_is_already_active_drops_the_occurrence()
+    {
+        var fixture = NewFixture();
+        var ct = TestContext.Current.CancellationToken;
+        fixture.Settings.Current.Integrity.MetadataScrubSchedule = "* * * * *";
+
+        await fixture.Jobs.EnqueueAsync(
+            new EnqueueJob(JobKinds.Scrub, new ScrubParams(ScrubLevels.Full, null, null), [], []), ct);
+
+        await fixture.Scheduler.RunOnceAsync(Start, ct);
+        await fixture.Scheduler.RunOnceAsync(Start.AddMinutes(1).AddSeconds(1), ct);
+
+        (await fixture.CountAsync(JobKinds.Scrub, ct)).Should().Be(1, "scrub is a singleton kind");
+    }
+
     private static Fixture NewFixture()
     {
         var index = new InMemoryIndex();
@@ -241,6 +322,12 @@ public sealed class SchedulerServiceTests
     {
         public async Task<int> CountAsync(string kind, CancellationToken ct) =>
             (await ((IJobRepository)Index).ListAsync(null, kind, null, 100, ct)).Items.Count;
+
+        /// <summary>The parameters of every <c>scrub</c> row, read back off the job table the way the
+        /// dispatcher will read them.</summary>
+        public async Task<IReadOnlyList<ScrubParams>> ScrubParamsAsync(CancellationToken ct) =>
+            [.. (await ((IJobRepository)Index).ListAsync(null, JobKinds.Scrub, null, 100, ct)).Items
+                .Select(job => JsonSerializer.Deserialize<ScrubParams>(job.ParamsJson)!)];
 
         /// <summary>Marks every active job succeeded, so the singleton gate stops suppressing the next
         /// occurrence — the dispatcher's job in the server, done by hand here.</summary>

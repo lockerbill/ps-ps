@@ -733,6 +733,42 @@ public sealed class PspsClient(HttpClient http)
         return SendJsonAsync<JobModel>(HttpMethod.Post, "v1/rebalance/apply", new { planId }, ct);
     }
 
+    /// <summary><c>POST /v1/integrity/scrub</c> (FS §8.2, §13, admin): starts the sweep and hands back the
+    /// job to follow with <see cref="WaitForJobAsync"/> or <see cref="WatchJobAsync"/>.</summary>
+    public Task<JobModel> ScrubAsync(string level, string? partition, double? samplePercent, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(level);
+        return SendJsonAsync<JobModel>(HttpMethod.Post, "v1/integrity/scrub", new { level, partition, samplePercent }, ct);
+    }
+
+    /// <summary><c>GET /v1/integrity/issues</c> (FS §13, admin): the blobs whose last verification was not
+    /// <c>ok</c>, keyset-paged.</summary>
+    public Task<PageModel<IntegrityIssueModel>> ListIntegrityIssuesAsync(
+        string? partition,
+        string? cursor,
+        int? limit,
+        CancellationToken ct)
+    {
+        var query = new List<string>();
+        if (!string.IsNullOrEmpty(partition))
+        {
+            query.Add($"partition={Uri.EscapeDataString(partition)}");
+        }
+
+        if (!string.IsNullOrEmpty(cursor))
+        {
+            query.Add($"cursor={Uri.EscapeDataString(cursor)}");
+        }
+
+        if (limit is not null)
+        {
+            query.Add($"limit={limit.Value.ToString(CultureInfo.InvariantCulture)}");
+        }
+
+        var uri = query.Count == 0 ? "v1/integrity/issues" : "v1/integrity/issues?" + string.Join('&', query);
+        return SendJsonAsync<PageModel<IntegrityIssueModel>>(HttpMethod.Get, uri, null, ct);
+    }
+
     public Task<JobModel> GetJobAsync(string id, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(id);

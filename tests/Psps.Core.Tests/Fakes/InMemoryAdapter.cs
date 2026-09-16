@@ -48,6 +48,19 @@ public sealed class InMemoryAdapter : IStorageAdapter
 
     public string? TransferProviderHashKind { get; set; }
 
+    /// <summary>Which algorithm <see cref="StatAsync"/> claims its provider hash is (ADR-0016). Null by
+    /// default — like LocalFs, this fake exposes no provider hash at all. Set it and <see cref="StatAsync"/>
+    /// reports the object's MD5 under that kind, which is the only checksum the fake really keeps.</summary>
+    public string? StatProviderHashKind { get; set; }
+
+    /// <summary>A lie: what <see cref="StatAsync"/> reports as the provider hash, whatever the bytes say —
+    /// a provider whose stored object no longer matches what it was given. Only reported when
+    /// <see cref="StatProviderHashKind"/> is set too, because a hash without a kind is not comparable.</summary>
+    public string? StatProviderHashOverride { get; set; }
+
+    /// <summary>A lie: the size <see cref="StatAsync"/> reports, whatever the object actually holds.</summary>
+    public long? StatSizeOverride { get; set; }
+
     /// <summary>The <see cref="PutOptions"/> of every <see cref="PutAsync"/> call, in order — lets a test
     /// prove what Core forwarded to the adapter (content type, mtime, expected SHA-256).</summary>
     public List<PutOptions> PutOptionsSeen { get; } = [];
@@ -111,7 +124,8 @@ public sealed class InMemoryAdapter : IStorageAdapter
             return Task.FromResult<ObjectInfo?>(null);
         }
 
-        return Task.FromResult<ObjectInfo?>(ToObjectInfo(path, data));
+        var info = ToObjectInfo(path, data);
+        return Task.FromResult<ObjectInfo?>(StatSizeOverride is { } size ? info with { Size = size } : info);
     }
 
     public async IAsyncEnumerable<ObjectInfo> ListAsync(ProviderPath prefix, bool recursive, [EnumeratorCancellation] CancellationToken ct)
@@ -315,7 +329,18 @@ public sealed class InMemoryAdapter : IStorageAdapter
     private ObjectInfo ToObjectInfo(ProviderPath path, byte[] data)
     {
         var md5 = _md5.GetValueOrDefault(path.Value);
-        return new ObjectInfo(path, MakeRef(path), false, data.Length, _modified.GetValueOrDefault(path.Value), md5, null, null, md5 is null ? null : $"\"{md5}\"");
+        var providerHash = StatProviderHashKind is null ? null : StatProviderHashOverride ?? md5;
+        return new ObjectInfo(
+            path,
+            MakeRef(path),
+            false,
+            data.Length,
+            _modified.GetValueOrDefault(path.Value),
+            md5,
+            null,
+            providerHash,
+            md5 is null ? null : $"\"{md5}\"",
+            providerHash is null ? null : StatProviderHashKind);
     }
 
     private void MoveMeta(string from, string to)

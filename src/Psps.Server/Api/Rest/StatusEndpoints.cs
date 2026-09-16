@@ -20,7 +20,7 @@ public static class StatusEndpoints
         return app;
     }
 
-    private static async Task<IResult> GetAsync(IPartitionRepository partitions, CancellationToken ct)
+    private static async Task<IResult> GetAsync(IPartitionRepository partitions, IntegrityService integrity, CancellationToken ct)
     {
         var all = await partitions.GetAllAsync(ct).ConfigureAwait(false);
 
@@ -70,7 +70,8 @@ public static class StatusEndpoints
         }
 
         var totals = new StatusTotalsJson(totalCapacity, totalUsed, totalReserved, totalFree, all.Count, unknownCapacity);
-        return Results.Ok(new StatusJson(GetVersion(), totals, items));
+        var counts = await integrity.CountsAsync(ct).ConfigureAwait(false);
+        return Results.Ok(new StatusJson(GetVersion(), totals, items, IntegrityCountsJson.From(counts)));
     }
 
     private static string GetVersion() =>

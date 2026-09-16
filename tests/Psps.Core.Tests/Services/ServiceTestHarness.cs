@@ -105,11 +105,23 @@ internal sealed class ServiceTestHarness : IDisposable
     /// provable by reading it back.</summary>
     public CapturingLogger<RebalanceJob> RebalanceLog { get; } = new();
 
+    /// <summary>What the <c>scrub</c> job logged: a partition it skipped and a row it could not locate are
+    /// both REQUIRED to say so.</summary>
+    public CapturingLogger<ScrubJob> ScrubLog { get; } = new();
+
     public MigrationService Migrations { get; }
 
     /// <summary>The M8 rebalance planner's service half (FS §9): what <c>POST /v1/rebalance/plan</c> and
     /// <c>/apply</c> sit on.</summary>
     public RebalanceService Rebalance { get; }
+
+    /// <summary>The M8 scrub's judgement half (FS §8.2): what <c>POST /v1/integrity/scrub</c> enqueues and
+    /// what the <c>scrub</c> job calls per blob.</summary>
+    public IntegrityService Integrity { get; }
+
+    /// <summary>What <see cref="Integrity"/> logged: a non-ok verdict is REQUIRED to warn, naming ids and a
+    /// partition name but never a user path.</summary>
+    public CapturingLogger<IntegrityService> IntegrityLog { get; } = new();
 
     public JobSignal Signal { get; } = new();
 
@@ -176,6 +188,8 @@ internal sealed class ServiceTestHarness : IDisposable
         Handlers.Add(new DrainJob(Index, Index, Index, Placement, Migrator, Index, NullLogger<DrainJob>.Instance));
         Rebalance = new RebalanceService(Index, Index, Index, Rules, Index, Jobs, Index, Clock);
         Handlers.Add(new RebalanceJob(Index, Index, Index, Migrator, Index, RebalanceLog));
+        Integrity = new IntegrityService(Index, Index, Index, Jobs, Index, Clock, IntegrityLog);
+        Handlers.Add(new ScrubJob(Index, Index, Index, Registry, Integrity, Index, ScrubLog));
     }
 
     /// <summary>Runs the dispatcher until it has nothing queued or running left, and returns the job row as it

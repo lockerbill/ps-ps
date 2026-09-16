@@ -54,7 +54,9 @@ public sealed record NodeJson(
             State: ToStateText(node.State));
     }
 
-    private static string ToIntegrityText(VerifyStatus? status) => status switch
+    /// <summary>FS §8.2's <c>verifyStatus</c> wire values. Shared with the integrity endpoints, so a node's
+    /// <c>integrity</c> field and a row of <c>GET /v1/integrity/issues</c> can never drift apart.</summary>
+    internal static string ToIntegrityText(VerifyStatus? status) => status switch
     {
         VerifyStatus.Ok => "ok",
         VerifyStatus.Missing => "missing",
