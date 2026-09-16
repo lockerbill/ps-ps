@@ -12,9 +12,9 @@ namespace Psps.Core.Services;
 /// <c>migrate</c> job that does the moving.
 ///
 /// <para>The checks here are the API's — a 404 for a path or a partition that is not there, a 400 for a
-/// folder, for a blob that is already on the target and for a target that is not active. They are repeated
-/// inside <see cref="BlobMigrator"/> because minutes pass between the enqueue and the run, and by then any of
-/// them may have stopped being true.</para>
+/// folder, for a blob that is already on the target and for a read-only or draining target, and a 503 for a
+/// target that is disabled or unreachable. They are repeated inside <see cref="BlobMigrator"/> because
+/// minutes pass between the enqueue and the run, and by then any of them may have stopped being true.</para>
 ///
 /// <para>The job locks the HOLDER's live path, not the path the caller named: a migration writes at the
 /// holder's location (DS §3.3), and when the named path is a dedup reference that is somewhere else entirely.
@@ -49,6 +49,14 @@ public sealed class MigrationService(
         if (string.Equals(target.Id, blob.PartitionId, StringComparison.Ordinal))
         {
             throw new ValidationException($"'{path}' is already on partition '{target.Name}'.");
+        }
+
+        // Same split as BlobMigrator's, so the pre-flight answer and the job's own are the same fact: a target
+        // that is switched off or unreachable is a 503 the caller may retry, a read-only or draining one is a
+        // 400 the caller has to change its mind about.
+        if (target.State is PartitionState.Disabled or PartitionState.Unreachable)
+        {
+            throw new PartitionUnavailableException(target.Name, $"Partition '{target.Name}' is {target.State}.");
         }
 
         if (target.State != PartitionState.Active)

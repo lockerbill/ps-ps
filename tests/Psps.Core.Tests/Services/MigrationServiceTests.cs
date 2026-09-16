@@ -110,18 +110,38 @@ public sealed class MigrationServiceTests
         (await act.Should().ThrowAsync<ValidationException>()).Which.Message.Should().Contain("already on");
     }
 
-    [Fact]
-    public async Task A_target_that_is_not_active_is_refused()
+    [Theory]
+    [InlineData(PartitionState.ReadOnly)]
+    [InlineData(PartitionState.Draining)]
+    public async Task A_target_that_is_not_a_legal_destination_is_refused(PartitionState state)
     {
         using var harness = NewHarness();
         harness.AddPartition("A", provider: SourceProvider);
         var target = harness.AddPartition("B", provider: TargetProvider);
-        target.State = PartitionState.ReadOnly;
+        target.State = state;
         await TestSupport.UploadAsync(harness, "/vol/ro.bin", new byte[16], partitionOverride: "A");
 
         var act = () => harness.Migrations.EnqueueMigrateAsync(VirtualPath.Parse("/vol/ro.bin"), "B", Ct);
 
         (await act.Should().ThrowAsync<ValidationException>()).Which.Message.Should().Contain("active");
+    }
+
+    /// <summary>A target that is switched off or unreachable is a 503 the caller may retry, not a 400 — the
+    /// same split the migrator itself makes, so the pre-flight and the job agree.</summary>
+    [Theory]
+    [InlineData(PartitionState.Disabled)]
+    [InlineData(PartitionState.Unreachable)]
+    public async Task A_target_that_cannot_be_used_is_unavailable_rather_than_invalid(PartitionState state)
+    {
+        using var harness = NewHarness();
+        harness.AddPartition("A", provider: SourceProvider);
+        var target = harness.AddPartition("B", provider: TargetProvider);
+        target.State = state;
+        await TestSupport.UploadAsync(harness, "/vol/down.bin", new byte[16], partitionOverride: "A");
+
+        var act = () => harness.Migrations.EnqueueMigrateAsync(VirtualPath.Parse("/vol/down.bin"), "B", Ct);
+
+        (await act.Should().ThrowAsync<PartitionUnavailableException>()).Which.PartitionName.Should().Be("B");
     }
 
     [Fact]

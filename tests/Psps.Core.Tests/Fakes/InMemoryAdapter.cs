@@ -60,6 +60,12 @@ public sealed class InMemoryAdapter : IStorageAdapter
     /// it actually accepted — a provider that disagrees with what Core forwarded (DS §6.2 crash window).</summary>
     public long? CompletedSizeOverride { get; set; }
 
+    /// <summary>When set, a fake session's <c>WritePartAsync</c> reads only this many bytes of the part it
+    /// was handed instead of draining it — an adapter breaking DS §5's "read the content stream to
+    /// end-of-stream" rule. Core must notice the short read itself, because everything downstream of it
+    /// (the caller's hash) would otherwise be quietly wrong.</summary>
+    public int? UnderConsumePartBytes { get; set; }
+
     public bool HealthOk { get; set; } = true;
 
     public string? HealthError { get; set; }
@@ -368,13 +374,23 @@ public sealed class InMemoryAdapter : IStorageAdapter
             adapter.Record($"write-part {path}#{partNumber}");
             adapter.CheckThrow("write-part", path);
 
-            using var buffer = new MemoryStream();
-            await content.CopyToAsync(buffer, ct).ConfigureAwait(false);
-            var data = buffer.ToArray();
-
-            if (data.Length != length)
+            byte[] data;
+            if (adapter.UnderConsumePartBytes is { } take)
             {
-                throw new StorageException("fake", $"part length mismatch: expected {length} got {data.Length}.");
+                var partial = new byte[take];
+                var taken = await content.ReadAtLeastAsync(partial, take, throwOnEndOfStream: false, ct).ConfigureAwait(false);
+                data = partial.AsSpan(0, taken).ToArray();
+            }
+            else
+            {
+                using var buffer = new MemoryStream();
+                await content.CopyToAsync(buffer, ct).ConfigureAwait(false);
+                data = buffer.ToArray();
+
+                if (data.Length != length)
+                {
+                    throw new StorageException("fake", $"part length mismatch: expected {length} got {data.Length}.");
+                }
             }
 
             var existing = adapter._objects.GetValueOrDefault(path.Value, []);

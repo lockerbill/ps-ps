@@ -83,6 +83,14 @@ public sealed class BlobMigrator(
             throw new ValidationException($"Blob '{blob.Id}' is already on partition '{target.Name}'.");
         }
 
+        // Unusable (the operator switched it off, or the breaker opened) is not the same answer as "not a
+        // legal target": a drain or a rebalance skips the first and retries later, and REST answers 503 for
+        // it, whereas read-only and draining are decisions the caller has to change.
+        if (target.State is PartitionState.Disabled or PartitionState.Unreachable)
+        {
+            throw new PartitionUnavailableException(target.Name, $"Partition '{target.Name}' is {target.State}.");
+        }
+
         if (target.State != PartitionState.Active)
         {
             throw new ValidationException($"Partition '{target.Name}' is {target.State}; a migration target must be active.");
@@ -115,6 +123,11 @@ public sealed class BlobMigrator(
         var targetAdapter = await adapters.GetAsync(target, ct).ConfigureAwait(false);
 
         var originalRef = new ProviderRef(blob.ProviderRef);
+
+        // What the commit's compare-and-swap will hold the holder row to. Captured here, before any byte
+        // moves, for the same reason the blob's own values are: minutes pass, and the row may not be the one
+        // this migration started from by the time it is written.
+        var holderAtStart = new HolderSnapshot(holder.Id, holder.State == NodeState.Trashed, holder.TrashProviderRef);
         var destination = BlobService.LocationOf(holder);
         var temp = destination.Parent.Combine($"{TempObjectCleanup.NamePrefix}{Ulid.NewString()}-{destination.Name}");
 
@@ -168,7 +181,7 @@ public sealed class BlobMigrator(
             ? new CommittedObject(moved.Ref.Json, put.ProviderHash, put.ProviderHashKind)
             : new CommittedObject(moved.Ref.Json, moved.ProviderHash, moved.ProviderHashKind);
 
-        var trashed = holder.State == NodeState.Trashed;
+        var trashed = holderAtStart.Trashed;
         try
         {
             if (trashed)
@@ -179,7 +192,7 @@ public sealed class BlobMigrator(
             }
 
             await uow.RunInTransactionAsync(
-                innerCt => CommitAsync(blob, holder, source, target, originalRef, committed, reservation, innerCt),
+                innerCt => CommitAsync(blob, holderAtStart, source, target, originalRef, committed, reservation, innerCt),
                 ct).ConfigureAwait(false);
         }
         catch
@@ -265,6 +278,17 @@ public sealed class BlobMigrator(
                 var part = new PartWindowStream(content, length);
                 await session.WritePartAsync(partNumber, part, length, ct).ConfigureAwait(false);
 
+                // DS §5 requires an adapter to read the content it is handed to end-of-stream. One that stops
+                // early leaves the rest of the part unread, so the SHA-256 computed over the source would
+                // come out wrong through no fault of the source — and the comparison below would then mark a
+                // healthy blob corrupt on the strength of a TARGET-side fault. Fail the copy instead: the
+                // session is aborted, the reservation goes back and the blob is left alone.
+                if (part.Position != length)
+                {
+                    throw new InvalidOperationException(
+                        $"The target read only {part.Position} of {length} bytes of part {partNumber} of blob {blob.Id}.");
+                }
+
                 partNumber++;
                 remaining -= length;
             }
@@ -296,7 +320,7 @@ public sealed class BlobMigrator(
     /// right or both wrong (DS §3.3).</summary>
     private async Task CommitAsync(
         Blob blob,
-        Node holder,
+        HolderSnapshot holderAtStart,
         Partition source,
         Partition target,
         ProviderRef originalRef,
@@ -307,10 +331,27 @@ public sealed class BlobMigrator(
         var current = await blobs.GetByIdAsync(blob.Id, ct).ConfigureAwait(false);
         if (current is null ||
             !string.Equals(current.PartitionId, source.Id, StringComparison.Ordinal) ||
-            !string.Equals(current.HolderNodeId, holder.Id, StringComparison.Ordinal) ||
+            !string.Equals(current.HolderNodeId, holderAtStart.Id, StringComparison.Ordinal) ||
             !string.Equals(current.ProviderRef, originalRef.Json, StringComparison.Ordinal))
         {
             throw new MigrationSupersededException(blob.Id);
+        }
+
+        // The holder row gets the SAME compare-and-swap as the blob, and is written from the RE-READ instance:
+        // a node write marks every column modified, so writing back the copy loaded before the transfer would
+        // stamp minutes-old values over a restore, a purge or a re-home that landed meanwhile. Both checks
+        // run before EITHER write, so a superseded holder leaves nothing half-written even where the caller's
+        // transaction cannot roll back for us.
+        Node? holder = null;
+        if (holderAtStart.Trashed)
+        {
+            holder = await nodes.GetByIdAsync(holderAtStart.Id, ct).ConfigureAwait(false);
+            if (holder is null ||
+                holder.State != NodeState.Trashed ||
+                !string.Equals(holder.TrashProviderRef, holderAtStart.TrashProviderRef, StringComparison.Ordinal))
+            {
+                throw new MigrationSupersededException(blob.Id);
+            }
         }
 
         current.PartitionId = target.Id;
@@ -319,7 +360,7 @@ public sealed class BlobMigrator(
         current.ProviderHashKind = committed.ProviderHashKind;
         await blobs.UpdateAsync(current, ct).ConfigureAwait(false);
 
-        if (holder.State == NodeState.Trashed)
+        if (holder is not null)
         {
             holder.TrashProviderRef = committed.Ref;
             await nodes.UpdateAsync(holder, ct).ConfigureAwait(false);
@@ -332,6 +373,9 @@ public sealed class BlobMigrator(
 
     /// <summary>Where the object ended up on the target and the provider hash that now describes it.</summary>
     private sealed record CommittedObject(string Ref, string? ProviderHash, string? ProviderHashKind);
+
+    /// <summary>The holder facts the commit holds the node row to, as they were before the transfer.</summary>
+    private sealed record HolderSnapshot(string Id, bool Trashed, string? TrashProviderRef);
 
     /// <summary>FS §7's "deleting the source after a successful migration", plus the slot's sidecar when the
     /// holder was trashed. Best effort and AFTER the commit: the index already describes the target copy, so

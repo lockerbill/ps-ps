@@ -340,8 +340,7 @@ public sealed class BlobMigratorTests
     [Theory]
     [InlineData(PartitionState.ReadOnly)]
     [InlineData(PartitionState.Draining)]
-    [InlineData(PartitionState.Disabled)]
-    public async Task A_target_that_is_not_active_is_a_validation_error(PartitionState state)
+    public async Task A_target_that_is_not_a_legal_destination_is_a_validation_error(PartitionState state)
     {
         using var harness = NewHarness();
         var source = AddSource(harness);
@@ -353,6 +352,25 @@ public sealed class BlobMigratorTests
         var act = () => harness.Migrator.MigrateAsync(blob, target, "j_test", null, Ct);
 
         (await act.Should().ThrowAsync<ValidationException>()).Which.Message.Should().Contain("active");
+    }
+
+    /// <summary>A target that is switched off or unreachable is not the same answer as one that is simply not
+    /// a legal destination: a drain or a rebalance skips it and retries later, and REST says 503.</summary>
+    [Theory]
+    [InlineData(PartitionState.Disabled)]
+    [InlineData(PartitionState.Unreachable)]
+    public async Task A_target_that_cannot_be_used_is_a_partition_unavailable_error(PartitionState state)
+    {
+        using var harness = NewHarness();
+        var source = AddSource(harness);
+        var target = AddTarget(harness);
+        target.State = state;
+
+        var (blob, _) = await SeedAsync(harness, "/vol/target-down.bin", Payload(64, 17), source);
+
+        var act = () => harness.Migrator.MigrateAsync(blob, target, "j_test", null, Ct);
+
+        (await act.Should().ThrowAsync<PartitionUnavailableException>()).Which.PartitionName.Should().Be("B");
     }
 
     [Theory]
@@ -429,6 +447,78 @@ public sealed class BlobMigratorTests
         var warning = harness.MigratorLog.Entries.Should().ContainSingle(e => e.Level == Microsoft.Extensions.Logging.LogLevel.Warning).Subject;
         warning.Message.Should().Contain(blob.Id).And.Contain(source.Id);
         warning.Message.Should().NotContain("/vol/stuck.bin");
+    }
+
+    /// <summary>The holder row gets the same compare-and-swap as the blob (DS §8.6): a restore, a purge or a
+    /// re-home that lands while the bytes are in flight must not be stamped over by the minutes-old copy the
+    /// migration loaded before it started.</summary>
+    [Fact]
+    public async Task A_trashed_holder_row_that_changed_under_the_migration_is_superseded()
+    {
+        using var harness = NewHarness();
+        var source = AddSource(harness);
+        var target = AddTarget(harness);
+        var content = Payload(4096, 18);
+
+        var (blob, holder) = await SeedAsync(harness, "/vol/holder-race.bin", content, source);
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/holder-race.bin"), false, false, Ct);
+
+        var sourceAdapter = harness.AdapterFor(source);
+        var targetAdapter = harness.AdapterFor(target);
+        var slotObject = $".psps-trash/{holder.Id}/holder-race.bin";
+
+        // Another actor re-homes the slot between the copy and the commit.
+        targetAdapter.ThrowOn = (op, _) =>
+        {
+            if (string.Equals(op, "move", StringComparison.Ordinal))
+            {
+                harness.Index.Nodes[holder.Id].TrashProviderRef = "somebody-elses-ref";
+            }
+
+            return null;
+        };
+
+        var stale = (await BlobAsync(harness, blob.Id))!;
+        var act = () => harness.Migrator.MigrateAsync(stale, target, "j_test", null, Ct);
+
+        await act.Should().ThrowAsync<MigrationSupersededException>();
+
+        targetAdapter.Objects.Should().BeEmpty("the copy and its sidecar have no index row and are cleaned up");
+        sourceAdapter.Objects.Should().ContainKey(slotObject);
+
+        var stored = (await BlobAsync(harness, blob.Id))!;
+        stored.PartitionId.Should().Be(source.Id);
+        stored.ProviderRef.Should().Be(slotObject);
+
+        var trashed = (await ((INodeRepository)harness.Index).GetByIdAsync(holder.Id, Ct))!;
+        trashed.TrashProviderRef.Should().Be("somebody-elses-ref", "the other actor's write is left exactly as it was");
+    }
+
+    /// <summary>A target that stops reading a part early (DS §5 forbids it) leaves the rest of the source
+    /// unread, so the SHA-256 would come out wrong through no fault of the source. That must fail the copy,
+    /// never mark a healthy blob corrupt.</summary>
+    [Fact]
+    public async Task A_target_that_under_consumes_a_part_fails_the_copy_without_blaming_the_blob()
+    {
+        using var harness = NewHarness();
+        harness.Settings.Current.Upload.PartSize = 1024;
+        var source = AddSource(harness);
+        var target = AddTarget(harness);
+
+        var (blob, _) = await SeedAsync(harness, "/vol/shortread.bin", Payload(4096, 19), source);
+        var targetAdapter = harness.AdapterFor(target);
+        targetAdapter.UnderConsumePartBytes = 512;
+
+        var act = () => harness.Migrator.MigrateAsync(blob, target, "j_test", null, Ct);
+
+        await act.Should().ThrowAsync<InvalidOperationException>();
+
+        var stored = (await BlobAsync(harness, blob.Id))!;
+        stored.VerifyStatus.Should().Be(VerifyStatus.Ok, "the fault was the target's, not the content's");
+        stored.PartitionId.Should().Be(source.Id);
+        harness.AdapterFor(source).Objects.Should().ContainKey("vol/shortread.bin");
+        targetAdapter.Objects.Should().BeEmpty("the multipart session is aborted and the temporary discarded");
+        harness.Index.Reservations.Should().BeEmpty();
     }
 
     private sealed class CollectingProgress(List<long> sink) : IProgress<long>
