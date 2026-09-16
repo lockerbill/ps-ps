@@ -127,8 +127,10 @@ public sealed class ProviderHasher(string kind) { void Append(ReadOnlySpan<byte>
 public sealed record ScrubParams(string Level, string? PartitionId, double? SamplePercent);                  // Level ∈ {metadata, full}
 public sealed record ScrubCheckpoint(string? LastBlobId, long Checked, long Ok, long Missing, long SizeMismatch, long HashMismatch, long Unverifiable, long Skipped);
 public sealed record ScrubResult(long Checked, long Ok, long Missing, long SizeMismatch, long HashMismatch, long Unverifiable, long Skipped);
-public sealed class IntegrityService(IBlobRepository blobs, INodeRepository nodes, IPartitionRepository partitions, IAdapterRegistry adapters, IUnitOfWork uow, IClock clock, ILogger<IntegrityService> log)
+public sealed class IntegrityService(IBlobRepository blobs, INodeRepository nodes, IPartitionRepository partitions, JobService jobs, IUnitOfWork uow, IClock clock, ILogger<IntegrityService> log)   // execution ruling: no IAdapterRegistry (the verify methods take the adapter; ScrubJob holds the registry); JobService for EnqueueScrubAsync
 {
+    public Task<Job> EnqueueScrubAsync(ScrubParams p, CancellationToken ct);                                  // POST /v1/integrity/scrub → 202; Validation for a bad level or sample outside 0–100
+    // Ruling: a size-only metadata verify never downgrades HashMismatch (only a full verify or a comparable provider hash clears it).
     public Task<VerifyStatus> VerifyMetadataAsync(Blob blob, Node holder, Partition partition, IStorageAdapter adapter, CancellationToken ct);
     public Task<VerifyStatus> VerifyFullAsync(Blob blob, Node holder, Partition partition, IStorageAdapter adapter, CancellationToken ct);
     public Task<Page<IntegrityIssue>> ListIssuesAsync(string? partitionId, string? cursor, int limit, CancellationToken ct);
