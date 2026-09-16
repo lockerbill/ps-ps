@@ -26,6 +26,7 @@ public sealed class RebalanceService(
     IRuleStore rules,
     IRebalancePlanRepository plans,
     JobService jobs,
+    IUnitOfWork uow,
     IClock clock)
 {
     /// <summary>FS §9: "Plans expire after 1 h".</summary>
@@ -102,15 +103,25 @@ public sealed class RebalanceService(
             .Distinct(StringComparer.Ordinal)
             .ToList();
 
-        // Enqueued FIRST: the singleton refusal must leave the plan unapplied, so the operator can apply it
-        // once the rebalance that is already running has finished.
-        var job = await jobs
-            .EnqueueAsync(new EnqueueJob(JobKinds.Rebalance, new RebalanceParams(plan.Id), partitionIds, []), ct)
-            .ConfigureAwait(false);
+        // ONE transaction, the way PartitionService enqueues a drain. The two writes have to stand or fall
+        // together: a job queued without its plan stamped is a rebalance whose plan the next expiry sweep
+        // deletes out from under it, and a stamp without a job is a plan nobody can ever apply. A singleton
+        // JobConflictException from the enqueue rolls the stamp back with it, so a refusal leaves the plan
+        // exactly as the caller found it.
+        Job? job = null;
+        await uow.RunInTransactionAsync(
+            async innerCt =>
+            {
+                job = await jobs
+                    .EnqueueAsync(new EnqueueJob(JobKinds.Rebalance, new RebalanceParams(plan.Id), partitionIds, []), innerCt)
+                    .ConfigureAwait(false);
 
-        plan.AppliedJobId = job.Id;
-        await plans.UpdateAsync(plan, ct).ConfigureAwait(false);
-        return job;
+                plan.AppliedJobId = job.Id;
+                await plans.UpdateAsync(plan, innerCt).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+
+        return job!;
     }
 
     private async Task<RebalancePlan> RequireAsync(string planId, CancellationToken ct)
@@ -124,6 +135,8 @@ public sealed class RebalanceService(
     /// <summary>Every blob in the index with the one thing the planner cannot work out for itself: the live
     /// path of its holder, or null when that holder is trashed. Streamed rather than listed — a rebalance is
     /// planned over the whole index, which is the one table that has no small upper bound.</summary>
+    // Known scale limit: one holder lookup per blob (N+1) — fine for the index sizes M8 targets, and the
+    // whole plan is held in memory anyway.
     private async Task<IReadOnlyList<RebalanceBlob>> LoadAsync(CancellationToken ct)
     {
         var loaded = new List<RebalanceBlob>();

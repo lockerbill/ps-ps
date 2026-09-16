@@ -187,6 +187,57 @@ public sealed class RebalanceServiceTests
             .Which.BlobId.Should().Be(photo.Node.Blob!.Id);
     }
 
+    /// <summary>The service hands the planner EVERY partition, not only the active ones: the blob sits on a
+    /// read-only partition its rule still names, so it must stay. A service that filtered the snapshots down
+    /// to the active partitions would hide that target from <c>ExplicitTargets</c> and plan a pointless
+    /// move.</summary>
+    [Fact]
+    public async Task Rules_mode_sees_a_read_only_partition_a_rule_names()
+    {
+        using var harness = NewHarness();
+        var a = harness.AddPartition("A", provider: AProvider, capacityBytes: 16 * MiB);
+        harness.AddPartition("B", provider: BProvider, capacityBytes: 16 * MiB);
+
+        await TestSupport.UploadAsync(harness, "/vol/photos/p.bin", Payload(2048, 4), partitionOverride: "A");
+        harness.Index.Partitions[a.Id].State = PartitionState.ReadOnly;
+
+        await harness.Rules.ReplaceAsync(
+            [
+                new PlacementRule(
+                    "",
+                    0,
+                    "photos on A or B",
+                    Enabled: true,
+                    new RuleMatch(null, "/vol/photos/**", null, null, null),
+                    [new RuleTarget("A", null), new RuleTarget("B", null)],
+                    RuleFallback.MostFree),
+            ],
+            Ct);
+
+        (await harness.Rebalance.PlanAsync(RebalanceModes.Rules, dryRun: true, Ct)).Moves
+            .Should().BeEmpty("the blob is already on an explicit target of its rule");
+    }
+
+    /// <summary>The enqueue and the stamp are one transaction. A rebalance that is already queued makes the
+    /// enqueue a <see cref="JobConflictException"/>, and the plan must come out of it exactly as it went in:
+    /// a plan stamped with a job that does not exist could never be applied, and a job without a stamped plan
+    /// is a rebalance whose plan the next expiry sweep would delete under it.</summary>
+    [Fact]
+    public async Task A_refused_enqueue_leaves_the_plan_unapplied()
+    {
+        using var harness = NewHarness();
+        await SeedUnevenAsync(harness);
+        var plan = await harness.Rebalance.PlanAsync(RebalanceModes.Even, dryRun: false, Ct);
+
+        await harness.Jobs.EnqueueAsync(
+            new EnqueueJob(JobKinds.Rebalance, new RebalanceParams("rp_somebody_elses"), [], []), Ct);
+
+        var act = () => harness.Rebalance.ApplyAsync(plan.Id!, Ct);
+
+        await act.Should().ThrowAsync<JobConflictException>();
+        harness.Index.RebalancePlans[plan.Id!].AppliedJobId.Should().BeNull();
+    }
+
     /// <summary>A trashed holder has no live path, so <c>rules</c> leaves it alone — the service is what
     /// reads that fact off the node row.</summary>
     [Fact]

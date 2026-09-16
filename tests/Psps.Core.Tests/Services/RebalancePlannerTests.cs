@@ -109,6 +109,33 @@ public sealed class RebalancePlannerTests
         moves.Should().Equal(new RebalanceMove("b_1", "A", "B", 600));
     }
 
+    /// <summary>A rule's explicit targets are read as NAMED, whatever state those partitions are in: the blob
+    /// is already on one of them, so it stays, even though that partition is read-only and could not receive a
+    /// new upload.</summary>
+    [Fact]
+    public void Rules_leaves_a_blob_on_a_read_only_partition_its_rule_still_names()
+    {
+        var moves = RebalancePlanner.Rules(
+            [Blob("b_1", "A")],
+            [P("A", state: PartitionState.ReadOnly, used: 100), P("B")],
+            [Rule([new RuleTarget("A", null), new RuleTarget("B", null)])]);
+
+        moves.Should().BeEmpty();
+    }
+
+    /// <summary>The other half of the same rule: a target that cannot be written to never receives a move, and
+    /// the active partition the fallback would offer is not a target, so nothing happens at all.</summary>
+    [Fact]
+    public void Rules_never_moves_onto_a_read_only_target()
+    {
+        var moves = RebalancePlanner.Rules(
+            [Blob("b_1", "A")],
+            [P("A", used: 100), P("B", state: PartitionState.ReadOnly), P("C")],
+            [Rule([new RuleTarget("B", null)])]);
+
+        moves.Should().BeEmpty();
+    }
+
     // ---------------------------------------------------------------- even
 
     /// <summary>Nine, one and five blobs of 100 on three partitions of 1000: 90 %, 10 %, 50 %, mean 50 %.
@@ -123,7 +150,7 @@ public sealed class RebalancePlannerTests
 
         moves.Should().NotBeEmpty();
         AssertSpreadStrictlyDecreases(partitions, moves);
-        Spread(Simulate(partitions, moves)).Should().BeLessThanOrEqualTo(0.04);
+        Spread(Simulate(partitions, moves)).Should().BeLessThanOrEqualTo(0.02, "the tolerance is what the plan promises");
     }
 
     [Fact]
@@ -190,6 +217,25 @@ public sealed class RebalancePlannerTests
             .ToList();
 
         RebalancePlanner.Even(blobs, partitions).Should().NotBeEmpty();
+    }
+
+    /// <summary>The exact plan, move by move, for a table whose arithmetic is checkable by hand: six 100-byte
+    /// blobs on A (60 % of 1000) and two empty partitions, mean 20 %. The greedy takes the largest blob that
+    /// does not overshoot the pair it is levelling, and the destination alternates because each move makes the
+    /// one it just filled no longer the emptiest.</summary>
+    [Fact]
+    public void Even_plans_exactly_this_sequence()
+    {
+        var partitions = new[] { P("A", used: 600), P("B"), P("C") };
+
+        var moves = RebalancePlanner.Even(Table(("A", 6)), partitions);
+
+        moves.Should().Equal(
+            new RebalanceMove("b_A00", "A", "C", 100),
+            new RebalanceMove("b_A01", "A", "B", 100),
+            new RebalanceMove("b_A02", "A", "C", 100),
+            new RebalanceMove("b_A03", "A", "B", 100));
+        Spread(Simulate(partitions, moves)).Should().Be(0);
     }
 
     // ---------------------------------------------------------------- helpers

@@ -174,7 +174,7 @@ internal sealed class ServiceTestHarness : IDisposable
         Migrations = new MigrationService(Index, Index, Index, Jobs);
         Handlers.Add(new MigrateJob(Index, Index, Migrator, NullLogger<MigrateJob>.Instance));
         Handlers.Add(new DrainJob(Index, Index, Index, Placement, Migrator, Index, NullLogger<DrainJob>.Instance));
-        Rebalance = new RebalanceService(Index, Index, Index, Rules, Index, Jobs, Clock);
+        Rebalance = new RebalanceService(Index, Index, Index, Rules, Index, Jobs, Index, Clock);
         Handlers.Add(new RebalanceJob(Index, Index, Index, Migrator, Index, RebalanceLog));
     }
 
