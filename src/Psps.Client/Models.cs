@@ -254,6 +254,21 @@ public sealed record TrashEntryModel(
 /// <summary>Mirrors the server's <c>PurgeResultJson</c>.</summary>
 public sealed record PurgeResultModel(int Purged);
 
+// ---- Rebalance (FS §9) ----
+
+/// <summary>One planned move; <c>From</c>/<c>To</c> are partition ids.</summary>
+public sealed record RebalanceMoveModel(string BlobId, string From, string To, long Size);
+
+/// <summary>Mirrors the server's <c>RebalancePlanJson</c> (FS §9). <see cref="Id"/> and
+/// <see cref="ExpiresAt"/> are null for a dry run, which the server never stores.</summary>
+public sealed record RebalancePlanModel(
+    string? Id,
+    string Mode,
+    IReadOnlyList<RebalanceMoveModel> Moves,
+    long EstimatedBytes,
+    DateTimeOffset? ExpiresAt,
+    string? AppliedJobId);
+
 // ---- Jobs (FS §16) ----
 
 /// <summary>Mirrors the server's <c>JobProgressJson</c>.</summary>

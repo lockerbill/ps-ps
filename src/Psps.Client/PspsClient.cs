@@ -709,6 +709,30 @@ public sealed class PspsClient(HttpClient http)
         return SendJsonAsync<PageModel<JobModel>>(HttpMethod.Get, uri, null, ct);
     }
 
+    /// <summary><c>POST /v1/rebalance/plan</c> (FS §9, admin): what a rebalance WOULD move. Nothing travels
+    /// until <see cref="ApplyRebalanceAsync"/>; with <paramref name="dryRun"/> the plan is not even stored, so
+    /// it comes back without an id.</summary>
+    public Task<RebalancePlanModel> PlanRebalanceAsync(string mode, bool dryRun, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(mode);
+        return SendJsonAsync<RebalancePlanModel>(HttpMethod.Post, "v1/rebalance/plan", new { mode, dryRun }, ct);
+    }
+
+    /// <summary><c>GET /v1/rebalance/plans/{id}</c> (FS §9, admin). A plan that has expired (1 h) is a 404.</summary>
+    public Task<RebalancePlanModel> GetRebalancePlanAsync(string planId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(planId);
+        return SendJsonAsync<RebalancePlanModel>(HttpMethod.Get, $"v1/rebalance/plans/{Uri.EscapeDataString(planId)}", null, ct);
+    }
+
+    /// <summary><c>POST /v1/rebalance/apply</c> (FS §9, admin): turns the plan into the job that executes it,
+    /// which the caller follows with <see cref="WaitForJobAsync"/> or <see cref="WatchJobAsync"/>.</summary>
+    public Task<JobModel> ApplyRebalanceAsync(string planId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(planId);
+        return SendJsonAsync<JobModel>(HttpMethod.Post, "v1/rebalance/apply", new { planId }, ct);
+    }
+
     public Task<JobModel> GetJobAsync(string id, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(id);

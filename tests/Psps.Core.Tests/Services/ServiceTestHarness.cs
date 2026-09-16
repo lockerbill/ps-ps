@@ -101,7 +101,15 @@ internal sealed class ServiceTestHarness : IDisposable
 
     public CapturingLogger<BlobMigrator> MigratorLog { get; } = new();
 
+    /// <summary>What the <c>rebalance</c> job logged: a skipped move is REQUIRED to say why, and that is only
+    /// provable by reading it back.</summary>
+    public CapturingLogger<RebalanceJob> RebalanceLog { get; } = new();
+
     public MigrationService Migrations { get; }
+
+    /// <summary>The M8 rebalance planner's service half (FS §9): what <c>POST /v1/rebalance/plan</c> and
+    /// <c>/apply</c> sit on.</summary>
+    public RebalanceService Rebalance { get; }
 
     public JobSignal Signal { get; } = new();
 
@@ -166,6 +174,8 @@ internal sealed class ServiceTestHarness : IDisposable
         Migrations = new MigrationService(Index, Index, Index, Jobs);
         Handlers.Add(new MigrateJob(Index, Index, Migrator, NullLogger<MigrateJob>.Instance));
         Handlers.Add(new DrainJob(Index, Index, Index, Placement, Migrator, Index, NullLogger<DrainJob>.Instance));
+        Rebalance = new RebalanceService(Index, Index, Index, Rules, Index, Jobs, Clock);
+        Handlers.Add(new RebalanceJob(Index, Index, Index, Migrator, Index, RebalanceLog));
     }
 
     /// <summary>Runs the dispatcher until it has nothing queued or running left, and returns the job row as it

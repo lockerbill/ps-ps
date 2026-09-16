@@ -204,6 +204,29 @@ public sealed record EvaluateRejectedJson(PartitionRefJson Partition, string Rea
 
 public sealed record EvaluateResponseJson(EvaluateRuleRefJson? MatchedRule, IReadOnlyList<EvaluateCandidateJson> Candidates, IReadOnlyList<EvaluateRejectedJson> Rejected);
 
+// ---- Rebalance (FS §9, §13) ----
+
+/// <summary>Request body for <c>POST /v1/rebalance/plan</c>: <c>mode</c> is <c>rules</c> or <c>even</c>, and
+/// <c>dryRun</c> true computes the plan without storing it, so there is nothing to apply and nothing to
+/// expire.</summary>
+public sealed record RebalancePlanRequest(string? Mode, bool? DryRun);
+
+/// <summary>Request body for <c>POST /v1/rebalance/apply</c>.</summary>
+public sealed record RebalanceApplyRequest(string? PlanId);
+
+/// <summary>One planned move. <c>from</c>/<c>to</c> are partition IDS: a plan outlives a rename.</summary>
+public sealed record RebalanceMoveJson(string BlobId, string From, string To, long Size);
+
+/// <summary>A plan (FS §9). <c>id</c> and <c>expiresAt</c> are null for a dry run; <c>appliedJobId</c> names
+/// the <c>rebalance</c> job the plan became, once it has.</summary>
+public sealed record RebalancePlanJson(
+    string? Id,
+    string Mode,
+    IReadOnlyList<RebalanceMoveJson> Moves,
+    long EstimatedBytes,
+    DateTimeOffset? ExpiresAt,
+    string? AppliedJobId);
+
 // ---- Shared response shapes (contracts.md "REST shapes") ----
 
 public sealed record ListResponseJson(IReadOnlyList<NodeJson> Items, string? NextCursor);

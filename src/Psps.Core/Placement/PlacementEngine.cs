@@ -62,6 +62,21 @@ public sealed class PlacementEngine
     public static IReadOnlyList<string> Validate(IReadOnlyList<PlacementRule> rules, IReadOnlyList<PartitionSnapshot> partitions) =>
         RuleValidation.Validate(rules, partitions);
 
+    /// <summary>The partitions <paramref name="rule"/> names EXPLICITLY, in the order FS §5.4 step 2 expands
+    /// them — and without the fallback tail that step then appends. A rebalance needs exactly that
+    /// distinction: fallback ordering places a new upload, but it must never be the reason existing content
+    /// is moved (FS §9), so the planner has to be able to ask which partitions the rule itself named.
+    /// Unresolvable names contribute nothing, the same way <see cref="Choose"/> drops them.</summary>
+    public static IReadOnlyList<PartitionSnapshot> ExplicitTargets(PlacementRule rule, IReadOnlyList<PartitionSnapshot> partitions)
+    {
+        ArgumentNullException.ThrowIfNull(rule);
+        ArgumentNullException.ThrowIfNull(partitions);
+
+        var byId = partitions.ToDictionary(p => p.Id, StringComparer.Ordinal);
+        var byName = partitions.ToDictionary(p => p.Name, StringComparer.Ordinal);
+        return Dedupe(ExpandTargets(rule.Targets, partitions, byId, byName));
+    }
+
     private static (List<Candidate> Candidates, List<Rejected> Rejected) Filter(IReadOnlyList<PartitionSnapshot> ordered, PlacementRequest request)
     {
         var candidates = new List<Candidate>();
