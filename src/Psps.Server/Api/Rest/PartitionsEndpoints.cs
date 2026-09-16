@@ -92,6 +92,7 @@ public static class PartitionsEndpoints
     private static async Task<IResult> PatchAsync(
         string id,
         JsonObject? body,
+        HttpContext http,
         PartitionService partitionService,
         CancellationToken ct)
     {
@@ -109,8 +110,17 @@ public static class PartitionsEndpoints
             ReadNumber(body, "headroomPercent"),
             ReadCapacityOverride(body));
 
-        var partition = await partitionService.UpdateAsync(id, patch, ct).ConfigureAwait(false);
-        return Results.Ok(ToJson(partitionService, partition));
+        var update = await partitionService.UpdateAsync(id, patch, ct).ConfigureAwait(false);
+
+        // A patch that set `draining` started a job, and the caller needs its id to follow the drain. NOT
+        // `Location`: this is a 200 describing the partition, and a Location header would read as a redirect
+        // to something else (FS §13).
+        if (update.DrainJob is { } drain)
+        {
+            http.Response.Headers["X-Psps-Job"] = drain.Id;
+        }
+
+        return Results.Ok(ToJson(partitionService, update.Partition));
     }
 
     /// <summary><c>POST /v1/partitions/{id}/health</c> (FS §4.3): runs one check now and returns the partition
@@ -221,11 +231,11 @@ public static class PartitionsEndpoints
         "active" => PartitionState.Active,
         "readonly" => PartitionState.ReadOnly,
         "disabled" => PartitionState.Disabled,
-        // Parsed but not accepted, so PartitionService gives the one "not settable" message for both:
-        // draining needs the M8 migrate job, unreachable is only ever set by health checks (FS §4.2).
+        // `draining` is accepted here and enqueues the drain job (FS §4.2, §9). `unreachable` is parsed but
+        // refused by PartitionService, which owns the one "only health checks set that" message.
         "draining" => PartitionState.Draining,
         "unreachable" => PartitionState.Unreachable,
-        var other => throw new ValidationException($"'state' must be one of active, readonly, disabled (got '{other}')."),
+        var other => throw new ValidationException($"'state' must be one of active, readonly, draining, disabled (got '{other}')."),
     };
 
     /// <summary>The three-state read: absent → <see cref="Optional{T}.None"/> (leave the stored override

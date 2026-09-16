@@ -1,0 +1,238 @@
+using Microsoft.Extensions.Logging;
+using Psps.Core.Abstractions.Index;
+using Psps.Core.Domain;
+using Psps.Core.Errors;
+using Psps.Core.Paths;
+using Psps.Core.Services;
+
+namespace Psps.Core.Jobs.Handlers;
+
+/// <summary>The <c>drain</c> job (FS §4.2, §9, DS §8.6): walk every blob a partition still holds and hand each
+/// one to <see cref="BlobMigrator"/>, which is the only thing that moves bytes between partitions. The drain
+/// itself never touches a provider — in particular it deletes nothing, because the only delete a migration is
+/// allowed to make is the source delete the migrator performs after its own commit (FS §7).
+///
+/// <para>Targets are chosen per blob by the placement algorithm with the draining partition EXCLUDED, so the
+/// rules apply to the move exactly as they would to a fresh upload. A trashed holder is placed by its
+/// <c>originalPath</c>: its slot is not a virtual path, but the rules were written about the path the file
+/// used to have.</para>
+///
+/// <para><b>Passes.</b> A blob can be unmovable right now and movable in a minute — a target that was full
+/// has room once earlier blobs landed elsewhere, a locked path is released by the folder job that held it, a
+/// superseded row settles. So a pass that skipped something but moved something else earns another pass, up
+/// to <see cref="MaxPasses"/>. A pass that moved NOTHING has nothing left to change and fails the job, naming
+/// the count and the last reason — the partition keeps its blobs and is NOT marked drained.</para>
+///
+/// <para><b>Stopping.</b> The partition row is re-read before every blob: an operator who takes the partition
+/// out of <c>draining</c> stops the job at the next blob boundary, and it finishes <c>succeeded</c> reporting
+/// what it did move rather than failing over an instruction that was withdrawn.</para></summary>
+public sealed class DrainJob(
+    IBlobRepository blobs,
+    INodeRepository nodes,
+    IPartitionRepository partitions,
+    PlacementService placement,
+    BlobMigrator migrator,
+    IUnitOfWork uow,
+    ILogger<DrainJob> log) : IJobHandler
+{
+    /// <summary>How many times the drain re-walks what is left before it gives up. Five is enough for the
+    /// transient reasons a skip has (a target that filled up, a path a folder job held, a row that moved
+    /// underneath the copy) and small enough that a genuinely stuck drain fails the same day.</summary>
+    public const int MaxPasses = 5;
+
+    public string Kind => JobKinds.Drain;
+
+    public async Task RunAsync(JobContext ctx, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        var parameters = ctx.Params<DrainParams>()
+            ?? throw new InvalidOperationException("drain has no parameters");
+
+        var partition = await partitions.GetByIdAsync(parameters.PartitionId, ct).ConfigureAwait(false)
+            ?? throw new NotFoundException($"Partition '{parameters.PartitionId}' no longer exists.");
+
+        var checkpoint = ctx.Checkpoint<DrainCheckpoint>() ?? new DrainCheckpoint(null, 1, 0, 0, 0, null);
+        var pass = Math.Max(1, checkpoint.Pass);
+        var cursor = checkpoint.LastBlobId;
+        var done = checkpoint.Done;
+        var bytesDone = checkpoint.BytesDone;
+        var skipped = checkpoint.SkippedThisPass;
+        var reason = checkpoint.LastSkipReason;
+        var moved = new MovedBytes();
+
+        while (true)
+        {
+            var migratedThisPass = 0;
+
+            // Re-measured at the top of every pass rather than once: what is left IS the total for a job whose
+            // whole point is emptying the partition, and both figures shrink as it works.
+            var total = done + await partitions.CountBlobsAsync(partition.Id, ct).ConfigureAwait(false);
+            var bytesTotal = bytesDone + await blobs.SumSizeByPartitionAsync(partition.Id, ct).ConfigureAwait(false);
+
+            await foreach (var blob in blobs.StreamByPartitionAsync(partition.Id, cursor, ct).ConfigureAwait(false))
+            {
+                // The instruction can be withdrawn while the job runs (a PATCH back to active), and a drain
+                // that kept emptying a partition nobody is draining any more would be moving bytes for
+                // nothing.
+                var current = await partitions.GetByIdAsync(partition.Id, ct).ConfigureAwait(false);
+                if (current is not { State: PartitionState.Draining })
+                {
+                    log.LogInformation(
+                        "Job {JobId} stopped after {BlobCount} blob(s): partition {PartitionId} is no longer draining",
+                        ctx.Job.Id,
+                        done,
+                        partition.Id);
+
+                    await ctx.CheckpointAsync(
+                        new DrainCheckpoint(cursor, pass, done, bytesDone, skipped, reason),
+                        new JobProgress(done, total, bytesDone, bytesTotal, null),
+                        ct).ConfigureAwait(false);
+
+                    ctx.SetResult(new DrainResult(done, bytesDone, pass));
+                    return;
+                }
+
+                moved.Reset();
+                try
+                {
+                    var target = await ChooseTargetAsync(blob, partition, ct).ConfigureAwait(false);
+                    await migrator.MigrateAsync(blob, target, ctx.Job.Id, moved, ct).ConfigureAwait(false);
+
+                    done++;
+                    migratedThisPass++;
+                    bytesDone += moved.Total;
+                }
+                catch (PspsException ex) when (IsSkippable(ex))
+                {
+                    // One blob that cannot move right now is not a reason to abandon the thousands that can.
+                    // The reason is remembered so the job's own failure message can name it if the next pass
+                    // gets no further.
+                    skipped++;
+                    reason = ex.Message;
+                    log.LogWarning(
+                        "Job {JobId} skipped blob {BlobId} on pass {Pass}: {Reason}",
+                        ctx.Job.Id,
+                        blob.Id,
+                        pass,
+                        ex.Message);
+                }
+
+                cursor = blob.Id;
+
+                // Polled between items, and deliberately BEFORE the checkpoint rather than at the top of the
+                // next one: a checkpoint writes the whole job row, so a `cancel_requested` that landed during
+                // the transfer would be stamped back to false by it and the request lost. Reading it here
+                // stamps it onto the row this write is about to save, which is what makes a cancel during a
+                // blob take effect at the end of that blob.
+                var cancelled = await ctx.IsCancelRequestedAsync(ct).ConfigureAwait(false);
+
+                await ctx.CheckpointAsync(
+                    new DrainCheckpoint(cursor, pass, done, bytesDone, skipped, reason),
+                    new JobProgress(done, total, bytesDone, bytesTotal, blob.Id),
+                    ct).ConfigureAwait(false);
+
+                // One scope for the whole job, so the change tracker would otherwise grow by a blob, a node
+                // and two partitions per item (see FolderMoveJob). Everything the next blob needs is re-read.
+                uow.ResetTracking();
+
+                if (cancelled)
+                {
+                    throw new OperationCanceledException($"drain cancelled after {done} blob(s)");
+                }
+            }
+
+            var remaining = await partitions.CountBlobsAsync(partition.Id, ct).ConfigureAwait(false);
+            if (remaining == 0)
+            {
+                await MarkDrainedAsync(partition.Id, ct).ConfigureAwait(false);
+                await ctx.CheckpointAsync(
+                    new DrainCheckpoint(cursor, pass, done, bytesDone, skipped, reason),
+                    new JobProgress(done, done, bytesDone, bytesDone, null),
+                    ct).ConfigureAwait(false);
+
+                ctx.SetResult(new DrainResult(done, bytesDone, pass));
+                log.LogInformation(
+                    "Job {JobId} drained partition {PartitionId}: {BlobCount} blob(s), {Bytes} bytes, {Passes} pass(es)",
+                    ctx.Job.Id,
+                    partition.Id,
+                    done,
+                    bytesDone,
+                    pass);
+                return;
+            }
+
+            if (migratedThisPass == 0 || pass >= MaxPasses)
+            {
+                throw new InvalidOperationException(
+                    $"{(skipped > 0 ? skipped : remaining)} blob(s) could not be migrated off '{partition.Name}': " +
+                    (reason ?? "no blob on the partition could be moved"));
+            }
+
+            pass++;
+            cursor = null;
+            skipped = 0;
+            await ctx.CheckpointAsync(
+                new DrainCheckpoint(null, pass, done, bytesDone, 0, reason),
+                new JobProgress(done, total, bytesDone, bytesTotal, null),
+                ct).ConfigureAwait(false);
+            uow.ResetTracking();
+        }
+    }
+
+    /// <summary>The reasons a blob may be unmovable NOW and movable later. Everything else — a validation
+    /// error in the target this job chose, above all — is a bug in the drain and must fail the job rather
+    /// than be counted and forgotten.</summary>
+    private static bool IsSkippable(PspsException ex) =>
+        ex is InsufficientStorageException
+            or PartitionUnavailableException
+            or JobConflictException
+            or MigrationSupersededException
+            or IntegrityException;
+
+    /// <summary>Where this blob should go: the placement algorithm's first candidate for the holder's path,
+    /// with the draining partition excluded. Throws the placement family (507 above all) when nothing can
+    /// take it, which the caller counts as a skip.</summary>
+    private async Task<Partition> ChooseTargetAsync(Blob blob, Partition source, CancellationToken ct)
+    {
+        var holder = await nodes.GetByIdAsync(blob.HolderNodeId, ct).ConfigureAwait(false)
+            ?? throw new NotFoundException($"Node '{blob.HolderNodeId}' not found.");
+
+        // A trashed holder has no live path, but the rules were written about the path the file HAD, which is
+        // what its trash entry records.
+        var path = holder.State == NodeState.Trashed
+            ? VirtualPath.Parse(holder.TrashOriginalPath ?? holder.Path)
+            : VirtualPath.Parse(holder.Path);
+
+        var decision = await placement.ChooseAsync(path, blob.Size, null, source.Id, ct).ConfigureAwait(false);
+        return decision.Candidates[0];
+    }
+
+    /// <summary>FS §4.2's <c>drained: true</c>, written from a RE-READ row and only while the partition is
+    /// still draining: an operator who switched it back to <c>active</c> in the meantime did not ask for a
+    /// flag saying the drain finished.</summary>
+    private async Task MarkDrainedAsync(string partitionId, CancellationToken ct)
+    {
+        var current = await partitions.GetByIdAsync(partitionId, ct).ConfigureAwait(false);
+        if (current is not { State: PartitionState.Draining })
+        {
+            return;
+        }
+
+        current.Drained = true;
+        await partitions.UpdateAsync(current, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>What one migration actually streamed. Reset per blob, so a copy that failed part-way through
+    /// adds nothing to the job's <c>bytesDone</c>.</summary>
+    private sealed class MovedBytes : IProgress<long>
+    {
+        private long _total;
+
+        public long Total => Interlocked.Read(ref _total);
+
+        public void Report(long value) => Interlocked.Add(ref _total, value);
+
+        public void Reset() => Interlocked.Exchange(ref _total, 0);
+    }
+}

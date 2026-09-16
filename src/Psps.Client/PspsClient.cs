@@ -484,6 +484,33 @@ public sealed class PspsClient(HttpClient http)
         return SendJsonAsync<PartitionModel>(HttpMethod.Patch, $"v1/partitions/{Uri.EscapeDataString(idOrName)}", body, ct);
     }
 
+    /// <summary><c>PATCH /v1/partitions/{id}</c> with <c>state: draining</c> (FS §4.2, §9): the partition as
+    /// stored, plus the id of the <c>drain</c> job the server started for it, which it reports in the
+    /// <c>X-Psps-Job</c> header. The caller follows that job with <see cref="WaitForJobAsync"/> or
+    /// <see cref="WatchJobAsync"/>.
+    ///
+    /// <para><c>JobId</c> is null only for a server that answered without the header — an older build. It is
+    /// never inferred from the job list: by the time this returns, the active drain need not be the one this
+    /// request started.</para></summary>
+    public async Task<(PartitionModel Partition, string? JobId)> DrainPartitionAsync(string idOrName, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(idOrName);
+
+        using var request = new HttpRequestMessage(HttpMethod.Patch, $"v1/partitions/{Uri.EscapeDataString(idOrName)}")
+        {
+            Content = JsonContent.Create(new JsonObject { ["state"] = "draining" }, options: ClientJson.Options),
+        };
+
+        using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            await ThrowApiExceptionAsync(response, ct).ConfigureAwait(false);
+        }
+
+        var partition = await ReadJsonAsync<PartitionModel>(response, ct).ConfigureAwait(false);
+        return (partition, GetHeader(response.Headers, "X-Psps-Job"));
+    }
+
     /// <summary><c>POST /v1/partitions/{id}/health</c>: runs a health check now (FS §4.3). A partition that
     /// failed its check comes back with <c>health.ok == false</c>; this does not throw for that.</summary>
     public Task<PartitionModel> CheckPartitionHealthAsync(string idOrName, CancellationToken ct)

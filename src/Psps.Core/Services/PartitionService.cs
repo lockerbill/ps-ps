@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Index;
@@ -7,6 +8,8 @@ using Psps.Core.Adapters;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Ids;
+using Psps.Core.Jobs;
+using Psps.Core.Jobs.Handlers;
 using Psps.Core.Options;
 using Psps.Core.Paths;
 using Psps.Core.Time;
@@ -27,6 +30,7 @@ public sealed partial class PartitionService(
     IUploadSessionAborter uploadAborter,
     OAuthStateStore oauthStates,
     IHealthProbe healthProbe,
+    JobService jobs,
     ILogger<PartitionService> log)
 {
     public async Task<IReadOnlyList<Partition>> ListAsync(CancellationToken ct) =>
@@ -124,15 +128,25 @@ public sealed partial class PartitionService(
     /// <summary>Applies the mutable half of a partition (FS §4.1–4.2). Absent fields are left alone; every
     /// present one is validated before anything is written, so a rejected patch changes nothing.
     ///
-    /// <para>Only <c>active</c>, <c>readonly</c> and <c>disabled</c> can be set here: <c>draining</c> needs
-    /// the migrate job that arrives in M8, and <c>unreachable</c> is health-check territory and never a user's
-    /// to set (FS §4.2). Setting a state by hand also drops any remembered
-    /// <see cref="Partition.PreviousState"/> — the user's choice is now the state to return to.</para>
+    /// <para>Only <c>active</c>, <c>readonly</c>, <c>draining</c> and <c>disabled</c> can be set here:
+    /// <c>unreachable</c> is health-check territory and never a user's to set (FS §4.2). Setting a state by
+    /// hand also drops any remembered <see cref="Partition.PreviousState"/> — the user's choice is now the
+    /// state to return to.</para>
+    ///
+    /// <para><b><c>draining</c> is an operation, not just a value.</b> The state write and the <c>drain</c>
+    /// job that empties the partition are enqueued in ONE transaction, so there is no instant in which a
+    /// partition is draining with nothing draining it, or a drain job exists for a partition that is not
+    /// draining. A partition that is <c>disabled</c> or <c>unreachable</c> cannot be drained at all — the job
+    /// would have nothing to read from — and a second request while a drain is queued or running is a
+    /// <see cref="JobConflictException"/> from <see cref="JobService.EnqueueAsync"/>, which rolls the state
+    /// write back with it. Leaving <c>draining</c> for any other state cancels that job and clears
+    /// <see cref="Partition.Drained"/>: the flag means "the drain finished and this partition is empty", and
+    /// a partition that is taking writes again is neither.</para>
     ///
     /// <para><see cref="Partition.UpdatedAt"/> always moves, which re-keys the adapter registry's cache entry
     /// for this partition (a fresh adapter is built on the next call). That is wasteful for, say, a priority
     /// change, but it is the one honest signal that the row changed, and rebuilding an adapter is cheap.</para></summary>
-    public async Task<Partition> UpdateAsync(string idOrName, PartitionPatch patch, CancellationToken ct)
+    public async Task<PartitionUpdate> UpdateAsync(string idOrName, PartitionPatch patch, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(patch);
 
@@ -153,9 +167,18 @@ public sealed partial class PartitionService(
             }
         }
 
-        if (patch.State is { } state && state is not (PartitionState.Active or PartitionState.ReadOnly or PartitionState.Disabled))
+        if (patch.State is { } state && state is not (PartitionState.Active or PartitionState.ReadOnly or PartitionState.Draining or PartitionState.Disabled))
         {
-            throw new ValidationException($"'state' must be one of active, readonly, disabled (got '{state.ToString().ToLowerInvariant()}').");
+            throw new ValidationException(
+                $"'state' must be one of active, readonly, draining, disabled (got '{state.ToString().ToLowerInvariant()}').");
+        }
+
+        // The drain job reads every object off the partition, so a partition it cannot read from cannot be
+        // drained. Checked before anything is written, so a refused patch changes nothing.
+        if (patch.State == PartitionState.Draining && partition.State is PartitionState.Disabled or PartitionState.Unreachable)
+        {
+            throw new ValidationException(
+                $"Partition '{partition.Name}' is {partition.State.ToString().ToLowerInvariant()}; drain needs a reachable partition.");
         }
 
         if (patch.Tags is { } tags)
@@ -189,10 +212,22 @@ public sealed partial class PartitionService(
             partition.Name = newName;
         }
 
+        var leavingDrain = patch.State is { } leftFor
+            && leftFor != PartitionState.Draining
+            && partition.State == PartitionState.Draining;
+
         if (patch.State is { } newState)
         {
             partition.State = newState;
             partition.PreviousState = null;
+
+            // "Drained" says the drain finished and left nothing behind. Any other state is the partition
+            // back in service, where the claim is no longer true and would otherwise let a later `remove`
+            // read a stale yes.
+            if (leavingDrain)
+            {
+                partition.Drained = false;
+            }
 
             // The operator's own choice of state supersedes whatever the health-check breaker was counting:
             // a stale consecutive-failure count left over from before this PATCH must not silently trip the
@@ -229,8 +264,77 @@ public sealed partial class PartitionService(
 
         // UpdateAsync deliberately never writes used_bytes/reserved_bytes (see IPartitionRepository), so this
         // cannot roll back a concurrent upload's accounting even though `partition` was read detached.
-        await partitions.UpdateAsync(partition, ct).ConfigureAwait(false);
-        return partition;
+        if (patch.State != PartitionState.Draining)
+        {
+            await partitions.UpdateAsync(partition, ct).ConfigureAwait(false);
+
+            if (leavingDrain)
+            {
+                await CancelActiveDrainAsync(partition.Id, ct).ConfigureAwait(false);
+            }
+
+            return new PartitionUpdate(partition, null);
+        }
+
+        // One transaction: a JobConflict from the enqueue (a drain is already active) rolls the state write
+        // back with it, so the answer "no" leaves the partition exactly as the caller found it.
+        Job? drain = null;
+        await uow.RunInTransactionAsync(
+            async innerCt =>
+            {
+                await partitions.UpdateAsync(partition, innerCt).ConfigureAwait(false);
+                drain = await jobs.EnqueueAsync(
+                    new EnqueueJob(JobKinds.Drain, new DrainParams(partition.Id), [partition.Id], []),
+                    innerCt).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+
+        log.LogInformation("Partition {PartitionId} is draining under job {JobId}", partition.Id, drain!.Id);
+        return new PartitionUpdate(partition, drain);
+    }
+
+    /// <summary>Stops the drain this partition was under, if there still is one. A queued job is cancelled on
+    /// the spot and a running one is asked to stop at its next blob (<see cref="JobService.CancelAsync"/>);
+    /// either way the drain does not carry on emptying a partition nobody is draining any more. Only jobs
+    /// whose parameters name THIS partition are touched — <c>drain</c> is a singleton kind today, but reading
+    /// the parameters is what makes that a fact about the row rather than an assumption.</summary>
+    private async Task CancelActiveDrainAsync(string partitionId, CancellationToken ct)
+    {
+        foreach (var status in new[] { JobStatus.Running, JobStatus.Queued })
+        {
+            var page = await jobs.ListAsync(status, JobKinds.Drain, null, 100, ct).ConfigureAwait(false);
+            foreach (var job in page.Items)
+            {
+                if (!NamesPartition(job, partitionId))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    await jobs.CancelAsync(job.Id, ct).ConfigureAwait(false);
+                }
+                catch (ConflictException)
+                {
+                    // It reached a terminal state between the listing and the cancel; nothing left to stop.
+                }
+            }
+        }
+    }
+
+    /// <summary>Whether a <c>drain</c> row's parameters name <paramref name="partitionId"/>. A row whose JSON
+    /// cannot be read names nothing, rather than being taken as a reason to cancel somebody else's job.</summary>
+    private static bool NamesPartition(Job job, string partitionId)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<DrainParams>(job.ParamsJson) is { } p
+                && string.Equals(p.PartitionId, partitionId, StringComparison.Ordinal);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     /// <summary>Refuses when the partition still holds blobs — or an in-flight resumable upload session —
@@ -252,7 +356,8 @@ public sealed partial class PartitionService(
         var blobCount = await partitions.CountBlobsAsync(partition.Id, ct).ConfigureAwait(false);
         if (blobCount > 0 && !force)
         {
-            throw new ConflictException($"Partition '{partition.Name}' still holds {blobCount} blob(s); pass force to remove anyway.");
+            throw new ConflictException(
+                $"Partition '{partition.Name}' still holds {blobCount} blob(s); set it to draining first, or pass force to remove anyway.");
         }
 
         var sessions = await uploads.ListByPartitionAsync(partition.Id, ct).ConfigureAwait(false);

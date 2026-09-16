@@ -38,7 +38,7 @@ public sealed class PartitionUpdateTests
         var partition = harness.AddPartition("p1", state: PartitionState.Unreachable);
         partition.PreviousState = "active";
 
-        var updated = await harness.Partitions.UpdateAsync("p1", new PartitionPatch(State: PartitionState.Disabled), Ct);
+        var updated = (await harness.Partitions.UpdateAsync("p1", new PartitionPatch(State: PartitionState.Disabled), Ct)).Partition;
 
         updated.State.Should().Be(PartitionState.Disabled);
         updated.PreviousState.Should().BeNull();
@@ -80,7 +80,7 @@ public sealed class PartitionUpdateTests
         var before = partition.UpdatedAt;
         harness.Clock.Advance(TimeSpan.FromMinutes(1));
 
-        var updated = await harness.Partitions.UpdateAsync("p1", new PartitionPatch(Priority: 1), Ct);
+        var updated = (await harness.Partitions.UpdateAsync("p1", new PartitionPatch(Priority: 1), Ct)).Partition;
 
         updated.UpdatedAt.Should().BeAfter(before);
     }
@@ -101,7 +101,7 @@ public sealed class PartitionUpdateTests
         var harness = new ServiceTestHarness();
         harness.AddPartition("p1");
 
-        var updated = await harness.Partitions.UpdateAsync("p1", new PartitionPatch(Name: "p1"), Ct);
+        var updated = (await harness.Partitions.UpdateAsync("p1", new PartitionPatch(Name: "p1"), Ct)).Partition;
 
         updated.Name.Should().Be("p1");
     }
@@ -166,7 +166,7 @@ public sealed class PartitionUpdateTests
             partition.Id, ok: false, "account is full", checkedAt, shrinkCapacityToUsed: true, authFailure: true, Ct);
 
         // ...and a PATCH arrives afterwards, carrying a copy of the row read before any of that.
-        var patched = await harness.Partitions.UpdateAsync("p1", new PartitionPatch(Priority: 7, Tags: ["archive"]), Ct);
+        var patched = (await harness.Partitions.UpdateAsync("p1", new PartitionPatch(Priority: 7, Tags: ["archive"]), Ct)).Partition;
 
         patched.Priority.Should().Be(7, "the columns a user's edit owns are still written");
         patched.Tags.Should().ContainSingle().Which.Should().Be("archive");

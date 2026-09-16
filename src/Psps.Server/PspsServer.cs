@@ -265,6 +265,7 @@ public static class PspsServer
         builder.Services.AddScoped<IJobHandler, FolderMoveJob>();
         builder.Services.AddScoped<IJobHandler, FolderCopyJob>();
         builder.Services.AddScoped<IJobHandler, MigrateJob>();
+        builder.Services.AddScoped<IJobHandler, DrainJob>();
 
         builder.Services.AddScoped<BlobService>();
         builder.Services.AddScoped<BlobMigrator>();

@@ -55,6 +55,13 @@ public sealed record PartitionCreate(string Name, string Provider, string? Root,
 /// <summary>The mutable half of a partition (FS §4.1–4.2, <c>PATCH /v1/partitions/{id}</c>). Every field is
 /// optional and null means "leave alone" — except <see cref="CapacityOverrideBytes"/>, where "leave alone" and
 /// "clear the override" are different requests and so need <see cref="Optional{T}"/>.</summary>
+/// <summary>What a partition PATCH did: the partition as stored, plus the <c>drain</c> job the patch enqueued
+/// — non-null only for a patch that moved the partition into <see cref="PartitionState.Draining"/> (FS §4.2).
+/// The job is returned rather than looked up afterwards because the two are written in one transaction, and
+/// the caller (the REST layer's <c>X-Psps-Job</c> header) must name THAT job, not whichever drain happens to
+/// be active by the time it asks.</summary>
+public sealed record PartitionUpdate(Partition Partition, Job? DrainJob);
+
 public sealed record PartitionPatch(
     string? Name = null,
     PartitionState? State = null,

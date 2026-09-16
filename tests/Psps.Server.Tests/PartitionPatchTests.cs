@@ -90,9 +90,10 @@ public sealed class PartitionPatchTests : IAsyncLifetime
         json.GetProperty("tags").EnumerateArray().Select(t => t.GetString()).Should().Equal("keep");
     }
 
+    /// <summary><c>draining</c> joined the settable states in M8 (FS §4.2) and has a test of its own in
+    /// <c>Acceptance/Scenario7DrainTests</c>; <c>unreachable</c> is still health-check territory only.</summary>
     [Theory]
     [InlineData("unreachable")]
-    [InlineData("draining")]
     [InlineData("sideways")]
     public async Task Patch_refuses_states_a_user_may_not_set(string state)
     {

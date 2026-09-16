@@ -146,7 +146,7 @@ internal sealed class ServiceTestHarness : IDisposable
         Health = new HealthService(Index, Registry, Clock, HealthState, NullLogger<HealthService>.Instance);
         Partitions = new PartitionService(
             Index, Index, Index, Registry, Protector, Index, Settings, Clock, HealthState, Index, Sessions, OAuthStates, Health,
-            PartitionLog);
+            Jobs, PartitionLog);
 
         // The M6 folder handlers are part of the harness rather than something each test wires up: they are
         // what NamespaceService's move/copy/delete now enqueue, so a test that calls those and drives the
@@ -165,6 +165,7 @@ internal sealed class ServiceTestHarness : IDisposable
             Index, Index, Index, Registry, Reservations, Jobs, Governor, Index, Settings, Clock, MigratorLog);
         Migrations = new MigrationService(Index, Index, Index, Jobs);
         Handlers.Add(new MigrateJob(Index, Index, Migrator, NullLogger<MigrateJob>.Instance));
+        Handlers.Add(new DrainJob(Index, Index, Index, Placement, Migrator, Index, NullLogger<DrainJob>.Instance));
     }
 
     /// <summary>Runs the dispatcher until it has nothing queued or running left, and returns the job row as it

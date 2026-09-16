@@ -1,5 +1,6 @@
 using System.CommandLine;
 using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Psps.Cli.OAuth;
 using Psps.Client;
@@ -8,12 +9,16 @@ using Psps.Core.Services;
 
 namespace Psps.Cli.Commands;
 
-/// <summary><c>psps partition add localfs|s3|gdrive|list|show|set-state|tag|set|health|reauth|remove</c>
+/// <summary><c>psps partition add localfs|s3|gdrive|list|show|set-state|drain|tag|set|health|reauth|remove</c>
 /// (FS §17, §4). <c>add</c> has one subcommand per provider that ships; OneDrive and Dropbox, and
-/// <c>drain</c> and <c>rescan</c>, arrive with the milestones that implement them.</summary>
+/// <c>rescan</c>, arrive with the milestones that implement them.</summary>
 public static class PartitionCommands
 {
     private const string Gdrive = "gdrive";
+
+    /// <summary>Short enough that a small drain feels synchronous, long enough not to hammer the server on a
+    /// partition that takes hours — the same interval <c>psps migrate</c> uses.</summary>
+    private static readonly TimeSpan DrainPollInterval = TimeSpan.FromMilliseconds(200);
 
     public static Command Build(CliContext ctx)
     {
@@ -30,6 +35,7 @@ public static class PartitionCommands
         root.Subcommands.Add(BuildList(ctx));
         root.Subcommands.Add(BuildShow(ctx));
         root.Subcommands.Add(BuildSetState(ctx));
+        root.Subcommands.Add(BuildDrain(ctx));
         root.Subcommands.Add(BuildTag(ctx));
         root.Subcommands.Add(BuildSet(ctx));
         root.Subcommands.Add(BuildHealth(ctx));
@@ -43,7 +49,7 @@ public static class PartitionCommands
     {
         var cmd = new Command("set-state", "Set a partition's state (FS 4.2).");
         var idArg = new Argument<string>("idOrName");
-        var stateArg = new Argument<string>("state") { Description = "active | readonly | disabled." };
+        var stateArg = new Argument<string>("state") { Description = "active | readonly | draining | disabled." };
         cmd.Arguments.Add(idArg);
         cmd.Arguments.Add(stateArg);
 
@@ -51,16 +57,30 @@ public static class PartitionCommands
         {
             var state = parseResult.GetValue(stateArg)!.ToLowerInvariant();
 
-            // 'draining' needs the M8 migrate job and 'unreachable' is only ever set by health checks, so
-            // neither is offered here; the server refuses them too.
-            if (state is not ("active" or "readonly" or "disabled"))
+            // 'unreachable' is only ever set by health checks, so it is not offered here; the server refuses
+            // it too (FS §4.2).
+            if (state is not ("active" or "readonly" or "draining" or "disabled"))
             {
-                throw new CliUsageException($"invalid state '{state}' (expected active, readonly or disabled).");
+                throw new CliUsageException($"invalid state '{state}' (expected active, readonly, draining or disabled).");
             }
 
             var client = ctx.CreateClient(parseResult);
+            var idOrName = parseResult.GetValue(idArg)!;
+
+            // Setting 'draining' STARTS a job (FS §9), so this spelling of it reports which one — otherwise
+            // nothing would tell the user that the PATCH set thousands of blobs moving.
+            if (string.Equals(state, "draining", StringComparison.Ordinal))
+            {
+                var (draining, jobId) = await client.DrainPartitionAsync(idOrName, ct).ConfigureAwait(false);
+                return WriteResult(
+                    ctx,
+                    parseResult,
+                    draining,
+                    $"partition '{draining.Name}' is now {draining.State}" + (jobId is null ? "." : $" (job {jobId})."));
+            }
+
             var partition = await client
-                .PatchPartitionAsync(parseResult.GetValue(idArg)!, new PartitionPatchModel(State: state), ct)
+                .PatchPartitionAsync(idOrName, new PartitionPatchModel(State: state), ct)
                 .ConfigureAwait(false);
 
             return WriteResult(ctx, parseResult, partition, $"partition '{partition.Name}' is now {partition.State}.");
@@ -68,6 +88,82 @@ public static class PartitionCommands
 
         return cmd;
     }
+
+    /// <summary><c>psps partition drain &lt;name|id&gt;</c> (FS §4.2, §9, §17): the same PATCH as
+    /// <c>set-state draining</c>, but written as what it is — an operation that takes time. It waits for the
+    /// drain job by default and reports what moved; <c>--no-wait</c> prints the job id for
+    /// <c>psps jobs watch</c>.</summary>
+    private static Command BuildDrain(CliContext ctx)
+    {
+        var cmd = new Command("drain", "Migrate every blob off a partition so it can be removed.");
+        var idArg = new Argument<string>("idOrName");
+        var noWaitOpt = FolderJobs.NoWaitOption();
+        cmd.Arguments.Add(idArg);
+        cmd.Options.Add(noWaitOpt);
+
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var idOrName = parseResult.GetValue(idArg)!;
+            var json = ctx.IsJson(parseResult);
+
+            var client = ctx.CreateClient(parseResult);
+            var (partition, jobId) = await client.DrainPartitionAsync(idOrName, ct).ConfigureAwait(false);
+
+            if (jobId is null)
+            {
+                throw new CliUsageException($"the server set '{partition.Name}' to draining but did not say which job it started.");
+            }
+
+            if (parseResult.GetValue(noWaitOpt))
+            {
+                if (json)
+                {
+                    // The JOB, not the partition: --json output is what a script follows, and `psps jobs
+                    // watch` is what it follows it with (the same shape `psps migrate --no-wait` prints).
+                    Output.WriteJson(ctx.Env.Out, await client.GetJobAsync(jobId, ct).ConfigureAwait(false));
+                }
+                else
+                {
+                    ctx.Env.Out.WriteLine($"job {jobId}");
+                }
+
+                return ExitCodes.Ok;
+            }
+
+            var terminal = await client.WatchJobAsync(jobId, DrainPollInterval, null, ct).ConfigureAwait(false);
+
+            if (json)
+            {
+                Output.WriteJson(ctx.Env.Out, terminal);
+            }
+            else if (terminal.Status == "succeeded")
+            {
+                var (migrated, bytes) = DrainTotals(terminal.Result);
+                ctx.Env.Out.WriteLine($"drained {partition.Name} ({migrated} blobs, {bytes} bytes)");
+            }
+            else
+            {
+                ctx.Env.Err.WriteLine(
+                    $"error: job {terminal.Id} {terminal.Status}{(string.IsNullOrEmpty(terminal.Error) ? "" : ": " + terminal.Error)}");
+            }
+
+            return terminal.Status == "succeeded" ? ExitCodes.Ok : ExitCodes.Generic;
+        });
+
+        return cmd;
+    }
+
+    /// <summary>The counts the drain reported, or <c>?</c> for a server that reported nothing. Never numbers
+    /// the client made up: only the server knows what actually moved.</summary>
+    private static (string Migrated, string Bytes) DrainTotals(JsonElement? result) =>
+        (ReportedNumber(result, "migrated"), ReportedNumber(result, "bytes"));
+
+    private static string ReportedNumber(JsonElement? result, string name) =>
+        result is { ValueKind: JsonValueKind.Object } report
+        && report.TryGetProperty(name, out var value)
+        && value.TryGetInt64(out var number)
+            ? number.ToString(CultureInfo.InvariantCulture)
+            : "?";
 
     private static Command BuildTag(CliContext ctx)
     {
