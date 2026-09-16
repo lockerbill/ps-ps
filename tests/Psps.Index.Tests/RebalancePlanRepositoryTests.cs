@@ -81,9 +81,17 @@ public sealed class RebalancePlanRepositoryTests(SqliteFixture fixture) : IClass
         var expired = NewPlan("even", Now.AddMinutes(-1));
         var exactlyNow = NewPlan("even", Now);
         var alive = NewPlan("even", Now.AddMinutes(1));
+
+        // An applied plan is the running job's record of what it is doing: the job re-reads it on every
+        // attempt, and a rebalance resumed after a crash can easily be older than the hour. It is never
+        // swept, however long ago it expired.
+        var appliedAndExpired = NewPlan("even", Now.AddHours(-2));
+        appliedAndExpired.AppliedJobId = "j_01JRUNNING";
+
         await plans.AddAsync(expired, ct);
         await plans.AddAsync(exactlyNow, ct);
         await plans.AddAsync(alive, ct);
+        await plans.AddAsync(appliedAndExpired, ct);
 
         var deleted = await plans.DeleteExpiredAsync(Now, ct);
 
@@ -91,5 +99,6 @@ public sealed class RebalancePlanRepositoryTests(SqliteFixture fixture) : IClass
         (await plans.GetByIdAsync(expired.Id, ct)).Should().BeNull();
         (await plans.GetByIdAsync(exactlyNow.Id, ct)).Should().BeNull();
         (await plans.GetByIdAsync(alive.Id, ct)).Should().NotBeNull();
+        (await plans.GetByIdAsync(appliedAndExpired.Id, ct)).Should().NotBeNull("an applied plan is kept as the job's record");
     }
 }

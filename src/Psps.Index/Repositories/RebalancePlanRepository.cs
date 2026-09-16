@@ -26,7 +26,7 @@ internal sealed class RebalancePlanRepository(PspsDbContext db) : IRebalancePlan
     {
         var cutoff = now;
         return await db.RebalancePlans
-            .Where(p => p.ExpiresAt <= cutoff)
+            .Where(p => p.ExpiresAt <= cutoff && p.AppliedJobId == null)
             .ExecuteDeleteAsync(ct)
             .ConfigureAwait(false);
     }

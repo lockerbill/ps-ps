@@ -46,7 +46,10 @@ public sealed partial class InMemoryIndex
 
     Task<int> IRebalancePlanRepository.DeleteExpiredAsync(DateTimeOffset now, CancellationToken ct)
     {
-        var expired = _rebalancePlans.Values.Where(p => p.ExpiresAt <= now).Select(p => p.Id).ToList();
+        var expired = _rebalancePlans.Values
+            .Where(p => p.ExpiresAt <= now && p.AppliedJobId is null)
+            .Select(p => p.Id)
+            .ToList();
         foreach (var id in expired)
         {
             _rebalancePlans.Remove(id);

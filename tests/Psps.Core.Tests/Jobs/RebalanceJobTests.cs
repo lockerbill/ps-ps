@@ -227,6 +227,35 @@ public sealed class RebalanceJobTests
         (await ((IPartitionRepository)harness.Index).CountBlobsAsync(a.Id, Ct)).Should().Be(2, "the moves whose turn had not come are untouched");
     }
 
+    /// <summary>An applied plan outlives its own expiry: the job re-reads the plan row on every attempt, and a
+    /// rebalance queued at 59 minutes — or resumed after a crash hours later — must still find it, however many
+    /// expiry sweeps have run in between.</summary>
+    [Fact]
+    public async Task A_plan_that_expired_after_it_was_applied_is_still_there_for_the_job()
+    {
+        using var harness = NewHarness();
+        var a = harness.AddPartition("A", provider: AProvider, capacityBytes: 16 * MiB);
+        var b = harness.AddPartition("B", provider: BProvider, capacityBytes: 16 * MiB);
+        for (var i = 0; i < 4; i++)
+        {
+            await TestSupport.UploadAsync(harness, $"/vol/e{i}.bin", Payload(1024 + i, 80 + i), partitionOverride: a.Name);
+        }
+
+        var plan = await harness.Rebalance.PlanAsync(RebalanceModes.Even, dryRun: false, Ct);
+        var job = await harness.Rebalance.ApplyAsync(plan.Id!, Ct);
+
+        // The plan expires, and another planning run sweeps the table before the job gets to run.
+        harness.Clock.Advance(TimeSpan.FromMinutes(61));
+        await harness.Rebalance.PlanAsync(RebalanceModes.Even, dryRun: true, Ct);
+        harness.Index.RebalancePlans.Should().ContainKey(plan.Id!);
+
+        var finished = await harness.RunJobToCompletionAsync(job.Id, Ct);
+
+        finished.Status.Should().Be(JobStatus.Succeeded, finished.Error);
+        ResultOf(finished).Moved.Should().Be(plan.Moves.Count);
+        (await ((IPartitionRepository)harness.Index).CountBlobsAsync(b.Id, Ct)).Should().Be(plan.Moves.Count);
+    }
+
     /// <summary>A crash mid-move: the checkpoint names the moves that FINISHED, so the resumed run picks up at
     /// the next one and never replays a transfer that already committed.</summary>
     [Fact]

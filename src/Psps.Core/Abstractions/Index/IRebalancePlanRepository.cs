@@ -12,8 +12,12 @@ public interface IRebalancePlanRepository
 
     Task UpdateAsync(RebalancePlan plan, CancellationToken ct);
 
-    /// <summary>Deletes every plan whose <c>expires_at</c> is at or before <paramref name="now"/> and returns
-    /// how many went. An expired plan is not a plan any more — the free space and the rules it was computed
-    /// from have moved on.</summary>
+    /// <summary>Deletes every UNAPPLIED plan whose <c>expires_at</c> is at or before <paramref name="now"/>
+    /// and returns how many went. An expired plan is not a plan any more — the free space and the rules it was
+    /// computed from have moved on.
+    ///
+    /// <para>A plan with an <c>applied_job_id</c> is kept however long ago it expired: it is that job's record
+    /// of the moves it is making, re-read on every attempt, and a <c>rebalance</c> resumed after a crash is
+    /// easily older than the hour.</para></summary>
     Task<int> DeleteExpiredAsync(DateTimeOffset now, CancellationToken ct);
 }
