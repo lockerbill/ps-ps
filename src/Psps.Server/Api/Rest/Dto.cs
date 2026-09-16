@@ -13,6 +13,11 @@ public sealed record MoveCopyRequest(string? From, string? To, bool? Overwrite);
 
 public sealed record FolderCreateRequest(string? Path);
 
+/// <summary>Request body for <c>POST /v1/files/migrate</c> (FS §9): move one file's content to another
+/// partition. <c>toPartition</c> is a partition id or name, the same way every other admin endpoint names
+/// one.</summary>
+public sealed record MigrateRequest(string? Path, string? ToPartition);
+
 /// <summary>Request body for <c>POST /v1/files/link</c> (FS §8.1): point a new node at content the server
 /// already stores, identified by its SHA-256 and size. <c>mtime</c> and <c>contentType</c> are the metadata
 /// the NEW node gets; without them it inherits the blob holder's, which for <c>psps sync</c> would make every

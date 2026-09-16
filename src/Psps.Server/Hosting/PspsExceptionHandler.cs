@@ -64,12 +64,17 @@ public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IE
         ConflictException e => (StatusCodes.Status409Conflict, e.Code, e.Message, e.Details),
         PartitionReadOnlyException e => (StatusCodes.Status409Conflict, e.Code, e.Message, e.Details),
         JobConflictException e => (StatusCodes.Status409Conflict, e.Code, e.Message, e.Details),
+        // A migration lost a race with another writer: the caller may simply ask again (FS §9).
+        MigrationSupersededException e => (StatusCodes.Status409Conflict, e.Code, e.Message, e.Details),
         PartOutOfOrderException e => (StatusCodes.Status409Conflict, e.Code, e.Message, e.Details),
         UploadCorruptedException e => (StatusCodes.Status409Conflict, e.Code, e.Message, e.Details),
         PreconditionFailedException e => (StatusCodes.Status412PreconditionFailed, e.Code, e.Message, e.Details),
         UploadExpiredException e => (StatusCodes.Status410Gone, e.Code, e.Message, e.Details),
         RangeNotSatisfiableException e => (StatusCodes.Status416RangeNotSatisfiable, e.Code, e.Message, e.Details),
         ChecksumMismatchException e => (422, e.Code, e.Message, e.Details),
+        // Content that did not hash to what the index records — the same answer as a client checksum
+        // mismatch, because it is the same fact seen from the other side (FS §9).
+        IntegrityException e => (422, e.Code, e.Message, e.Details),
         InsufficientStorageException e => (507, e.Code, e.Message, e.Details),
         PartitionUnavailableException e => (StatusCodes.Status503ServiceUnavailable, e.Code, e.Message, e.Details),
         UnauthorizedException e => (StatusCodes.Status401Unauthorized, e.Code, e.Message, e.Details),

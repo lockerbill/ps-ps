@@ -70,9 +70,10 @@ public sealed class InMemoryAdapter : IStorageAdapter
     public TimeSpan? HealthDelay { get; set; }
 
     /// <summary>Return a non-null exception to make the named operation ("health"|"stat"|"read"|"put"|"list"|
-    /// "move"|"copy"|"delete"|"ensure-folder"|"delete-folder-if-empty") throw for the given path — the listing
-    /// prefix for "list", and <see cref="ProviderPath.Root"/> for "health", which takes no path of its
-    /// own.</summary>
+    /// "move"|"copy"|"delete"|"ensure-folder"|"delete-folder-if-empty", and the session operations
+    /// "begin-upload"|"resume-upload"|"write-part"|"complete-upload"|"abort-upload") throw for the given
+    /// path — the listing prefix for "list", and <see cref="ProviderPath.Root"/> for "health", which takes no
+    /// path of its own.</summary>
     public Func<string, ProviderPath, Exception?>? ThrowOn { get; set; }
 
     public async Task<HealthResult> CheckHealthAsync(CancellationToken ct)
@@ -431,6 +432,8 @@ public sealed class InMemoryAdapter : IStorageAdapter
         public Task AbortAsync(CancellationToken ct)
         {
             adapter.Record($"abort-upload {path}");
+            adapter.CheckThrow("abort-upload", path);
+
             _finished = true;
             adapter._objects.Remove(path.Value);
             adapter._md5.Remove(path.Value);

@@ -263,6 +263,19 @@ public sealed class PspsClient(HttpClient http)
     public Task<NodeOrJobModel> CopyAsync(string from, string to, bool overwrite, CancellationToken ct) =>
         SendNodeOrJobAsync("v1/files/copy", new { from, to, overwrite }, ct);
 
+    /// <summary>Moves one file's content to another partition (FS §9, admin). Always a job — real bytes cross
+    /// two providers — which the caller follows with <see cref="WaitForJobAsync"/> or
+    /// <see cref="WatchJobAsync"/>; the file stays readable at the same path throughout.</summary>
+    public async Task<JobModel> MigrateAsync(string path, string toPartition, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(path);
+        ArgumentException.ThrowIfNullOrEmpty(toPartition);
+
+        var outcome = await SendNodeOrJobAsync("v1/files/migrate", new { path, toPartition }, ct).ConfigureAwait(false);
+        return outcome.Job ?? throw new PspsApiException(
+            HttpStatusCode.Accepted, "Internal", "the server answered a migrate without a job", null, null);
+    }
+
     /// <summary>Creates a node at <paramref name="path"/> referencing content the server already stores
     /// (FS §8.1) — no bytes are transferred. Throws <c>PspsApiException</c> with code <c>BlobNotFound</c>
     /// (404) when nothing stored matches, which is the caller's cue to upload normally — including when the

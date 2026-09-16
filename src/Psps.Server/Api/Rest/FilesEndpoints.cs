@@ -34,6 +34,7 @@ public static class FilesEndpoints
         group.MapPost("/move", MoveAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithJsonBodySizeLimit().WithName("MoveFile");
         group.MapPost("/copy", CopyAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithJsonBodySizeLimit().WithName("CopyFile");
         group.MapPost("/link", LinkAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithJsonBodySizeLimit().WithName("LinkFile");
+        group.MapPost("/migrate", MigrateAsync).RequireAuthorization(ScopePolicies.Admin).WithJsonBodySizeLimit().WithName("MigrateFile");
         group.MapDelete("/", DeleteAsync).RequireAuthorization(ScopePolicies.ReadWrite).WithName("DeleteFile");
 
         return app;
@@ -247,6 +248,23 @@ public static class FilesEndpoints
         return created
             ? Results.Json(json, statusCode: StatusCodes.Status201Created)
             : Results.Ok(json);
+    }
+
+    /// <summary>FS §9: migration is always a job — it moves real bytes between two providers and the file has
+    /// to stay readable throughout — so this is a <c>202</c> with the job row, never a synchronous answer.
+    /// Admin, because it decides where a user's data physically lives.</summary>
+    private static async Task<IResult> MigrateAsync(MigrateRequest? body, MigrationService migrations, CancellationToken ct)
+    {
+        if (body is null || string.IsNullOrEmpty(body.Path) || string.IsNullOrEmpty(body.ToPartition))
+        {
+            throw new ValidationException("'path' and 'toPartition' are required.");
+        }
+
+        var job = await migrations
+            .EnqueueMigrateAsync(VirtualPath.Parse(body.Path), body.ToPartition, ct)
+            .ConfigureAwait(false);
+
+        return Accepted(job);
     }
 
     private static async Task<IResult> ExecuteMoveOrCopyAsync(

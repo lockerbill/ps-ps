@@ -89,6 +89,20 @@ internal sealed class ServiceTestHarness : IDisposable
     /// <summary>The M6 job table service every write path consults for path locks.</summary>
     public JobService Jobs { get; }
 
+    /// <summary>The waits the M8 bandwidth governor ASKED for, instead of sleeping them: the arithmetic
+    /// behind <c>jobs.maxBytesPerSecond</c> is assertable without any test taking a second (FS §18).</summary>
+    public List<TimeSpan> GovernorDelays { get; } = [];
+
+    public TransferGovernor Governor { get; }
+
+    /// <summary>The M8 cross-partition mover (DS §8.6). Its log is captured because the one thing a failed
+    /// source delete is REQUIRED to do is warn — and to name ids only, never a user path.</summary>
+    public BlobMigrator Migrator { get; }
+
+    public CapturingLogger<BlobMigrator> MigratorLog { get; } = new();
+
+    public MigrationService Migrations { get; }
+
     public JobSignal Signal { get; } = new();
 
     /// <summary>The handlers <see cref="Dispatcher"/> resolves, by kind. A test adds a
@@ -140,6 +154,17 @@ internal sealed class ServiceTestHarness : IDisposable
         Handlers.Add(new FolderDeleteJob(Namespace, Index, Index, NullLogger<FolderDeleteJob>.Instance));
         Handlers.Add(new FolderMoveJob(Namespace, Index, Index, Index, Registry, Index, NullLogger<FolderMoveJob>.Instance));
         Handlers.Add(new FolderCopyJob(Namespace, Index, Index, Index, NullLogger<FolderCopyJob>.Instance));
+
+        // M8: the migrator and the one-blob `migrate` job, wired the same way the server does (DS §8.6).
+        Governor = new TransferGovernor(Settings, Clock, (wait, _) =>
+        {
+            GovernorDelays.Add(wait);
+            return Task.CompletedTask;
+        });
+        Migrator = new BlobMigrator(
+            Index, Index, Index, Registry, Reservations, Jobs, Governor, Index, Settings, Clock, MigratorLog);
+        Migrations = new MigrationService(Index, Index, Index, Jobs);
+        Handlers.Add(new MigrateJob(Index, Index, Migrator, NullLogger<MigrateJob>.Instance));
     }
 
     /// <summary>Runs the dispatcher until it has nothing queued or running left, and returns the job row as it

@@ -277,14 +277,7 @@ public sealed class BlobService(
         // mirrored path.
         var from = LocationOf(node);
         var to = TrashPaths.Object(newHolder.Id, NameOf(newHolder));
-        var now = clock.UtcNow;
-
-        var sidecar = new TrashSidecar(
-            newHolder.TrashOriginalPath ?? newHolder.Path,
-            newHolder.TrashReason ?? TrashReasons.Delete,
-            newHolder.TrashedAt ?? now,
-            blob.Sha256,
-            blob.Size);
+        var sidecar = SidecarFor(newHolder, blob, clock.UtcNow);
 
         await MoveHolderAsync(
             blob,
@@ -326,6 +319,23 @@ public sealed class BlobService(
             node.Id,
             blob.Id,
             newHolder.Id);
+    }
+
+    /// <summary>The sidecar document that belongs beside <paramref name="trashedNode"/>'s object in its trash
+    /// slot (FS §7). Shared by every path that puts an object into a slot — a re-home on a purge, and M8's
+    /// cross-partition migration of a trashed holder — so all of them write exactly the same fields.
+    /// <paramref name="now"/> is only the fallback for a row whose <c>trashed_at</c> is somehow unset.</summary>
+    internal static TrashSidecar SidecarFor(Node trashedNode, Blob blob, DateTimeOffset now)
+    {
+        ArgumentNullException.ThrowIfNull(trashedNode);
+        ArgumentNullException.ThrowIfNull(blob);
+
+        return new TrashSidecar(
+            trashedNode.TrashOriginalPath ?? trashedNode.Path,
+            trashedNode.TrashReason ?? TrashReasons.Delete,
+            trashedNode.TrashedAt ?? now,
+            blob.Sha256,
+            blob.Size);
     }
 
     /// <summary>Writes (or rewrites) a trash slot's sidecar. Public to <see cref="TrashService"/> so both
