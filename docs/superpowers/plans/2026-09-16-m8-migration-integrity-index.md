@@ -107,7 +107,7 @@ public static class RebalancePlanner   // pure (Psps.Core.Services.Rebalance)
     public static IReadOnlyList<RebalanceMove> Rules(IReadOnlyList<RebalanceBlob> blobs, IReadOnlyList<PartitionSnapshot> partitions, IReadOnlyList<PlacementRule> rules);
     public static IReadOnlyList<RebalanceMove> Even(IReadOnlyList<RebalanceBlob> blobs, IReadOnlyList<PartitionSnapshot> partitions, double tolerance = 0.02);
 }
-public sealed class RebalanceService(IBlobRepository blobs, INodeRepository nodes, IPartitionRepository partitions, IRuleStore rules, IRebalancePlanRepository plans, JobService jobs, IClock clock)   // IRuleStore.GetAsync(ct) is what GET /v1/rules reads
+public sealed class RebalanceService(IBlobRepository blobs, INodeRepository nodes, IPartitionRepository partitions, IRuleStore rules, IRebalancePlanRepository plans, JobService jobs, IUnitOfWork uow, IClock clock)   // IRuleStore.GetAsync(ct) is what GET /v1/rules reads; ApplyAsync enqueues + stamps AppliedJobId in one transaction (execution ruling)
 {
     public Task<RebalancePlanView> PlanAsync(string mode, bool dryRun, CancellationToken ct);              // mode ∈ {rules, even} else Validation; dryRun → not stored, Id null; stored plans expire after 1 h
     public Task<RebalancePlanView> GetPlanAsync(string planId, CancellationToken ct);                       // NotFound when unknown or expired
