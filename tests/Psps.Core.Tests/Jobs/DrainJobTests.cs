@@ -2,6 +2,7 @@ using System.Text.Json;
 using FluentAssertions;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Domain;
+using Psps.Core.Errors;
 using Psps.Core.Jobs;
 using Psps.Core.Jobs.Handlers;
 using Psps.Core.Paths;
@@ -305,6 +306,146 @@ public sealed class DrainJobTests
         var result = ResultOf(finished);
         result.Migrated.Should().Be(2);
         result.Passes.Should().Be(2, "the skipped blob earned the pass that moved it");
+
+        (await ((IPartitionRepository)harness.Index).CountBlobsAsync(a.Id, Ct)).Should().Be(0);
+        harness.Index.Partitions[a.Id].Drained.Should().BeTrue();
+    }
+
+    /// <summary>The window after the LAST blob: the partition is empty, so the job is about to mark it
+    /// drained — and a patch lands first. The mark is a compare-and-swap on the state (in one transaction with
+    /// its own re-read), so it writes nothing: the partition stays as the patch left it, rather than being
+    /// put back to <c>draining</c> with <c>drained: true</c> by a whole-row write of a stale snapshot.</summary>
+    [Fact]
+    public async Task A_patch_that_lands_after_the_last_blob_is_not_undone_by_the_drained_mark()
+    {
+        using var harness = NewHarness();
+        var a = harness.AddPartition("A", provider: SourceProvider, capacityBytes: 16 * MiB);
+        harness.AddPartition("B", provider: BProvider, capacityBytes: 16 * MiB);
+
+        await TestSupport.UploadAsync(harness, "/vol/m1.bin", Payload(1024, 90), partitionOverride: "A");
+        await TestSupport.UploadAsync(harness, "/vol/m2.bin", Payload(2048, 91), partitionOverride: "A");
+
+        var job = await StartDrainAsync(harness);
+
+        // The source delete is the LAST thing a migration does, after its commit — so the second one is the
+        // latest moment a patch can land and still be ahead of the drained mark.
+        var deletes = 0;
+        harness.AdapterFor(a).ThrowOn = (op, _) =>
+        {
+            if (string.Equals(op, "delete", StringComparison.Ordinal) && ++deletes == 2)
+            {
+                harness.Index.Partitions[a.Id].State = PartitionState.Active;
+                harness.Index.Partitions[a.Id].Priority = 42;
+            }
+
+            return null;
+        };
+
+        var finished = await harness.RunJobToCompletionAsync(job.Id, Ct);
+
+        finished.Status.Should().Be(JobStatus.Succeeded, finished.Error);
+
+        var stored = harness.Index.Partitions[a.Id];
+        stored.State.Should().Be(PartitionState.Active, "the patch is what the operator asked for; the mark must not put it back");
+        stored.Drained.Should().BeFalse("a partition that is active again was not left drained by this job");
+        stored.Priority.Should().Be(42, "nor may the mark write back a snapshot that predates the patch");
+    }
+
+    [Fact]
+    public async Task A_blob_whose_holder_node_has_gone_is_skipped_and_named_rather_than_aborting_the_drain()
+    {
+        using var harness = NewHarness();
+        var a = harness.AddPartition("A", provider: SourceProvider, capacityBytes: 16 * MiB);
+        harness.AddPartition("B", provider: BProvider, capacityBytes: 16 * MiB);
+
+        var orphan = (await TestSupport.UploadAsync(harness, "/vol/orphan.bin", Payload(1024, 95), partitionOverride: "A")).Node.Blob!;
+        await TestSupport.UploadAsync(harness, "/vol/fine.bin", Payload(2048, 96), partitionOverride: "A");
+
+        // The index no longer says where this blob belongs.
+        harness.Index.Blobs[orphan.Id].HolderNodeId = "n_01GONEGONEGONEGONEGONEGON";
+
+        var job = await StartDrainAsync(harness);
+        var finished = await harness.RunJobToCompletionAsync(job.Id, Ct);
+
+        finished.Status.Should().Be(JobStatus.Failed, "the damaged row is still there after a pass that could not move it");
+        finished.Error.Should().Contain("1 blob(s) could not be migrated off 'A'").And.Contain(orphan.Id);
+
+        harness.Index.Blobs.Values.Count(b => string.Equals(b.PartitionId, a.Id, StringComparison.Ordinal))
+            .Should().Be(1, "the healthy blob moved; only the damaged one stayed");
+        harness.Index.Partitions[a.Id].Drained.Should().BeFalse();
+    }
+
+    /// <summary>A trash entry whose <c>originalPath</c> will not parse cannot be migrated at all — the slot's
+    /// own object name is derived from it (<c>BlobService.NameOf</c>) — but it must not take the rest of the
+    /// partition down with it: it is skipped, named, and the healthy blobs still move.</summary>
+    [Fact]
+    public async Task A_trash_entry_with_an_unreadable_original_path_is_skipped_and_named()
+    {
+        using var harness = NewHarness();
+        var a = harness.AddPartition("A", provider: SourceProvider, capacityBytes: 16 * MiB);
+        var b = harness.AddPartition("B", provider: BProvider, capacityBytes: 16 * MiB);
+
+        var broken = (await TestSupport.UploadAsync(harness, "/vol/broken.bin", Payload(1500, 97), partitionOverride: "A")).Node;
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/broken.bin"), false, false, Ct);
+        await TestSupport.UploadAsync(harness, "/vol/healthy.bin", Payload(900, 98), partitionOverride: "A");
+
+        harness.Index.Nodes[broken.Node.Id].TrashOriginalPath = "not a virtual path";
+
+        var job = await StartDrainAsync(harness);
+        var finished = await harness.RunJobToCompletionAsync(job.Id, Ct);
+
+        finished.Status.Should().Be(JobStatus.Failed, "the damaged row is still there after a pass that could not move it");
+        finished.Error.Should().Contain("1 blob(s) could not be migrated off 'A'").And.Contain(broken.Blob!.Id);
+        CheckpointOf(finished).LastSkipReason.Should().Contain(broken.Blob.Id);
+
+        harness.AdapterFor(b).Objects.Should().ContainKey("vol/healthy.bin", "the healthy blob still moved");
+        harness.Index.Blobs[broken.Blob.Id].PartitionId.Should().Be(a.Id);
+        harness.Index.Partitions[a.Id].Drained.Should().BeFalse();
+    }
+
+    /// <summary>A pass that moved something earns another one, however many have already run. Six blobs that
+    /// only ever let one through per pass take six passes, and the drain finishes all six — a fixed cap of
+    /// five would have failed a job that was making steady progress.</summary>
+    [Fact]
+    public async Task A_drain_that_keeps_making_progress_is_never_failed_by_the_number_of_passes()
+    {
+        using var harness = NewHarness();
+        var a = harness.AddPartition("A", provider: SourceProvider, capacityBytes: 16 * MiB);
+        var b = harness.AddPartition("B", provider: BProvider, capacityBytes: 16 * MiB);
+
+        const int Blobs = 6;
+        for (var i = 0; i < Blobs; i++)
+        {
+            await TestSupport.UploadAsync(harness, $"/vol/p{i}.bin", Payload(1024 + i, 100 + i), partitionOverride: "A");
+        }
+
+        // Only the FIRST put of each pass may land; the rest are refused for want of room, which is a skip.
+        // A pass boundary is visible from here because the walk is in blob-id order, so it restarts at an
+        // index no higher than the one the previous pass ended on.
+        var previous = -1;
+        harness.AdapterFor(b).ThrowOn = (op, path) =>
+        {
+            if (!string.Equals(op, "put", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            // The temporary is `<parent>/.psps-upload-<ulid>-p<i>.bin`, so the digit is five from the end.
+            var index = path.Value[^5] - '0';
+            var firstOfPass = previous < 0 || index <= previous;
+            previous = index;
+
+            return firstOfPass ? null : new InsufficientStorageException("No partition can accept it yet.");
+        };
+
+        var job = await StartDrainAsync(harness);
+        var finished = await harness.RunJobToCompletionAsync(job.Id, Ct);
+
+        finished.Status.Should().Be(JobStatus.Succeeded, finished.Error);
+
+        var result = ResultOf(finished);
+        result.Migrated.Should().Be(Blobs);
+        result.Passes.Should().Be(Blobs, "one blob per pass, and no cap cut the job short");
 
         (await ((IPartitionRepository)harness.Index).CountBlobsAsync(a.Id, Ct)).Should().Be(0);
         harness.Index.Partitions[a.Id].Drained.Should().BeTrue();
