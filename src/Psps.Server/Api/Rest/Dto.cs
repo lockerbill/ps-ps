@@ -100,13 +100,16 @@ public sealed record ConfigEntryJson(JsonNode? Value, string Source);
 public sealed record JobProgressJson(long Done, long Total, long BytesDone, long BytesTotal, string? CurrentItem);
 
 /// <summary>One job row (FS §16). <c>params</c> is the enqueuer's own JSON, passed straight through — job
-/// parameters are paths, ids and counts, never secrets. <c>error</c> carries the failure MESSAGE only.</summary>
+/// parameters are paths, ids and counts, never secrets. <c>result</c> is the succeeded handler's own report,
+/// the same way; it is null for anything that has not succeeded. <c>error</c> carries the failure MESSAGE
+/// only.</summary>
 public sealed record JobJson(
     string Id,
     string Kind,
     string Status,
     JobProgressJson? Progress,
     JsonElement Params,
+    JsonElement? Result,
     string? Error,
     DateTimeOffset CreatedAt,
     DateTimeOffset? StartedAt,

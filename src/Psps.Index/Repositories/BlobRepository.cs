@@ -9,6 +9,10 @@ internal sealed class BlobRepository(PspsDbContext db) : IBlobRepository
 {
     private const int StreamBatchSize = 500;
 
+    /// <summary>What <see cref="MarkUnseenMissingAsync"/> writes to <c>verify_detail</c>: the rescan walked
+    /// the partition and never met this blob's object.</summary>
+    private const string MissingDetail = "not found by rescan";
+
     public async Task<Blob?> GetByIdAsync(string id, CancellationToken ct) =>
         await db.Blobs.AsNoTracking().FirstOrDefaultAsync(b => b.Id == id, ct).ConfigureAwait(false);
 
@@ -77,13 +81,28 @@ internal sealed class BlobRepository(PspsDbContext db) : IBlobRepository
             .ConfigureAwait(false);
     }
 
-    public async IAsyncEnumerable<Blob> StreamByPartitionAsync(string partitionId, [EnumeratorCancellation] CancellationToken ct)
+    public IAsyncEnumerable<Blob> StreamByPartitionAsync(string partitionId, CancellationToken ct) =>
+        StreamByPartitionAsync(partitionId, null, ct);
+
+    public IAsyncEnumerable<Blob> StreamByPartitionAsync(string partitionId, string? afterId, CancellationToken ct) =>
+        StreamAsync(db.Blobs.AsNoTracking().Where(b => b.PartitionId == partitionId), afterId, ct);
+
+    public IAsyncEnumerable<Blob> StreamAllAsync(string? afterId, CancellationToken ct) =>
+        StreamAsync(db.Blobs.AsNoTracking(), afterId, ct);
+
+    /// <summary>Keyset paging on <c>id</c>: each batch starts strictly after the last id of the one before,
+    /// so a long walk never holds a cursor open across the whole table and a caller that stopped can come
+    /// back with <paramref name="afterId"/> and carry on where it was.</summary>
+    private static async IAsyncEnumerable<Blob> StreamAsync(
+        IQueryable<Blob> source,
+        string? afterId,
+        [EnumeratorCancellation] CancellationToken ct)
     {
-        string? lastId = null;
+        var lastId = afterId;
 
         while (true)
         {
-            var query = db.Blobs.AsNoTracking().Where(b => b.PartitionId == partitionId);
+            var query = source;
             if (lastId is not null)
             {
                 var boundary = lastId;
@@ -107,5 +126,76 @@ internal sealed class BlobRepository(PspsDbContext db) : IBlobRepository
                 yield break;
             }
         }
+    }
+
+    public async Task<Page<Blob>> ListByVerifyStatusAsync(
+        IReadOnlyCollection<VerifyStatus> statuses,
+        string? partitionId,
+        string? cursor,
+        int limit,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(statuses);
+
+        if (statuses.Count == 0)
+        {
+            return new Page<Blob>([], null);
+        }
+
+        var wanted = statuses.ToArray();
+        var query = db.Blobs.AsNoTracking().Where(b => wanted.Contains(b.VerifyStatus));
+
+        if (partitionId is not null)
+        {
+            query = query.Where(b => b.PartitionId == partitionId);
+        }
+
+        if (cursor is not null)
+        {
+            var lastId = Base64UrlCursor.Decode(cursor);
+            query = query.Where(b => b.Id.CompareTo(lastId) > 0);
+        }
+
+        var items = await query.OrderBy(b => b.Id).Take(limit).ToListAsync(ct).ConfigureAwait(false);
+        var nextCursor = items.Count == limit ? Base64UrlCursor.Encode(items[^1].Id) : null;
+        return new Page<Blob>(items, nextCursor);
+    }
+
+    public async Task<IReadOnlyDictionary<VerifyStatus, int>> CountByVerifyStatusAsync(CancellationToken ct)
+    {
+        var counted = await db.Blobs.AsNoTracking()
+            .GroupBy(b => b.VerifyStatus)
+            .Select(g => new { Status = g.Key, Count = g.Count() })
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        // Every status, zero included: a caller reporting integrity should not have to know which ones
+        // happened to be absent from the table.
+        var counts = Enum.GetValues<VerifyStatus>().ToDictionary(status => status, _ => 0);
+        foreach (var row in counted)
+        {
+            counts[row.Status] = row.Count;
+        }
+
+        return counts;
+    }
+
+    public async Task<long> SumSizeByPartitionAsync(string partitionId, CancellationToken ct) =>
+        await db.Blobs.AsNoTracking()
+            .Where(b => b.PartitionId == partitionId)
+            .SumAsync(b => b.Size, ct)
+            .ConfigureAwait(false);
+
+    public async Task<int> MarkUnseenMissingAsync(string partitionId, DateTimeOffset seenBefore, CancellationToken ct)
+    {
+        var cutoff = seenBefore;
+        return await db.Blobs
+            .Where(b => b.PartitionId == partitionId && (b.LastVerifiedAt == null || b.LastVerifiedAt < cutoff))
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(b => b.VerifyStatus, VerifyStatus.Missing)
+                    .SetProperty(b => b.VerifyDetail, MissingDetail),
+                ct)
+            .ConfigureAwait(false);
     }
 }

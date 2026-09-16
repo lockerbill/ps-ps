@@ -118,11 +118,11 @@ Indexes: `(sha256, size)`; `(partition_id)`; `(verify_status)`.
 
 **shares** — `id`, `token_hash`, `node_id` FK, `expires_at`, `max_downloads` (nullable), `downloads`, `password_hash` (nullable, Argon2id), `created_at`, `revoked_at`, `last_access_at`.
 
-**jobs** — `id`, `kind`, `status`, `params_json`, `progress_json`, `checkpoint_json`, `error`, `partition_ids_json` (partitions the job performs I/O against; used for per-partition exclusivity), `locked_prefixes_json` (virtual path prefixes under which writes are refused with `JobConflict` while the job is queued or running; used by folder move/copy/delete), `created_at`, `started_at`, `finished_at`, `cancel_requested`.
+**jobs** — `id`, `kind`, `status`, `params_json`, `progress_json`, `checkpoint_json`, `error`, `partition_ids_json` (partitions the job performs I/O against; used for per-partition exclusivity), `locked_prefixes_json` (virtual path prefixes under which writes are refused with `JobConflict` while the job is queued or running; used by folder move/copy/delete), `result_json` (nullable; the report a SUCCEEDED handler left behind — a rescan's counts, a drain's totals, a snapshot's name — written by the same conditional `running → succeeded` write, and surfaced by the API as `result`), `created_at`, `started_at`, `finished_at`, `cancel_requested`.
 
-**rebalance_plans** — `id`, `mode`, `moves_json`, `created_at`, `expires_at`, `applied_job_id`.
+**rebalance_plans** — `id`, `mode`, `moves_json`, `created_at`, `expires_at`, `applied_job_id`. Index: `(expires_at)`.
 
-**index_snapshots** — `id`, `partition_id`, `provider_ref`, `size`, `created_at`.
+**index_snapshots** — `id`, `partition_id` FK (ON DELETE CASCADE: a snapshot row records a backup, never user data, so it must not be what refuses a partition removal), `name` (the object's file name, `psps-index-<yyyyMMddTHHmmssZ>.db.gz`; the same snapshot carries the same name on every partition it was written to, which is what lets a restore ask for one by name), `provider_ref`, `size`, `created_at`. Index: `(partition_id, created_at)`.
 
 **settings** — `key` PK, `value_json`, `updated_at`. Runtime-tunable settings (FS §18) override file/env config when present.
 
@@ -515,8 +515,8 @@ Every decision lives in `Psps.Core.Jobs.JobDispatcher`, which is therefore testa
 as the rules allow: the global `jobs.maxConcurrent` cap (default 4); per-partition exclusivity via
 `partition_ids_json` (a job whose declared partitions overlap a running job's waits; an empty list means "no
 partition I/O" and is never held back); and the singleton kinds (`trash-purge`, `upload-cleanup`, `drain`,
-`rebalance` — `JobKinds.Singletons`), of which at most one may be queued or running. Path locks
-(`locked_prefixes_json`) are **not** enforced here: the write path enforces them (§8.2).
+`rebalance`, `scrub`, `index-snapshot` — `JobKinds.Singletons`), of which at most one may be queued or
+running. Path locks (`locked_prefixes_json`) are **not** enforced here: the write path enforces them (§8.2).
 
 **Scopes.** `Psps.Core` must not reference a DI container, so the dispatcher takes a `Func<IJobScope>`;
 `IJobScope` exposes an `IJobRepository` and resolves the `IJobHandler` for a kind. The server implements it as
@@ -527,12 +527,14 @@ and must not hold a connection between polls.
 
 **Handlers.** Each kind implements `IJobHandler { string Kind; Task RunAsync(JobContext ctx, CancellationToken ct); }`
 and is registered in DI as `IJobHandler`. `JobContext` gives the handler `Params<T>()`, `Checkpoint<T>()`,
-`CheckpointAsync(state, progress)` (one row write for both), `ProgressAsync(progress)`, `Now`, and
-`IsCancelRequestedAsync()`, which re-reads the row. Cancellation is a flag (`cancel_requested`), polled between
+`CheckpointAsync(state, progress)` (one row write for both), `ProgressAsync(progress)`, `SetResult<T>(result)`,
+`Now`, and `IsCancelRequestedAsync()`, which re-reads the row. Cancellation is a flag (`cancel_requested`), polled between
 items: a queued job is cancelled on the spot by `JobService.CancelAsync`, a running one is asked and stops when
 the handler next looks, throwing `OperationCanceledException`.
 
-**Terminal states.** Handler returns → `succeeded` (+ `finished_at`). `OperationCanceledException` **with**
+**Terminal states.** Handler returns → `succeeded` (+ `finished_at`, + `result_json` from the handler's last
+`SetResult`, all three in one conditional `running → succeeded` write, so the terminal write never stamps a
+stale snapshot over the progress and checkpoint the handler has been writing all along). `OperationCanceledException` **with**
 `cancel_requested` → `cancelled`; without it (a host shutdown) the row is deliberately left `running`, so
 startup recovery re-queues it. Any other exception → `failed` with `error` = the exception MESSAGE only (no
 stack, which belongs in the log). There is no automatic retry except for `index-snapshot`/`trash-purge`/

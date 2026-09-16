@@ -1,5 +1,6 @@
 using System.CommandLine;
 using System.Globalization;
+using System.Text.Json;
 using Psps.Client;
 
 namespace Psps.Cli.Commands;
@@ -147,6 +148,10 @@ public static class JobsCommands
             {
                 ctx.Env.Err.WriteLine($"error: {terminal.Error}");
             }
+            else
+            {
+                WriteResult(ctx, terminal);
+            }
 
             return terminal.Status == "succeeded" ? ExitCodes.Ok : ExitCodes.Generic;
         });
@@ -182,7 +187,22 @@ public static class JobsCommands
             ctx.Env.Out.WriteLine($"error     {job.Error}");
         }
 
+        WriteResult(ctx, job);
         return ExitCodes.Ok;
+    }
+
+    /// <summary>The report a succeeded job left behind (a rescan's counts, a drain's totals). Indented JSON
+    /// rather than a one-line summary: every kind reports a different shape, and the CLI has no business
+    /// pretending it knows which.</summary>
+    private static void WriteResult(CliContext ctx, JobModel job)
+    {
+        if (job.Result is not { } result || result.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+        {
+            return;
+        }
+
+        ctx.Env.Out.WriteLine("result");
+        Output.WriteJson(ctx.Env.Out, result);
     }
 
     /// <summary>The one-line progress summary: "-" until the job has checkpointed something.</summary>

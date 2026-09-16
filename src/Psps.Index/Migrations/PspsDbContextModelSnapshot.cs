@@ -147,6 +147,43 @@ namespace Psps.Index.Migrations
                     b.ToTable("blobs", (string)null);
                 });
 
+            modelBuilder.Entity("Psps.Core.Domain.IndexSnapshot", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("id");
+
+                    b.Property<long>("CreatedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("name");
+
+                    b.Property<string>("PartitionId")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("partition_id");
+
+                    b.Property<string>("ProviderRef")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("provider_ref");
+
+                    b.Property<long>("Size")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("size");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("PartitionId", "CreatedAt")
+                        .HasDatabaseName("ix_index_snapshots_partition_id_created_at");
+
+                    b.ToTable("index_snapshots", (string)null);
+                });
+
             modelBuilder.Entity("Psps.Core.Domain.Job", b =>
                 {
                     b.Property<string>("Id")
@@ -196,6 +233,10 @@ namespace Psps.Index.Migrations
                     b.Property<string>("ProgressJson")
                         .HasColumnType("TEXT")
                         .HasColumnName("progress_json");
+
+                    b.Property<string>("ResultJson")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("result_json");
 
                     b.Property<long?>("StartedAt")
                         .HasColumnType("INTEGER")
@@ -469,6 +510,42 @@ namespace Psps.Index.Migrations
                         .HasDatabaseName("ix_placement_rules_ordinal");
 
                     b.ToTable("placement_rules", (string)null);
+                });
+
+            modelBuilder.Entity("Psps.Core.Domain.RebalancePlan", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("id");
+
+                    b.Property<string>("AppliedJobId")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("applied_job_id");
+
+                    b.Property<long>("CreatedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("created_at");
+
+                    b.Property<long>("ExpiresAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("expires_at");
+
+                    b.Property<string>("Mode")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("mode");
+
+                    b.Property<string>("MovesJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("moves_json");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExpiresAt")
+                        .HasDatabaseName("ix_rebalance_plans_expires_at");
+
+                    b.ToTable("rebalance_plans", (string)null);
                 });
 
             modelBuilder.Entity("Psps.Core.Domain.Reservation", b =>
@@ -759,6 +836,15 @@ namespace Psps.Index.Migrations
                         .WithMany()
                         .HasForeignKey("PartitionId")
                         .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Psps.Core.Domain.IndexSnapshot", b =>
+                {
+                    b.HasOne("Psps.Core.Domain.Partition", null)
+                        .WithMany()
+                        .HasForeignKey("PartitionId")
+                        .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
 

@@ -31,6 +31,10 @@ public sealed class PspsDbContext(DbContextOptions<PspsDbContext> options) : DbC
 
     public DbSet<UploadPart> UploadParts => Set<UploadPart>();
 
+    public DbSet<RebalancePlan> RebalancePlans => Set<RebalancePlan>();
+
+    public DbSet<IndexSnapshot> IndexSnapshots => Set<IndexSnapshot>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         ArgumentNullException.ThrowIfNull(modelBuilder);

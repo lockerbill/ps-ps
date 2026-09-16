@@ -233,6 +233,13 @@ public static class PspsServer
         builder.Services.AddScoped<CurrentJob>();
         builder.Services.AddScoped<JobService>();
         builder.Services.AddSingleton<JobSignal>();
+
+        // The jobs.maxBytesPerSecond throttle is per PROCESS, not per job: two background transfers at once
+        // share one bucket rather than getting the configured rate each.
+        builder.Services.AddSingleton(sp => new TransferGovernor(
+            sp.GetRequiredService<IPspsSettings>(),
+            sp.GetRequiredService<IClock>(),
+            (wait, ct) => Task.Delay(wait, ct)));
         builder.Services.AddSingleton(sp => new JobDispatcher(
             () => new ServiceProviderJobScope(sp.GetRequiredService<IServiceScopeFactory>()),
             new ScopedJobRepository(sp.GetRequiredService<IServiceScopeFactory>()),

@@ -31,4 +31,39 @@ public interface IBlobRepository
     /// <summary>Every blob on a partition, regardless of its holder node's state (live, trashed, or missing),
     /// batched internally. Used by partition force-removal, which must reach blobs whose holder is not live.</summary>
     IAsyncEnumerable<Blob> StreamByPartitionAsync(string partitionId, CancellationToken ct);
+
+    /// <summary>The same walk, resumed: yields the partition's blobs in <c>id</c> order starting STRICTLY
+    /// after <paramref name="afterId"/> (null = from the beginning). A drain or a scrub checkpoints the last
+    /// id it finished and comes back here, so a resumed pass does not re-walk what it already did.</summary>
+    IAsyncEnumerable<Blob> StreamByPartitionAsync(string partitionId, string? afterId, CancellationToken ct);
+
+    /// <summary>Every blob in the index, across partitions, in <c>id</c> order and resumable the same way —
+    /// the whole-system sweep behind a rebalance plan and an unfiltered scrub.</summary>
+    IAsyncEnumerable<Blob> StreamAllAsync(string? afterId, CancellationToken ct);
+
+    /// <summary>Blobs whose <c>verify_status</c> is one of <paramref name="statuses"/>, in <c>id</c> order,
+    /// optionally one partition only. Keyset paging: the cursor is base64url of the last item's id
+    /// (<c>GET /v1/integrity/issues</c>).</summary>
+    Task<Page<Blob>> ListByVerifyStatusAsync(
+        IReadOnlyCollection<VerifyStatus> statuses,
+        string? partitionId,
+        string? cursor,
+        int limit,
+        CancellationToken ct);
+
+    /// <summary>How many blobs carry each <see cref="VerifyStatus"/>. Every status is present, zero included,
+    /// so <c>GET /v1/status</c> reports a complete integrity picture without the caller having to know which
+    /// statuses happened to be absent.</summary>
+    Task<IReadOnlyDictionary<VerifyStatus, int>> CountByVerifyStatusAsync(CancellationToken ct);
+
+    /// <summary>The sum of <c>size</c> over a partition's blobs — what a rebalance weighs partitions by, and
+    /// what a rescan compares the cached <c>used_bytes</c> against. Zero for a partition with no blobs.</summary>
+    Task<long> SumSizeByPartitionAsync(string partitionId, CancellationToken ct);
+
+    /// <summary>Rescan phase 2: every blob on <paramref name="partitionId"/> whose <c>last_verified_at</c> is
+    /// before <paramref name="seenBefore"/> (or null) is one the walk did not meet, so it becomes
+    /// <see cref="VerifyStatus.Missing"/> with <c>verify_detail = "not found by rescan"</c>. Returns how many
+    /// were flagged. One narrow UPDATE, never a read-modify-write: a rescan can touch every row on a
+    /// partition.</summary>
+    Task<int> MarkUnseenMissingAsync(string partitionId, DateTimeOffset seenBefore, CancellationToken ct);
 }

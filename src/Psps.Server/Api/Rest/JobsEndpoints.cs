@@ -66,7 +66,8 @@ public static class JobsEndpoints
 
     /// <summary>The FS §13 job row. <c>params</c> goes out as the raw JSON the enqueuer stored — job
     /// parameters are paths, ids and counts, never secrets — and <c>progress</c> stays null until the handler
-    /// takes its first checkpoint.</summary>
+    /// takes its first checkpoint. <c>result</c> is the same pass-through for what a succeeded handler
+    /// reported, and stays null for every job that has not succeeded.</summary>
     internal static JobJson ToJson(Job job)
     {
         ArgumentNullException.ThrowIfNull(job);
@@ -77,6 +78,7 @@ public static class JobsEndpoints
             job.Status,
             ReadProgress(job.ProgressJson),
             ReadElement(job.ParamsJson),
+            ReadOptionalElement(job.ResultJson),
             job.Error,
             job.CreatedAt,
             job.StartedAt,
@@ -107,6 +109,26 @@ public static class JobsEndpoints
     /// <summary>The stored <c>params_json</c> as a detached element. A row whose JSON is unreadable reports an
     /// empty object rather than a default <see cref="JsonElement"/>, which would throw on serialisation and
     /// turn one bad row into a 500 for the whole listing.</summary>
+    /// <summary><c>result_json</c> as an element, or null when the job never set one. An unreadable result
+    /// reports null rather than an empty object: unlike <c>params</c>, "no result" is a real, expected
+    /// state.</summary>
+    private static JsonElement? ReadOptionalElement(string? json)
+    {
+        if (string.IsNullOrEmpty(json))
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<JsonElement>(json);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
     private static JsonElement ReadElement(string json)
     {
         try

@@ -216,11 +216,38 @@ public sealed class JobDispatcher(
             // the job's own path locks do not refuse it (CurrentJob).
             scope.SetCurrentJob(job);
 
-            await handler.RunAsync(new JobContext(job, scopedJobs, clock), ct).ConfigureAwait(false);
+            var context = new JobContext(job, scopedJobs, clock);
+            await handler.RunAsync(context, ct).ConfigureAwait(false);
+
+            // Conditional, like the claim that started it: the handler has been writing progress and
+            // checkpoints to this row all along, so the terminal write touches only the three columns it
+            // owns — status, finished_at and the handler's result — and never stamps a stale in-memory
+            // snapshot over them.
+            var finishedAt = clock.UtcNow;
+            var resultJson = context.ResultJson;
+            var succeeded = await scopedJobs.TryTransitionAsync(
+                job.Id,
+                JobStatus.Running,
+                JobStatus.Succeeded,
+                j =>
+                {
+                    j.FinishedAt = finishedAt;
+                    j.ResultJson = resultJson;
+                },
+                CancellationToken.None).ConfigureAwait(false);
+
+            if (succeeded is null)
+            {
+                log.LogWarning(
+                    "Job {JobId} ({JobKind}) finished, but its row was no longer running; leaving it as it stands",
+                    job.Id,
+                    job.Kind);
+                return;
+            }
 
             job.Status = JobStatus.Succeeded;
-            job.FinishedAt = clock.UtcNow;
-            await scopedJobs.UpdateAsync(job, CancellationToken.None).ConfigureAwait(false);
+            job.FinishedAt = finishedAt;
+            job.ResultJson = resultJson;
             log.LogInformation("Job {JobId} ({JobKind}) succeeded", job.Id, job.Kind);
         }
         catch (OperationCanceledException ex)

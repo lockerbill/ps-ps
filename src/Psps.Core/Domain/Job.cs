@@ -19,6 +19,11 @@ public sealed class Job
 
     public string? Error { get; set; }
 
+    /// <summary>The report a succeeded handler left behind (<c>JobContext.SetResult</c>), serialised — a
+    /// rescan's counts, a drain's totals, a snapshot's name. Null until the job succeeds, and null forever for
+    /// a job that failed or was cancelled. Surfaced by the API as <c>result</c>.</summary>
+    public string? ResultJson { get; set; }
+
     /// <summary>JSON array: partitions the job performs I/O against; used for per-partition exclusivity.</summary>
     public required string PartitionIdsJson { get; set; }
 

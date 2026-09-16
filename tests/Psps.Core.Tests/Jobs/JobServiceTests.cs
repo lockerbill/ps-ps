@@ -271,7 +271,7 @@ public sealed class JobServiceTests
         var ct = TestContext.Current.CancellationToken;
 
         JobKinds.Singletons.Should().BeEquivalentTo(
-            [JobKinds.TrashPurge, JobKinds.UploadCleanup, JobKinds.Drain, JobKinds.Rebalance]);
+            [JobKinds.TrashPurge, JobKinds.UploadCleanup, JobKinds.Drain, JobKinds.Rebalance, JobKinds.Scrub, JobKinds.IndexSnapshot]);
 
         // A kind outside that set is never refused, however many are already queued.
         await harness.Jobs.EnqueueAsync(Request(JobKinds.FolderDelete), ct);

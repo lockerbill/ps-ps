@@ -153,6 +153,7 @@ public sealed partial class InMemoryIndex
         ProgressJson = job.ProgressJson,
         CheckpointJson = job.CheckpointJson,
         Error = job.Error,
+        ResultJson = job.ResultJson,
         PartitionIdsJson = job.PartitionIdsJson,
         LockedPrefixesJson = job.LockedPrefixesJson,
         CreatedAt = job.CreatedAt,

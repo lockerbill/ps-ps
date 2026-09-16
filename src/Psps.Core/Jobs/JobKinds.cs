@@ -19,8 +19,9 @@ public static class JobKinds
     public const string HealthCheck = "health-check";
 
     /// <summary>The kinds of which at most one may be queued or running at a time (FS §16 for
-    /// <see cref="Drain"/>/<see cref="Rebalance"/>; contracts.md "Jobs" adds the two housekeeping sweeps,
-    /// where a second concurrent run would only fight the first for the same rows).</summary>
+    /// <see cref="Drain"/>/<see cref="Rebalance"/>; contracts.md "Jobs" adds the housekeeping sweeps, where a
+    /// second concurrent run would only fight the first for the same rows — which is equally true of a second
+    /// <see cref="Scrub"/> over the same blobs or a second <see cref="IndexSnapshot"/> of the same index).</summary>
     public static IReadOnlySet<string> Singletons { get; } =
-        new HashSet<string>(StringComparer.Ordinal) { TrashPurge, UploadCleanup, Drain, Rebalance };
+        new HashSet<string>(StringComparer.Ordinal) { TrashPurge, UploadCleanup, Drain, Rebalance, Scrub, IndexSnapshot };
 }

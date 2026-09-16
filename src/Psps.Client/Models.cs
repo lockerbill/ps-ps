@@ -267,6 +267,7 @@ public sealed record JobModel(
     string Status,
     JobProgressModel? Progress,
     JsonElement Params,
+    JsonElement? Result,
     string? Error,
     DateTimeOffset CreatedAt,
     DateTimeOffset? StartedAt,

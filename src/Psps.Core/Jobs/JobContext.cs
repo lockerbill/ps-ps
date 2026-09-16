@@ -19,8 +19,19 @@ public sealed class JobContext(Job job, IJobRepository jobs, IClock clock)
     /// directly, so a test can drive a retention or expiry job to a fixed instant.</summary>
     public DateTimeOffset Now => clock.UtcNow;
 
+    /// <summary>What <see cref="SetResult{T}"/> serialised, or null when the handler set nothing. The
+    /// dispatcher writes it to <c>jobs.result_json</c> in the same conditional write that marks the job
+    /// succeeded, so a result is only ever published by a job that finished.</summary>
+    public string? ResultJson { get; private set; }
+
     /// <summary><c>params_json</c> as <typeparamref name="T"/>.</summary>
     public T? Params<T>() => Deserialize<T>(Job.ParamsJson);
+
+    /// <summary>The handler's REPORT — a rescan's counts, a drain's totals, a snapshot's name (DS §8.9).
+    /// Recorded when the handler RETURNS, so a handler may revise it as it goes and a handler that throws
+    /// publishes nothing. Same serializer settings as <c>params_json</c>, which is what keeps the two halves
+    /// of a job row readable the same way.</summary>
+    public void SetResult<T>(T result) => ResultJson = JsonSerializer.Serialize(result);
 
     /// <summary><c>checkpoint_json</c> as <typeparamref name="T"/>, or <c>default</c> for a job that has never
     /// checkpointed — i.e. "start from the beginning".</summary>

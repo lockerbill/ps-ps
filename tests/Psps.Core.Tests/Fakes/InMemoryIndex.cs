@@ -21,7 +21,8 @@ namespace Psps.Core.Tests.Fakes;
 /// the same way it would against real SQLite with <c>PRAGMA foreign_keys=ON</c>.</summary>
 public sealed partial class InMemoryIndex :
     INodeRepository, IBlobRepository, IPartitionRepository, IApiKeyRepository, ISettingsRepository, ISchemaMetaRepository,
-    IReservationRepository, IPlacementRuleRepository, IJobRepository, IUploadRepository, IUnitOfWork
+    IReservationRepository, IPlacementRuleRepository, IJobRepository, IUploadRepository, IRebalancePlanRepository,
+    IIndexSnapshotRepository, IUnitOfWork
 {
     private readonly Dictionary<string, Node> _nodes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Blob> _blobs = new(StringComparer.Ordinal);
@@ -378,6 +379,10 @@ public sealed partial class InMemoryIndex :
         {
             throw new InvalidOperationException($"FK violation: partition '{id}' still has reservations referencing it (reservations.partition_id -> partitions.id).");
         }
+
+        // index_snapshots.partition_id is the one partition FK that CASCADES (a snapshot row records a
+        // backup, not user data), so the fake takes those rows with the partition rather than refusing.
+        RemoveSnapshotsOfPartition(id);
 
         _partitions.Remove(id);
         _partitionCounters.Remove(id);

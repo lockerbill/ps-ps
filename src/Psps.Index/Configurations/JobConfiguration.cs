@@ -20,6 +20,7 @@ internal sealed class JobConfiguration : IEntityTypeConfiguration<Job>
         builder.Property(j => j.ProgressJson).HasColumnName("progress_json");
         builder.Property(j => j.CheckpointJson).HasColumnName("checkpoint_json");
         builder.Property(j => j.Error).HasColumnName("error");
+        builder.Property(j => j.ResultJson).HasColumnName("result_json");
         builder.Property(j => j.PartitionIdsJson).HasColumnName("partition_ids_json").IsRequired();
         builder.Property(j => j.LockedPrefixesJson).HasColumnName("locked_prefixes_json").IsRequired();
         builder.Property(j => j.CreatedAt).HasColumnName("created_at").HasConversion(Conversions.DateTimeOffsetToUnixMs);
