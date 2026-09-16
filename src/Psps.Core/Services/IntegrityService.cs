@@ -24,6 +24,13 @@ namespace Psps.Core.Services;
 /// hashes of DIFFERENT kinds are never compared for the same reason: an md5 and a quickxor over the same
 /// bytes are different strings, so comparing them would flag every blob on the partition.</para>
 ///
+/// <para><b>A weaker check never overrules a stronger finding.</b> That same <c>size only</c> pass leaves a
+/// blob already recorded as <c>hash-mismatch</c> exactly as it is (its <c>lastVerifiedAt</c> moves, its detail
+/// gains "(size only re-check)"). Remediation is manual (FS §8.2), so the finding has to survive until
+/// somebody acts on it; a weekly size-only sweep that reset it would erase the one thing worth seeing in
+/// <c>psps integrity list</c>. <c>missing</c> and <c>size-mismatch</c> ARE cleared, because existence and
+/// length are precisely what the pass verified.</para>
+///
 /// <para><b>A provider that cannot answer is not a verdict.</b> A stat or a read that fails for any reason
 /// other than "not found" leaves the blob <c>unverifiable</c> with the provider's own message, and the sweep
 /// moves on: an expired token or a five-minute outage must not be recorded as data loss.</para></summary>
@@ -44,6 +51,12 @@ public sealed class IntegrityService(
     /// <summary>Big enough that a scrub of a large file is a handful of reads, small enough that a hundred
     /// blobs in flight is not a hundred megabytes.</summary>
     private const int ReadBufferSize = 256 * 1024;
+
+    /// <summary>FS §8.2: what a pass that could confirm existence and length, and nothing about the content,
+    /// records instead of a bare <c>ok</c>.</summary>
+    private const string SizeOnly = "size only";
+
+    private const string SizeOnlyNote = "(size only re-check)";
 
     /// <summary>FS §8.2 <c>metadata</c>: ask the provider what it holds at the holder's location and compare
     /// existence, size, and the provider's own hash when both sides name the same algorithm.</summary>
@@ -96,7 +109,7 @@ public sealed class IntegrityService(
 
         if (!comparable)
         {
-            return await StampAsync(blob, VerifyStatus.Ok, "size only", partition, ct).ConfigureAwait(false);
+            return await StampSizeOnlyAsync(blob, partition, ct).ConfigureAwait(false);
         }
 
         return string.Equals(blob.ProviderHash, info.ProviderHash, StringComparison.OrdinalIgnoreCase)
@@ -309,17 +322,83 @@ public sealed class IntegrityService(
             },
             ct).ConfigureAwait(false);
 
-        if (status != VerifyStatus.Ok)
+        Report(blob, status, detail, partition);
+        return status;
+    }
+
+    /// <summary>The <c>size only</c> outcome: the object is there and the right length, and there was no
+    /// comparable provider hash to say anything about its CONTENT.
+    ///
+    /// <para>So it must never clear a <see cref="VerifyStatus.HashMismatch"/>. A weekly size-only sweep that
+    /// reset the one finding that matters would erase it from <c>psps integrity list</c> between an operator
+    /// noticing and acting on it, and FS §8.2 makes remediation manual — nothing else is going to remember.
+    /// Only a <c>full</c> pass, or a <c>metadata</c> pass with a comparable hash, has actually looked at the
+    /// content and may clear it.</para>
+    ///
+    /// <para><see cref="VerifyStatus.Missing"/> and <see cref="VerifyStatus.SizeMismatch"/> ARE cleared,
+    /// because existence and length are exactly what this check positively verified.</para></summary>
+    private async Task<VerifyStatus> StampSizeOnlyAsync(Blob blob, Partition partition, CancellationToken ct)
+    {
+        var now = clock.UtcNow;
+        var status = VerifyStatus.Ok;
+        string? detail = SizeOnly;
+
+        await uow.RunInTransactionAsync(
+            async innerCt =>
+            {
+                var current = await blobs.GetByIdAsync(blob.Id, innerCt).ConfigureAwait(false);
+                if (current is null)
+                {
+                    return;
+                }
+
+                if (current.VerifyStatus == VerifyStatus.HashMismatch)
+                {
+                    status = VerifyStatus.HashMismatch;
+                    detail = WithSizeOnlyNote(current.VerifyDetail);
+                }
+
+                current.LastVerifiedAt = now;
+                current.VerifyStatus = status;
+                current.VerifyDetail = detail;
+                await blobs.UpdateAsync(current, innerCt).ConfigureAwait(false);
+
+                blob.LastVerifiedAt = current.LastVerifiedAt;
+                blob.VerifyStatus = current.VerifyStatus;
+                blob.VerifyDetail = current.VerifyDetail;
+            },
+            ct).ConfigureAwait(false);
+
+        Report(blob, status, detail, partition);
+        return status;
+    }
+
+    /// <summary>Keeps the mismatch's own detail — which names the two hashes — and records that the latest
+    /// pass could only re-check the size. Idempotent: a sweep every week must not grow the note every
+    /// week.</summary>
+    private static string WithSizeOnlyNote(string? detail)
+    {
+        if (string.IsNullOrEmpty(detail))
         {
-            // Ids and a partition NAME only: a blob's paths are user data and have no business in a log line.
-            log.LogWarning(
-                "Blob {BlobId} on partition {PartitionName} verified {VerifyStatus}: {VerifyDetail}",
-                blob.Id,
-                partition.Name,
-                status,
-                detail);
+            return SizeOnlyNote;
         }
 
-        return status;
+        return detail.EndsWith(SizeOnlyNote, StringComparison.Ordinal) ? detail : $"{detail} {SizeOnlyNote}";
+    }
+
+    private void Report(Blob blob, VerifyStatus status, string? detail, Partition partition)
+    {
+        if (status == VerifyStatus.Ok)
+        {
+            return;
+        }
+
+        // Ids and a partition NAME only: a blob's paths are user data and have no business in a log line.
+        log.LogWarning(
+            "Blob {BlobId} on partition {PartitionName} verified {VerifyStatus}: {VerifyDetail}",
+            blob.Id,
+            partition.Name,
+            status,
+            detail);
     }
 }

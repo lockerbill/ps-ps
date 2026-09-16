@@ -120,10 +120,18 @@ public sealed class Scenario9ScrubTests : IAsyncLifetime
         (await IntegrityOfAsync(client, Vanished)).Should().Be("missing");
         (await IntegrityCountsAsync(client)).GetProperty("missing").GetInt32().Should().Be(1);
 
-        // The verdict is the latest verification, not a permanent mark: a metadata pass over LocalFs cannot
-        // see the flipped byte, so it reports what it DID check and the corrupted blob reads `ok` again. That
-        // is the whole reason FS §8.2 says `full` is the level that catches corruption on such a provider.
-        (await IntegrityOfAsync(client, Corrupted)).Should().Be("ok");
+        // ...and that cheap pass does NOT quietly undo the expensive one. It could only re-confirm existence
+        // and length, which says nothing about the bytes, so the corrupted file is still `hash-mismatch` and
+        // still on the issue list — remediation is manual (FS §8.2), so the finding has to outlive the sweep.
+        (await IntegrityOfAsync(client, Corrupted)).Should().Be("hash-mismatch");
+        var afterCheapSweep = await IntegrityCountsAsync(client);
+        afterCheapSweep.GetProperty("hashMismatch").GetInt32().Should().Be(1);
+        afterCheapSweep.GetProperty("missing").GetInt32().Should().Be(1);
+
+        var stillListed = (await IssuesAsync(client)).GetProperty("items").EnumerateArray().ToList();
+        stillListed.Should().HaveCount(2, "the corruption and the vanished object");
+        stillListed.Single(row => row.GetProperty("verifyStatus").GetString() == "hash-mismatch")
+            .GetProperty("verifyDetail").GetString().Should().EndWith("(size only re-check)");
 
         // 8. Through all three scrubs, not one byte at the provider was written, moved or removed.
         (await File.ReadAllBytesAsync(file, Ct)).Should().Equal(onDisk, "a scrub reports damage, it never repairs it");

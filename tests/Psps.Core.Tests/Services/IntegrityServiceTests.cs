@@ -162,6 +162,89 @@ public sealed class IntegrityServiceTests
         (await f.StoredAsync())!.VerifyDetail.Should().Contain("provider is down");
     }
 
+    /// <summary>A pass that could only confirm existence and length has said nothing about the CONTENT, so it
+    /// must not overrule a pass that did. Remediation is manual (FS §8.2): a weekly size-only sweep that reset
+    /// the verdict would erase the finding from <c>psps integrity list</c> before anyone acted on it.</summary>
+    [Fact]
+    public async Task A_size_only_check_never_clears_a_hash_mismatch()
+    {
+        using var harness = new ServiceTestHarness();
+        var f = await SeedAsync(harness);
+
+        // A full pass found the bytes wrong.
+        var corrupt = (byte[])f.Content.Clone();
+        corrupt[7] ^= 0xFF;
+        f.Adapter.OverwriteObjectBytes(ProviderPath.Parse("vol/a.bin"), corrupt);
+        (await f.FullAsync()).Should().Be(VerifyStatus.HashMismatch);
+        var found = (await f.StoredAsync())!;
+        var detail = found.VerifyDetail;
+        harness.Clock.Advance(TimeSpan.FromDays(7));
+
+        // A week later the cheap sweep comes round. The provider still has no hash of its own, and the object
+        // is still there at the right length — which says nothing at all about the bytes.
+        (await f.MetadataAsync()).Should().Be(VerifyStatus.HashMismatch);
+
+        var stored = await f.StoredAsync();
+        stored!.VerifyStatus.Should().Be(VerifyStatus.HashMismatch);
+        stored.LastVerifiedAt.Should().Be(harness.Clock.UtcNow, "the re-check still happened");
+        stored.VerifyDetail.Should().Be($"{detail} (size only re-check)");
+    }
+
+    [Fact]
+    public async Task Re_checking_a_hash_mismatch_size_only_twice_does_not_grow_the_detail()
+    {
+        using var harness = new ServiceTestHarness();
+        var f = await SeedAsync(harness);
+
+        var corrupt = (byte[])f.Content.Clone();
+        corrupt[7] ^= 0xFF;
+        f.Adapter.OverwriteObjectBytes(ProviderPath.Parse("vol/a.bin"), corrupt);
+        await f.FullAsync();
+
+        await f.MetadataAsync();
+        var once = (await f.StoredAsync())!.VerifyDetail;
+        await f.MetadataAsync();
+
+        (await f.StoredAsync())!.VerifyDetail.Should().Be(once, "a weekly sweep must not grow the note weekly");
+    }
+
+    /// <summary>The other half of the rule: a pass that DID look at the content may clear the finding.</summary>
+    [Fact]
+    public async Task A_comparable_provider_hash_that_agrees_clears_a_hash_mismatch()
+    {
+        using var harness = new ServiceTestHarness();
+        var f = await SeedAsync(harness);
+        await f.ClaimMd5Async();
+
+        f.Adapter.StatProviderHashOverride = "deadbeef";
+        (await f.MetadataAsync()).Should().Be(VerifyStatus.HashMismatch);
+
+        // The operator re-uploaded the file, so the provider now reports the hash the index expects.
+        f.Adapter.StatProviderHashOverride = null;
+
+        (await f.MetadataAsync()).Should().Be(VerifyStatus.Ok);
+
+        var stored = await f.StoredAsync();
+        stored!.VerifyStatus.Should().Be(VerifyStatus.Ok);
+        stored.VerifyDetail.Should().BeNull();
+    }
+
+    /// <summary>Existence and length are exactly what a size-only pass DOES verify, so those findings are its
+    /// to clear.</summary>
+    [Fact]
+    public async Task A_size_only_check_does_clear_a_missing_or_a_size_mismatch()
+    {
+        using var harness = new ServiceTestHarness();
+        var f = await SeedAsync(harness);
+
+        f.Adapter.StatSizeOverride = 99;
+        (await f.MetadataAsync()).Should().Be(VerifyStatus.SizeMismatch);
+
+        f.Adapter.StatSizeOverride = null;
+        (await f.MetadataAsync()).Should().Be(VerifyStatus.Ok);
+        (await f.StoredAsync())!.VerifyDetail.Should().Be("size only");
+    }
+
     [Fact]
     public async Task A_trashed_holder_is_stat_ed_in_its_trash_slot()
     {
