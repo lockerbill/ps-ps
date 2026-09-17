@@ -144,9 +144,10 @@ public sealed record IntegrityCounts(int Ok, int Missing, int SizeMismatch, int 
 public interface IIndexExporter { Task ExportAsync(string destinationFile, CancellationToken ct); }         // Core interface; Psps.Index.SqliteIndexExporter runs `VACUUM INTO` over IndexInitializer.OpenConnectionAsync
 public sealed record IndexSnapshotCheckpoint(string? Name, IReadOnlyList<string> DonePartitionIds);
 public sealed record IndexSnapshotResult(string Name, long Size, IReadOnlyList<string> PartitionIds, int Deleted);
-public sealed class IndexSnapshotService(IIndexExporter exporter, IPartitionRepository partitions, IAdapterRegistry adapters, IIndexSnapshotRepository snapshots, IPspsSettings settings, IClock clock, string dataDir, ILogger<IndexSnapshotService> log)
+public sealed class IndexSnapshotService(IIndexExporter exporter, IPartitionRepository partitions, IAdapterRegistry adapters, IIndexSnapshotRepository snapshots, JobService jobs, IPspsSettings settings, IClock clock, string dataDir, ILogger<IndexSnapshotService> log)   // JobService added as shipped (Task 6 ruling: mirrors IntegrityService.EnqueueScrubAsync)
 {
     public Task<IndexSnapshotResult> CreateAsync(JobContext ctx, CancellationToken ct);                      // export → gzip in <dataDir>/snapshots/ → PutAsync to IndexPaths.Snapshot(name) on each target → row → retention (delete oldest beyond settings.Index.SnapshotsToKeep per partition) → delete the local gzip
+    public Task<Job> EnqueueAsync(CancellationToken ct);                                                      // POST /v1/index/snapshot's entry point: JobKinds.IndexSnapshot, no partitions, no locks (singleton rule serialises snapshots)
     public Task<IReadOnlyList<IndexSnapshot>> ListAsync(CancellationToken ct);
     public static IReadOnlyList<Partition> Targets(IReadOnlyList<Partition> all);                             // tagged "index-backup" (any state but Disabled/Unreachable), else every Active one
 }
