@@ -199,6 +199,7 @@ public sealed class SchedulerServiceTests
                 return Task.CompletedTask;
             },
             new FakePspsSettings(),
+            new FakeSchedulerBaselineStore(),
             new CapturingLogger<SchedulerService>());
 
         await scheduler.RunOnceAsync(Start, ct);
@@ -276,6 +277,7 @@ public sealed class SchedulerServiceTests
                 return Task.CompletedTask;
             },
             settings,
+            new FakeSchedulerBaselineStore(),
             new CapturingLogger<SchedulerService>());
 
         await scheduler.RunOnceAsync(Start, ct);
@@ -339,7 +341,8 @@ public sealed class SchedulerServiceTests
         var settings = new FakePspsSettings();
         var jobs = new JobService(index, new FakeClock(), new JobSignal(), new CurrentJob());
         var log = new CapturingLogger<SchedulerService>();
-        var scheduler = new SchedulerService((request, ct) => jobs.EnqueueAsync(request, ct), settings, log);
+        var scheduler = new SchedulerService(
+            (request, ct) => jobs.EnqueueAsync(request, ct), settings, new FakeSchedulerBaselineStore(), log);
         return new Fixture(index, settings, jobs, log, scheduler);
     }
 

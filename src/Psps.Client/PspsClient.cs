@@ -806,6 +806,13 @@ public sealed class PspsClient(HttpClient http)
         return SendJsonAsync<JobModel>(HttpMethod.Post, $"v1/jobs/{Uri.EscapeDataString(id)}/cancel", null, ct);
     }
 
+    /// <summary>Puts a failed or cancelled job back in the queue, resuming from its checkpoint (FS §16).</summary>
+    public Task<JobModel> RequeueJobAsync(string id, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        return SendJsonAsync<JobModel>(HttpMethod.Post, $"v1/jobs/{Uri.EscapeDataString(id)}/requeue", null, ct);
+    }
+
     /// <summary>Polls until the job finishes and returns it; a <c>failed</c> or <c>cancelled</c> job throws
     /// <see cref="JobFailedException"/>, so a caller that only wants the happy path does not have to inspect
     /// the status itself.</summary>

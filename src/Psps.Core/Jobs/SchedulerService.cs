@@ -10,11 +10,14 @@ namespace Psps.Core.Jobs;
 /// <summary>The cron tick (DS §8.9). <see cref="RunOnceAsync"/> is called on every pass of the runner loop
 /// and enqueues the scheduled singleton jobs whose cron expression has fired since the previous pass.
 ///
-/// <para><b>No catch-up storm.</b> The last-tick baseline lives in memory only, and the FIRST call for an
-/// entry establishes it from that call's <c>now</c> rather than from a persisted timestamp. A process that
-/// has been down for a day therefore resumes at the next occurrence instead of enqueueing every one it missed —
-/// which is the right answer for housekeeping sweeps, where one run does all the work the skipped ones would
-/// have.</para>
+/// <para><b>No catch-up storm, but no missed sweep either.</b> The last-tick baseline is PERSISTED per entry
+/// (<see cref="ISchedulerBaselineStore"/>, <c>scheduler.lastTick.&lt;entry&gt;</c>), read once on the first
+/// tick an entry gets in this process and rewritten on every claim. A process that has been down across a
+/// boundary therefore runs that occurrence on its first tick back; a process that has been down across
+/// SEVERAL runs it exactly once, because claiming moves the baseline to <c>now</c> rather than to the
+/// boundary it claimed — which is the right answer for housekeeping sweeps, where one run does all the work
+/// the skipped ones would have. An entry with no stored baseline (a first start, a new entry, an unreadable
+/// row) takes it from the current tick and claims nothing.</para>
 ///
 /// <para><b>One at a time.</b> Every scheduled kind is a <see cref="JobKinds.Singletons"/> kind, so an
 /// occurrence that arrives while the previous run is still queued or running is dropped
@@ -32,6 +35,7 @@ namespace Psps.Core.Jobs;
 public sealed class SchedulerService(
     Func<EnqueueJob, CancellationToken, Task> enqueue,
     IPspsSettings settings,
+    ISchedulerBaselineStore baselines,
     ILogger<SchedulerService> log)
 {
     /// <summary>The scheduled ENTRIES and what each one enqueues (DS §8.9). An entry is not the same thing as
@@ -61,6 +65,11 @@ public sealed class SchedulerService(
 
     private readonly Dictionary<string, DateTimeOffset> _lastTick = new(StringComparer.Ordinal);
 
+    /// <summary>The entries whose stored baseline this process has already looked for. The store is read at
+    /// most once per entry per process: it is the RESTART that the persisted value exists for, and every
+    /// tick after the first has a more recent in-memory value anyway.</summary>
+    private readonly HashSet<string> _loaded = new(StringComparer.Ordinal);
+
     /// <summary>The <c>entry|expression</c> pairs already complained about, so a schedule that stays broken
     /// is one log line rather than one a second.</summary>
     private readonly HashSet<string> _warned = new(StringComparer.Ordinal);
@@ -81,27 +90,92 @@ public sealed class SchedulerService(
                 continue;
             }
 
+            await LoadBaselineAsync(entry, now, ct).ConfigureAwait(false);
+
             if (!TryClaim(entry, expression, now))
             {
                 continue;
             }
 
+            await PersistBaselineAsync(entry, now, ct).ConfigureAwait(false);
             await EnqueueAsync(entry, kind, readParams(options), ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Reads this entry's stored baseline, once per process. A stored value becomes the in-memory
+    /// baseline, so the first tick after a restart can see the boundary the downtime crossed; no stored value
+    /// means the baseline is established from <paramref name="now"/> and written out, so the NEXT restart
+    /// has one.
+    ///
+    /// <para>The store is I/O and stays outside the lock. Two ticks racing here both read, but only the one
+    /// that wins <see cref="_loaded"/> installs what it read — and the write that follows is idempotent.</para></summary>
+    private async Task LoadBaselineAsync(string entry, DateTimeOffset now, CancellationToken ct)
+    {
+        lock (_state)
+        {
+            if (_loaded.Contains(entry))
+            {
+                return;
+            }
+        }
+
+        DateTimeOffset? stored;
+        try
+        {
+            stored = await baselines.GetAsync(entry, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // An unreadable store must not stop the sweep: fall back to the in-memory baseline, which is
+            // what the scheduler had before the baseline was persisted at all.
+            log.LogWarning(ex, "Could not read the stored schedule baseline for {Entry}; using this tick as the baseline", entry);
+            stored = null;
+        }
+
+        bool fresh;
+        lock (_state)
+        {
+            if (!_loaded.Add(entry))
+            {
+                return;
+            }
+
+            _lastTick[entry] = stored ?? now;
+            fresh = stored is null;
+        }
+
+        if (fresh)
+        {
+            await PersistBaselineAsync(entry, now, ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task PersistBaselineAsync(string entry, DateTimeOffset now, CancellationToken ct)
+    {
+        try
+        {
+            await baselines.SetAsync(entry, now, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Losing one write costs one replayed (or skipped) occurrence after a restart, never correctness
+            // in this process — and never the runner loop.
+            log.LogWarning(ex, "Could not store the schedule baseline for {Entry}", entry);
         }
     }
 
     /// <summary>Claims this entry's occurrence at <paramref name="now"/>, or reports that there is nothing to
     /// claim. The whole read-compare-write is one critical section: two callers that both read the previous
     /// baseline would both decide the boundary had been crossed and both enqueue, which is exactly the
-    /// double-run the singleton rule exists to prevent. The FIRST call for an entry only establishes the
-    /// baseline (DS §8.9's no-catch-up rule) and claims nothing.</summary>
+    /// double-run the singleton rule exists to prevent. <see cref="LoadBaselineAsync"/> has already put a
+    /// baseline in place by the time this runs, so a missing one can only mean that load lost its race and
+    /// there is nothing to claim yet.</summary>
     private bool TryClaim(string entry, CronExpression expression, DateTimeOffset now)
     {
         lock (_state)
         {
             if (!_lastTick.TryGetValue(entry, out var lastTick))
             {
-                _lastTick[entry] = now;
                 return false;
             }
 

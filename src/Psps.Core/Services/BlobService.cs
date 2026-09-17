@@ -310,6 +310,7 @@ public sealed class BlobService(
         {
             var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
             await DeleteSidecarBestEffortAsync(adapter, node.Id).ConfigureAwait(false);
+            await DeleteEmptySlotBestEffortAsync(adapter, node.Id).ConfigureAwait(false);
         }
 
         await RefreshRefCountAsync(blob, ct).ConfigureAwait(false);
@@ -381,6 +382,26 @@ public sealed class BlobService(
         }
     }
 
+    /// <summary>Offers a now-empty trash slot for removal, so a purged entry leaves nothing behind in the
+    /// provider's own UI (FS §7, carried from the M7 close-out). This is a FOLDER removal, not an object
+    /// delete: the adapter takes it only when nothing is under the prefix, which is why it does not belong on
+    /// FS §7's list of paths that delete provider content. Best effort by contract — a leftover empty
+    /// directory is untidy, never a reason to fail a purge that has already committed.
+    ///
+    /// <para>Called after the object and the sidecar have gone, in that order, or the adapter would find the
+    /// slot occupied and leave it exactly where the old behaviour left it.</para></summary>
+    private async Task DeleteEmptySlotBestEffortAsync(IStorageAdapter adapter, string nodeId)
+    {
+        try
+        {
+            await adapter.DeleteFolderIfEmptyAsync(TrashPaths.Slot(nodeId), CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            log.LogWarning(ex, "Failed to remove the emptied trash slot of node {NodeId}", nodeId);
+        }
+    }
+
     private async Task DeleteLastReferenceAsync(Blob blob, Node node, CancellationToken ct)
     {
         var partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
@@ -397,6 +418,7 @@ public sealed class BlobService(
             if (node.TrashProviderRef is not null)
             {
                 await DeleteSidecarBestEffortAsync(adapter, node.Id).ConfigureAwait(false);
+                await DeleteEmptySlotBestEffortAsync(adapter, node.Id).ConfigureAwait(false);
             }
         }
 

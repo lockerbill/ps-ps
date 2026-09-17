@@ -346,9 +346,13 @@ internal sealed partial class S3Adapter : IStorageAdapter
         }
     }
 
+    /// <summary>Gives back everything this adapter built: the SDK client AND the Polly pipeline, whose
+    /// concurrency limiter is this partition's alone (carried from the M7 close-out — the pipeline used to be
+    /// built per adapter and never released).</summary>
     public ValueTask DisposeAsync()
     {
         _client.Dispose();
+        _pipeline.Dispose();
         return ValueTask.CompletedTask;
     }
 

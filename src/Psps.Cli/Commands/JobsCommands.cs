@@ -5,9 +5,9 @@ using Psps.Client;
 
 namespace Psps.Cli.Commands;
 
-/// <summary><c>psps jobs list|show|cancel|watch</c> (FS §16, §17). <c>watch</c> is the only one that does more
-/// than a single request: it polls until the job finishes, printing a progress line each time something
-/// changed, and exits non-zero when the job did not succeed.</summary>
+/// <summary><c>psps jobs list|show|cancel|requeue|watch</c> (FS §16, §17). <c>watch</c> is the only one that
+/// does more than a single request: it polls until the job finishes, printing a progress line each time
+/// something changed, and exits non-zero when the job did not succeed.</summary>
 public static class JobsCommands
 {
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(1);
@@ -16,10 +16,11 @@ public static class JobsCommands
     {
         ArgumentNullException.ThrowIfNull(ctx);
 
-        var root = new Command("jobs", "Inspect and cancel background jobs.");
+        var root = new Command("jobs", "Inspect, cancel and re-queue background jobs.");
         root.Subcommands.Add(BuildList(ctx));
         root.Subcommands.Add(BuildShow(ctx));
         root.Subcommands.Add(BuildCancel(ctx));
+        root.Subcommands.Add(BuildRequeue(ctx));
         root.Subcommands.Add(BuildWatch(ctx));
         return root;
     }
@@ -101,6 +102,32 @@ public static class JobsCommands
             ctx.Env.Out.WriteLine(job.Status == "cancelled"
                 ? $"{job.Id} cancelled"
                 : $"{job.Id} cancellation requested");
+            return ExitCodes.Ok;
+        });
+
+        return cmd;
+    }
+
+    private static Command BuildRequeue(CliContext ctx)
+    {
+        var cmd = new Command("requeue", "Re-queue a failed or cancelled job from its checkpoint (admin).");
+        var idArg = new Argument<string>("id");
+        cmd.Arguments.Add(idArg);
+
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var client = ctx.CreateClient(parseResult);
+            var job = await client.RequeueJobAsync(parseResult.GetValue(idArg)!, ct).ConfigureAwait(false);
+
+            if (ctx.IsJson(parseResult))
+            {
+                Output.WriteJson(ctx.Env.Out, job);
+                return ExitCodes.Ok;
+            }
+
+            // "re-queued", not "running": the runner picks it up on its next pass, and `jobs watch` is how
+            // the caller follows it from here.
+            ctx.Env.Out.WriteLine($"{job.Id} re-queued");
             return ExitCodes.Ok;
         });
 

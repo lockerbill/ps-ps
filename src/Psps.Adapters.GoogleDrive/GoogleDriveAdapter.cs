@@ -474,9 +474,14 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
         }
     }
 
+    /// <summary>Gives back everything this adapter built: the Drive client AND the Polly pipeline, whose
+    /// concurrency limiter is this partition's alone (carried from the M7 close-out — the pipeline used to be
+    /// built per adapter and never released). The SHARED token bucket is not touched: it belongs to
+    /// <see cref="GoogleDriveRateLimiters"/> and to every other partition on the same OAuth client.</summary>
     public ValueTask DisposeAsync()
     {
         _client.Dispose();
+        _pipeline.Dispose();
         return ValueTask.CompletedTask;
     }
 

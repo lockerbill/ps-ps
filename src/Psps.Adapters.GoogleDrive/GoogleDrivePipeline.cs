@@ -35,23 +35,30 @@ namespace Psps.Adapters.GoogleDrive;
 /// <para>Every exception leaving <see cref="ExecuteAsync"/> is a <see cref="StorageException"/>: Google SDK
 /// types are mapped by <see cref="GoogleDriveErrors"/>, and only the caller's own cancellation passes
 /// through as <see cref="OperationCanceledException"/>.</para></summary>
-internal sealed class GoogleDrivePipeline
+internal sealed class GoogleDrivePipeline : IDisposable
 {
+    private readonly ConcurrencyLimiter _limiter;
     private readonly ResiliencePipeline _inner;
     private readonly ResiliencePipeline _retry;
+    private bool _disposed;
 
     public GoogleDrivePipeline(GoogleDriveResilienceOptions options, GoogleDriveRateLimiter shared)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(shared);
 
+        // This partition's own limiter, constructed here rather than through `AddConcurrencyLimiter(options)`
+        // so the pipeline can give it back. The token bucket above it is NOT ours: it belongs to
+        // GoogleDriveRateLimiters and is shared by every partition on the same OAuth client.
+        _limiter = new ConcurrencyLimiter(new ConcurrencyLimiterOptions
+        {
+            PermitLimit = options.ConcurrencyLimit,
+            QueueLimit = options.QueueLimit,
+        });
+
         _inner = new ResiliencePipelineBuilder()
             .AddRateLimiter(shared.Limiter)
-            .AddConcurrencyLimiter(new ConcurrencyLimiterOptions
-            {
-                PermitLimit = options.ConcurrencyLimit,
-                QueueLimit = options.QueueLimit,
-            })
+            .AddRateLimiter(_limiter)
             .AddCircuitBreaker(new CircuitBreakerStrategyOptions
             {
                 ShouldHandle = args => ValueTask.FromResult(IsProviderFailure(args.Outcome.Exception, args.Context.CancellationToken)),
@@ -79,9 +86,28 @@ internal sealed class GoogleDrivePipeline
                 .Build();
     }
 
+    /// <summary>True once <see cref="Dispose"/> has run. The adapter that owns this pipeline is finished with
+    /// it at that point, and every call through it is refused.</summary>
+    public bool IsDisposed => _disposed;
+
+    /// <summary>Gives this partition's concurrency limiter back — and only that one: the shared token bucket
+    /// outlives every adapter on the client id and is the registry's to dispose. Idempotent, and the pipeline
+    /// refuses work afterwards rather than failing somewhere inside Polly.</summary>
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _limiter.Dispose();
+    }
+
     public async ValueTask<T> ExecuteAsync<T>(Func<CancellationToken, Task<T>> action, bool retry, string operation, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(action);
+        ObjectDisposedException.ThrowIf(_disposed, this);
 
         try
         {

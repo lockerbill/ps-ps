@@ -7,9 +7,9 @@ using Psps.Server.Hosting;
 
 namespace Psps.Server.Api.Rest;
 
-/// <summary><c>GET /v1/jobs</c>, <c>GET /v1/jobs/{id}</c> (ro) and <c>POST /v1/jobs/{id}/cancel</c> (admin) —
-/// FS §13, §16. Cancelling is an admin operation because it stops work someone else asked for; reading the
-/// queue is not.</summary>
+/// <summary><c>GET /v1/jobs</c>, <c>GET /v1/jobs/{id}</c> (ro), <c>POST /v1/jobs/{id}/cancel</c> and
+/// <c>POST /v1/jobs/{id}/requeue</c> (admin) — FS §13, §16. Cancelling stops work someone else asked for and
+/// re-queueing starts work again, so both are admin operations; reading the queue is not.</summary>
 public static class JobsEndpoints
 {
     private const int DefaultLimit = 100;
@@ -31,6 +31,7 @@ public static class JobsEndpoints
         group.MapGet("/", ListAsync).RequireAuthorization(ScopePolicies.ReadOnly).WithName("ListJobs");
         group.MapGet("/{id}", GetAsync).RequireAuthorization(ScopePolicies.ReadOnly).WithName("GetJob");
         group.MapPost("/{id}/cancel", CancelAsync).RequireAuthorization(ScopePolicies.Admin).WithName("CancelJob");
+        group.MapPost("/{id}/requeue", RequeueAsync).RequireAuthorization(ScopePolicies.Admin).WithName("RequeueJob");
 
         return app;
     }
@@ -63,6 +64,15 @@ public static class JobsEndpoints
 
     private static async Task<IResult> CancelAsync(string id, JobService jobs, CancellationToken ct) =>
         Results.Ok(ToJson(await jobs.CancelAsync(id, ct).ConfigureAwait(false)));
+
+    /// <summary><c>202 Accepted</c> with the job's own location, not <c>200</c>: a requeue hands work back to
+    /// the runner exactly like the enqueue that created the job, and the body is the queued row rather than a
+    /// finished result. Same shape as every other endpoint that starts a job (FS §13).</summary>
+    private static async Task<IResult> RequeueAsync(string id, JobService jobs, CancellationToken ct)
+    {
+        var job = await jobs.RequeueAsync(id, ct).ConfigureAwait(false);
+        return Results.Accepted($"/v1/jobs/{job.Id}", ToJson(job));
+    }
 
     /// <summary>The FS §13 job row. <c>params</c> goes out as the raw JSON the enqueuer stored — job
     /// parameters are paths, ids and counts, never secrets — and <c>progress</c> stays null until the handler

@@ -102,6 +102,63 @@ public sealed class JobService(IJobRepository jobs, IClock clock, JobSignal sign
         return job;
     }
 
+    /// <summary>Puts a <c>failed</c> or <c>cancelled</c> job back in the queue, FROM ITS CHECKPOINT (FS §16).
+    /// This is the operation FS §16 has always described as "the way to finish an unfinished folder job" and
+    /// had no endpoint for: <c>checkpoint_json</c> is deliberately kept, so the handler skips what it already
+    /// did, while <c>error</c>, <c>finished_at</c> and <c>cancel_requested</c> — the record of how the
+    /// previous attempt ended — are cleared. A job in any other state is a <see cref="ConflictException"/>:
+    /// a queued or running job needs no requeue, and a succeeded one would redo work it already reported.
+    ///
+    /// <para>The singleton rule is re-applied, because it is a property of the KIND and not of one request
+    /// (DS §8.9): re-queueing a failed scrub while another scrub is queued or running would put two of them
+    /// in the table, which is exactly what <see cref="EnqueueAsync"/> refuses.</para>
+    ///
+    /// <para>Like <see cref="CancelAsync"/>, the transition is CONDITIONAL. Nothing else moves a terminal row
+    /// today, but two requeues of the same id racing must produce one queued job and one conflict rather than
+    /// two dispatches of the same work.</para></summary>
+    public async Task<Job> RequeueAsync(string id, CancellationToken ct)
+    {
+        var job = await GetAsync(id, ct).ConfigureAwait(false);
+
+        if (!IsRequeueable(job.Status))
+        {
+            throw new ConflictException($"Job '{id}' is {job.Status}; only a failed or cancelled job can be re-queued.");
+        }
+
+        if (JobKinds.Singletons.Contains(job.Kind))
+        {
+            var active = await jobs.CountActiveByKindAsync(job.Kind, ct).ConfigureAwait(false);
+            if (active > 0)
+            {
+                throw new JobConflictException($"A '{job.Kind}' job is already queued or running.");
+            }
+        }
+
+        var requeued = await jobs.TryTransitionAsync(
+            id,
+            job.Status,
+            JobStatus.Queued,
+            j =>
+            {
+                j.Error = null;
+                j.FinishedAt = null;
+                j.CancelRequested = false;
+            },
+            ct).ConfigureAwait(false);
+
+        if (requeued is null)
+        {
+            throw new ConflictException($"Job '{id}' changed while it was being re-queued; read it again.");
+        }
+
+        signal.Raise();
+        return requeued;
+    }
+
+    private static bool IsRequeueable(string status) =>
+        string.Equals(status, JobStatus.Failed, StringComparison.Ordinal)
+        || string.Equals(status, JobStatus.Cancelled, StringComparison.Ordinal);
+
     /// <summary>The write-path guard (FS §3.3, contracts.md "Jobs"): a queued or running job's locked prefix
     /// blocks a write at or under it, AND a write to any of its ancestors — so while <c>/a/b</c> is locked,
     /// <c>rm -r /a</c> is refused too, because it would delete the very subtree the job is working in. The

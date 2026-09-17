@@ -247,6 +247,11 @@ public sealed class TrashEndpointsTests : IAsyncLifetime
         File.Exists(Path.Combine(slot, "a.txt")).Should().BeFalse();
         File.Exists(Path.Combine(slot, ".psps-meta.json")).Should().BeFalse();
         (await EntriesUnderAsync(client, "/vol/trash-purge-one/", ct)).Should().BeEmpty();
+
+        // And the slot itself goes with them (FS §7): an empty `.psps-trash/<nodeId>/` per file ever deleted
+        // is clutter in the provider's own UI, and removing an empty FOLDER is not an object delete.
+        Directory.Exists(slot).Should().BeFalse();
+        Directory.Exists(Path.Combine(ProviderRoot, ".psps-trash")).Should().BeTrue("only the slot is removed");
     }
 
     [Fact]

@@ -248,8 +248,9 @@ public static class PspsServer
             sp.GetRequiredService<IClock>(),
             sp.GetRequiredService<ILogger<JobDispatcher>>()));
 
-        // The cron tick keeps its last-tick baseline in memory, so it is a singleton; it reaches the scoped
-        // JobService through a scope-per-enqueue lambda, the same shape PartBufferService uses above.
+        // The cron tick is a singleton: it caches its last-tick baseline per entry for the life of the
+        // process and only reaches the settings table on the first tick after a start. Both the enqueue and
+        // the baseline store go through a scope per call, the same shape PartBufferService uses above.
         builder.Services.AddSingleton(sp => new SchedulerService(
             async (request, ct) =>
             {
@@ -257,6 +258,7 @@ public static class PspsServer
                 await scope.ServiceProvider.GetRequiredService<JobService>().EnqueueAsync(request, ct);
             },
             sp.GetRequiredService<IPspsSettings>(),
+            new ScopedSchedulerBaselineStore(sp.GetRequiredService<IServiceScopeFactory>()),
             sp.GetRequiredService<ILogger<SchedulerService>>()));
 
         builder.Services.AddScoped<IJobHandler, TrashPurgeJob>();

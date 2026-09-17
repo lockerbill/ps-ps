@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Xml;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Errors;
@@ -62,11 +63,50 @@ public static class TrashEndpoints
         return Results.Ok(new TrashListJson([.. page.Items.Select(TrashEntryJson.From)], page.NextCursor));
     }
 
-    private static async Task<IResult> RestoreAsync(string id, RestoreRequestJson? body, TrashService trash, CancellationToken ct)
+    /// <summary>The body is OPTIONAL (FS §7). Both its fields have defaults, so "put it back where it came
+    /// from" is a POST with no body and no content-type at all — what <c>curl -X POST</c> sends.
+    ///
+    /// <para>Which is why the body is read by hand rather than bound as a parameter. A bound JSON body makes
+    /// the route ADVERTISE <c>application/json</c>, and a request that declares no content type then never
+    /// matches this endpoint: it falls through to the S3 catch-all, which is mapped last precisely to take
+    /// everything no REST route claimed (DS §10.2), and the caller gets an S3 XML document about signature
+    /// algorithms instead of their file back. Reading it here leaves the route content-type-agnostic, and a
+    /// body that IS sent still means exactly what it says.</para></summary>
+    private static async Task<IResult> RestoreAsync(string id, HttpRequest request, TrashService trash, CancellationToken ct)
     {
+        var body = await ReadOptionalRestoreBodyAsync(request, ct).ConfigureAwait(false);
         var toPath = string.IsNullOrEmpty(body?.ToPath) ? (VirtualPath?)null : VirtualPath.Parse(body.ToPath);
         var info = await trash.RestoreAsync(new RestoreRequest(id, toPath, body?.Overwrite ?? false), ct).ConfigureAwait(false);
         return Results.Ok(NodeJson.From(info));
+    }
+
+    /// <summary>Null for "nothing was sent" — no body, or one whose only content is whitespace — and the
+    /// parsed document otherwise. A non-empty body that is not JSON is the caller's mistake and a 400
+    /// <c>Validation</c>, not a silently ignored request.</summary>
+    private static async Task<RestoreRequestJson?> ReadOptionalRestoreBodyAsync(HttpRequest request, CancellationToken ct)
+    {
+        if (request.ContentLength is 0)
+        {
+            return null;
+        }
+
+        if (!request.HasJsonContentType())
+        {
+            // A chunked request sends no Content-Length, so "no content type" is the only signal left that
+            // there is nothing to read; a labelled non-JSON body is a different matter.
+            return string.IsNullOrEmpty(request.ContentType)
+                ? null
+                : throw new ValidationException($"'{request.ContentType}' is not a JSON body.");
+        }
+
+        try
+        {
+            return await request.ReadFromJsonAsync<RestoreRequestJson>(ct).ConfigureAwait(false);
+        }
+        catch (JsonException)
+        {
+            throw new ValidationException("the request body is not valid JSON.");
+        }
     }
 
     private static async Task<IResult> DeleteAsync(string id, TrashService trash, CancellationToken ct)

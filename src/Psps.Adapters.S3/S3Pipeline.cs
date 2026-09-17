@@ -31,21 +31,28 @@ namespace Psps.Adapters.S3;
 /// <para>Every exception leaving <see cref="ExecuteAsync"/> is a <see cref="StorageException"/>: SDK types
 /// are mapped by <see cref="S3Errors"/>, and only the caller's own cancellation passes through as
 /// <see cref="OperationCanceledException"/>.</para></summary>
-internal sealed class S3Pipeline
+internal sealed class S3Pipeline : IDisposable
 {
+    private readonly ConcurrencyLimiter _limiter;
     private readonly ResiliencePipeline _limitAndBreak;
     private readonly ResiliencePipeline _retry;
+    private bool _disposed;
 
     public S3Pipeline(S3ResilienceOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
 
+        // Constructed here rather than through `AddConcurrencyLimiter(options)` so the pipeline OWNS it and
+        // can give it back: a limiter holds a timer and the queue of callers waiting on it, and one leaked
+        // per partition that was ever configured is a leak that grows with the deployment.
+        _limiter = new ConcurrencyLimiter(new ConcurrencyLimiterOptions
+        {
+            PermitLimit = options.ConcurrencyLimit,
+            QueueLimit = options.QueueLimit,
+        });
+
         _limitAndBreak = new ResiliencePipelineBuilder()
-            .AddConcurrencyLimiter(new ConcurrencyLimiterOptions
-            {
-                PermitLimit = options.ConcurrencyLimit,
-                QueueLimit = options.QueueLimit,
-            })
+            .AddRateLimiter(_limiter)
             .AddCircuitBreaker(new CircuitBreakerStrategyOptions
             {
                 ShouldHandle = args => ValueTask.FromResult(IsProviderFailure(args.Outcome.Exception, args.Context.CancellationToken)),
@@ -90,9 +97,28 @@ internal sealed class S3Pipeline
         && ex is not RateLimiterRejectedException
         && S3Errors.IsRetryable(ex);
 
+    /// <summary>True once <see cref="Dispose"/> has run. The adapter that owns this pipeline is finished with
+    /// it at that point, and every call through it is refused.</summary>
+    public bool IsDisposed => _disposed;
+
+    /// <summary>Gives the concurrency limiter back. Idempotent, and the pipeline refuses work afterwards:
+    /// calling through a disposed limiter would fail somewhere inside Polly with an exception the error
+    /// mapper has no sensible answer for, so the refusal is stated here instead.</summary>
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _limiter.Dispose();
+    }
+
     public async ValueTask<T> ExecuteAsync<T>(Func<CancellationToken, Task<T>> action, bool retry, string operation, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(action);
+        ObjectDisposedException.ThrowIf(_disposed, this);
 
         try
         {
