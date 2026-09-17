@@ -38,19 +38,26 @@ public sealed class JobContext(Job job, IJobRepository jobs, IClock clock)
     public T? Checkpoint<T>() => Job.CheckpointJson is null ? default : Deserialize<T>(Job.CheckpointJson);
 
     /// <summary>Records resume state and progress in ONE row write, so a crash can never leave a job claiming
-    /// progress it cannot resume from.</summary>
+    /// progress it cannot resume from.
+    ///
+    /// <para>A NARROW write of the two columns a handler owns, never the whole row: <c>cancel_requested</c>
+    /// is set from another scope while the handler works, and writing this snapshot back would clear it. The
+    /// pre-checkpoint <see cref="IsCancelRequestedAsync"/> poll handlers take is still worth having — it
+    /// stops the work early — but it cannot close the window on its own, and this is what makes the window
+    /// harmless.</para></summary>
     public Task CheckpointAsync<T>(T state, JobProgress progress, CancellationToken ct)
     {
         Job.CheckpointJson = JsonSerializer.Serialize(state);
         Job.ProgressJson = JsonSerializer.Serialize(progress);
-        return jobs.UpdateAsync(Job, ct);
+        return jobs.UpdateProgressAsync(Job.Id, Job.ProgressJson, Job.CheckpointJson, ct);
     }
 
-    /// <summary>Progress only — for a job whose resume point has not moved (a long single item, say).</summary>
+    /// <summary>Progress only — for a job whose resume point has not moved (a long single item, say). The
+    /// resume state goes out unchanged, so this is the same narrow write.</summary>
     public Task ProgressAsync(JobProgress progress, CancellationToken ct)
     {
         Job.ProgressJson = JsonSerializer.Serialize(progress);
-        return jobs.UpdateAsync(Job, ct);
+        return jobs.UpdateProgressAsync(Job.Id, Job.ProgressJson, Job.CheckpointJson, ct);
     }
 
     /// <summary>Re-reads the row: cancellation is a flag another request set, not something the in-memory copy

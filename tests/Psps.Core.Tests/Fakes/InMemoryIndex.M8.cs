@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
+using Psps.Core.Jobs;
 
 namespace Psps.Core.Tests.Fakes;
 
@@ -44,10 +45,16 @@ public sealed partial class InMemoryIndex
         return Task.CompletedTask;
     }
 
+    /// <summary>Both halves of the real sweep: an unapplied plan goes when it expires, and an APPLIED one
+    /// goes once its job is terminal and the plan is older than <see cref="RebalancePlan.AppliedRetention"/>.
+    /// A plan whose job is still queued or running is never touched — the job re-reads it on every move.</summary>
     Task<int> IRebalancePlanRepository.DeleteExpiredAsync(DateTimeOffset now, CancellationToken ct)
     {
+        var appliedCutoff = now - RebalancePlan.AppliedRetention;
         var expired = _rebalancePlans.Values
-            .Where(p => p.ExpiresAt <= now && p.AppliedJobId is null)
+            .Where(p => p.AppliedJobId is null
+                ? p.ExpiresAt <= now
+                : p.CreatedAt <= appliedCutoff && IsTerminalJob(p.AppliedJobId))
             .Select(p => p.Id)
             .ToList();
         foreach (var id in expired)
@@ -57,6 +64,9 @@ public sealed partial class InMemoryIndex
 
         return Task.FromResult(expired.Count);
     }
+
+    private bool IsTerminalJob(string jobId) =>
+        _jobs.TryGetValue(jobId, out var job) && JobStatus.IsTerminal(job.Status);
 
     private static RebalancePlan CopyOf(RebalancePlan plan) => new()
     {

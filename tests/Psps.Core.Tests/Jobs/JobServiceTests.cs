@@ -369,6 +369,9 @@ public sealed class JobServiceTests
 
         public Task UpdateAsync(Job job, CancellationToken ct) => inner.UpdateAsync(job, ct);
 
+        public Task UpdateProgressAsync(string id, string? progressJson, string? checkpointJson, CancellationToken ct) =>
+            inner.UpdateProgressAsync(id, progressJson, checkpointJson, ct);
+
         public Task<Page<Job>> ListAsync(string? status, string? kind, string? cursor, int limit, CancellationToken ct) =>
             inner.ListAsync(status, kind, cursor, limit, ct);
 

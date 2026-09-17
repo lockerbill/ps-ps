@@ -26,6 +26,19 @@ internal sealed class JobRepository(PspsDbContext db, IUnitOfWork uow) : IJobRep
         await db.SaveChangesMappingUniqueViolationAsync(ct).ConfigureAwait(false);
     }
 
+    /// <summary>One <c>UPDATE jobs SET progress_json = …, checkpoint_json = … WHERE id = …</c>. It goes
+    /// round the change tracker on purpose: the whole point is that the columns the handler does not own —
+    /// <c>cancel_requested</c> above all — keep whatever another scope has written to them.</summary>
+    public async Task UpdateProgressAsync(string id, string? progressJson, string? checkpointJson, CancellationToken ct) =>
+        await db.Jobs
+            .Where(j => j.Id == id)
+            .ExecuteUpdateAsync(
+                set => set
+                    .SetProperty(j => j.ProgressJson, progressJson)
+                    .SetProperty(j => j.CheckpointJson, checkpointJson),
+                ct)
+            .ConfigureAwait(false);
+
     public async Task<IReadOnlyList<Job>> ListActiveAsync(CancellationToken ct) =>
         await db.Jobs.AsNoTracking()
             .Where(j => j.Status == ActiveQueued || j.Status == ActiveRunning)

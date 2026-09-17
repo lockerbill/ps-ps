@@ -113,6 +113,29 @@ public sealed class RebalanceServiceTests
         harness.Index.RebalancePlans.Should().NotContainKey(stale.Id!);
     }
 
+    /// <summary>The other half of the sweep. An applied plan survives its expiry because the job is still
+    /// reading it, which on its own would leave one row per rebalance in the table for ever; once the job is
+    /// terminal and the plan is older than <see cref="RebalancePlan.AppliedRetention"/>, the next planning
+    /// pass takes it.</summary>
+    [Fact]
+    public async Task Planning_drops_applied_plans_whose_job_finished_over_the_retention_ago()
+    {
+        using var harness = NewHarness();
+        await SeedUnevenAsync(harness);
+        var applied = await harness.Rebalance.PlanAsync(RebalanceModes.Even, dryRun: false, Ct);
+        var job = await harness.Rebalance.ApplyAsync(applied.Id!, Ct);
+
+        // Past the retention, but the job is still queued: the plan is what it will read when it runs.
+        harness.Clock.Advance(RebalancePlan.AppliedRetention + TimeSpan.FromMinutes(1));
+        await harness.Rebalance.PlanAsync(RebalanceModes.Even, dryRun: true, Ct);
+        harness.Index.RebalancePlans.Should().ContainKey(applied.Id!);
+
+        await harness.RunJobToCompletionAsync(job.Id, Ct);
+        await harness.Rebalance.PlanAsync(RebalanceModes.Even, dryRun: true, Ct);
+
+        harness.Index.RebalancePlans.Should().NotContainKey(applied.Id!);
+    }
+
     [Fact]
     public async Task Applying_a_plan_enqueues_one_rebalance_job_over_the_partitions_it_touches()
     {

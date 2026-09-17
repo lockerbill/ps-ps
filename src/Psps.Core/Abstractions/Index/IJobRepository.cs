@@ -10,6 +10,17 @@ public interface IJobRepository
 
     Task UpdateAsync(Job job, CancellationToken ct);
 
+    /// <summary>The two columns a HANDLER owns, and nothing else (DS §8.9): <c>progress_json</c> and
+    /// <c>checkpoint_json</c>, written straight onto the row rather than through the handler's in-memory
+    /// snapshot of it.
+    ///
+    /// <para>A whole-row <see cref="UpdateAsync"/> from a handler is a lost update waiting to happen: the row
+    /// also carries <c>cancel_requested</c>, which <see cref="Psps.Core.Jobs.JobService.CancelAsync"/> sets
+    /// from another scope while the handler is working, and writing the snapshot back would stamp it to false
+    /// again. Handlers still poll the flag just before checkpointing — that is cheap and catches the common
+    /// case early — but only this narrow write makes a cancel landing INSIDE that window safe.</para></summary>
+    Task UpdateProgressAsync(string id, string? progressJson, string? checkpointJson, CancellationToken ct);
+
     /// <summary>Newest first, ordered by <c>created_at</c> then <c>id</c> descending. Cursor is
     /// base64url(id) of the last item on the previous page.</summary>
     Task<Page<Job>> ListAsync(string? status, string? kind, string? cursor, int limit, CancellationToken ct);

@@ -265,6 +265,11 @@ public sealed class S3ResilienceTests
         const int Callers = 6;
 
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Set by the delegate that takes the LAST permit, so the assertion below runs at a moment the
+        // pipeline itself defined. Waiting on `started` instead would be a race: a caller increments it
+        // before it has raised the peak, so the peak could still read 1 when the wait returns.
+        var limitInFlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var inFlight = 0;
         var peak = 0;
         var started = 0;
@@ -281,7 +286,9 @@ public sealed class S3ResilienceTests
             .Select(_ => Task.Run(() => adapter.StatAsync(Path, CancellationToken.None)))
             .ToArray();
 
-        await PollAsync(() => Volatile.Read(ref started) >= Limit, "two callers reach the provider");
+        // Nothing releases the gate yet, so no permit can come back: the count can only ever go up from here,
+        // and it is exactly `Limit` unless the limiter let someone else through.
+        await limitInFlight.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
         Volatile.Read(ref peak).Should().Be(Limit, "the limiter admits no more than its permit count");
 
         gate.SetResult();
@@ -296,6 +303,11 @@ public sealed class S3ResilienceTests
             Interlocked.Increment(ref started);
             var current = Interlocked.Increment(ref inFlight);
             RaisePeak(ref peak, current);
+            if (current >= Limit)
+            {
+                limitInFlight.TrySetResult();
+            }
+
             try
             {
                 await gate.Task.ConfigureAwait(false);
@@ -556,21 +568,5 @@ public sealed class S3ResilienceTests
         }
 
         throw new TimeoutException("The circuit never closed again.");
-    }
-
-    private static async Task PollAsync(Func<bool> condition, string what)
-    {
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
-        while (DateTime.UtcNow < deadline)
-        {
-            if (condition())
-            {
-                return;
-            }
-
-            await Task.Delay(5).ConfigureAwait(false);
-        }
-
-        throw new TimeoutException($"Timed out waiting for {what}.");
     }
 }

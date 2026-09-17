@@ -15,6 +15,9 @@ internal sealed class ScopedJobRepository(IServiceScopeFactory scopeFactory) : I
 
     public Task UpdateAsync(Job job, CancellationToken ct) => InScopeAsync(repo => repo.UpdateAsync(job, ct));
 
+    public Task UpdateProgressAsync(string id, string? progressJson, string? checkpointJson, CancellationToken ct) =>
+        InScopeAsync(repo => repo.UpdateProgressAsync(id, progressJson, checkpointJson, ct));
+
     public Task<Page<Job>> ListAsync(string? status, string? kind, string? cursor, int limit, CancellationToken ct) =>
         InScopeAsync(repo => repo.ListAsync(status, kind, cursor, limit, ct));
 

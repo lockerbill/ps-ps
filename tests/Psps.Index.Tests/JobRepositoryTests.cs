@@ -73,6 +73,34 @@ public sealed class JobRepositoryTests(SqliteFixture fixture) : IClassFixture<Sq
         fetched.CancelRequested.Should().BeTrue();
     }
 
+    /// <summary>The handler's own write (DS §8.9). It must reach the row without carrying the handler's
+    /// stale snapshot of everything else with it — above all <c>cancel_requested</c>, which another scope
+    /// sets while the handler is working.</summary>
+    [Fact]
+    public async Task UpdateProgressAsync_writes_only_progress_and_checkpoint()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+
+        var job = NewJob("drain", "running", DateTimeOffset.UtcNow);
+        job.ProgressJson = "{\"done\":1}";
+        job.CheckpointJson = "{\"cursor\":\"a\"}";
+        await repo.AddAsync(job, CancellationToken.None);
+
+        // Someone cancels while the handler is between items.
+        job.CancelRequested = true;
+        await repo.UpdateAsync(job, CancellationToken.None);
+
+        // The handler checkpoints from the snapshot it has held since it started, which still says false.
+        await repo.UpdateProgressAsync(job.Id, "{\"done\":2}", "{\"cursor\":\"b\"}", CancellationToken.None);
+
+        var fetched = await repo.GetByIdAsync(job.Id, CancellationToken.None);
+        fetched!.ProgressJson.Should().Be("{\"done\":2}");
+        fetched.CheckpointJson.Should().Be("{\"cursor\":\"b\"}");
+        fetched.CancelRequested.Should().BeTrue();
+        fetched.Status.Should().Be("running");
+    }
+
     [Fact]
     public async Task GetByIdAsync_returns_null_for_a_missing_id()
     {

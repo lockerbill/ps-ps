@@ -9,6 +9,13 @@ namespace Psps.Core.Domain;
 /// round of moves.</para></summary>
 public sealed class RebalancePlan
 {
+    /// <summary>How long an APPLIED plan is kept after its job has finished (DS §8.6). The expiry sweep
+    /// deliberately never touches an applied plan — the job re-reads it on every move, and a rebalance
+    /// resumed after a crash can easily outlive the hour — so without a second rule the table would grow one
+    /// row per rebalance for ever. A week is long enough for an operator to look back at what a sweep moved
+    /// and short enough that the table stays a working set rather than a history.</summary>
+    public static readonly TimeSpan AppliedRetention = TimeSpan.FromDays(7);
+
     public required string Id { get; set; }
 
     /// <summary>"rules" | "even".</summary>

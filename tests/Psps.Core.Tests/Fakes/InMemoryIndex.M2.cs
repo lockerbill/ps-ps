@@ -144,6 +144,20 @@ public sealed partial class InMemoryIndex
         return Task.CompletedTask;
     }
 
+    /// <summary>The narrow `UPDATE … SET progress_json, checkpoint_json` the real repository runs: it touches
+    /// the STORED row's two columns and leaves every other one — <c>cancel_requested</c> above all — exactly
+    /// as whatever else wrote it last.</summary>
+    Task IJobRepository.UpdateProgressAsync(string id, string? progressJson, string? checkpointJson, CancellationToken ct)
+    {
+        if (_jobs.TryGetValue(id, out var stored))
+        {
+            stored.ProgressJson = progressJson;
+            stored.CheckpointJson = checkpointJson;
+        }
+
+        return Task.CompletedTask;
+    }
+
     internal static Job CopyOf(Job job) => new()
     {
         Id = job.Id,
