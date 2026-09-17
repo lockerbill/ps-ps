@@ -193,6 +193,8 @@ public sealed partial class InMemoryIndex
     {
         var unseen = _blobs.Values
             .Where(b => string.Equals(b.PartitionId, partitionId, StringComparison.Ordinal))
+            // Created after the walk began = never in its reach, whatever last_verified_at says.
+            .Where(b => b.CreatedAt < seenBefore)
             .Where(b => b.LastVerifiedAt is null || b.LastVerifiedAt < seenBefore)
             .ToList();
 

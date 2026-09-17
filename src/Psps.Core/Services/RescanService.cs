@@ -487,10 +487,14 @@ public sealed class RescanService(
     {
         // Collected before anything is written: the walk of a partition's blobs and the updates to their
         // nodes share one connection, and a write inside an open stream is not worth the risk.
+        //
+        // The set has to be EXACTLY the one MarkUnseenMissingAsync flagged, `created_at` clause included: a
+        // blob committed by an upload that ran alongside this rescan was never in the walk's reach, and
+        // hiding a file somebody uploaded a second ago is the worst thing this option could do.
         var unseen = new List<string>();
         await foreach (var blob in blobs.StreamByPartitionAsync(partition.Id, ct).ConfigureAwait(false))
         {
-            if (blob.LastVerifiedAt is not { } verified || verified < startedAt)
+            if (blob.CreatedAt < startedAt && (blob.LastVerifiedAt is not { } verified || verified < startedAt))
             {
                 unseen.Add(blob.Id);
             }

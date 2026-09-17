@@ -60,7 +60,7 @@ public interface IBlobRepository { … existing …;
     Task<Page<Blob>> ListByVerifyStatusAsync(IReadOnlyCollection<VerifyStatus> statuses, string? partitionId, string? cursor, int limit, CancellationToken ct);  // cursor = base64url(Id)
     Task<IReadOnlyDictionary<VerifyStatus, int>> CountByVerifyStatusAsync(CancellationToken ct);
     Task<long> SumSizeByPartitionAsync(string partitionId, CancellationToken ct);
-    Task<int> MarkUnseenMissingAsync(string partitionId, DateTimeOffset seenBefore, CancellationToken ct);   // rescan phase 2: blobs on the partition with last_verified_at < seenBefore (or null) → verify_status = Missing; returns the count
+    Task<int> MarkUnseenMissingAsync(string partitionId, DateTimeOffset seenBefore, CancellationToken ct);   // rescan phase 2: blobs on the partition with created_at < seenBefore AND (last_verified_at < seenBefore or null) → verify_status = Missing; returns the count. The created_at clause is load-bearing: a rescan holds no path locks, so an upload that commits mid-walk has a null last_verified_at and was never in the walk's reach — flagging it would hide a just-uploaded file under adoptMissingAsDeleted and let the next rescan import its object a second time.
 }
 // Psps.Core.Jobs
 public sealed class JobContext { … existing …; public void SetResult<T>(T result); }                         // serialised into job.ResultJson by the dispatcher when the handler returns

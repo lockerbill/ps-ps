@@ -225,12 +225,23 @@ public sealed class BlobRepositoryM8Tests(SqliteFixture fixture) : IClassFixture
         await nodes.AddAsync(holder, ct);
 
         var seen = NewBlob("b_mu_seen", mine.Id, holder.Id);
+        seen.CreatedAt = Now.AddHours(-1);
         seen.LastVerifiedAt = Now.AddMinutes(1);
         var stale = NewBlob("b_mu_stale", mine.Id, holder.Id);
+        stale.CreatedAt = Now.AddHours(-1);
         stale.LastVerifiedAt = Now.AddMinutes(-1);
         var never = NewBlob("b_mu_never", mine.Id, holder.Id);
+        never.CreatedAt = Now.AddHours(-1);
+
+        // Committed by an upload that ran alongside the rescan: the walk's listing was taken before it
+        // existed, so it was never going to be seen — and it is not missing.
+        var fresh = NewBlob("b_mu_fresh", mine.Id, holder.Id);
+        fresh.CreatedAt = Now.AddMinutes(1);
+
         var elsewhere = NewBlob("b_mu_elsewhere", other.Id, holder.Id);
-        foreach (var blob in new[] { seen, stale, never, elsewhere })
+        elsewhere.CreatedAt = Now.AddHours(-1);
+
+        foreach (var blob in new[] { seen, stale, never, fresh, elsewhere })
         {
             await blobs.AddAsync(blob, ct);
         }
@@ -242,6 +253,8 @@ public sealed class BlobRepositoryM8Tests(SqliteFixture fixture) : IClassFixture
         (await blobs.GetByIdAsync(stale.Id, ct))!.VerifyDetail.Should().Be("not found by rescan");
         (await blobs.GetByIdAsync(never.Id, ct))!.VerifyStatus.Should().Be(VerifyStatus.Missing);
         (await blobs.GetByIdAsync(seen.Id, ct))!.VerifyStatus.Should().Be(VerifyStatus.Ok);
+        (await blobs.GetByIdAsync(fresh.Id, ct))!.VerifyStatus.Should().Be(
+            VerifyStatus.Ok, "a blob created after the cutoff was never in the walk's reach");
         (await blobs.GetByIdAsync(elsewhere.Id, ct))!.VerifyStatus.Should().Be(VerifyStatus.Ok);
     }
 

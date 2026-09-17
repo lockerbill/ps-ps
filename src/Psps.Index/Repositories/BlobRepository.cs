@@ -189,8 +189,15 @@ internal sealed class BlobRepository(PspsDbContext db) : IBlobRepository
     public async Task<int> MarkUnseenMissingAsync(string partitionId, DateTimeOffset seenBefore, CancellationToken ct)
     {
         var cutoff = seenBefore;
+
+        // `created_at < cutoff` is not a nicety: a rescan takes no path locks, so uploads commit alongside it
+        // by design, and a blob created after the walk's listing was taken was never in its reach. Without
+        // this clause every such blob (whose last_verified_at is null) would be stamped missing, hidden by
+        // adoptMissingAsDeleted, and then re-imported as a duplicate by the next rescan.
         return await db.Blobs
-            .Where(b => b.PartitionId == partitionId && (b.LastVerifiedAt == null || b.LastVerifiedAt < cutoff))
+            .Where(b => b.PartitionId == partitionId
+                && b.CreatedAt < cutoff
+                && (b.LastVerifiedAt == null || b.LastVerifiedAt < cutoff))
             .ExecuteUpdateAsync(
                 setters => setters
                     .SetProperty(b => b.VerifyStatus, VerifyStatus.Missing)

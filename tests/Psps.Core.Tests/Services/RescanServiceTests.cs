@@ -219,6 +219,43 @@ public sealed class RescanServiceTests
         blobs.Items.Should().HaveCount(1, "the damage is still what an operator has to see");
     }
 
+    [Fact]
+    public async Task A_blob_committed_after_the_walk_began_is_never_flagged_missing()
+    {
+        using var harness = NewHarness();
+        var (partition, adapter) = Seed(harness);
+
+        // A rescan takes no path locks (FS §11), so uploads run alongside it BY DESIGN. This is one that
+        // committed after the walk's listing was taken: its rows exist, its object was never in the walk's
+        // reach, and it is not missing — it is newer than the question.
+        var data = Bytes("committed mid-rescan");
+        var node = await SeedLiveFileAsync(
+            harness, partition, "/vol/fresh.bin", data, createdAt: harness.Clock.UtcNow + TimeSpan.FromMinutes(1));
+
+        var report = await RunAsync(harness, partition, adoptMissingAsDeleted: true);
+
+        report.Missing.Should().Be(0);
+
+        var blob = await ((IBlobRepository)harness.Index).GetByIdAsync(node.BlobId!, Ct);
+        blob!.VerifyStatus.Should().Be(VerifyStatus.Ok);
+
+        var live = await ((INodeRepository)harness.Index).GetLiveByPathAsync(VirtualPath.Parse("/vol/fresh.bin"), Ct);
+        live.Should().NotBeNull("adopting missing objects must not hide a file that was just uploaded");
+        live!.State.Should().Be(NodeState.Live);
+
+        // And the next rescan, which does meet the object, matches it rather than importing a second copy.
+        await PutAsync(adapter, "vol/fresh.bin", data);
+        harness.Clock.Advance(TimeSpan.FromMinutes(5));
+
+        var second = await RunAsync(harness, partition);
+
+        second.Imported.Should().Be(0);
+        second.Matched.Should().Be(1);
+        second.Missing.Should().Be(0);
+        (await ((INodeRepository)harness.Index).ListByBlobAsync(node.BlobId!, Ct)).Should().ContainSingle();
+        (await ((IPartitionRepository)harness.Index).CountBlobsAsync(partition.Id, Ct)).Should().Be(1);
+    }
+
     // ── conflict ────────────────────────────────────────────────────────────────────────────────────
 
     [Fact]
@@ -524,11 +561,12 @@ public sealed class RescanServiceTests
 
     /// <summary>A live file the index knows about, written straight into the index: what "the path is
     /// already taken" looks like from the rescan's side.</summary>
-    private static async Task<Node> SeedLiveFileAsync(ServiceTestHarness harness, Partition partition, string path, byte[] data)
+    private static async Task<Node> SeedLiveFileAsync(
+        ServiceTestHarness harness, Partition partition, string path, byte[] data, DateTimeOffset? createdAt = null)
     {
         var virtualPath = VirtualPath.Parse(path);
         var parent = await harness.Namespace.EnsureFolderAsync(virtualPath.Parent, Ct);
-        var now = harness.Clock.UtcNow;
+        var now = createdAt ?? harness.Clock.UtcNow;
 
         var node = new Node
         {
@@ -546,7 +584,9 @@ public sealed class RescanServiceTests
             IsCanonical = true,
         };
 
-        await AddFileAsync(harness, node, NewBlob(harness, partition, node.Id, data, virtualPath.ToProviderPath().Value));
+        var blob = NewBlob(harness, partition, node.Id, data, virtualPath.ToProviderPath().Value);
+        blob.CreatedAt = now;
+        await AddFileAsync(harness, node, blob);
         return node;
     }
 

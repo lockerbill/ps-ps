@@ -60,10 +60,16 @@ public interface IBlobRepository
     /// what a rescan compares the cached <c>used_bytes</c> against. Zero for a partition with no blobs.</summary>
     Task<long> SumSizeByPartitionAsync(string partitionId, CancellationToken ct);
 
-    /// <summary>Rescan phase 2: every blob on <paramref name="partitionId"/> whose <c>last_verified_at</c> is
-    /// before <paramref name="seenBefore"/> (or null) is one the walk did not meet, so it becomes
-    /// <see cref="VerifyStatus.Missing"/> with <c>verify_detail = "not found by rescan"</c>. Returns how many
-    /// were flagged. One narrow UPDATE, never a read-modify-write: a rescan can touch every row on a
-    /// partition.</summary>
+    /// <summary>Rescan phase 2: every blob on <paramref name="partitionId"/> that was CREATED before
+    /// <paramref name="seenBefore"/> and whose <c>last_verified_at</c> is before it (or null) is one the walk
+    /// did not meet, so it becomes <see cref="VerifyStatus.Missing"/> with
+    /// <c>verify_detail = "not found by rescan"</c>. Returns how many were flagged. One narrow UPDATE, never
+    /// a read-modify-write: a rescan can touch every row on a partition.
+    ///
+    /// <para>The <c>created_at</c> half of that condition is what makes the sweep safe to run against a live
+    /// system. A rescan holds no path locks, so uploads commit while it walks; a blob committed after the
+    /// walk's listing was taken has a null <c>last_verified_at</c> and was never in the walk's reach, and
+    /// flagging it would hide a just-uploaded file (with <c>adoptMissingAsDeleted</c>) and let the next
+    /// rescan import its object a second time.</para></summary>
     Task<int> MarkUnseenMissingAsync(string partitionId, DateTimeOffset seenBefore, CancellationToken ct);
 }

@@ -3,6 +3,7 @@ using System.Globalization;
 using System.IO.Compression;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Psps.Client;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Paths;
 
@@ -151,9 +152,21 @@ public static class IndexCommands
             Description = "Hide files whose objects have vanished, instead of only flagging them.",
         };
 
-    /// <summary>One rescan per partition, in list order, each waited for before the next one starts. A
-    /// partition whose rescan failed is reported and the sweep carries on — the other accounts are still
-    /// worth reconciling — and the command exits non-zero at the end.</summary>
+    /// <summary>FS §11's list, as data so both the text and the <c>--json</c> form of <c>rebuild</c> carry
+    /// it: what a walk of the providers brings back, and what only the index ever held.</summary>
+    private static readonly string[] Recovered =
+        ["canonical files", "non-empty folders", "trash entries (from their sidecars)"];
+
+    private static readonly string[] NotRecovered =
+        ["empty folders", "dedup references", "share links", "API keys", "rules"];
+
+    /// <summary>One rescan per partition, in list order, each waited for before the next one starts.
+    ///
+    /// <para>A partition the sweep cannot finish is reported and STEPPED OVER, whether the server refused to
+    /// start the job at all (a <c>409</c> because a folder move holds that partition's paths) or the job
+    /// itself failed. The other accounts are still worth reconciling, and a sweep that abandoned them over
+    /// one busy partition would be the opposite of what <c>psps index rescan</c> is for. The command exits
+    /// non-zero at the end if any partition was left out.</para></summary>
     private static async Task<int> RescanEveryPartitionAsync(
         CliContext ctx,
         ParseResult parseResult,
@@ -170,8 +183,18 @@ public static class IndexCommands
 
         foreach (var partition in partitions)
         {
-            var job = await client.RescanPartitionAsync(partition.Id, adoptMissingAsDeleted, ct).ConfigureAwait(false);
-            var terminal = await client.WatchJobAsync(job.Id, PollInterval, null, ct).ConfigureAwait(false);
+            JobModel terminal;
+            try
+            {
+                var job = await client.RescanPartitionAsync(partition.Id, adoptMissingAsDeleted, ct).ConfigureAwait(false);
+                terminal = await client.WatchJobAsync(job.Id, PollInterval, null, ct).ConfigureAwait(false);
+            }
+            catch (PspsApiException ex)
+            {
+                exit = ExitCodes.Generic;
+                ctx.Env.Err.WriteLine($"error: {partition.Name}: {ex.Code}: {ex.Message}");
+                continue;
+            }
 
             if (terminal.Status != "succeeded")
             {
@@ -194,15 +217,19 @@ public static class IndexCommands
 
         if (json)
         {
-            Output.WriteJson(ctx.Env.Out, reports);
+            // A rebuild's caveats are part of its ANSWER, not decoration on the text form: a script that
+            // drives a rebuild has exactly the same need to know what is not coming back.
+            Output.WriteJson(
+                ctx.Env.Out,
+                rebuild ? new { partitions = reports, recovered = Recovered, notRecovered = NotRecovered } : (object)reports);
+
             return exit;
         }
 
         if (rebuild)
         {
-            // FS §11's list, verbatim in substance: what the providers hold, and what only the index ever did.
-            ctx.Env.Out.WriteLine("recovered: canonical files, non-empty folders, trash entries (from their sidecars)");
-            ctx.Env.Out.WriteLine("not recovered: empty folders, dedup references, share links, API keys, rules");
+            ctx.Env.Out.WriteLine("recovered: " + string.Join(", ", Recovered));
+            ctx.Env.Out.WriteLine("not recovered: " + string.Join(", ", NotRecovered));
         }
 
         return exit;

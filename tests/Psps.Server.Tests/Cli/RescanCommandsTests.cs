@@ -1,6 +1,11 @@
 using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
 using FluentAssertions;
+using Psps.Adapters.Contract.Fakes;
 using Psps.Cli;
+using Psps.Core.Jobs;
+using Psps.Server.Api.Json;
 using Psps.Server.Tests.Support;
 
 namespace Psps.Server.Tests.Cli;
@@ -14,6 +19,8 @@ namespace Psps.Server.Tests.Cli;
 /// links are coming.</para></summary>
 public sealed class RescanCommandsTests : IAsyncLifetime
 {
+    private const string Slow = "cli-slow-1";
+
     private PspsFactory _factory = null!;
     private CliRunner _cli = null!;
 
@@ -21,11 +28,15 @@ public sealed class RescanCommandsTests : IAsyncLifetime
 
     public async ValueTask InitializeAsync()
     {
-        _factory = await PspsFactory.CreateAsync();
+        _factory = await PspsFactory.CreateAsync(options => options.RegisterFaultyLocalFs = true);
         _cli = new CliRunner(_factory);
     }
 
-    public async ValueTask DisposeAsync() => await _factory.DisposeAsync();
+    public async ValueTask DisposeAsync()
+    {
+        FaultyAdapterControl.Reset(Slow);
+        await _factory.DisposeAsync();
+    }
 
     [Fact]
     public async Task Partition_rescan_waits_for_the_job_and_prints_what_it_found()
@@ -92,6 +103,84 @@ public sealed class RescanCommandsTests : IAsyncLifetime
         run.Exit.Should().Be(ExitCodes.Ok, run.Err);
         run.Out.Should().Contain("local-1: imported 1, missing 0, mismatched 0, conflicts 0, stale temporaries 0, trash rebuilt 0");
         run.Out.Should().Contain("not recovered: empty folders, dedup references, share links, API keys, rules");
+    }
+
+    [Fact]
+    public async Task Index_rescan_keeps_sweeping_past_a_partition_the_server_refuses()
+    {
+        using var client = _factory.CreateClient();
+
+        // Partition order is creation order, so the one that will refuse sits BETWEEN two that will not:
+        // a sweep that gave up on the refusal would never reach the third.
+        await _factory.AddPartitionAsync(Slow, "localfs-faulty");
+        using (var disable = await client.PatchAsJsonAsync("/v1/partitions/local-1", new { state = "disabled" }, PspsJsonOptions.Web, Ct))
+        {
+            disable.IsSuccessStatusCode.Should().BeTrue();
+        }
+
+        for (var i = 0; i < 2; i++)
+        {
+            using var put = await client.PutContentAsync($"/work/f{i}.bin", TestData.RandomBytes(512, seed: 8140 + i), ct: Ct);
+            put.StatusCode.Should().Be(HttpStatusCode.Created);
+        }
+
+        using (var enable = await client.PatchAsJsonAsync("/v1/partitions/local-1", new { state = "active" }, PspsJsonOptions.Web, Ct))
+        {
+            enable.IsSuccessStatusCode.Should().BeTrue();
+        }
+
+        await _factory.AddLocalFsPartitionAsync("local-3");
+
+        // A folder move holding locks on the slow partition: its rescan is a 409 (FS §11).
+        FaultyAdapterControl.For(Slow).Latency = TimeSpan.FromSeconds(1);
+        using var move = await client.PostAsJsonAsync("/v1/files/move", new { from = "/work", to = "/moved" }, PspsJsonOptions.Web, Ct);
+        var moveJob = await JobsHttp.AcceptedJobIdAsync(move, JobKinds.FolderMove, Ct);
+
+        var run = await _cli.RunAsync(Ct, "index", "rescan");
+
+        run.Exit.Should().Be(ExitCodes.Generic, "one partition could not be rescanned");
+        run.Err.Should().Contain(Slow);
+        run.Out.Should().Contain("local-1: imported").And.Contain("local-3: imported");
+
+        FaultyAdapterControl.For(Slow).Latency = TimeSpan.Zero;
+        await JobsHttp.WaitForTerminalAsync(client, moveJob, Ct);
+    }
+
+    [Fact]
+    public async Task Index_rescan_as_json_reports_one_object_per_partition()
+    {
+        Drop("vol/one.bin", 8150);
+
+        var run = await _cli.RunAsync(Ct, "--json", "index", "rescan");
+
+        run.Exit.Should().Be(ExitCodes.Ok, run.Err);
+
+        var reported = JsonDocument.Parse(run.Out).RootElement;
+        reported.ValueKind.Should().Be(JsonValueKind.Array);
+
+        var only = reported.EnumerateArray().Should().ContainSingle().Subject;
+        only.GetProperty("partition").GetString().Should().Be("local-1");
+        only.GetProperty("result").GetProperty("imported").GetInt64().Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Index_rebuild_as_json_carries_the_caveats_too()
+    {
+        Drop("vol/one.bin", 8160);
+
+        var run = await _cli.RunAsync(Ct, "--json", "index", "rebuild");
+
+        run.Exit.Should().Be(ExitCodes.Ok, run.Err);
+
+        var reported = JsonDocument.Parse(run.Out).RootElement;
+        reported.GetProperty("partitions").EnumerateArray().Should().ContainSingle()
+            .Which.GetProperty("result").GetProperty("imported").GetInt64().Should().Be(1);
+
+        var notRecovered = reported.GetProperty("notRecovered").EnumerateArray()
+            .Select(item => item.GetString())
+            .ToList();
+        notRecovered.Should().Contain(["empty folders", "dedup references", "share links", "API keys", "rules"]);
+        reported.GetProperty("recovered").EnumerateArray().Should().NotBeEmpty();
     }
 
     private void Drop(string relativePath, int seed)
