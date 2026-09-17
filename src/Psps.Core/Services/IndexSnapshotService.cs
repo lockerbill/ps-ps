@@ -158,11 +158,20 @@ public sealed class IndexSnapshotService(
 
         foreach (var partition in targets)
         {
+            // The host's shutdown token, which leaves the job `running` to be resumed after the restart —
+            // not the same thing as the cancel flag below (DS §8.9, IJobHandler).
             ct.ThrowIfCancellationRequested();
 
             if (done.Contains(partition.Id, StringComparer.Ordinal))
             {
                 continue;
+            }
+
+            // Between items, so a cancel that arrived while the PREVIOUS partition failed (and therefore
+            // wrote no checkpoint to read it) is still noticed before another copy goes up.
+            if (await ctx.IsCancelRequestedAsync(ct).ConfigureAwait(false))
+            {
+                throw new OperationCanceledException($"index snapshot cancelled after {written.Count} partition(s)");
             }
 
             try
@@ -185,6 +194,13 @@ public sealed class IndexSnapshotService(
                 written.Add(partition.Id);
                 done.Add(partition.Id);
 
+                // Read BEFORE the checkpoint, for the reason DrainJob spells out: a checkpoint writes the
+                // whole job row, so a cancel_requested that landed during this upload would be stamped back
+                // to false by it and the request lost. Reading it here puts it on the row the write below is
+                // about to save, which is what makes a cancel mid-upload take effect at the end of THIS
+                // partition instead of never.
+                var cancelled = await ctx.IsCancelRequestedAsync(ct).ConfigureAwait(false);
+
                 // Checkpointed before retention, so a crash during the sweep resumes without re-uploading
                 // what is already there.
                 await ctx.CheckpointAsync(
@@ -193,6 +209,13 @@ public sealed class IndexSnapshotService(
                     ct).ConfigureAwait(false);
 
                 deleted += await ApplyRetentionAsync(adapter, partition, ct).ConfigureAwait(false);
+
+                // This partition is finished — object, row, checkpoint and retention — so the job stops on a
+                // whole item, never half of one.
+                if (cancelled)
+                {
+                    throw new OperationCanceledException($"index snapshot cancelled after {written.Count} partition(s)");
+                }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

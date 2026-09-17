@@ -92,6 +92,15 @@ public sealed class IndexRestoreCommandTests : IAsyncLifetime
         return buffer.ToArray();
     }
 
+    /// <summary>A partition directory with no <c>.psps-index/</c> in it at all.</summary>
+    private string EmptyPartitionDir()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "psps-tests", "empty-partition-" + Ulid.NewString());
+        Directory.CreateDirectory(directory);
+        _scratch.Add(directory);
+        return directory;
+    }
+
     private static CliRunner NoServer() => new((_, _) => new HttpClient());
 
     [Fact]
@@ -132,6 +141,31 @@ public sealed class IndexRestoreCommandTests : IAsyncLifetime
         run.Exit.Should().Be(ExitCodes.Ok, run.Err);
         run.Out.Should().Contain(_newest).And.Contain(OldName);
         File.Exists(Path.Combine(dataDir, "psps.db")).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task List_against_an_account_with_no_snapshots_is_not_an_error()
+    {
+        var dataDir = NewDataDir();
+
+        // An account nobody has ever snapshotted to: `--list` is a question, and "there are none" is a
+        // perfectly good answer to it. Only a restore that has nothing to install is a failure.
+        var run = await NoServer().RunAsync(
+            Ct, "index", "restore", "--from", "localfs", "--path", EmptyPartitionDir(), "--data-dir", dataDir, "--list");
+
+        run.Exit.Should().Be(ExitCodes.Ok, run.Err);
+        run.Out.Should().NotContain("psps-index-");
+        File.Exists(Path.Combine(dataDir, "psps.db")).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task A_restore_from_an_account_with_no_snapshots_is_a_not_found()
+    {
+        var run = await NoServer().RunAsync(
+            Ct, "index", "restore", "--from", "localfs", "--path", EmptyPartitionDir(), "--data-dir", NewDataDir());
+
+        run.Exit.Should().Be(ExitCodes.NotFound);
+        run.Err.Should().Contain("no index snapshots");
     }
 
     [Fact]

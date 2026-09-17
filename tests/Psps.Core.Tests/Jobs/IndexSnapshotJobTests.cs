@@ -88,6 +88,63 @@ public sealed class IndexSnapshotJobTests
     }
 
     [Fact]
+    public async Task A_cancel_already_requested_stops_the_snapshot_before_it_writes_anything()
+    {
+        var harness = NewHarness();
+        var backup = harness.AddPartition("backup", provider: AProvider, tags: [IndexSnapshotService.BackupTag]);
+
+        var enqueued = await EnqueueAsync(harness);
+        enqueued.CancelRequested = true;
+        await ((IJobRepository)harness.Index).UpdateAsync(enqueued, Ct);
+
+        var job = await harness.RunJobToCompletionAsync(enqueued.Id, Ct);
+
+        job.Status.Should().Be(JobStatus.Cancelled);
+        harness.AdapterFor(backup).Objects.Should().BeEmpty("the flag is read at the first partition boundary");
+    }
+
+    [Fact]
+    public async Task A_cancel_that_lands_mid_upload_stops_the_snapshot_between_partitions()
+    {
+        var harness = NewHarness();
+        var first = harness.AddPartition("backup-1", provider: AProvider, tags: [IndexSnapshotService.BackupTag]);
+        var second = harness.AddPartition("backup-2", provider: BProvider, tags: [IndexSnapshotService.BackupTag]);
+
+        var enqueued = await EnqueueAsync(harness);
+
+        // The cancel lands WHILE the first partition is being written — the case a poll at the top of the
+        // loop alone would lose, because the checkpoint that follows writes the whole job row and would
+        // stamp `cancel_requested` back to false.
+        harness.AdapterFor(first).ThrowOn = (operation, _) =>
+        {
+            if (operation == "put")
+            {
+                RequestCancel(harness, enqueued.Id);
+            }
+
+            return null;
+        };
+
+        var job = await harness.RunJobToCompletionAsync(enqueued.Id, Ct);
+
+        job.Status.Should().Be(JobStatus.Cancelled);
+        harness.AdapterFor(first).Objects.Keys.Should()
+            .Contain(k => k.StartsWith(IndexPaths.Prefix, StringComparison.Ordinal), "the partition that was mid-upload keeps its copy");
+        harness.AdapterFor(second).Objects.Should().BeEmpty("nothing is written after the cancel");
+    }
+
+    /// <summary>Sets <c>cancel_requested</c> the way <c>POST /v1/jobs/{id}/cancel</c> does — through the
+    /// repository, on a row read fresh — from inside an adapter callback, which is synchronous. The index
+    /// here is in memory, so blocking on it cannot deadlock.</summary>
+    private static void RequestCancel(ServiceTestHarness harness, string jobId)
+    {
+        var jobs = (IJobRepository)harness.Index;
+        var row = jobs.GetByIdAsync(jobId, CancellationToken.None).GetAwaiter().GetResult()!;
+        row.CancelRequested = true;
+        jobs.UpdateAsync(row, CancellationToken.None).GetAwaiter().GetResult();
+    }
+
+    [Fact]
     public async Task The_job_declares_no_partitions_so_it_never_waits_on_other_work()
     {
         var harness = NewHarness();

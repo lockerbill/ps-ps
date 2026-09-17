@@ -165,17 +165,18 @@ public static class IndexCommands
                 .ConfigureAwait(false);
 
             var found = await FindSnapshotsAsync(adapter, ct).ConfigureAwait(false);
-            if (found.Count == 0)
-            {
-                ctx.Env.Err.WriteLine($"error: no index snapshots under '{IndexPaths.Prefix}/' on that account.");
-                return ExitCodes.NotFound;
-            }
 
+            // `--list` is a question, and "there are none" answers it: an empty account is reported on
+            // stdout and exits 0. It is only a restore with nothing to INSTALL that has failed.
             if (parseResult.GetValue(listOpt))
             {
                 if (json)
                 {
                     Output.WriteJson(ctx.Env.Out, found.Select(o => o.Path.Name).ToList());
+                }
+                else if (found.Count == 0)
+                {
+                    ctx.Env.Out.WriteLine($"no index snapshots under '{IndexPaths.Prefix}/' on that account");
                 }
                 else
                 {
@@ -186,6 +187,12 @@ public static class IndexCommands
                 }
 
                 return ExitCodes.Ok;
+            }
+
+            if (found.Count == 0)
+            {
+                ctx.Env.Err.WriteLine($"error: no index snapshots under '{IndexPaths.Prefix}/' on that account.");
+                return ExitCodes.NotFound;
             }
 
             ObjectInfo chosen;
