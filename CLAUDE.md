@@ -43,6 +43,8 @@ PSPS_LIVE_GDRIVE_CONFIG='{...}' dotnet test tests/Psps.Server.Tests -- --filter-
 # Both skip cleanly when the variable is unset, which is why Live needs no CI exclusion. Never commit credentials.
 dotnet run --project src/Psps.Cli -- serve --data-dir ./.data --listen http://localhost:8080
 dotnet run --project src/Psps.Cli -- --server http://localhost:8080 --key psps_... status
+dotnet run --project src/Psps.Cli -- index restore --from localfs --path /srv/backup --data-dir ./.data   # no server needed; --list first to see what is there
+PSPS_RESTORE_FROM=/tmp/psps-index-20260916T030000Z.db.gz dotnet run --project src/Psps.Cli -- serve --data-dir ./.data   # same thing, server-side; refuses if ./.data already holds an index
 docker compose -f deploy/docker-compose.yml --profile dev up      # server + caddy + minio + seeded localfs partitions
 ```
 

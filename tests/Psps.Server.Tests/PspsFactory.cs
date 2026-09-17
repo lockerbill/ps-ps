@@ -15,6 +15,7 @@ using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Core.Ids;
 using Psps.Core.Security;
+using Psps.Index;
 using Psps.Server.Api.Json;
 using Psps.Server.Hosting;
 
@@ -71,7 +72,7 @@ public sealed class PspsFactory : IAsyncDisposable
         var options = new PspsFactoryOptions();
         configure?.Invoke(options);
 
-        var dataDir = Path.Combine(Path.GetTempPath(), "psps-tests", Ulid.NewString());
+        var dataDir = options.DataDir ?? Path.Combine(Path.GetTempPath(), "psps-tests", Ulid.NewString());
         Directory.CreateDirectory(dataDir);
 
         var (adminToken, _, _) = ApiKeyFormat.Create();
@@ -96,6 +97,17 @@ public sealed class PspsFactory : IAsyncDisposable
         await StopAppAsync().ConfigureAwait(false);
         await StartAsync().ConfigureAwait(false);
     }
+
+    /// <summary>Stops the host and leaves everything else — <see cref="DataDir"/> and
+    /// <see cref="PartitionsRoot"/> both — where it is. What a restore test needs and
+    /// <see cref="DisposeAsync"/> cannot give it: the server has to be gone, and its PROVIDERS have to
+    /// survive, because they are where the snapshot is.</summary>
+    public Task StopAsync() => StopAppAsync();
+
+    /// <summary>Deletes <see cref="DataDir"/> and nothing else — losing the index the way a restore test
+    /// needs it lost, with the provider directories under <see cref="PartitionsRoot"/> untouched. Call
+    /// <see cref="StopAsync"/> first.</summary>
+    public Task DeleteDataDirAsync() => DeleteDataDirWithRetriesAsync();
 
     /// <summary>A new <see cref="HttpClient"/> pointed at this server. <paramref name="token"/> null (default)
     /// authenticates as <see cref="AdminToken"/>; an empty string sends no <c>Authorization</c> header at all
@@ -142,6 +154,11 @@ public sealed class PspsFactory : IAsyncDisposable
         return _options.UseKestrel ? new HttpClientHandler() : _app.GetTestServer().CreateHandler();
     }
 
+    /// <summary>Where this factory puts the directories backing its LocalFs partitions. Deliberately OUTSIDE
+    /// <see cref="DataDir"/>: a restore test deletes the data directory to simulate losing the server, and the
+    /// providers' files are exactly what must survive that.</summary>
+    public string PartitionsRoot { get; } = Path.Combine(Path.GetTempPath(), "psps-tests", "partitions-" + Ulid.NewString());
+
     /// <summary>The LocalFs partition's <c>config.path</c> directory (i.e. <c>&lt;PartitionDir&gt;/ps-ps/...</c>
     /// is the provider-side mirror of the virtual tree — FS §5.2, CLAUDE.md "files are stored as-is").</summary>
     public string PartitionDir(string name) =>
@@ -152,16 +169,20 @@ public sealed class PspsFactory : IAsyncDisposable
     /// <summary>Creates a LocalFs partition backed by a fresh temp directory under <see cref="DataDir"/>, via
     /// <c>POST /v1/partitions</c> as admin. Returns the created <c>PartitionJson</c> as a raw
     /// <see cref="JsonElement"/> (contracts.md "REST shapes").</summary>
-    public Task<JsonElement> AddLocalFsPartitionAsync(string name, long? capacityBytes = null) =>
-        AddPartitionAsync(name, "localfs", capacityBytes);
+    public Task<JsonElement> AddLocalFsPartitionAsync(string name, long? capacityBytes = null, IReadOnlyList<string>? tags = null) =>
+        AddPartitionAsync(name, "localfs", capacityBytes, tags);
 
     /// <summary>Creates a partition of any registered provider kind whose config is just a directory —
     /// <c>localfs</c> and the test-only <c>localfs-faulty</c> (see
     /// <see cref="PspsFactoryOptions.RegisterFaultyLocalFs"/>) — backed by a fresh temp directory under
     /// <see cref="DataDir"/>, via <c>POST /v1/partitions</c> as admin.</summary>
-    public async Task<JsonElement> AddPartitionAsync(string name, string provider, long? capacityBytes = null)
+    public async Task<JsonElement> AddPartitionAsync(
+        string name,
+        string provider,
+        long? capacityBytes = null,
+        IReadOnlyList<string>? tags = null)
     {
-        var partitionPath = Path.Combine(DataDir, "partitions", name);
+        var partitionPath = Path.Combine(PartitionsRoot, name);
         Directory.CreateDirectory(partitionPath);
 
         var config = new Dictionary<string, object?> { ["path"] = partitionPath };
@@ -172,7 +193,7 @@ public sealed class PspsFactory : IAsyncDisposable
 
         using var client = CreateClient();
         using var response = await client
-            .PostAsJsonAsync("/v1/partitions", new { name, provider, config }, PspsJsonOptions.Web)
+            .PostAsJsonAsync("/v1/partitions", new { name, provider, config, tags }, PspsJsonOptions.Web)
             .ConfigureAwait(false);
 
         if (!response.IsSuccessStatusCode)
@@ -258,15 +279,21 @@ public sealed class PspsFactory : IAsyncDisposable
     {
         await StopAppAsync().ConfigureAwait(false);
         await DeleteDataDirWithRetriesAsync().ConfigureAwait(false);
+        DeleteQuietly(PartitionsRoot);
     }
 
     private async Task StartAsync()
     {
         await EnvGate.WaitAsync().ConfigureAwait(false);
         var previousBootstrapKey = Environment.GetEnvironmentVariable("PSPS_BOOTSTRAP_ADMIN_KEY");
+        var previousRestoreFrom = Environment.GetEnvironmentVariable(IndexRestore.EnvironmentVariable);
         try
         {
             Environment.SetEnvironmentVariable("PSPS_BOOTSTRAP_ADMIN_KEY", AdminToken);
+
+            // Read by StartupInitializer off the environment for the same reason (FS §18: environment only),
+            // so it is set and cleared under the same gate.
+            Environment.SetEnvironmentVariable(IndexRestore.EnvironmentVariable, _options.RestoreFrom);
 
             var listenHost = _options.ListenAllInterfaces ? "0.0.0.0" : "127.0.0.1";
             var args = _options.UseKestrel
@@ -305,6 +332,7 @@ public sealed class PspsFactory : IAsyncDisposable
                     // through ExtraConfig, which is applied below and wins.
                     ["Upload:CleanupSchedule"] = "0 0 1 1 *",
                     ["Trash:PurgeSchedule"] = "0 0 1 1 *",
+                    ["Index:SnapshotSchedule"] = "0 0 1 1 *",
                 };
 
                 foreach (var (key, value) in _options.ExtraConfig)
@@ -322,6 +350,7 @@ public sealed class PspsFactory : IAsyncDisposable
         finally
         {
             Environment.SetEnvironmentVariable("PSPS_BOOTSTRAP_ADMIN_KEY", previousBootstrapKey);
+            Environment.SetEnvironmentVariable(IndexRestore.EnvironmentVariable, previousRestoreFrom);
             EnvGate.Release();
         }
 
@@ -385,6 +414,21 @@ public sealed class PspsFactory : IAsyncDisposable
         _app = null;
     }
 
+    private static void DeleteQuietly(string directory)
+    {
+        try
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Teardown tidiness only: a temp directory a virus scanner still has open must not fail a run.
+        }
+    }
+
     /// <summary>SQLite (via the pooled connection Psps.Index opens) can hold the data directory's files open
     /// for a moment after the host stops; retry the delete instead of failing the whole test class's
     /// teardown.</summary>
@@ -396,7 +440,15 @@ public sealed class PspsFactory : IAsyncDisposable
         // connection to the pool (what EF Core's DbContext disposal does) does not by itself release the OS
         // file lock on psps.db, which would otherwise make the delete below fail every time on Windows
         // rather than just occasionally.
-        SqliteConnection.ClearAllPools();
+        //
+        // ClearPool, never ClearAllPools: xunit runs test classes in parallel, and ClearAllPools takes the
+        // process-wide connection-factory write lock and closes every pooled handle in the process — other
+        // factories' live ones included. This clears the pool for THIS data directory's connection string,
+        // which is the only one holding this directory open.
+        using (var connection = new SqliteConnection(IndexServiceCollectionExtensions.BuildConnectionString(DataDir)))
+        {
+            SqliteConnection.ClearPool(connection);
+        }
 
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {

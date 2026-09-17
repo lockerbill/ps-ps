@@ -1,5 +1,6 @@
 using System.Text;
 using Psps.Cli;
+using Psps.Core.Abstractions.Storage;
 using Psps.Core.Ids;
 
 namespace Psps.Server.Tests.Cli;
@@ -35,6 +36,12 @@ internal sealed class CliRunner
     /// fallback (<c>PSPS_S3_SECRET_KEY</c>) writes into it rather than touching the real process
     /// environment, which xUnit would share with every other test running in parallel.</summary>
     public Dictionary<string, string?> EnvironmentVariables { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Replaces the adapter factories the one command that runs an adapter in-process —
+    /// <c>psps index restore</c> (FS §11) — builds with. Null (the default) leaves the CLI's real LocalFs and
+    /// S3 factories in place; a test that asserts what provider CREDENTIALS on the command line turned into
+    /// puts a recording factory here rather than reaching a real bucket.</summary>
+    public IReadOnlyList<IStorageAdapterFactory>? AdapterFactories { get; set; }
 
     /// <summary>Everything the run in progress has written to stdout and stderr RIGHT NOW.
     /// <see cref="RunAsync(string[])"/> only returns once the command is over, which is no use to a test that
@@ -84,7 +91,9 @@ internal sealed class CliRunner
             EnvironmentVariables,
             IsInteractive: false,
             () => stdout,
-            TextReader.Null);
+            TextReader.Null,
+            EditorLauncher: null,
+            AdapterFactories);
 
         var exit = await Program.RunAsync(["--server", "http://test", .. args], env, ct).ConfigureAwait(false);
         return new CliRun(exit, outWriter.ToString(), errWriter.ToString());

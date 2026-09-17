@@ -51,6 +51,7 @@ public sealed class SchedulerService(
             _ => new ScrubParams(ScrubLevels.Metadata, null, null)),
         ("scrub-full", JobKinds.Scrub, options => options.Integrity.FullScrubSchedule,
             options => new ScrubParams(ScrubLevels.Full, null, options.Integrity.FullScrubSamplePercent)),
+        (JobKinds.IndexSnapshot, JobKinds.IndexSnapshot, options => options.Index.SnapshotSchedule, _ => new object()),
     ];
 
     /// <summary>Guards <see cref="_lastTick"/> and <see cref="_warned"/>. Concurrent writes to a plain

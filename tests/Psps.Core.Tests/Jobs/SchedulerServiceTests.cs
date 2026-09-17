@@ -288,6 +288,36 @@ public sealed class SchedulerServiceTests
     }
 
     [Fact]
+    public async Task The_index_snapshot_entry_follows_index_snapshotSchedule()
+    {
+        var fixture = NewFixture();
+        var ct = TestContext.Current.CancellationToken;
+
+        // The default "0 3 * * *".
+        await fixture.Scheduler.RunOnceAsync(Start, ct);
+        await fixture.Scheduler.RunOnceAsync(Start.AddHours(2), ct);
+        (await fixture.CountAsync(JobKinds.IndexSnapshot, ct)).Should().Be(0);
+
+        await fixture.Scheduler.RunOnceAsync(Start.AddHours(3).AddMinutes(1), ct);
+        (await fixture.CountAsync(JobKinds.IndexSnapshot, ct)).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task An_index_snapshot_that_is_already_active_drops_the_occurrence()
+    {
+        var fixture = NewFixture();
+        var ct = TestContext.Current.CancellationToken;
+        fixture.Settings.Current.Index.SnapshotSchedule = "* * * * *";
+
+        await fixture.Jobs.EnqueueAsync(new EnqueueJob(JobKinds.IndexSnapshot, new object(), [], []), ct);
+
+        await fixture.Scheduler.RunOnceAsync(Start, ct);
+        await fixture.Scheduler.RunOnceAsync(Start.AddMinutes(1).AddSeconds(1), ct);
+
+        (await fixture.CountAsync(JobKinds.IndexSnapshot, ct)).Should().Be(1, "index-snapshot is a singleton kind");
+    }
+
+    [Fact]
     public async Task A_scrub_that_is_already_active_drops_the_occurrence()
     {
         var fixture = NewFixture();

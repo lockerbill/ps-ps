@@ -291,6 +291,17 @@ public sealed record IntegrityIssueModel(
     DateTimeOffset? LastVerifiedAt,
     IReadOnlyList<string> Paths);
 
+// ---- Index snapshots (FS §11) ----
+
+/// <summary>Mirrors the server's <c>IndexSnapshotJson</c>: one copy of the index left on one partition.
+/// <see cref="Name"/> is what <c>psps index restore --snapshot</c> takes.</summary>
+public sealed record IndexSnapshotModel(
+    string Id,
+    string Name,
+    PartitionRefModel? Partition,
+    long Size,
+    DateTimeOffset CreatedAt);
+
 // ---- Jobs (FS §16) ----
 
 /// <summary>Mirrors the server's <c>JobProgressJson</c>.</summary>

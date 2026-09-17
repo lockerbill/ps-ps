@@ -741,6 +741,17 @@ public sealed class PspsClient(HttpClient http)
         return SendJsonAsync<JobModel>(HttpMethod.Post, "v1/integrity/scrub", new { level, partition, samplePercent }, ct);
     }
 
+    /// <summary><c>POST /v1/index/snapshot</c> (FS §11, §13, admin): starts a snapshot of the index and hands
+    /// back the job to follow with <see cref="WaitForJobAsync"/> or <see cref="WatchJobAsync"/>. The job's
+    /// <c>result</c> carries the name the copy was written under.</summary>
+    public Task<JobModel> SnapshotIndexAsync(CancellationToken ct) =>
+        SendJsonAsync<JobModel>(HttpMethod.Post, "v1/index/snapshot", null, ct);
+
+    /// <summary><c>GET /v1/index/snapshots</c> (FS §11, §13, admin): every copy of the index the server knows
+    /// it has left on a partition, newest first.</summary>
+    public Task<IReadOnlyList<IndexSnapshotModel>> ListIndexSnapshotsAsync(CancellationToken ct) =>
+        SendJsonAsync<IReadOnlyList<IndexSnapshotModel>>(HttpMethod.Get, "v1/index/snapshots", null, ct);
+
     /// <summary><c>GET /v1/integrity/issues</c> (FS §13, admin): the blobs whose last verification was not
     /// <c>ok</c>, keyset-paged.</summary>
     public Task<PageModel<IntegrityIssueModel>> ListIntegrityIssuesAsync(

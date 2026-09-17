@@ -39,6 +39,10 @@ public static class IndexServiceCollectionExtensions
         services.AddScoped<IIndexSnapshotRepository, IndexSnapshotRepository>();
         services.AddScoped<IUnitOfWork, UnitOfWork>();
 
+        // The snapshot's VACUUM INTO (DS §4, §8.8) opens a raw connection of its own rather than borrowing
+        // the scoped DbContext's, so it holds no per-request state and is registered once.
+        services.AddSingleton<IIndexExporter>(_ => new SqliteIndexExporter(dataDir));
+
         return services;
     }
 

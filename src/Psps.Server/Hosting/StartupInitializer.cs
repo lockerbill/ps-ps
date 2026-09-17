@@ -2,6 +2,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Domain;
 using Psps.Core.Ids;
+using Psps.Core.Options;
 using Psps.Core.Security;
 using Psps.Core.Services;
 using Psps.Core.Time;
@@ -9,7 +10,8 @@ using Psps.Index;
 
 namespace Psps.Server.Hosting;
 
-/// <summary>Startup order restricted to what exists so far (DS §4.1): apply index migrations → re-read the
+/// <summary>Startup order restricted to what exists so far (DS §4.1): install a snapshot named by
+/// <c>PSPS_RESTORE_FROM</c> if there is one and no index yet (FS §11) → apply index migrations → re-read the
 /// <c>settings</c> table now that it exists → verify/record the master-key fingerprint (a mismatch fails the
 /// host to start, so the process never talks to providers with the wrong key) → assign the instance id once →
 /// drop orphaned reservations and recompute <c>reserved_bytes</c> → optionally bootstrap the first admin key
@@ -20,11 +22,22 @@ public sealed class StartupInitializer(
     MasterKey masterKey,
     ReadinessState readiness,
     ISettingsReloader settingsReloader,
+    IPspsSettings settings,
     IClock clock,
     ILogger<StartupInitializer> log) : IHostedService
 {
     public async Task StartAsync(CancellationToken cancellationToken)
     {
+        // FIRST, before anything opens the database: a restore installs the file the rest of this method
+        // then migrates and verifies. PSPS_RESTORE_FROM is read off the environment rather than through
+        // IConfiguration because FS §18 makes it environment-only — it is a bootstrap instruction, and the
+        // index is the very thing it creates.
+        await IndexRestore.ApplyAsync(
+            settings.Current.DataDir,
+            Environment.GetEnvironmentVariable(IndexRestore.EnvironmentVariable),
+            log,
+            cancellationToken).ConfigureAwait(false);
+
         await IndexInitializer.MigrateAsync(services, cancellationToken).ConfigureAwait(false);
 
         // Configuration is built before the index exists, so on a first start (and on any start that raced

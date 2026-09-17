@@ -43,4 +43,18 @@ public sealed class PspsFactoryOptions
     /// <summary>Extra configuration entries layered on top of the above via an in-memory source (same
     /// mechanism <c>PspsServer.BuildApp</c>'s <c>configure</c> callback uses) — highest precedence.</summary>
     public Dictionary<string, string?> ExtraConfig { get; set; } = [];
+
+    /// <summary>Starts the server over an EXISTING data directory instead of a fresh temp one — what a
+    /// restore test needs, where the index was put there by something other than this factory. The directory
+    /// is still deleted on dispose.
+    ///
+    /// <para>The bootstrap admin key only applies to an index with no keys in it, so a factory over a
+    /// restored index authenticates with the token that index already holds:
+    /// <c>PspsFactory.CreateClient(thatToken)</c>.</para></summary>
+    public string? DataDir { get; set; }
+
+    /// <summary><c>PSPS_RESTORE_FROM</c> (FS §11, §18): the snapshot file the server installs as its index on
+    /// start. Set as a real process environment variable — <c>StartupInitializer</c> reads it off the
+    /// environment, not from <c>IConfiguration</c> — under the same gate as the bootstrap admin key.</summary>
+    public string? RestoreFrom { get; set; }
 }

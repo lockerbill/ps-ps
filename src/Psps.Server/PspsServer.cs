@@ -268,12 +268,26 @@ public static class PspsServer
         builder.Services.AddScoped<IJobHandler, DrainJob>();
         builder.Services.AddScoped<IJobHandler, RebalanceJob>();
         builder.Services.AddScoped<IJobHandler, ScrubJob>();
+        builder.Services.AddScoped<IJobHandler, IndexSnapshotJob>();
 
         builder.Services.AddScoped<BlobService>();
         builder.Services.AddScoped<BlobMigrator>();
         builder.Services.AddScoped<MigrationService>();
         builder.Services.AddScoped<RebalanceService>();
         builder.Services.AddScoped<IntegrityService>();
+
+        // The snapshot writes its working gzip inside the data directory, which Psps.Core cannot discover for
+        // itself (it has no configuration binding) — so it is handed the same `dataDir` AddPspsIndex got.
+        builder.Services.AddScoped(sp => new IndexSnapshotService(
+            sp.GetRequiredService<IIndexExporter>(),
+            sp.GetRequiredService<IPartitionRepository>(),
+            sp.GetRequiredService<IAdapterRegistry>(),
+            sp.GetRequiredService<IIndexSnapshotRepository>(),
+            sp.GetRequiredService<JobService>(),
+            sp.GetRequiredService<IPspsSettings>(),
+            sp.GetRequiredService<IClock>(),
+            dataDir,
+            sp.GetRequiredService<ILogger<IndexSnapshotService>>()));
         builder.Services.AddScoped<TrashService>();
         builder.Services.AddScoped<NamespaceService>();
         builder.Services.AddScoped<UploadPreparer>();
@@ -402,6 +416,7 @@ public static class PspsServer
         app.MapRulesEndpoints();
         app.MapRebalanceEndpoints();
         app.MapIntegrityEndpoints();
+        app.MapIndexEndpoints();
         app.MapConfigEndpoints();
         app.MapJobsEndpoints();
         app.MapTrashEndpoints();

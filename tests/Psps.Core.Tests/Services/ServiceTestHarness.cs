@@ -123,6 +123,17 @@ internal sealed class ServiceTestHarness : IDisposable
     /// partition name but never a user path.</summary>
     public CapturingLogger<IntegrityService> IntegrityLog { get; } = new();
 
+    /// <summary>The M8 index snapshot (FS §11): the service behind <c>POST /v1/index/snapshot</c> and the
+    /// scheduled <c>index-snapshot</c> job, over a <see cref="FakeIndexExporter"/> rather than a real
+    /// <c>VACUUM INTO</c> (which <c>Psps.Index.Tests</c> covers).</summary>
+    public FakeIndexExporter Exporter { get; } = new();
+
+    public IndexSnapshotService IndexSnapshots { get; }
+
+    /// <summary>What <see cref="IndexSnapshots"/> logged: a partition that refused its copy of the index is
+    /// REQUIRED to warn, naming the partition and nothing of its config.</summary>
+    public CapturingLogger<IndexSnapshotService> IndexSnapshotLog { get; } = new();
+
     public JobSignal Signal { get; } = new();
 
     /// <summary>The handlers <see cref="Dispatcher"/> resolves, by kind. A test adds a
@@ -190,6 +201,9 @@ internal sealed class ServiceTestHarness : IDisposable
         Handlers.Add(new RebalanceJob(Index, Index, Index, Migrator, Index, RebalanceLog));
         Integrity = new IntegrityService(Index, Index, Index, Jobs, Index, Clock, IntegrityLog);
         Handlers.Add(new ScrubJob(Index, Index, Index, Registry, Integrity, Index, ScrubLog));
+        IndexSnapshots = new IndexSnapshotService(
+            Exporter, Index, Registry, Index, Jobs, Settings, Clock, DataDir, IndexSnapshotLog);
+        Handlers.Add(new IndexSnapshotJob(IndexSnapshots));
     }
 
     /// <summary>Runs the dispatcher until it has nothing queued or running left, and returns the job row as it
@@ -243,7 +257,8 @@ internal sealed class ServiceTestHarness : IDisposable
         long reservedBytes = 0,
         long headroomBytes = 0,
         double headroomPercent = 0,
-        string provider = "fake")
+        string provider = "fake",
+        IReadOnlyList<string>? tags = null)
     {
         var factory = Factories.FirstOrDefault(f => f.ProviderKind == provider)
             ?? throw new InvalidOperationException($"No factory registered for provider '{provider}'.");
@@ -267,6 +282,7 @@ internal sealed class ServiceTestHarness : IDisposable
             ReservedBytes = reservedBytes,
             HeadroomBytes = headroomBytes,
             HeadroomPercent = headroomPercent,
+            Tags = [.. tags ?? []],
             ConfigJson = """{"path":"/mnt/x"}""",
             CreatedAt = Clock.UtcNow,
             UpdatedAt = Clock.UtcNow,

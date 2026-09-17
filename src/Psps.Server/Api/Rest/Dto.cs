@@ -265,6 +265,18 @@ public sealed record IntegrityIssueJson(
 
 public sealed record IntegrityIssuesJson(IReadOnlyList<IntegrityIssueJson> Items, string? NextCursor);
 
+// ---- Index snapshots (FS §11) ----
+
+/// <summary>One row of <c>GET /v1/index/snapshots</c>. <see cref="Partition"/> is null only for a snapshot
+/// whose partition has since been removed — the copy may well still be on the provider, and the name is what
+/// a restore needs.</summary>
+public sealed record IndexSnapshotJson(
+    string Id,
+    string Name,
+    PartitionRefJson? Partition,
+    long Size,
+    DateTimeOffset CreatedAt);
+
 /// <summary>The <c>integrity</c> block of <c>GET /v1/status</c> (FS §13): how many blobs carry each
 /// verification verdict, zeroes included.</summary>
 public sealed record IntegrityCountsJson(int Ok, int Missing, int SizeMismatch, int HashMismatch, int Unverifiable)

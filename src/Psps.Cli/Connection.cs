@@ -1,5 +1,8 @@
 using System.CommandLine;
+using Psps.Adapters.LocalFs;
+using Psps.Adapters.S3;
 using Psps.Client;
+using Psps.Core.Abstractions.Storage;
 
 namespace Psps.Cli;
 
@@ -13,11 +16,28 @@ public sealed record GlobalOptions(Option<string?> Server, Option<string?> Key, 
 /// <c>auth key create --data-dir</c>, which opens the index directly) ever need it.</summary>
 public sealed class CliContext(CliEnvironment env, GlobalOptions globals)
 {
+    /// <summary>The adapters the CLI links (DS §11). Stateless and cheap to hold: a factory only builds
+    /// adapters, and building one is what actually opens anything.</summary>
+    private static readonly IStorageAdapterFactory[] LocalFactories = [new LocalFsAdapterFactory(), new S3AdapterFactory()];
+
     public CliEnvironment Env { get; } = env;
 
     public GlobalOptions Globals { get; } = globals;
 
     public bool IsJson(ParseResult parseResult) => parseResult.GetValue(Globals.Json);
+
+    /// <summary>The adapter factory for a provider kind, for the one command that runs an adapter in this
+    /// process rather than asking a server to: <c>psps index restore</c> exists precisely for the case where
+    /// there is no server yet (FS §11, DS §11). Tests substitute the whole set through
+    /// <see cref="CliEnvironment.AdapterFactories"/>.</summary>
+    public IStorageAdapterFactory AdapterFactory(string providerKind)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(providerKind);
+
+        var factories = Env.AdapterFactories ?? LocalFactories;
+        return factories.FirstOrDefault(f => string.Equals(f.ProviderKind, providerKind, StringComparison.Ordinal))
+            ?? throw new CliUsageException($"no local adapter for provider '{providerKind}'.");
+    }
 
     /// <summary>Resolves the connection (per <see cref="Connection.Resolve"/>) and builds a client via
     /// <see cref="CliEnvironment.HttpClientFactory"/>.</summary>

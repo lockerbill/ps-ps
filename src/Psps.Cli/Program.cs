@@ -69,6 +69,7 @@ public static class Program
         root.Subcommands.Add(RebalanceCommands.Build(ctx));
         root.Subcommands.Add(ScrubCommand.Build(ctx));
         root.Subcommands.Add(IntegrityCommands.Build(ctx));
+        root.Subcommands.Add(IndexCommands.Build(ctx));
 
         var parseResult = root.Parse(args);
 
