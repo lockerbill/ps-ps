@@ -153,6 +153,26 @@ Steps:
 
 Acceptance: FS §20 scenarios 7, 8, 9 as integration tests (scenario 8 using a LocalFs "provider" as the snapshot target and a fresh data dir); rebalance `even` on three uneven LocalFs partitions brings fill ratios within 2 %; scrub detects a byte flipped directly on disk.
 
+**Done.** Evidence, criterion by criterion, is the Acceptance table in
+`docs/superpowers/plans/2026-09-16-m8-migration-integrity-index.md`: scenarios 7, 8 and 9 in
+`tests/Psps.Server.Tests/Acceptance/{Scenario7DrainTests,Scenario8RestoreTests,Scenario9ScrubTests}.cs`, the
+`even` rebalance in `Acceptance/RebalanceEvenTests.cs`, the on-disk byte flip in the scenario 9 test and in
+`Psps.Core.Tests/Jobs/ScrubJobTests.A_full_scrub_catches_a_byte_flipped_behind_our_back`, and the QuickXor and
+Dropbox vectors in `Psps.Core.Tests/Hashing/`. `BlobMigrator` is the one cross-partition mover (a
+compare-and-swap commit, a hash checked on the wire, a best-effort source delete), and `migrate`, `drain` and
+`rebalance` all go through it. The milestone close-out also landed the M6/M7 carries: the cron baseline is
+persisted per entry in `settings` (`scheduler.lastTick.<entry>`), so a restart across a boundary runs the
+sweep it missed — once; `POST /v1/jobs/{id}/requeue` (`psps jobs requeue`) re-queues a failed or cancelled job
+from its checkpoint; a bodyless `POST /v1/trash/{id}/restore` is accepted; a purge removes the emptied trash
+slot directory; and the S3 and Drive adapters dispose their Polly pipelines. Gate:
+`dotnet build -warnaserror` clean, `dotnet test -- --filter-not-trait Category=Conformance
+--filter-not-trait Category=Perf` 2600 / 2522 passed / 78 Live-gated skips.
+
+**Gap.** Nothing in M8 is live-gated, but two M7 gaps still are and M8 did not change them: the Drive live
+contract suite and the 2 GiB restart-resume both need `PSPS_LIVE_GDRIVE_CONFIG`. `psps index restore` is
+implemented for `localfs` and `s3` only — Drive, OneDrive and Dropbox need an OAuth grant a fresh CLI does not
+hold (see the ruling list in the M8 plan); `PSPS_RESTORE_FROM` covers a gzip fetched by hand from any of them.
+
 ## M9 — Share links
 
 Steps: `shares` table, `ShareService` (DS §8.5), `POST/GET/DELETE /v1/shares`, public `/s/{token}` with range/conditional/Content-Disposition, password (Argon2id), max downloads, expiry, revocation, rate limiting and lockout (DS §9.4), node-following behaviour with trash; CLI `share create|list|revoke`.
