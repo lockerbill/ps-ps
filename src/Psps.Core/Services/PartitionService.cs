@@ -93,6 +93,7 @@ public sealed partial class PartitionService(
 
         // Pre-flight against a throwaway adapter built straight from the (plaintext) submitted config —
         // the persisted, encrypted config only needs to round-trip through the registry later.
+        var rootHasContent = false;
         var preflightConfig = new PartitionConfig(partition.Id, partition.Name, partition.Root, create.Config);
         var adapter = await factory.CreateAsync(preflightConfig, ct).ConfigureAwait(false);
         try
@@ -110,6 +111,8 @@ public sealed partial class PartitionService(
             var quota = await adapter.GetQuotaAsync(ct).ConfigureAwait(false);
             partition.CapacityBytes = quota.CapacityBytes;
             partition.ProviderUsedBytes = quota.UsedBytes;
+
+            rootHasContent = await RootHasContentAsync(adapter, partition.Name, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -122,7 +125,72 @@ public sealed partial class PartitionService(
         }
 
         await partitions.AddAsync(partition, ct).ConfigureAwait(false);
+
+        // FS §4.2/§4.4: a root that already holds files is imported rather than ignored, and that is an
+        // unbounded number of provider round trips — so it is a job, enqueued once the row it names exists.
+        if (rootHasContent)
+        {
+            var rescan = await jobs.EnqueueAsync(
+                new EnqueueJob(JobKinds.Rescan, new RescanParams(partition.Id, false), [partition.Id], []),
+                ct).ConfigureAwait(false);
+
+            log.LogInformation(
+                "Partition {PartitionName} was added over a root that already holds content; importing it under job {JobId}",
+                partition.Name,
+                rescan.Id);
+        }
+
         return partition;
+    }
+
+    /// <summary>Whether the partition root holds anything at all — ONE non-recursive listing, stopped at its
+    /// first item. The question is "is this an empty account", and a full walk of a root with a million
+    /// objects in it is the rescan's job, not the add's.
+    ///
+    /// <para>A listing that fails is treated as "empty" and warned about: the health check has already
+    /// passed, and refusing to add a partition because its root could not be enumerated would be a worse
+    /// answer than adding it and letting an operator run <c>psps partition rescan</c>.</para></summary>
+    private async Task<bool> RootHasContentAsync(IStorageAdapter adapter, string partitionName, CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var _ in adapter.ListAsync(ProviderPath.Root, recursive: false, ct).ConfigureAwait(false))
+            {
+                return true;
+            }
+
+            return false;
+        }
+        catch (StorageException ex)
+        {
+            log.LogWarning(
+                ex,
+                "Could not list the root of partition {PartitionName} while adding it; no initial rescan was started",
+                partitionName);
+            return false;
+        }
+    }
+
+    /// <summary>FS §11: reconciles one partition's provider tree with the index, as a job. Refused with
+    /// <see cref="JobConflictException"/> while any job that declares this partition holds path locks on it
+    /// (<see cref="JobService.FindLockingJobAsync"/>).</summary>
+    public async Task<Job> RescanAsync(string idOrName, bool adoptMissingAsDeleted, CancellationToken ct)
+    {
+        var partition = await partitions.GetByIdOrNameAsync(idOrName, ct).ConfigureAwait(false)
+            ?? throw new NotFoundException($"Partition '{idOrName}' not found.");
+
+        if (await jobs.FindLockingJobAsync(partition.Id, ct).ConfigureAwait(false) is { } blocker)
+        {
+            throw new JobConflictException(
+                $"Partition '{partition.Name}' is being rewritten by job {blocker.Id} ({blocker.Kind}); rescan once it has finished.");
+        }
+
+        var job = await jobs.EnqueueAsync(
+            new EnqueueJob(JobKinds.Rescan, new RescanParams(partition.Id, adoptMissingAsDeleted), [partition.Id], []),
+            ct).ConfigureAwait(false);
+
+        log.LogInformation("Partition {PartitionName} is being rescanned under job {JobId}", partition.Name, job.Id);
+        return job;
     }
 
     /// <summary>Applies the mutable half of a partition (FS §4.1–4.2). Absent fields are left alone; every

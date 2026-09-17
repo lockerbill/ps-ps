@@ -48,6 +48,19 @@ public sealed class InMemoryAdapter : IStorageAdapter
 
     public string? TransferProviderHashKind { get; set; }
 
+    /// <summary>Whether a listing/stat reports the object's MD5 at all. True (LocalFs, S3) is the common
+    /// case; false is a provider that reports no content hash of its own, which is what makes a rescan read
+    /// the object back to learn one.</summary>
+    public bool ReportsMd5 { get; set; } = true;
+
+    /// <summary>Whether a listing/stat reports the object's SHA-256 (Drive does). False by default, so the
+    /// default fake reports at most an MD5.</summary>
+    public bool ReportsSha256 { get; set; }
+
+    /// <summary>Whether a listing/stat reports an mtime. False is a provider that says nothing about an
+    /// object's age, which every sweep over "old" objects has to treat as "unknown", not as "old".</summary>
+    public bool ReportsModified { get; set; } = true;
+
     /// <summary>Which algorithm <see cref="StatAsync"/> claims its provider hash is (ADR-0016). Null by
     /// default — like LocalFs, this fake exposes no provider hash at all. Set it and <see cref="StatAsync"/>
     /// reports the object's MD5 under that kind, which is the only checksum the fake really keeps.</summary>
@@ -330,16 +343,17 @@ public sealed class InMemoryAdapter : IStorageAdapter
     {
         var md5 = _md5.GetValueOrDefault(path.Value);
         var providerHash = StatProviderHashKind is null ? null : StatProviderHashOverride ?? md5;
+        var reportedMd5 = ReportsMd5 ? md5 : null;
         return new ObjectInfo(
             path,
             MakeRef(path),
             false,
             data.Length,
-            _modified.GetValueOrDefault(path.Value),
-            md5,
-            null,
+            ReportsModified ? _modified.GetValueOrDefault(path.Value) : null,
+            reportedMd5,
+            ReportsSha256 ? Convert.ToHexStringLower(SHA256.HashData(data)) : null,
             providerHash,
-            md5 is null ? null : $"\"{md5}\"",
+            reportedMd5 is null ? null : $"\"{reportedMd5}\"",
             providerHash is null ? null : StatProviderHashKind);
     }
 

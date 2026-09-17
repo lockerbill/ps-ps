@@ -9,16 +9,16 @@ using Psps.Core.Services;
 
 namespace Psps.Cli.Commands;
 
-/// <summary><c>psps partition add localfs|s3|gdrive|list|show|set-state|drain|tag|set|health|reauth|remove</c>
-/// (FS §17, §4). <c>add</c> has one subcommand per provider that ships; OneDrive and Dropbox, and
-/// <c>rescan</c>, arrive with the milestones that implement them.</summary>
+/// <summary><c>psps partition add localfs|s3|gdrive|list|show|set-state|drain|rescan|tag|set|health|reauth|remove</c>
+/// (FS §17, §4). <c>add</c> has one subcommand per provider that ships; OneDrive and Dropbox arrive with the
+/// milestones that implement them.</summary>
 public static class PartitionCommands
 {
     private const string Gdrive = "gdrive";
 
-    /// <summary>Short enough that a small drain feels synchronous, long enough not to hammer the server on a
-    /// partition that takes hours — the same interval <c>psps migrate</c> uses.</summary>
-    private static readonly TimeSpan DrainPollInterval = TimeSpan.FromMilliseconds(200);
+    /// <summary>Short enough that a small drain or rescan feels synchronous, long enough not to hammer the
+    /// server on a partition that takes hours — the same interval <c>psps migrate</c> uses.</summary>
+    private static readonly TimeSpan JobPollInterval = TimeSpan.FromMilliseconds(200);
 
     public static Command Build(CliContext ctx)
     {
@@ -36,6 +36,7 @@ public static class PartitionCommands
         root.Subcommands.Add(BuildShow(ctx));
         root.Subcommands.Add(BuildSetState(ctx));
         root.Subcommands.Add(BuildDrain(ctx));
+        root.Subcommands.Add(BuildRescan(ctx));
         root.Subcommands.Add(BuildTag(ctx));
         root.Subcommands.Add(BuildSet(ctx));
         root.Subcommands.Add(BuildHealth(ctx));
@@ -130,7 +131,7 @@ public static class PartitionCommands
                 return ExitCodes.Ok;
             }
 
-            var terminal = await client.WatchJobAsync(jobId, DrainPollInterval, null, ct).ConfigureAwait(false);
+            var terminal = await client.WatchJobAsync(jobId, JobPollInterval, null, ct).ConfigureAwait(false);
 
             if (json)
             {
@@ -164,6 +165,77 @@ public static class PartitionCommands
         && value.TryGetInt64(out var number)
             ? number.ToString(CultureInfo.InvariantCulture)
             : "?";
+
+    /// <summary><c>psps partition rescan &lt;name|id&gt; [--adopt-missing-as-deleted]</c> (FS §4.4, §11,
+    /// §17): reconciles one partition's provider tree with the index. It waits for the job by default and
+    /// prints the counts the SERVER reported; <c>--no-wait</c> prints the job id for <c>psps jobs watch</c>.</summary>
+    private static Command BuildRescan(CliContext ctx)
+    {
+        var cmd = new Command("rescan", "Reconcile a partition's provider tree with the index.");
+        var idArg = new Argument<string>("idOrName");
+        var adoptOpt = new Option<bool>("--adopt-missing-as-deleted")
+        {
+            Description = "Hide files whose objects have vanished, instead of only flagging them.",
+        };
+        var noWaitOpt = FolderJobs.NoWaitOption();
+        cmd.Arguments.Add(idArg);
+        cmd.Options.Add(adoptOpt);
+        cmd.Options.Add(noWaitOpt);
+
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var json = ctx.IsJson(parseResult);
+            var client = ctx.CreateClient(parseResult);
+            var job = await client
+                .RescanPartitionAsync(parseResult.GetValue(idArg)!, parseResult.GetValue(adoptOpt), ct)
+                .ConfigureAwait(false);
+
+            if (parseResult.GetValue(noWaitOpt))
+            {
+                if (json)
+                {
+                    Output.WriteJson(ctx.Env.Out, job);
+                }
+                else
+                {
+                    ctx.Env.Out.WriteLine($"job {job.Id}");
+                }
+
+                return ExitCodes.Ok;
+            }
+
+            var terminal = await client.WatchJobAsync(job.Id, JobPollInterval, null, ct).ConfigureAwait(false);
+
+            if (json)
+            {
+                Output.WriteJson(ctx.Env.Out, terminal);
+            }
+            else if (terminal.Status == "succeeded")
+            {
+                ctx.Env.Out.WriteLine(RescanLine(terminal.Result));
+            }
+            else
+            {
+                ctx.Env.Err.WriteLine(
+                    $"error: job {terminal.Id} {terminal.Status}{(string.IsNullOrEmpty(terminal.Error) ? "" : ": " + terminal.Error)}");
+            }
+
+            return terminal.Status == "succeeded" ? ExitCodes.Ok : ExitCodes.Generic;
+        });
+
+        return cmd;
+    }
+
+    /// <summary>One rescan report as one line, in the order FS §11 introduces the cases. Shared with
+    /// <c>psps index rescan|rebuild</c>, which prints the same line per partition. Every figure is the
+    /// server's; a server that reported nothing prints <c>?</c> rather than a zero this end invented.</summary>
+    internal static string RescanLine(JsonElement? result) =>
+        $"imported {ReportedNumber(result, "imported")}, " +
+        $"missing {ReportedNumber(result, "missing")}, " +
+        $"mismatched {ReportedNumber(result, "mismatched")}, " +
+        $"conflicts {ReportedNumber(result, "conflicts")}, " +
+        $"stale temporaries {ReportedNumber(result, "staleTemporaries")}, " +
+        $"trash rebuilt {ReportedNumber(result, "trashRebuilt")}";
 
     private static Command BuildTag(CliContext ctx)
     {

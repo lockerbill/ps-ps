@@ -104,7 +104,10 @@ public sealed partial class InMemoryIndex :
 
     Task INodeRepository.AddAsync(Node node, CancellationToken ct)
     {
-        if (LiveNodeAt(node.Path) is not null)
+        // The unique index on `path` is filtered to state = live (DS §3.2), so a TRASHED node may share a
+        // path with a live one — which is exactly what an overwrite leaves behind, and what a rescan's
+        // import-conflict creates.
+        if (node.State == NodeState.Live && LiveNodeAt(node.Path) is not null)
         {
             throw new AlreadyExistsException($"'{node.Path}' already exists.");
         }

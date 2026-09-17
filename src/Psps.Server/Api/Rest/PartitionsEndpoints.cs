@@ -21,6 +21,7 @@ public static class PartitionsEndpoints
         group.MapPost("/", CreateAsync).RequireAuthorization(ScopePolicies.Admin).WithJsonBodySizeLimit().WithName("CreatePartition");
         group.MapPatch("/{id}", PatchAsync).RequireAuthorization(ScopePolicies.Admin).WithJsonBodySizeLimit().WithName("PatchPartition");
         group.MapPost("/{id}/health", CheckHealthAsync).RequireAuthorization(ScopePolicies.Admin).WithName("CheckPartitionHealth");
+        group.MapPost("/{id}/rescan", RescanAsync).RequireAuthorization(ScopePolicies.Admin).WithJsonBodySizeLimit().WithName("RescanPartition");
         group.MapDelete("/{id}", DeleteAsync).RequireAuthorization(ScopePolicies.Admin).WithName("DeletePartition");
 
         return app;
@@ -134,6 +135,23 @@ public static class PartitionsEndpoints
     {
         var partition = await healthProbe.CheckAsync(id, ct).ConfigureAwait(false);
         return Results.Ok(ToJson(partitionService, partition));
+    }
+
+    /// <summary><c>POST /v1/partitions/{id}/rescan</c> (FS §4.4, §11): reconciles the partition's provider
+    /// tree with the index. Admin, because it reads every object on the account and can rewrite index rows
+    /// all over it — and a long job, so it answers <c>202</c> with the job row the way every other
+    /// long-running operation does. Its <c>result</c> carries the counts.</summary>
+    private static async Task<IResult> RescanAsync(
+        string id,
+        RescanRequestJson? body,
+        PartitionService partitionService,
+        CancellationToken ct)
+    {
+        var job = await partitionService
+            .RescanAsync(id, body?.AdoptMissingAsDeleted ?? false, ct)
+            .ConfigureAwait(false);
+
+        return Results.Accepted($"/v1/jobs/{job.Id}", JobsEndpoints.ToJson(job));
     }
 
     private static async Task<IResult> DeleteAsync(string id, bool? force, PartitionService partitionService, CancellationToken ct)

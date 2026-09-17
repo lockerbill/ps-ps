@@ -269,12 +269,14 @@ public static class PspsServer
         builder.Services.AddScoped<IJobHandler, RebalanceJob>();
         builder.Services.AddScoped<IJobHandler, ScrubJob>();
         builder.Services.AddScoped<IJobHandler, IndexSnapshotJob>();
+        builder.Services.AddScoped<IJobHandler, RescanJob>();
 
         builder.Services.AddScoped<BlobService>();
         builder.Services.AddScoped<BlobMigrator>();
         builder.Services.AddScoped<MigrationService>();
         builder.Services.AddScoped<RebalanceService>();
         builder.Services.AddScoped<IntegrityService>();
+        builder.Services.AddScoped<RescanService>();
 
         // The snapshot writes its working gzip inside the data directory, which Psps.Core cannot discover for
         // itself (it has no configuration binding) — so it is handed the same `dataDir` AddPspsIndex got.

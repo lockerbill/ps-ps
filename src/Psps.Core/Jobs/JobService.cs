@@ -134,6 +134,29 @@ public sealed class JobService(IJobRepository jobs, IClock clock, JobSignal sign
         }
     }
 
+    /// <summary>The first queued or running job that declares <paramref name="partitionId"/> AND holds at
+    /// least one locked prefix, or null when there is none.
+    ///
+    /// <para>This is the guard a RESCAN takes (FS §11). A rescan rewrites index rows all over one partition,
+    /// so it must not run beside a job that is itself rewriting paths there — a <c>folder-move</c> whose
+    /// objects have not caught up with its rows yet would look to a rescan like half a tree missing and half
+    /// a tree unknown. A job holding NO locks only reads (a <c>scrub</c>), and holding a rescan back for one
+    /// would mean an operator could never reconcile a partition while the weekly sweep runs.</para></summary>
+    public async Task<Job?> FindLockingJobAsync(string partitionId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(partitionId);
+
+        foreach (var job in await jobs.ListActiveAsync(ct).ConfigureAwait(false))
+        {
+            if (LockedPrefixesOf(job).Count > 0 && PartitionIdsOf(job).Contains(partitionId, StringComparer.Ordinal))
+            {
+                return job;
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>The job's <c>locked_prefixes_json</c> as paths. A row whose JSON is unreadable is treated as
     /// holding no locks at all rather than taken as a reason to fail every write in the system.</summary>
     public static IReadOnlyList<VirtualPath> LockedPrefixesOf(Job job)

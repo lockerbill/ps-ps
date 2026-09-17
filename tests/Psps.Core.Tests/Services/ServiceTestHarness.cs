@@ -134,6 +134,14 @@ internal sealed class ServiceTestHarness : IDisposable
     /// REQUIRED to warn, naming the partition and nothing of its config.</summary>
     public CapturingLogger<IndexSnapshotService> IndexSnapshotLog { get; } = new();
 
+    /// <summary>The M8 rescan (FS §4.4, §11): what <c>POST /v1/partitions/{id}/rescan</c> and the initial
+    /// rescan on add put to work.</summary>
+    public RescanService Rescan { get; }
+
+    /// <summary>What <see cref="Rescan"/> logged: every object it could not account for, and every
+    /// <c>used_bytes</c> correction, are REQUIRED to say so — and to name ids and partition names only.</summary>
+    public CapturingLogger<RescanService> RescanLog { get; } = new();
+
     public JobSignal Signal { get; } = new();
 
     /// <summary>The handlers <see cref="Dispatcher"/> resolves, by kind. A test adds a
@@ -204,6 +212,9 @@ internal sealed class ServiceTestHarness : IDisposable
         IndexSnapshots = new IndexSnapshotService(
             Exporter, Index, Registry, Index, Jobs, Settings, Clock, DataDir, IndexSnapshotLog);
         Handlers.Add(new IndexSnapshotJob(IndexSnapshots));
+        Rescan = new RescanService(
+            Index, Index, Index, Index, Registry, Namespace, Jobs, Index, Settings, Clock, RescanLog);
+        Handlers.Add(new RescanJob(Rescan));
     }
 
     /// <summary>Runs the dispatcher until it has nothing queued or running left, and returns the job row as it

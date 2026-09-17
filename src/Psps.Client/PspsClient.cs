@@ -511,6 +511,20 @@ public sealed class PspsClient(HttpClient http)
         return (partition, GetHeader(response.Headers, "X-Psps-Job"));
     }
 
+    /// <summary><c>POST /v1/partitions/{id}/rescan</c> (FS §4.4, §11, admin): reconciles the partition's
+    /// provider tree with the index and hands back the job to follow with <see cref="WaitForJobAsync"/> or
+    /// <see cref="WatchJobAsync"/>. The job's <c>result</c> carries the counts.</summary>
+    public Task<JobModel> RescanPartitionAsync(string idOrName, bool adoptMissingAsDeleted, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(idOrName);
+
+        return SendJsonAsync<JobModel>(
+            HttpMethod.Post,
+            $"v1/partitions/{Uri.EscapeDataString(idOrName)}/rescan",
+            new { adoptMissingAsDeleted },
+            ct);
+    }
+
     /// <summary><c>POST /v1/partitions/{id}/health</c>: runs a health check now (FS §4.3). A partition that
     /// failed its check comes back with <c>health.ok == false</c>; this does not throw for that.</summary>
     public Task<PartitionModel> CheckPartitionHealthAsync(string idOrName, CancellationToken ct)

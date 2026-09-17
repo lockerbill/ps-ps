@@ -227,6 +227,11 @@ public sealed record RebalancePlanJson(
     DateTimeOffset? ExpiresAt,
     string? AppliedJobId);
 
+/// <summary>Request body for <c>POST /v1/partitions/{id}/rescan</c> (FS §11). <c>adoptMissingAsDeleted</c>
+/// absent or false leaves a file whose object has vanished listed and flagged; true hides it from listings
+/// instead. The body itself is optional — a bare rescan is the common case.</summary>
+public sealed record RescanRequestJson(bool? AdoptMissingAsDeleted);
+
 // ---- Integrity (FS §8.2, §13) ----
 
 /// <summary>Request body for <c>POST /v1/integrity/scrub</c>. <c>level</c> is <c>metadata</c> or

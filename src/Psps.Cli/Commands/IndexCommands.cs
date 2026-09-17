@@ -8,8 +8,7 @@ using Psps.Core.Paths;
 
 namespace Psps.Cli.Commands;
 
-/// <summary><c>psps index snapshot|list|restore</c> (FS §11, §17). <c>rescan</c> and <c>rebuild</c> join them
-/// with the milestone that implements a rescan.
+/// <summary><c>psps index snapshot|list|restore|rescan|rebuild</c> (FS §11, §17).
 ///
 /// <para><c>snapshot</c> and <c>list</c> talk to a running server like every other command. <c>restore</c> is
 /// the odd one out and deliberately so: it exists for the case where there IS no server — the index is gone —
@@ -27,10 +26,12 @@ public static class IndexCommands
     {
         ArgumentNullException.ThrowIfNull(ctx);
 
-        var root = new Command("index", "Snapshot, list and restore the index (admin).");
+        var root = new Command("index", "Snapshot, list, restore and reconcile the index (admin).");
         root.Subcommands.Add(BuildSnapshot(ctx));
         root.Subcommands.Add(BuildList(ctx));
         root.Subcommands.Add(BuildRestore(ctx));
+        root.Subcommands.Add(BuildRescan(ctx));
+        root.Subcommands.Add(BuildRebuild(ctx));
         return root;
     }
 
@@ -111,6 +112,100 @@ public static class IndexCommands
         });
 
         return cmd;
+    }
+
+    /// <summary><c>psps index rescan</c> (FS §11, §17): <c>psps partition rescan</c> for every partition,
+    /// one after another rather than all at once — a rescan reads every object on an account, and four of
+    /// them in parallel is four accounts being hammered at once.</summary>
+    private static Command BuildRescan(CliContext ctx)
+    {
+        var cmd = new Command("rescan", "Reconcile every partition's provider tree with the index.");
+        var adoptOpt = AdoptOption();
+        cmd.Options.Add(adoptOpt);
+
+        cmd.SetAction((parseResult, ct) =>
+            RescanEveryPartitionAsync(ctx, parseResult, parseResult.GetValue(adoptOpt), rebuild: false, ct));
+
+        return cmd;
+    }
+
+    /// <summary><c>psps index rebuild</c> (FS §11, §17): the same walk, said out loud as what it is — the
+    /// last resort when both the server and every snapshot are gone. It ends with the list of things a walk
+    /// of the providers CANNOT bring back, because a user who is not told is a user who sits waiting for
+    /// their API keys and share links to come back.</summary>
+    private static Command BuildRebuild(CliContext ctx)
+    {
+        var cmd = new Command("rebuild", "Rescan every partition and report what a rebuild cannot recover.");
+        var adoptOpt = AdoptOption();
+        cmd.Options.Add(adoptOpt);
+
+        cmd.SetAction((parseResult, ct) =>
+            RescanEveryPartitionAsync(ctx, parseResult, parseResult.GetValue(adoptOpt), rebuild: true, ct));
+
+        return cmd;
+    }
+
+    private static Option<bool> AdoptOption() =>
+        new("--adopt-missing-as-deleted")
+        {
+            Description = "Hide files whose objects have vanished, instead of only flagging them.",
+        };
+
+    /// <summary>One rescan per partition, in list order, each waited for before the next one starts. A
+    /// partition whose rescan failed is reported and the sweep carries on — the other accounts are still
+    /// worth reconciling — and the command exits non-zero at the end.</summary>
+    private static async Task<int> RescanEveryPartitionAsync(
+        CliContext ctx,
+        ParseResult parseResult,
+        bool adoptMissingAsDeleted,
+        bool rebuild,
+        CancellationToken ct)
+    {
+        var json = ctx.IsJson(parseResult);
+        var client = ctx.CreateClient(parseResult);
+        var partitions = await client.ListPartitionsAsync(ct).ConfigureAwait(false);
+
+        var reports = new List<object>();
+        var exit = ExitCodes.Ok;
+
+        foreach (var partition in partitions)
+        {
+            var job = await client.RescanPartitionAsync(partition.Id, adoptMissingAsDeleted, ct).ConfigureAwait(false);
+            var terminal = await client.WatchJobAsync(job.Id, PollInterval, null, ct).ConfigureAwait(false);
+
+            if (terminal.Status != "succeeded")
+            {
+                exit = ExitCodes.Generic;
+                ctx.Env.Err.WriteLine(
+                    $"error: {partition.Name}: job {terminal.Id} {terminal.Status}" +
+                    (string.IsNullOrEmpty(terminal.Error) ? "" : ": " + terminal.Error));
+                continue;
+            }
+
+            if (json)
+            {
+                reports.Add(new { partition = partition.Name, result = terminal.Result });
+            }
+            else
+            {
+                ctx.Env.Out.WriteLine($"{partition.Name}: {PartitionCommands.RescanLine(terminal.Result)}");
+            }
+        }
+
+        if (json)
+        {
+            Output.WriteJson(ctx.Env.Out, reports);
+            return exit;
+        }
+
+        if (rebuild)
+        {
+            // FS §11's list, verbatim in substance: what the providers hold, and what only the index ever did.
+            ctx.Env.Out.WriteLine("recovered: canonical files, non-empty folders, trash entries (from their sidecars)");
+            ctx.Env.Out.WriteLine("not recovered: empty folders, dedup references, share links, API keys, rules");
+        }
+
+        return exit;
     }
 
     /// <summary><c>psps index restore</c> (FS §11): the bootstrap half of a restore. It reads one provider

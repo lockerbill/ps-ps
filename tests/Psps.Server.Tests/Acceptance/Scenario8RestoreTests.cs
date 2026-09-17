@@ -82,19 +82,94 @@ public sealed class Scenario8RestoreTests : IAsyncLifetime
         var readWriteKey = await _origin.CreateKeyAsync(ApiScope.Rw, "scenario-8-rw");
         var trashIdBefore = await TrashEntryAsync(origin);
 
-        // ── 2. The snapshot ────────────────────────────────────────────────────────────────────────
+        // ── 2-4. Snapshot, lose the server, restore with nothing but a provider and the master key ──
+        using var restored = await SnapshotLoseAndRestoreAsync(origin);
+
+        // ── 5. It is the same server ───────────────────────────────────────────────────────────────
+
+        (await FilesAsync(restored)).Should().BeEquivalentTo(filesBefore, "the namespace is the half no provider holds");
+        (await RulesAsync(restored)).Should().Be(rulesBefore);
+        (await TrashEntryAsync(restored)).Should().Be(trashIdBefore);
+
+        foreach (var path in new[] { DedupA, DedupB })
+        {
+            using var stat = await restored.GetAsync(HttpExtensions.StatUri(path), Ct);
+            stat.StatusCode.Should().Be(HttpStatusCode.OK);
+            (await stat.JsonAsync(Ct)).GetProperty("refCount").GetInt32()
+                .Should().Be(2, "the two paths share one blob, which only the index records");
+        }
+
+        // The second key was minted after the server had one, so it exists only because the snapshot carried
+        // it: no bootstrap could have put it back.
+        using var asReadWrite = _restored!.CreateClient(readWriteKey);
+        using var listed = await asReadWrite.GetAsync(HttpExtensions.ListUri("/", recursive: true), Ct);
+        listed.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        // And the bytes are still reachable through the partition config the snapshot carried.
+        using var download = await restored.GetAsync(HttpExtensions.ContentUri(DedupA), Ct);
+        download.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    /// <summary>FS §20 scenario 8's last step: the snapshot was taken with nothing written after it, so a
+    /// rescan of every partition must import nothing, miss nothing, mismatch nothing and conflict on
+    /// nothing. It is the sharpest test of the restore there is — the index and the providers have to agree
+    /// object for object, and the rescan is the only thing that can say whether they do.</summary>
+    [Fact]
+    public async Task A_rescan_after_the_restore_finds_nothing_to_reconcile()
+    {
+        foreach (var name in new[] { "local-1", "local-2" })
+        {
+            await _origin.AddLocalFsPartitionAsync(name);
+        }
+
+        await _origin.AddLocalFsPartitionAsync(Backup, tags: ["index-backup"]);
+
+        using var origin = _origin.CreateClient();
+        await SeedAsync(origin);
+
+        using var restored = await SnapshotLoseAndRestoreAsync(origin);
+
+        using var partitions = await restored.GetAsync("/v1/partitions", Ct);
+        partitions.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var names = (await partitions.JsonAsync(Ct)).EnumerateArray()
+            .Select(partition => partition.GetProperty("name").GetString()!)
+            .ToList();
+        names.Should().HaveCount(3);
+
+        foreach (var name in names)
+        {
+            using var response = await restored.PostAsJsonAsync(
+                $"/v1/partitions/{name}/rescan", new { adoptMissingAsDeleted = false }, PspsJsonOptions.Web, Ct);
+
+            var id = await JobsHttp.AcceptedJobIdAsync(response, JobKinds.Rescan, Ct);
+            var job = await JobsHttp.WaitForTerminalAsync(restored, id, Ct);
+            job.GetProperty("status").GetString().Should().Be("succeeded", "the job's error was: {0}", job.GetProperty("error"));
+
+            var report = job.GetProperty("result");
+            foreach (var count in new[] { "imported", "missing", "mismatched", "conflicts" })
+            {
+                report.GetProperty(count).GetInt64().Should().Be(0, "{0} on partition {1}", count, name);
+            }
+        }
+    }
+
+    /// <summary>Steps 2-4 of the scenario, which both facts need: take the snapshot, destroy the server and
+    /// its data directory, fetch the snapshot straight off a provider with the CLI, and start a new server
+    /// on it. Returns a client for the restored server.</summary>
+    private async Task<HttpClient> SnapshotLoseAndRestoreAsync(HttpClient origin)
+    {
         using (var snapshot = await origin.PostAsync("/v1/index/snapshot", content: null, Ct))
         {
             await JobsHttp.AwaitSuccessAsync(origin, snapshot, JobKinds.IndexSnapshot, Ct);
         }
 
-        // ── 3. Lose the server. The master key is the one thing an operator keeps off the box ───────
+        // The master key is the one thing an operator keeps off the box.
         var masterKey = await File.ReadAllTextAsync(Path.Combine(_origin.DataDir, "master.key"), Ct);
         await _origin.StopAsync();
         await _origin.DeleteDataDirAsync();
         Directory.Exists(_origin.DataDir).Should().BeFalse("the index is gone; only the providers are left");
 
-        // ── 4. Restore, with no server anywhere to help ────────────────────────────────────────────
         var dataDir = Path.Combine(Path.GetTempPath(), "psps-tests", "scenario8-" + Ulid.NewString());
         Directory.CreateDirectory(dataDir);
         _scratch.Add(dataDir);
@@ -114,39 +189,7 @@ public sealed class Scenario8RestoreTests : IAsyncLifetime
             options.CreateDefaultPartition = false;
         });
 
-        // ── 5. It is the same server ───────────────────────────────────────────────────────────────
-        using var restored = _restored.CreateClient(_origin.AdminToken);
-
-        (await FilesAsync(restored)).Should().BeEquivalentTo(filesBefore, "the namespace is the half no provider holds");
-        (await RulesAsync(restored)).Should().Be(rulesBefore);
-        (await TrashEntryAsync(restored)).Should().Be(trashIdBefore);
-
-        foreach (var path in new[] { DedupA, DedupB })
-        {
-            using var stat = await restored.GetAsync(HttpExtensions.StatUri(path), Ct);
-            stat.StatusCode.Should().Be(HttpStatusCode.OK);
-            (await stat.JsonAsync(Ct)).GetProperty("refCount").GetInt32()
-                .Should().Be(2, "the two paths share one blob, which only the index records");
-        }
-
-        // The second key was minted after the server had one, so it exists only because the snapshot carried
-        // it: no bootstrap could have put it back.
-        using var asReadWrite = _restored.CreateClient(readWriteKey);
-        using var listed = await asReadWrite.GetAsync(HttpExtensions.ListUri("/", recursive: true), Ct);
-        listed.StatusCode.Should().Be(HttpStatusCode.OK);
-
-        // And the bytes are still reachable through the partition config the snapshot carried.
-        using var download = await restored.GetAsync(HttpExtensions.ContentUri(DedupA), Ct);
-        download.StatusCode.Should().Be(HttpStatusCode.OK);
-    }
-
-    [Fact(Skip = "Task 7")]
-    public Task A_rescan_after_the_restore_finds_nothing_to_reconcile()
-    {
-        // FS §20 scenario 8's last step: the snapshot was taken with nothing written after it, so a rescan of
-        // every partition must import nothing, miss nothing, mismatch nothing and conflict on nothing.
-        // POST /v1/partitions/{id}/rescan arrives with Task 7, which un-skips this.
-        return Task.CompletedTask;
+        return _restored.CreateClient(_origin.AdminToken);
     }
 
     /// <summary>12 files in nested folders, two placement rules, one trashed file and one deduplicated pair —

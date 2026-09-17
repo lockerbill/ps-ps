@@ -158,9 +158,9 @@ public sealed class IndexSnapshotService(IIndexExporter exporter, IPartitionRepo
 public sealed record RescanParams(string PartitionId, bool AdoptMissingAsDeleted);
 public sealed record RescanReport(long Imported, long Missing, long Mismatched, long Conflicts, long StaleTemporaries, long TrashRebuilt, long Skipped, long Matched);
 public sealed record RescanCheckpoint(DateTimeOffset StartedAt, string? LastPath, RescanReport SoFar);      // a resumed rescan starts the walk over (ListAsync has no cursor); counts restart with it
-public sealed class RescanService(INodeRepository nodes, IBlobRepository blobs, IPartitionRepository partitions, IUploadRepository uploads, IAdapterRegistry adapters, NamespaceService ns, TrashService trash, JobService jobs, IUnitOfWork uow, IPspsSettings settings, IClock clock, ILogger<RescanService> log)
+public sealed class RescanService(INodeRepository nodes, IBlobRepository blobs, IPartitionRepository partitions, IUploadRepository uploads, IAdapterRegistry adapters, NamespaceService ns, JobService jobs, IUnitOfWork uow, IPspsSettings settings, IClock clock, ILogger<RescanService> log)   // no TrashService as shipped: an import conflict creates its OWN trashed node (no live node to trash), so it uses TrashPaths + BlobService.WriteSidecarAsync directly
 { public Task<RescanReport> RunAsync(JobContext ctx, RescanParams p, CancellationToken ct); }
-// PartitionService.RescanAsync(idOrName, adoptMissingAsDeleted, ct) → Job: JobConflict when any active job with non-empty locked prefixes declares this partition; EnqueueJob(Rescan, params, [id], []). AddAsync enqueues a rescan when the root listing is non-empty (FS §4.2).
+// PartitionService.RescanAsync(idOrName, adoptMissingAsDeleted, ct) → Job: JobConflict when any active job with non-empty locked prefixes declares this partition (JobService.FindLockingJobAsync, added for it); EnqueueJob(Rescan, params, [id], []). AddAsync enqueues a rescan when the root listing is non-empty (FS §4.2).
 // REST: POST /v1/partitions/{id}/rescan {adoptMissingAsDeleted?} → 202 job. CLI: psps partition rescan <name> [--adopt-missing-as-deleted] [--no-wait] · psps index rescan [--adopt-missing-as-deleted] (every partition, sequentially) · psps index rebuild (= rescan of every partition followed by the FS §11 "not recovered" caveat list)
 ```
 
