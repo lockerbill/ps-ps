@@ -116,9 +116,6 @@ public static class JobsEndpoints
         }
     }
 
-    /// <summary>The stored <c>params_json</c> as a detached element. A row whose JSON is unreadable reports an
-    /// empty object rather than a default <see cref="JsonElement"/>, which would throw on serialisation and
-    /// turn one bad row into a 500 for the whole listing.</summary>
     /// <summary><c>result_json</c> as an element, or null when the job never set one. An unreadable result
     /// reports null rather than an empty object: unlike <c>params</c>, "no result" is a real, expected
     /// state.</summary>
@@ -139,6 +136,9 @@ public static class JobsEndpoints
         }
     }
 
+    /// <summary>The stored <c>params_json</c> as a detached element. A row whose JSON is unreadable reports an
+    /// empty object rather than a default <see cref="JsonElement"/>, which would throw on serialisation and
+    /// turn one bad row into a 500 for the whole listing.</summary>
     private static JsonElement ReadElement(string json)
     {
         try

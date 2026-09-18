@@ -521,6 +521,42 @@ public sealed class BlobMigratorTests
         harness.Index.Reservations.Should().BeEmpty();
     }
 
+    /// <summary>The hash-mismatch mark is a verdict like any other (DS §8.7): it is written by
+    /// compare-and-update on the identity the migration read the bytes from. A blob whose row moved while
+    /// this copy was running belongs to whoever moved it, and a finding about the bytes THIS run read must
+    /// not be stamped onto it.</summary>
+    [Fact]
+    public async Task A_hash_mismatch_is_not_marked_on_a_blob_whose_row_moved_under_the_migration()
+    {
+        using var harness = NewHarness();
+        var source = AddSource(harness);
+        var target = AddTarget(harness);
+
+        var (blob, _) = await SeedAsync(harness, "/vol/rot-race.bin", Payload(4096, 20), source);
+        harness.AdapterFor(source).OverwriteObjectBytes(new ProviderPath("vol/rot-race.bin"), Payload(4096, 21));
+
+        var repointed = false;
+        harness.Index.BeforeBlobWrite = id =>
+        {
+            if (!repointed && string.Equals(id, blob.Id, StringComparison.Ordinal))
+            {
+                repointed = true;
+                harness.Index.RepointBlob(id, providerRef: "vol/rot-race.bin#migrated");
+            }
+        };
+
+        var act = () => harness.Migrator.MigrateAsync(blob, target, "j_test", null, Ct);
+
+        await act.Should().ThrowAsync<IntegrityException>();
+
+        repointed.Should().BeTrue("the migration did reach the mark");
+
+        var stored = (await BlobAsync(harness, blob.Id))!;
+        stored.ProviderRef.Should().Be("vol/rot-race.bin#migrated", "the row belongs to the writer that moved it");
+        stored.VerifyStatus.Should().Be(VerifyStatus.Ok, "a moved blob is never stamped");
+        stored.LastVerifiedAt.Should().BeNull();
+    }
+
     private sealed class CollectingProgress(List<long> sink) : IProgress<long>
     {
         public void Report(long value) => sink.Add(value);

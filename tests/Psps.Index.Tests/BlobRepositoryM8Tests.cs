@@ -258,6 +258,125 @@ public sealed class BlobRepositoryM8Tests(SqliteFixture fixture) : IClassFixture
         (await blobs.GetByIdAsync(elsewhere.Id, ct))!.VerifyStatus.Should().Be(VerifyStatus.Ok);
     }
 
+    /// <summary>The verdict write every scrub, rescan and migration mark goes through: it lands only while
+    /// the row is still the blob that was verified. One narrow UPDATE with the identity in its WHERE clause,
+    /// so a verdict decided minutes ago can never stamp the caller's snapshot of `partition_id`,
+    /// `holder_node_id` and `provider_ref` back over an overwrite or a migration that committed since.</summary>
+    [Theory]
+    [InlineData("partition")]
+    [InlineData("holder")]
+    [InlineData("ref")]
+    [InlineData(null)]
+    public async Task TryStampVerdictAsync_writes_only_while_the_identity_is_unchanged(string? changed)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var scope = fixture.CreateScope();
+        var (nodes, partitions, blobs) = Repositories(scope);
+
+        var mine = NewPartition($"verdict-{changed ?? "unchanged"}");
+        var other = NewPartition($"verdict-other-{changed ?? "unchanged"}");
+        await partitions.AddAsync(mine, ct);
+        await partitions.AddAsync(other, ct);
+
+        var holder = NewFileNode(Id.New(Id.Node), $"/verdict/{changed ?? "unchanged"}.bin");
+        var otherHolder = NewFileNode(Id.New(Id.Node), $"/verdict/{changed ?? "unchanged"}-2.bin");
+        await nodes.AddAsync(holder, ct);
+        await nodes.AddAsync(otherHolder, ct);
+
+        var blob = NewBlob(Id.New(Id.Blob), mine.Id, holder.Id);
+        blob.ProviderRef = "verdict/a.bin";
+        await blobs.AddAsync(blob, ct);
+
+        // What the caller verified, read before the (possible) move.
+        var verified = new BlobVerdict(
+            blob.Id, mine.Id, holder.Id, "verdict/a.bin", VerifyStatus.Missing, "object not found", Now);
+
+        if (changed is not null)
+        {
+            var moved = (await blobs.GetByIdAsync(blob.Id, ct))!;
+            moved.PartitionId = changed == "partition" ? other.Id : moved.PartitionId;
+            moved.HolderNodeId = changed == "holder" ? otherHolder.Id : moved.HolderNodeId;
+            moved.ProviderRef = changed == "ref" ? "verdict/b.bin" : moved.ProviderRef;
+            await blobs.UpdateAsync(moved, ct);
+        }
+
+        var wrote = await blobs.TryStampVerdictAsync(verified, ct);
+
+        var stored = (await blobs.GetByIdAsync(blob.Id, ct))!;
+        if (changed is null)
+        {
+            wrote.Should().BeTrue();
+            stored.VerifyStatus.Should().Be(VerifyStatus.Missing);
+            stored.VerifyDetail.Should().Be("object not found");
+            stored.LastVerifiedAt.Should().Be(Now);
+        }
+        else
+        {
+            wrote.Should().BeFalse($"the blob's {changed} no longer matches what was verified");
+            stored.VerifyStatus.Should().Be(VerifyStatus.Ok);
+            stored.VerifyDetail.Should().BeNull();
+            stored.LastVerifiedAt.Should().BeNull();
+        }
+    }
+
+    /// <summary>The optional half: a rescan re-points `provider_ref` with the verdict, and a full scrub
+    /// records a provider hash the blob never had — but only onto a row that still has none, because a hash
+    /// is learned, not corrected.</summary>
+    [Fact]
+    public async Task TryStampVerdictAsync_can_carry_a_new_provider_ref_and_a_learned_hash()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var scope = fixture.CreateScope();
+        var (nodes, partitions, blobs) = Repositories(scope);
+
+        var partition = NewPartition("verdict-extras");
+        await partitions.AddAsync(partition, ct);
+        var holder = NewFileNode(Id.New(Id.Node), "/verdict/extras.bin");
+        await nodes.AddAsync(holder, ct);
+
+        var blob = NewBlob(Id.New(Id.Blob), partition.Id, holder.Id);
+        blob.ProviderRef = "verdict/extras.bin";
+        await blobs.AddAsync(blob, ct);
+
+        var wrote = await blobs.TryStampVerdictAsync(
+            new BlobVerdict(
+                blob.Id,
+                partition.Id,
+                holder.Id,
+                "verdict/extras.bin",
+                VerifyStatus.Ok,
+                null,
+                Now,
+                NewProviderRef: "verdict/extras-moved.bin",
+                ProviderHash: "abc123",
+                ProviderHashKind: "md5"),
+            ct);
+
+        wrote.Should().BeTrue();
+        var stored = (await blobs.GetByIdAsync(blob.Id, ct))!;
+        stored.ProviderRef.Should().Be("verdict/extras-moved.bin");
+        stored.ProviderHash.Should().Be("abc123");
+        stored.ProviderHashKind.Should().Be("md5");
+
+        // A second pass may not overwrite a hash the blob already carries.
+        (await blobs.TryStampVerdictAsync(
+            new BlobVerdict(
+                blob.Id,
+                partition.Id,
+                holder.Id,
+                "verdict/extras-moved.bin",
+                VerifyStatus.Ok,
+                null,
+                Now,
+                ProviderHash: "999999",
+                ProviderHashKind: "quickxor"),
+            ct)).Should().BeTrue();
+
+        stored = (await blobs.GetByIdAsync(blob.Id, ct))!;
+        stored.ProviderHash.Should().Be("abc123");
+        stored.ProviderHashKind.Should().Be("md5");
+    }
+
     private static (INodeRepository Nodes, IPartitionRepository Partitions, IBlobRepository Blobs) Repositories(IServiceScope scope) =>
         (scope.ServiceProvider.GetRequiredService<INodeRepository>(),
          scope.ServiceProvider.GetRequiredService<IPartitionRepository>(),

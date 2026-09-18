@@ -194,11 +194,10 @@ public sealed class IndexSnapshotService(
                 written.Add(partition.Id);
                 done.Add(partition.Id);
 
-                // Read BEFORE the checkpoint, for the reason DrainJob spells out: a checkpoint writes the
-                // whole job row, so a cancel_requested that landed during this upload would be stamped back
-                // to false by it and the request lost. Reading it here puts it on the row the write below is
-                // about to save, which is what makes a cancel mid-upload take effect at the end of THIS
-                // partition instead of never.
+                // Read BEFORE the checkpoint, for the reason DrainJob spells out: reading it here stops the
+                // snapshot one partition earlier, which is what makes a cancel mid-upload take effect at the
+                // end of THIS partition instead of never. The checkpoint's own write is narrow (DS §8.9), so
+                // a cancel landing inside the window between this read and that write is harmless too.
                 var cancelled = await ctx.IsCancelRequestedAsync(ct).ConfigureAwait(false);
 
                 // Checkpointed before retention, so a crash during the sweep resumes without re-uploading

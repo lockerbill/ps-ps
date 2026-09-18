@@ -45,10 +45,10 @@ public sealed class IntegrityServiceTests
         Node Holder,
         byte[] Content)
     {
-        public Task<VerifyStatus> MetadataAsync() =>
+        public Task<VerifyStatus?> MetadataAsync() =>
             Harness.Integrity.VerifyMetadataAsync(Blob, Holder, Partition, Adapter, Ct);
 
-        public Task<VerifyStatus> FullAsync() =>
+        public Task<VerifyStatus?> FullAsync() =>
             Harness.Integrity.VerifyFullAsync(Blob, Holder, Partition, Adapter, Ct);
 
         public Task<Blob?> StoredAsync() => ((IBlobRepository)Harness.Index).GetByIdAsync(Blob.Id, Ct);
@@ -354,6 +354,69 @@ public sealed class IntegrityServiceTests
         await f.FullAsync();
 
         f.Adapter.Calls.Should().OnlyContain(call => call.StartsWith("stat ", StringComparison.Ordinal) || call.StartsWith("read ", StringComparison.Ordinal));
+    }
+
+    // ---- the row the verdict lands on ----
+
+    /// <summary>A scrub declares no partitions, so it runs BESIDE a drain, and a drain that commits and
+    /// deletes its source mid-stat would otherwise make this pass declare a healthy, freshly-migrated blob
+    /// <c>missing</c>. The verdict is written by compare-and-update on the identity that was verified
+    /// (partition, holder, provider ref); a row that moved under the check is left alone.</summary>
+    [Fact]
+    public async Task A_verdict_is_not_stamped_onto_a_blob_whose_row_moved_under_the_check()
+    {
+        using var harness = new ServiceTestHarness();
+        var f = await SeedAsync(harness);
+
+        // The drain committed and deleted the source: the object this stat asked about is gone, and the row
+        // now names the copy on the target.
+        await f.Adapter.DeleteAsync(new ProviderRef("vol/a.bin"), Ct);
+
+        var repointed = false;
+        harness.Index.BeforeBlobWrite = id =>
+        {
+            if (!repointed && string.Equals(id, f.Blob.Id, StringComparison.Ordinal))
+            {
+                repointed = true;
+                harness.Index.RepointBlob(id, providerRef: "vol/a.bin#migrated");
+            }
+        };
+
+        await f.MetadataAsync();
+
+        repointed.Should().BeTrue("the verify did reach the verdict write");
+
+        var stored = await f.StoredAsync();
+        stored!.ProviderRef.Should().Be("vol/a.bin#migrated", "the row belongs to the migration that moved it");
+        stored.VerifyStatus.Should().Be(VerifyStatus.Ok, "a blob that moved is never stamped missing");
+        stored.LastVerifiedAt.Should().BeNull();
+    }
+
+    /// <summary>The same rule for the <c>size only</c> stamp, which has its own write path.</summary>
+    [Fact]
+    public async Task A_size_only_stamp_is_not_written_onto_a_blob_whose_row_moved_under_the_check()
+    {
+        using var harness = new ServiceTestHarness();
+        var f = await SeedAsync(harness);
+
+        var repointed = false;
+        harness.Index.BeforeBlobWrite = id =>
+        {
+            if (!repointed && string.Equals(id, f.Blob.Id, StringComparison.Ordinal))
+            {
+                repointed = true;
+                harness.Index.RepointBlob(id, providerRef: "vol/a.bin#migrated");
+            }
+        };
+
+        await f.MetadataAsync();
+
+        repointed.Should().BeTrue("the verify did reach the verdict write");
+
+        var stored = await f.StoredAsync();
+        stored!.ProviderRef.Should().Be("vol/a.bin#migrated");
+        stored.LastVerifiedAt.Should().BeNull("a moved blob is skipped, never stamped");
+        stored.VerifyDetail.Should().BeNull();
     }
 
     // ---- issues and counts ----

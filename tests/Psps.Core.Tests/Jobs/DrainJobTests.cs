@@ -263,7 +263,13 @@ public sealed class DrainJobTests
         finished.Error.Should().Contain("1 blob(s) could not be migrated off 'A'").And.Contain("No partition can accept");
         finished.ResultJson.Should().BeNull();
 
-        CheckpointOf(finished).LastSkipReason.Should().Contain("No partition can accept");
+        // The reason lives in the job's error, which is what an operator reads. The checkpoint the failure
+        // leaves belongs to the NEXT pass — cursor cleared, counters and reason reset — so `jobs requeue`
+        // walks the partition again instead of resuming behind its end (FS §16).
+        var checkpoint = CheckpointOf(finished);
+        checkpoint.LastBlobId.Should().BeNull();
+        checkpoint.LastSkipReason.Should().BeNull();
+        checkpoint.SkippedThisPass.Should().Be(0);
 
         harness.Index.Blobs[huge.Id].PartitionId.Should().Be(a.Id, "a blob that could not be placed stays where it is");
         harness.Index.Partitions[a.Id].Drained.Should().BeFalse();
@@ -396,7 +402,7 @@ public sealed class DrainJobTests
 
         finished.Status.Should().Be(JobStatus.Failed, "the damaged row is still there after a pass that could not move it");
         finished.Error.Should().Contain("1 blob(s) could not be migrated off 'A'").And.Contain(broken.Blob!.Id);
-        CheckpointOf(finished).LastSkipReason.Should().Contain(broken.Blob.Id);
+        CheckpointOf(finished).LastBlobId.Should().BeNull("the failed pass leaves a fresh one for a requeue");
 
         harness.AdapterFor(b).Objects.Should().ContainKey("vol/healthy.bin", "the healthy blob still moved");
         harness.Index.Blobs[broken.Blob.Id].PartitionId.Should().Be(a.Id);
@@ -447,6 +453,48 @@ public sealed class DrainJobTests
         result.Migrated.Should().Be(Blobs);
         result.Passes.Should().Be(Blobs, "one blob per pass, and no cap cut the job short");
 
+        (await ((IPartitionRepository)harness.Index).CountBlobsAsync(a.Id, Ct)).Should().Be(0);
+        harness.Index.Partitions[a.Id].Drained.Should().BeTrue();
+    }
+
+    /// <summary>FS §16: a re-queued job "resumes from its checkpoint, skips what it already did, and
+    /// completes". A pass that moved nothing fails AFTER its last per-blob checkpoint, so the checkpoint it
+    /// leaves must open a fresh pass — cursor cleared, this-pass counters reset — or the resumed run streams
+    /// from the last blob, finds nothing behind it, and fails again on the stale reason without touching a
+    /// blob, however much room the operator has freed in the meantime.</summary>
+    [Fact]
+    public async Task A_failed_drain_that_is_requeued_walks_again_and_finishes_once_there_is_room()
+    {
+        using var harness = NewHarness();
+        var a = harness.AddPartition("A", provider: SourceProvider, capacityBytes: 16 * MiB);
+        var b = harness.AddPartition("B", provider: BProvider, capacityBytes: 16 * MiB);
+
+        await TestSupport.UploadAsync(harness, "/vol/only.bin", Payload(2048, 41), partitionOverride: "A");
+
+        var full = true;
+        harness.AdapterFor(b).ThrowOn = (op, _) =>
+            full && string.Equals(op, "put", StringComparison.Ordinal)
+                ? new InsufficientStorageException("No partition can accept it yet.")
+                : null;
+
+        var job = await StartDrainAsync(harness);
+        var failed = await harness.RunJobToCompletionAsync(job.Id, Ct);
+
+        failed.Status.Should().Be(JobStatus.Failed);
+        var checkpoint = CheckpointOf(failed);
+        checkpoint.LastBlobId.Should().BeNull("the failed pass leaves a fresh one for the requeue to walk");
+        checkpoint.SkippedThisPass.Should().Be(0);
+        checkpoint.LastSkipReason.Should().BeNull();
+
+        // The operator makes room and re-queues.
+        full = false;
+        (await harness.Jobs.RequeueAsync(job.Id, Ct)).Status.Should().Be(JobStatus.Queued);
+
+        var finished = await harness.RunJobToCompletionAsync(job.Id, Ct);
+
+        finished.Status.Should().Be(JobStatus.Succeeded, finished.Error);
+        ResultOf(finished).Migrated.Should().Be(1);
+        harness.AdapterFor(b).Objects.Should().ContainKey("vol/only.bin");
         (await ((IPartitionRepository)harness.Index).CountBlobsAsync(a.Id, Ct)).Should().Be(0);
         harness.Index.Partitions[a.Id].Drained.Should().BeTrue();
     }

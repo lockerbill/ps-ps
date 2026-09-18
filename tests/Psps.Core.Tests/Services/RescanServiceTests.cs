@@ -476,6 +476,51 @@ public sealed class RescanServiceTests
         node!.Path.Should().Be("/vol/" + Composed, "the index stores one spelling of a name (ADR-0015)");
     }
 
+    /// <summary>A rescan holds no path locks, so an overwrite or a migration commits while it walks. The
+    /// verdict it decided from the row it read is therefore written by compare-and-update on the identity it
+    /// verified (partition, holder, provider ref): a blob that moved in the meantime is counted
+    /// <c>skipped</c> and left exactly as the writer that moved it left it. Stamping the walk's snapshot back
+    /// would re-point a live blob at the object the migration abandoned, and a later purge of that row's
+    /// trashed node would then delete the wrong object.</summary>
+    [Fact]
+    public async Task A_verdict_is_not_stamped_onto_a_blob_that_moved_while_the_walk_read_it()
+    {
+        using var harness = NewHarness();
+        var (partition, adapter) = Seed(harness);
+        var other = harness.AddPartition("b", new InMemoryAdapter(), provider: OtherProvider);
+
+        var data = Bytes("still on the provider");
+        await PutAsync(adapter, "vol/a.txt", data);
+        var node = await SeedLiveFileAsync(harness, partition, "/vol/a.txt", data);
+        var blobId = node.BlobId!;
+
+        // The migration commits between the walk's read of the row and the write of its verdict.
+        var repointed = false;
+        harness.Index.BeforeBlobWrite = id =>
+        {
+            if (!repointed && string.Equals(id, blobId, StringComparison.Ordinal))
+            {
+                repointed = true;
+                harness.Index.RepointBlob(blobId, partitionId: other.Id, providerRef: "vol/moved.txt");
+            }
+        };
+
+        var report = await RunAsync(harness, partition);
+
+        repointed.Should().BeTrue("the rescan did reach the verdict write");
+        report.Skipped.Should().Be(1);
+        report.Matched.Should().Be(0);
+        report.Mismatched.Should().Be(0);
+
+        var stored = await ((IBlobRepository)harness.Index).GetByIdAsync(blobId, Ct);
+        stored!.PartitionId.Should().Be(other.Id, "the row belongs to the writer that moved it");
+        stored.ProviderRef.Should().Be("vol/moved.txt");
+        stored.LastVerifiedAt.Should().BeNull("a moved blob is skipped, never stamped");
+        stored.VerifyDetail.Should().BeNull();
+
+        NoDeletes(adapter);
+    }
+
     // ── used_bytes ──────────────────────────────────────────────────────────────────────────────────
 
     [Fact]

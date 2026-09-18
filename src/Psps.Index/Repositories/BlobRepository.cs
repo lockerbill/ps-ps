@@ -205,4 +205,38 @@ internal sealed class BlobRepository(PspsDbContext db) : IBlobRepository
                 ct)
             .ConfigureAwait(false);
     }
+
+    /// <summary>The compare-and-update behind every verdict (DS §8.7): one UPDATE whose WHERE clause carries
+    /// the identity the caller verified, so a blob an overwrite or a migration moved in the meantime is
+    /// simply not matched and the stale finding is dropped instead of written.
+    ///
+    /// <para><c>provider_ref</c> and the provider hash are COALESCEd rather than assigned: a verdict that
+    /// carries neither leaves both columns as they are, and a learned hash lands only on a row that has none
+    /// — a hash is learned, never corrected (ADR-0016).</para></summary>
+    public async Task<bool> TryStampVerdictAsync(BlobVerdict verdict, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(verdict);
+
+        var newRef = verdict.NewProviderRef;
+        var learnedHash = verdict.ProviderHash;
+        var learnedKind = verdict.ProviderHashKind;
+
+        var rows = await db.Blobs
+            .Where(b => b.Id == verdict.BlobId
+                && b.PartitionId == verdict.PartitionId
+                && b.HolderNodeId == verdict.HolderNodeId
+                && b.ProviderRef == verdict.ProviderRef)
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(b => b.VerifyStatus, verdict.Status)
+                    .SetProperty(b => b.VerifyDetail, verdict.Detail)
+                    .SetProperty(b => b.LastVerifiedAt, verdict.VerifiedAt)
+                    .SetProperty(b => b.ProviderRef, b => newRef ?? b.ProviderRef)
+                    .SetProperty(b => b.ProviderHash, b => b.ProviderHashKind == null ? learnedHash ?? b.ProviderHash : b.ProviderHash)
+                    .SetProperty(b => b.ProviderHashKind, b => b.ProviderHashKind ?? learnedKind),
+                ct)
+            .ConfigureAwait(false);
+
+        return rows > 0;
+    }
 }

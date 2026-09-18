@@ -214,6 +214,26 @@ public sealed class JobService(IJobRepository jobs, IClock clock, JobSignal sign
         return null;
     }
 
+    /// <summary>The first <c>queued</c> or <c>running</c> job of <paramref name="kind"/>, whatever partition
+    /// it names, or null. What the mutual exclusion between <c>drain</c> and <c>rescan</c> asks (FS §11): a
+    /// drain writes onto partitions it never declared — the targets it places blobs on — so no rescan may
+    /// walk one while it runs, and the answer has to be about the KIND rather than about a partition list
+    /// that does not mention them.</summary>
+    public async Task<Job?> FindActiveByKindAsync(string kind, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(kind);
+
+        foreach (var job in await jobs.ListActiveAsync(ct).ConfigureAwait(false))
+        {
+            if (string.Equals(job.Kind, kind, StringComparison.Ordinal))
+            {
+                return job;
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>The job's <c>locked_prefixes_json</c> as paths. A row whose JSON is unreadable is treated as
     /// holding no locks at all rather than taken as a reason to fail every write in the system.</summary>
     public static IReadOnlyList<VirtualPath> LockedPrefixesOf(Job job)

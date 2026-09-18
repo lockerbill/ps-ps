@@ -80,6 +80,31 @@ public sealed class PartitionServiceDrainTests
         (await DrainJobsAsync(harness, null)).Items.Should().ContainSingle("the refused patch left no second job behind");
     }
 
+    /// <summary>The other half of the drain/rescan exclusion (FS §11): a drain writes onto partitions it
+    /// never declared — the targets it places blobs on — so it must not start while a rescan of any partition
+    /// is walking one of them. The refused patch leaves the partition exactly as it found it.</summary>
+    [Theory]
+    [InlineData(JobStatus.Queued)]
+    [InlineData(JobStatus.Running)]
+    public async Task Entering_draining_while_a_rescan_is_active_is_a_conflict(string status)
+    {
+        using var harness = NewHarness();
+        var partition = harness.AddPartition("A", provider: SourceProvider);
+
+        var rescan = await harness.Jobs.EnqueueAsync(
+            new EnqueueJob(JobKinds.Rescan, new object(), [partition.Id], []), Ct);
+        if (status == JobStatus.Running)
+        {
+            harness.Index.Jobs[rescan.Id].Status = JobStatus.Running;
+        }
+
+        var act = () => harness.Partitions.UpdateAsync("A", new PartitionPatch(State: PartitionState.Draining), Ct);
+
+        (await act.Should().ThrowAsync<JobConflictException>()).Which.Message.Should().Contain(JobKinds.Rescan);
+        harness.Index.Partitions[partition.Id].State.Should().Be(PartitionState.Active, "a refused patch changes nothing");
+        (await DrainJobsAsync(harness, null)).Items.Should().BeEmpty();
+    }
+
     [Fact]
     public async Task Unreachable_is_still_not_a_state_a_client_may_set()
     {

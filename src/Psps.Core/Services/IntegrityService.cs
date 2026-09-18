@@ -60,7 +60,7 @@ public sealed class IntegrityService(
 
     /// <summary>FS §8.2 <c>metadata</c>: ask the provider what it holds at the holder's location and compare
     /// existence, size, and the provider's own hash when both sides name the same algorithm.</summary>
-    public async Task<VerifyStatus> VerifyMetadataAsync(
+    public async Task<VerifyStatus?> VerifyMetadataAsync(
         Blob blob,
         Node holder,
         Partition partition,
@@ -125,7 +125,7 @@ public sealed class IntegrityService(
     /// <summary>FS §8.2 <c>full</c>: read the object back and recompute SHA-256 — the only level that catches
     /// corruption on a provider with no checksum of its own. The bytes stream past a buffer; nothing is
     /// buffered whole.</summary>
-    public async Task<VerifyStatus> VerifyFullAsync(
+    public async Task<VerifyStatus?> VerifyFullAsync(
         Blob blob,
         Node holder,
         Partition partition,
@@ -278,11 +278,18 @@ public sealed class IntegrityService(
         }
     }
 
-    /// <summary>Writes the verdict onto a RE-READ blob row, inside one transaction. A scrub runs for hours
-    /// and <c>IBlobRepository.UpdateAsync</c> writes every column but <c>ref_count</c>, so stamping the
-    /// caller's snapshot would silently undo an overwrite or a migration that committed while this blob was
-    /// being read. The caller's snapshot is updated to match, because that is what the job counts.</summary>
-    private async Task<VerifyStatus> StampAsync(
+    /// <summary>Writes the verdict by COMPARE-AND-UPDATE on the identity it was decided from (DS §8.7): the
+    /// row is stamped only while its <c>partition_id</c>, <c>holder_node_id</c> and <c>provider_ref</c> are
+    /// still the ones this check stat'd or read.
+    ///
+    /// <para>A scrub declares no partitions — it only reads — so it runs BESIDE a drain, and a drain that
+    /// committed and deleted its source while this blob was being verified would otherwise have a healthy,
+    /// freshly-migrated blob recorded <c>missing</c>. A blob that moved under the check is left alone and
+    /// answered as null: this pass has nothing true to say about it, and the next one will.</para>
+    ///
+    /// <para>The caller's snapshot is updated to match what was written, because that is what the job
+    /// counts.</para></summary>
+    private async Task<VerifyStatus?> StampAsync(
         Blob blob,
         VerifyStatus status,
         string? detail,
@@ -292,35 +299,35 @@ public sealed class IntegrityService(
     {
         var now = clock.UtcNow;
 
-        await uow.RunInTransactionAsync(
-            async innerCt =>
-            {
-                var current = await blobs.GetByIdAsync(blob.Id, innerCt).ConfigureAwait(false);
-                if (current is null)
-                {
-                    // Deleted while it was being verified. There is nothing to report damage about.
-                    return;
-                }
-
-                current.LastVerifiedAt = now;
-                current.VerifyStatus = status;
-                current.VerifyDetail = detail;
-
-                if (learnedHash is { } learned && current.ProviderHashKind is null)
-                {
-                    current.ProviderHashKind = learned.Kind;
-                    current.ProviderHash = learned.Hash;
-                }
-
-                await blobs.UpdateAsync(current, innerCt).ConfigureAwait(false);
-
-                blob.LastVerifiedAt = current.LastVerifiedAt;
-                blob.VerifyStatus = current.VerifyStatus;
-                blob.VerifyDetail = current.VerifyDetail;
-                blob.ProviderHashKind = current.ProviderHashKind;
-                blob.ProviderHash = current.ProviderHash;
-            },
+        var wrote = await uow.RunInTransactionAsync(
+            innerCt => blobs.TryStampVerdictAsync(
+                new BlobVerdict(
+                    blob.Id,
+                    blob.PartitionId,
+                    blob.HolderNodeId,
+                    blob.ProviderRef,
+                    status,
+                    detail,
+                    now,
+                    ProviderHash: learnedHash?.Hash,
+                    ProviderHashKind: learnedHash?.Kind),
+                innerCt),
             ct).ConfigureAwait(false);
+
+        if (!wrote)
+        {
+            return ReportMoved(blob);
+        }
+
+        blob.LastVerifiedAt = now;
+        blob.VerifyStatus = status;
+        blob.VerifyDetail = detail;
+
+        if (learnedHash is { } learned && blob.ProviderHashKind is null)
+        {
+            blob.ProviderHashKind = learned.Kind;
+            blob.ProviderHash = learned.Hash;
+        }
 
         Report(blob, status, detail, partition);
         return status;
@@ -336,12 +343,15 @@ public sealed class IntegrityService(
     /// content and may clear it.</para>
     ///
     /// <para><see cref="VerifyStatus.Missing"/> and <see cref="VerifyStatus.SizeMismatch"/> ARE cleared,
-    /// because existence and length are exactly what this check positively verified.</para></summary>
-    private async Task<VerifyStatus> StampSizeOnlyAsync(Blob blob, Partition partition, CancellationToken ct)
+    /// because existence and length are exactly what this check positively verified. The write is the same
+    /// compare-and-update as every other verdict: the re-read decides what to say, the WHERE clause decides
+    /// whether it is still this blob's to say.</para></summary>
+    private async Task<VerifyStatus?> StampSizeOnlyAsync(Blob blob, Partition partition, CancellationToken ct)
     {
         var now = clock.UtcNow;
         var status = VerifyStatus.Ok;
         string? detail = SizeOnly;
+        var wrote = false;
 
         await uow.RunInTransactionAsync(
             async innerCt =>
@@ -349,6 +359,7 @@ public sealed class IntegrityService(
                 var current = await blobs.GetByIdAsync(blob.Id, innerCt).ConfigureAwait(false);
                 if (current is null)
                 {
+                    // Deleted while it was being verified. There is nothing to report damage about.
                     return;
                 }
 
@@ -358,19 +369,42 @@ public sealed class IntegrityService(
                     detail = WithSizeOnlyNote(current.VerifyDetail);
                 }
 
-                current.LastVerifiedAt = now;
-                current.VerifyStatus = status;
-                current.VerifyDetail = detail;
-                await blobs.UpdateAsync(current, innerCt).ConfigureAwait(false);
-
-                blob.LastVerifiedAt = current.LastVerifiedAt;
-                blob.VerifyStatus = current.VerifyStatus;
-                blob.VerifyDetail = current.VerifyDetail;
+                wrote = await blobs.TryStampVerdictAsync(
+                    new BlobVerdict(
+                        blob.Id,
+                        blob.PartitionId,
+                        blob.HolderNodeId,
+                        blob.ProviderRef,
+                        status,
+                        detail,
+                        now),
+                    innerCt).ConfigureAwait(false);
             },
             ct).ConfigureAwait(false);
 
+        if (!wrote)
+        {
+            return ReportMoved(blob);
+        }
+
+        blob.LastVerifiedAt = now;
+        blob.VerifyStatus = status;
+        blob.VerifyDetail = detail;
+
         Report(blob, status, detail, partition);
         return status;
+    }
+
+    /// <summary>What a verdict about a row that is no longer the blob it was decided from comes to: nothing
+    /// is written and nothing is claimed. The blob moved (an overwrite, a migration, a drain) or was deleted
+    /// while it was being verified — an ordinary consequence of a sweep that takes no locks, not a fault — so
+    /// this is Information, with the blob id alone.</summary>
+    private VerifyStatus? ReportMoved(Blob blob)
+    {
+        log.LogInformation(
+            "Blob {BlobId} moved or was deleted while it was being verified; the verdict was discarded rather than stamped onto the row",
+            blob.Id);
+        return null;
     }
 
     /// <summary>Keeps the mismatch's own detail — which names the two hashes — and records that the latest

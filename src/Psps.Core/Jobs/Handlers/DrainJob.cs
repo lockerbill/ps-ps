@@ -120,10 +120,10 @@ public sealed class DrainJob(
                 cursor = blob.Id;
 
                 // Polled between items, and deliberately BEFORE the checkpoint rather than at the top of the
-                // next one: a checkpoint writes the whole job row, so a `cancel_requested` that landed during
-                // the transfer would be stamped back to false by it and the request lost. Reading it here
-                // stamps it onto the row this write is about to save, which is what makes a cancel during a
-                // blob take effect at the end of that blob.
+                // next one: reading it here stops the drain one blob earlier, which is what makes a cancel
+                // during a blob take effect at the end of THAT blob. The checkpoint's own write is narrow —
+                // two columns, never the row (DS §8.9) — which is what makes a cancel landing inside the
+                // window between this poll and that write harmless.
                 var cancelled = await ctx.IsCancelRequestedAsync(ct).ConfigureAwait(false);
 
                 await ctx.CheckpointAsync(
@@ -167,6 +167,18 @@ public sealed class DrainJob(
             // out of things that could change.
             if (migratedThisPass == 0)
             {
+                // The checkpoint this job dies on opens a FRESH pass rather than keeping the cursor it
+                // reached, because FS §16 promises a re-queued job "resumes from its checkpoint, skips what
+                // it already did, and completes". Keeping the last blob id would have the resumed run stream
+                // from behind the end of the partition, find nothing, and fail again on this same reason
+                // without touching a blob — however much room the operator has freed in the meantime. The
+                // counters that belong to the pass that failed are reset with it; `done` and `bytesDone` are
+                // the job's own total and carry over.
+                await ctx.CheckpointAsync(
+                    new DrainCheckpoint(null, pass + 1, done, bytesDone, 0, null),
+                    new JobProgress(done, total, bytesDone, bytesTotal, null),
+                    ct).ConfigureAwait(false);
+
                 throw new InvalidOperationException(
                     $"{(skipped > 0 ? skipped : remaining)} blob(s) could not be migrated off '{partition.Name}': " +
                     (reason ?? "no blob on the partition could be moved"));

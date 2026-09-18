@@ -157,6 +157,32 @@ public sealed class RescanJobTests
         job.Kind.Should().Be(JobKinds.Rescan);
     }
 
+    /// <summary>A drain declares only its SOURCE partition and holds no path locks, so nothing above would
+    /// stop a rescan of the drain's target — and that rescan would meet the object between the migrator's
+    /// MoveAsync and its compare-and-swap commit, judge it an import conflict, and move it into a trash slot
+    /// under the commit's feet. `drain` and `rescan` are therefore mutually exclusive kinds, whatever
+    /// partition each one names.</summary>
+    [Theory]
+    [InlineData(JobStatus.Queued)]
+    [InlineData(JobStatus.Running)]
+    public async Task An_active_drain_anywhere_refuses_a_rescan(string status)
+    {
+        using var harness = new ServiceTestHarness(new FakeAdapterFactory(), new FakeAdapterFactory("fake-b"));
+        harness.AddPartition("a", new InMemoryAdapter());
+        var draining = harness.AddPartition("b", new InMemoryAdapter(), provider: "fake-b");
+
+        var drain = await harness.Jobs.EnqueueAsync(new EnqueueJob(JobKinds.Drain, new object(), [draining.Id], []), Ct);
+        if (status == JobStatus.Running)
+        {
+            harness.Index.Jobs[drain.Id].Status = JobStatus.Running;
+        }
+
+        var act = () => harness.Partitions.RescanAsync("a", false, Ct);
+
+        (await act.Should().ThrowAsync<JobConflictException>())
+            .Which.Message.Should().Contain(JobKinds.Drain);
+    }
+
     [Fact]
     public async Task A_locking_job_on_another_partition_is_none_of_this_rescans_business()
     {

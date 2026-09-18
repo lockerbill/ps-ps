@@ -84,8 +84,8 @@ public sealed class ScrubJob(
             cursor = blob.Id;
 
             // Polled between blobs and deliberately BEFORE the checkpoint, for the reason DrainJob spells
-            // out: a checkpoint writes the whole row, so a cancel_requested that landed mid-blob would be
-            // stamped back to false by it and the request lost.
+            // out: the poll stops the sweep one blob earlier, and the checkpoint's own write is narrow
+            // (DS §8.9), which is what makes a cancel landing inside that window harmless.
             var cancelled = await ctx.IsCancelRequestedAsync(ct).ConfigureAwait(false);
 
             counts = counts with { LastBlobId = cursor };
@@ -146,6 +146,13 @@ public sealed class ScrubJob(
         var status = full
             ? await integrity.VerifyFullAsync(blob, holder, target.Partition!, target.Adapter!, ct).ConfigureAwait(false)
             : await integrity.VerifyMetadataAsync(blob, holder, target.Partition!, target.Adapter!, ct).ConfigureAwait(false);
+
+        if (status is null)
+        {
+            // The blob moved while it was being verified (an overwrite, a migration, a drain), so this pass
+            // has nothing true to say about it and nothing was written. Counted as skipped, not checked.
+            return counts with { Skipped = counts.Skipped + 1 };
+        }
 
         counts = counts with { Checked = counts.Checked + 1 };
         return status switch

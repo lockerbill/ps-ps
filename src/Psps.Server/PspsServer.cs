@@ -405,6 +405,15 @@ public static class PspsServer
             app.UseForwardedHeaders();
         }
 
+        // Before routing, and therefore before UseRouting is called explicitly below: a bodyless request has
+        // to be labelled while the endpoint is still being chosen, or the route that binds a JSON body will
+        // not be a candidate for it at all (see the middleware's own summary).
+        app.UseMiddleware<EmptyJsonBodyMiddleware>();
+
+        // Called by hand so that routing happens HERE. Left implicit, WebApplication inserts it ahead of
+        // every middleware registered above, which would put endpoint selection before the relabelling.
+        app.UseRouting();
+
         app.UseAuthentication();
         app.UseAuthorization();
 

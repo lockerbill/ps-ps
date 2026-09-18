@@ -65,6 +65,26 @@ public sealed class TrashRestoreBodylessTests : IAsyncLifetime
         (await response.JsonAsync(Ct)).GetProperty("path").GetString().Should().Be("/vol/bodyless/moved.txt");
     }
 
+    /// <summary>A body sent under the wrong content type is the caller's mistake, and answering it with the
+    /// REST envelope is the only safe reading: dropping it silently would restore the entry to its ORIGINAL
+    /// path, which is exactly what the <c>toPath</c> in that body asked not to happen.</summary>
+    [Fact]
+    public async Task A_restore_body_under_a_non_json_content_type_is_refused_rather_than_dropped()
+    {
+        using var client = _factory.CreateClient(await _factory.CreateKeyAsync(ApiScope.Rw));
+        var id = await TrashedEntryAsync(client, "/vol/bodyless/d.txt");
+
+        using var content = new StringContent(
+            "{\"toPath\":\"/vol/bodyless/d-moved.txt\"}", System.Text.Encoding.UTF8, "text/plain");
+        using var response = await client.PostAsync($"/v1/trash/{id}/restore", content, Ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await response.JsonAsync(Ct)).GetProperty("error").GetProperty("code").GetString().Should().Be("Validation");
+
+        using var stat = await client.GetAsync(HttpExtensions.StatUri("/vol/bodyless/d.txt"), Ct);
+        stat.StatusCode.Should().Be(HttpStatusCode.NotFound, "the refused request restored nothing");
+    }
+
     /// <summary>Uploads <paramref name="path"/>, deletes it, and returns the id of the trash entry that
     /// deletion made.</summary>
     private async Task<string> TrashedEntryAsync(HttpClient client, string path)

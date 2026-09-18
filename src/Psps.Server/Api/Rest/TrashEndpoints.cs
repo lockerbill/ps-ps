@@ -1,9 +1,11 @@
+using System.Text;
 using System.Text.Json;
 using System.Xml;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Errors;
 using Psps.Core.Paths;
 using Psps.Core.Services;
+using Psps.Server.Api.Json;
 using Psps.Server.Hosting;
 
 namespace Psps.Server.Api.Rest;
@@ -66,12 +68,12 @@ public static class TrashEndpoints
     /// <summary>The body is OPTIONAL (FS §7). Both its fields have defaults, so "put it back where it came
     /// from" is a POST with no body and no content-type at all — what <c>curl -X POST</c> sends.
     ///
-    /// <para>Which is why the body is read by hand rather than bound as a parameter. A bound JSON body makes
-    /// the route ADVERTISE <c>application/json</c>, and a request that declares no content type then never
-    /// matches this endpoint: it falls through to the S3 catch-all, which is mapped last precisely to take
-    /// everything no REST route claimed (DS §10.2), and the caller gets an S3 XML document about signature
-    /// algorithms instead of their file back. Reading it here leaves the route content-type-agnostic, and a
-    /// body that IS sent still means exactly what it says.</para></summary>
+    /// <para>A bodyless <c>/v1</c> request is labelled <c>application/json</c> before routing
+    /// (<see cref="Psps.Server.Hosting.EmptyJsonBodyMiddleware"/>), so this route could bind its body like
+    /// any other. It still reads it by hand for the other half of the promise: a body sent under a content
+    /// type that is NOT JSON is the caller's mistake and is answered as one, rather than falling to the S3
+    /// catch-all (DS §10.2) or — worse — being dropped in silence and restoring the entry to a path the
+    /// request explicitly asked it not to go to.</para></summary>
     private static async Task<IResult> RestoreAsync(string id, HttpRequest request, TrashService trash, CancellationToken ct)
     {
         var body = await ReadOptionalRestoreBodyAsync(request, ct).ConfigureAwait(false);
@@ -81,8 +83,9 @@ public static class TrashEndpoints
     }
 
     /// <summary>Null for "nothing was sent" — no body, or one whose only content is whitespace — and the
-    /// parsed document otherwise. A non-empty body that is not JSON is the caller's mistake and a 400
-    /// <c>Validation</c>, not a silently ignored request.</summary>
+    /// parsed document otherwise. A body that IS there and is not JSON is the caller's mistake and a 400
+    /// <c>Validation</c>, never a silently ignored request: dropping it would restore the entry to its
+    /// original path, which is precisely what a body carrying <c>toPath</c> asked not to happen.</summary>
     private static async Task<RestoreRequestJson?> ReadOptionalRestoreBodyAsync(HttpRequest request, CancellationToken ct)
     {
         if (request.ContentLength is 0)
@@ -92,16 +95,25 @@ public static class TrashEndpoints
 
         if (!request.HasJsonContentType())
         {
-            // A chunked request sends no Content-Length, so "no content type" is the only signal left that
-            // there is nothing to read; a labelled non-JSON body is a different matter.
-            return string.IsNullOrEmpty(request.ContentType)
-                ? null
-                : throw new ValidationException($"'{request.ContentType}' is not a JSON body.");
+            throw new ValidationException(
+                string.IsNullOrEmpty(request.ContentType)
+                    ? "the request body is not a JSON body."
+                    : $"'{request.ContentType}' is not a JSON body.");
+        }
+
+        // Read as text first: a request with no body at all arrives here labelled JSON by the middleware, and
+        // "" is not a JSON document. The body is one small object and the route carries the JSON body size
+        // limit, so this buffers nothing a bound parameter would not have buffered.
+        using var reader = new StreamReader(request.Body, Encoding.UTF8, leaveOpen: true);
+        var text = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
         }
 
         try
         {
-            return await request.ReadFromJsonAsync<RestoreRequestJson>(ct).ConfigureAwait(false);
+            return JsonSerializer.Deserialize<RestoreRequestJson>(text, PspsJsonOptions.Web);
         }
         catch (JsonException)
         {

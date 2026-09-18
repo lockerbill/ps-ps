@@ -173,7 +173,15 @@ public sealed partial class PartitionService(
 
     /// <summary>FS §11: reconciles one partition's provider tree with the index, as a job. Refused with
     /// <see cref="JobConflictException"/> while any job that declares this partition holds path locks on it
-    /// (<see cref="JobService.FindLockingJobAsync"/>).</summary>
+    /// (<see cref="JobService.FindLockingJobAsync"/>), and while ANY <c>drain</c> is queued or running.
+    ///
+    /// <para>The drain rule is not about partition lists: a drain declares only its SOURCE, but it writes
+    /// onto the targets it places blobs on, and it holds no locks. A rescan of such a target would meet an
+    /// object in the window between the migrator's <c>MoveAsync</c> to the final path and its
+    /// compare-and-swap commit, judge it an import conflict, and move it into a trash slot under the commit's
+    /// feet — leaving the index pointing at an object that is no longer there and the source deleted. So
+    /// <c>drain</c> and <c>rescan</c> are mutually exclusive kinds, whichever partition each one
+    /// names.</para></summary>
     public async Task<Job> RescanAsync(string idOrName, bool adoptMissingAsDeleted, CancellationToken ct)
     {
         var partition = await partitions.GetByIdOrNameAsync(idOrName, ct).ConfigureAwait(false)
@@ -183,6 +191,13 @@ public sealed partial class PartitionService(
         {
             throw new JobConflictException(
                 $"Partition '{partition.Name}' is being rewritten by job {blocker.Id} ({blocker.Kind}); rescan once it has finished.");
+        }
+
+        if (await jobs.FindActiveByKindAsync(JobKinds.Drain, ct).ConfigureAwait(false) is { } drain)
+        {
+            throw new JobConflictException(
+                $"Job {drain.Id} ({JobKinds.Drain}) is active and writes onto partitions it does not declare; " +
+                "rescan once it has finished.");
         }
 
         var job = await jobs.EnqueueAsync(
@@ -247,6 +262,16 @@ public sealed partial class PartitionService(
         {
             throw new ValidationException(
                 $"Partition '{partition.Name}' is {partition.State.ToString().ToLowerInvariant()}; drain needs a reachable partition.");
+        }
+
+        // The other half of the exclusion RescanAsync states (FS §11): a drain writes onto the partitions it
+        // places blobs on, which it never declares and holds no locks over, so it must not start while a
+        // rescan is walking one of them. Refused here, before a single field is touched.
+        if (patch.State == PartitionState.Draining
+            && await jobs.FindActiveByKindAsync(JobKinds.Rescan, ct).ConfigureAwait(false) is { } activeRescan)
+        {
+            throw new JobConflictException(
+                $"Job {activeRescan.Id} ({JobKinds.Rescan}) is active; drain once it has finished.");
         }
 
         if (patch.Tags is { } tags)
@@ -344,12 +369,19 @@ public sealed partial class PartitionService(
             return new PartitionUpdate(partition, null);
         }
 
-        // One transaction: a JobConflict from the enqueue (a drain is already active) rolls the state write
-        // back with it, so the answer "no" leaves the partition exactly as the caller found it.
+        // One transaction: a JobConflict from the enqueue (a drain is already active, or a rescan started
+        // between the check above and here) rolls the state write back with it, so the answer "no" leaves the
+        // partition exactly as the caller found it.
         Job? drain = null;
         await uow.RunInTransactionAsync(
             async innerCt =>
             {
+                if (await jobs.FindActiveByKindAsync(JobKinds.Rescan, innerCt).ConfigureAwait(false) is { } rescan)
+                {
+                    throw new JobConflictException(
+                        $"Job {rescan.Id} ({JobKinds.Rescan}) is active; drain once it has finished.");
+                }
+
                 await partitions.UpdateAsync(partition, innerCt).ConfigureAwait(false);
                 drain = await jobs.EnqueueAsync(
                     new EnqueueJob(JobKinds.Drain, new DrainParams(partition.Id), [partition.Id], []),

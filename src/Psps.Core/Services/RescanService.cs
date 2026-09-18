@@ -147,8 +147,9 @@ public sealed class RescanService(
             seen++;
             lastPath = info.Path.Value;
 
-            // Polled between objects and deliberately BEFORE the checkpoint: a checkpoint writes the whole
-            // job row, so a cancel_requested that landed mid-object would be stamped back to false by it.
+            // Polled between objects and deliberately BEFORE the checkpoint, so a cancel that landed
+            // mid-object stops the walk one object earlier; the checkpoint's own write is narrow (DS §8.9),
+            // which is what makes a cancel landing INSIDE that window harmless.
             var cancelled = await ctx.IsCancelRequestedAsync(ct).ConfigureAwait(false);
 
             if (cancelled || seen % CheckpointEvery == 0)
@@ -443,18 +444,37 @@ public sealed class RescanService(
     {
         var (status, detail) = Verdict(blob, info);
 
-        blob.VerifyStatus = status;
-        blob.VerifyDetail = detail;
-
-        // Stamped for every verdict, not just the good one: the object IS there, so phase 2 must not go on
-        // to call it missing as well.
-        blob.LastVerifiedAt = walk.StartedAt;
-
-        // The rescan is the authority on WHERE the object is; an index restored from an older snapshot may
+        // The verdict is written by compare-and-update on the identity it was decided from. A rescan holds no
+        // path locks (DS §8.8), so an overwrite or a migration commits while it walks, and writing the whole
+        // row back would stamp this walk's partition, holder and ref over the writer that moved the blob —
+        // re-pointing a live blob at the object that writer left behind, which a later purge would then
+        // delete. `last_verified_at` is stamped for every verdict, not just the good one: the object IS
+        // there, so phase 2 must not go on to call it missing as well. `provider_ref` travels with it because
+        // the rescan is the authority on WHERE the object is — an index restored from an older snapshot may
         // hold a ref from before a move.
-        blob.ProviderRef = info.Ref.Json;
+        var wrote = await uow.RunInTransactionAsync(
+            innerCt => blobs.TryStampVerdictAsync(
+                new BlobVerdict(
+                    blob.Id,
+                    blob.PartitionId,
+                    blob.HolderNodeId,
+                    blob.ProviderRef,
+                    status,
+                    detail,
+                    walk.StartedAt,
+                    NewProviderRef: info.Ref.Json),
+                innerCt),
+            ct).ConfigureAwait(false);
 
-        await uow.RunInTransactionAsync(innerCt => blobs.UpdateAsync(blob, innerCt), ct).ConfigureAwait(false);
+        if (!wrote)
+        {
+            // Ids only: the blob's paths are user data (DS §9).
+            log.LogInformation(
+                "Rescan of partition {PartitionName} skipped blob {BlobId}: its row moved while the walk was reading it",
+                walk.Partition.Name,
+                blob.Id);
+            return report with { Skipped = report.Skipped + 1 };
+        }
 
         return status == VerifyStatus.Ok
             ? report with { Matched = report.Matched + 1 }

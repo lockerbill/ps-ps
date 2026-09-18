@@ -80,9 +80,9 @@ public sealed class RebalanceJob(
 
             done++;
 
-            // Polled between moves, and BEFORE the checkpoint rather than at the top of the next one: a
-            // checkpoint writes the whole job row, so a `cancel_requested` that landed during the transfer
-            // would be stamped back to false by it and the request lost (DS §8.6).
+            // Polled between moves, and BEFORE the checkpoint rather than at the top of the next one, so a
+            // cancel that landed during the transfer stops the plan one move earlier; the checkpoint's own
+            // write is narrow (DS §8.9), which is what makes a cancel landing inside that window harmless.
             var cancelled = await ctx.IsCancelRequestedAsync(ct).ConfigureAwait(false);
 
             await ctx.CheckpointAsync(

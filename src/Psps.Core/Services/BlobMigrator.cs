@@ -408,24 +408,32 @@ public sealed class BlobMigrator(
     }
 
     /// <summary>Records the mismatch on the blob in a transaction of its own, so the finding survives the
-    /// <see cref="IntegrityException"/> that is about to be thrown. The row is re-read rather than written
-    /// back from the caller's snapshot: nothing here owns the blob.</summary>
-    private Task MarkHashMismatchAsync(Blob blob, string computed, CancellationToken ct) =>
-        uow.RunInTransactionAsync(
-            async innerCt =>
-            {
-                var current = await blobs.GetByIdAsync(blob.Id, innerCt).ConfigureAwait(false);
-                if (current is null)
-                {
-                    return;
-                }
+    /// <see cref="IntegrityException"/> that is about to be thrown. It is a verdict like any other (DS §8.7):
+    /// a compare-and-update on the identity the bytes were read from. Nothing here owns the blob, and a row
+    /// that moved under this copy belongs to whoever moved it — a finding about the bytes THIS run read must
+    /// not be stamped onto the object somebody else has put there.</summary>
+    private async Task MarkHashMismatchAsync(Blob blob, string computed, CancellationToken ct)
+    {
+        var wrote = await uow.RunInTransactionAsync(
+            innerCt => blobs.TryStampVerdictAsync(
+                new BlobVerdict(
+                    blob.Id,
+                    blob.PartitionId,
+                    blob.HolderNodeId,
+                    blob.ProviderRef,
+                    VerifyStatus.HashMismatch,
+                    $"migration read {computed}, expected {blob.Sha256}",
+                    clock.UtcNow),
+                innerCt),
+            ct).ConfigureAwait(false);
 
-                current.VerifyStatus = VerifyStatus.HashMismatch;
-                current.VerifyDetail = $"migration read {computed}, expected {blob.Sha256}";
-                current.LastVerifiedAt = clock.UtcNow;
-                await blobs.UpdateAsync(current, innerCt).ConfigureAwait(false);
-            },
-            ct);
+        if (!wrote)
+        {
+            log.LogInformation(
+                "Blob {BlobId} moved while it was being migrated; the hash mismatch was not stamped onto the row",
+                blob.Id);
+        }
+    }
 
     /// <summary>Drops a temporary that may never have been created — the copy can fail before, during or
     /// after the first byte, and only a <c>StatAsync</c> can tell.</summary>

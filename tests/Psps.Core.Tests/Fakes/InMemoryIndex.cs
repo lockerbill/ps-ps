@@ -51,6 +51,41 @@ public sealed partial class InMemoryIndex :
     /// (not per-item) partition resolution.</summary>
     public int PartitionGetAllCallCount { get; private set; }
 
+    /// <summary>Called with a blob id just before ANY write to that blob row — the whole-row
+    /// <see cref="IBlobRepository.UpdateAsync"/> and the conditional
+    /// <see cref="IBlobRepository.TryStampVerdictAsync"/> alike. It is the seam for the one race a verdict
+    /// writer has to survive: an overwrite or a migration committing between the read a verdict was decided
+    /// from and the write that records it (see <see cref="RepointBlob"/>).</summary>
+    public Action<string>? BeforeBlobWrite { get; set; }
+
+    /// <summary>Re-points a stored blob at a DIFFERENT row identity — a new partition, holder or provider
+    /// ref — the way a committed overwrite or migration does, without firing
+    /// <see cref="BeforeBlobWrite"/>. The row is replaced by a copy, so a caller still holding the old
+    /// instance holds a snapshot of the blob as it was, which is exactly the stale write a verdict must not
+    /// perform.</summary>
+    public void RepointBlob(string blobId, string? partitionId = null, string? holderNodeId = null, string? providerRef = null)
+    {
+        var stored = _blobs[blobId];
+        _blobs[blobId] = new Blob
+        {
+            Id = stored.Id,
+            Sha256 = stored.Sha256,
+            Md5 = stored.Md5,
+            Size = stored.Size,
+            ETag = stored.ETag,
+            ProviderHashKind = stored.ProviderHashKind,
+            ProviderHash = stored.ProviderHash,
+            PartitionId = partitionId ?? stored.PartitionId,
+            ProviderRef = providerRef ?? stored.ProviderRef,
+            HolderNodeId = holderNodeId ?? stored.HolderNodeId,
+            RefCount = stored.RefCount,
+            CreatedAt = stored.CreatedAt,
+            LastVerifiedAt = stored.LastVerifiedAt,
+            VerifyStatus = stored.VerifyStatus,
+            VerifyDetail = stored.VerifyDetail,
+        };
+    }
+
     // ---------------------------------------------------------------- INodeRepository
 
     Task<Node?> INodeRepository.GetByIdAsync(string id, CancellationToken ct) =>
@@ -208,6 +243,7 @@ public sealed partial class InMemoryIndex :
     /// writer.</summary>
     Task IBlobRepository.UpdateAsync(Blob blob, CancellationToken ct)
     {
+        BeforeBlobWrite?.Invoke(blob.Id);
         CheckBlobHolderFk(blob);
 
         if (_blobs.TryGetValue(blob.Id, out var stored) && !ReferenceEquals(stored, blob))

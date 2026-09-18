@@ -72,4 +72,18 @@ public interface IBlobRepository
     /// flagging it would hide a just-uploaded file (with <c>adoptMissingAsDeleted</c>) and let the next
     /// rescan import its object a second time.</para></summary>
     Task<int> MarkUnseenMissingAsync(string partitionId, DateTimeOffset seenBefore, CancellationToken ct);
+
+    /// <summary>Records a verification's finding — <c>verify_status</c>, <c>verify_detail</c>,
+    /// <c>last_verified_at</c>, and optionally <c>provider_ref</c> and a learned provider hash — ONLY while
+    /// <c>partition_id</c>, <c>holder_node_id</c> and <c>provider_ref</c> still equal the values the verdict
+    /// was decided from. Returns whether the row was written; false means the blob moved (or is gone) and
+    /// the caller must treat its finding as void.
+    ///
+    /// <para>One narrow conditional UPDATE, never a read-modify-write, for the reason
+    /// <see cref="UpdateAsync"/>'s remark about <c>ref_count</c> already gives on a smaller scale: a verdict
+    /// takes minutes to reach and <see cref="UpdateAsync"/> writes every other column, so stamping the
+    /// caller's snapshot would silently undo an overwrite or a migration that committed while the blob was
+    /// being verified (DS §8.7, §8.8). A provider hash is only ever LEARNED: the value is ignored when the
+    /// row already carries one.</para></summary>
+    Task<bool> TryStampVerdictAsync(BlobVerdict verdict, CancellationToken ct);
 }

@@ -217,6 +217,41 @@ public sealed partial class InMemoryIndex
         return Task.FromResult(unseen.Count);
     }
 
+    /// <summary>The conditional verdict write, with the real repository's WHERE clause as an if: the row is
+    /// stamped only while it is still the blob the caller verified, and a learned provider hash lands only on
+    /// a row that has none.</summary>
+    Task<bool> IBlobRepository.TryStampVerdictAsync(BlobVerdict verdict, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(verdict);
+
+        BeforeBlobWrite?.Invoke(verdict.BlobId);
+
+        if (!_blobs.TryGetValue(verdict.BlobId, out var blob)
+            || !string.Equals(blob.PartitionId, verdict.PartitionId, StringComparison.Ordinal)
+            || !string.Equals(blob.HolderNodeId, verdict.HolderNodeId, StringComparison.Ordinal)
+            || !string.Equals(blob.ProviderRef, verdict.ProviderRef, StringComparison.Ordinal))
+        {
+            return Task.FromResult(false);
+        }
+
+        blob.VerifyStatus = verdict.Status;
+        blob.VerifyDetail = verdict.Detail;
+        blob.LastVerifiedAt = verdict.VerifiedAt;
+
+        if (verdict.NewProviderRef is { } newRef)
+        {
+            blob.ProviderRef = newRef;
+        }
+
+        if (blob.ProviderHashKind is null && verdict.ProviderHashKind is { } kind)
+        {
+            blob.ProviderHashKind = kind;
+            blob.ProviderHash = verdict.ProviderHash;
+        }
+
+        return Task.FromResult(true);
+    }
+
     private IEnumerable<Blob> OrderedBlobs(string? afterId) =>
         _blobs.Values
             .Where(b => afterId is null || string.CompareOrdinal(b.Id, afterId) > 0)
