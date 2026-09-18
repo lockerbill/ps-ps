@@ -24,6 +24,7 @@ using Psps.Server.Api.S3;
 using Psps.Server.Api.S3.Auth;
 using Psps.Server.Api.S3.Handlers;
 using Psps.Server.Hosting;
+using Psps.Server.Security;
 using Serilog;
 using Serilog.Events;
 using Serilog.Formatting.Compact;
@@ -188,6 +189,9 @@ public static class PspsServer
         var masterKey = MasterKey.LoadOrCreate(dataDir, Environment.GetEnvironmentVariable("PSPS_MASTER_KEY"));
         builder.Services.AddSingleton(masterKey);
         builder.Services.AddSingleton<ISecretProtector>(new AesGcmSecretProtector(masterKey));
+        // Stateless and parameterised by the PHC string it reads back, so one instance serves every share
+        // password check (DS §8.5).
+        builder.Services.AddSingleton<IPasswordHasher, Argon2PasswordHasher>();
         builder.Services.AddSingleton<IClock, Psps.Core.Time.SystemClock>();
         builder.Services.AddSingleton<IStorageAdapterFactory, LocalFsAdapterFactory>();
         builder.Services.AddSingleton<IStorageAdapterFactory, S3AdapterFactory>();

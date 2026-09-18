@@ -42,3 +42,16 @@ public enum ApiScope
     Rw = 1,
     Admin = 2,
 }
+
+/// <summary>Computed from the share row and its node (DS §8.5), never stored. The public route treats
+/// every non-<see cref="Active"/> state identically (FS §10).</summary>
+public enum ShareState
+{
+    Active,
+    Expired,
+    Revoked,
+    Exhausted,
+
+    /// <summary>The node is gone, trashed, or is no longer a file.</summary>
+    Dangling,
+}

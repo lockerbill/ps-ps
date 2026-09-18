@@ -174,6 +174,7 @@ public sealed partial class InMemoryIndex :
         }
 
         _nodes.Remove(id);
+        CascadeSharesOf(id);
         return Task.CompletedTask;
     }
 

@@ -116,7 +116,7 @@ Indexes: `(sha256, size)`; `(partition_id)`; `(verify_status)`.
 
 **s3_credentials** — `id`, `name`, `access_key_id` (unique), `secret_encrypted`, `scope`, `created_at`, `last_used_at`, `revoked_at`.
 
-**shares** — `id`, `token_hash`, `node_id` FK, `expires_at`, `max_downloads` (nullable), `downloads`, `password_hash` (nullable, Argon2id), `created_at`, `revoked_at`, `last_access_at`.
+**shares** — `id`, `token_hash` (SHA-256 of the token, hex), `node_id` FK (ON DELETE CASCADE: a share is a link to user data, never user data itself, so a purged node takes its dangling shares with it rather than being refused by them), `expires_at` (exclusive), `max_downloads` (nullable = unlimited), `downloads` (default 0), `password_hash` (nullable, Argon2id PHC string), `created_at`, `revoked_at`, `last_access_at`. Indexes: unique `(token_hash)` — the only lookup the public route makes — and `(node_id)`.
 
 **jobs** — `id`, `kind`, `status`, `params_json`, `progress_json`, `checkpoint_json`, `error`, `partition_ids_json` (partitions the job performs I/O against; used for per-partition exclusivity), `locked_prefixes_json` (virtual path prefixes under which writes are refused with `JobConflict` while the job is queued or running; used by folder move/copy/delete), `result_json` (nullable; the report a SUCCEEDED handler left behind — a rescan's counts, a drain's totals, a snapshot's name — written by the same conditional `running → succeeded` write, and surfaced by the API as `result`), `created_at`, `started_at`, `finished_at`, `cancel_requested`.
 
@@ -492,7 +492,15 @@ Trash = node with `state = trashed`, `trash_original_path`, `trash_reason`, and 
 
 ### 8.5 ShareService
 
-Token = 32 random bytes base64url; store SHA-256. URL = `{publicUrl}/s/{token}`. Password: Argon2id (`Konscious.Security.Cryptography` or `Isopoh` *(agent's choice)*). Download increments `downloads` atomically with `UPDATE … WHERE downloads < max_downloads` semantics.
+Token = 32 random bytes base64url (43 chars, `ShareToken`); store SHA-256 hex. URL = `{publicUrl}/s/{token}`. Download increments `downloads` atomically with `UPDATE … WHERE downloads < max_downloads` semantics — one conditional statement (`IShareRepository.TryConsumeDownloadAsync`), so two downloads racing for the last permit cannot both win; "no row updated" is the answer that refuses the body.
+
+**Password hashing.** `Konscious.Security.Cryptography.Argon2` (the spec's first option; chosen over Isopoh as the narrower dependency), behind `IPasswordHasher` so `Psps.Core` references no hashing package. Argon2id, **m = 65536 KiB, t = 3, p = 1**, a fresh 16-byte salt and a 32-byte tag, stored as the standard PHC string:
+
+```
+$argon2id$v=19$m=65536,t=3,p=1$<base64 salt, no padding>$<base64 hash, no padding>
+```
+
+`Verify` re-derives with the parameters embedded in the stored string, not with the constants above, so raising the cost later keeps every password written before the change verifiable — the new cost applies the next time that password is hashed. A string this implementation cannot read (another variant or version, a cost field out of range, base64 that does not decode) is `false`, never an exception.
 
 ### 8.6 RebalanceService
 

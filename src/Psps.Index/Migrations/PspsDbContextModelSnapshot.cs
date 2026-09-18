@@ -670,6 +670,64 @@ namespace Psps.Index.Migrations
                     b.ToTable("settings", (string)null);
                 });
 
+            modelBuilder.Entity("Psps.Core.Domain.Share", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("id");
+
+                    b.Property<long>("CreatedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("created_at");
+
+                    b.Property<int>("Downloads")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER")
+                        .HasDefaultValue(0)
+                        .HasColumnName("downloads");
+
+                    b.Property<long>("ExpiresAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("expires_at");
+
+                    b.Property<long?>("LastAccessAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("last_access_at");
+
+                    b.Property<int?>("MaxDownloads")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("max_downloads");
+
+                    b.Property<string>("NodeId")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("node_id");
+
+                    b.Property<string>("PasswordHash")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("password_hash");
+
+                    b.Property<long?>("RevokedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("revoked_at");
+
+                    b.Property<string>("TokenHash")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("token_hash");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("NodeId")
+                        .HasDatabaseName("ix_shares_node_id");
+
+                    b.HasIndex("TokenHash")
+                        .IsUnique()
+                        .HasDatabaseName("ix_shares_token_hash");
+
+                    b.ToTable("shares", (string)null);
+                });
+
             modelBuilder.Entity("Psps.Core.Domain.Upload", b =>
                 {
                     b.Property<string>("Id")
@@ -867,6 +925,15 @@ namespace Psps.Index.Migrations
                         .WithMany()
                         .HasForeignKey("PartitionId")
                         .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Psps.Core.Domain.Share", b =>
+                {
+                    b.HasOne("Psps.Core.Domain.Node", null)
+                        .WithMany()
+                        .HasForeignKey("NodeId")
+                        .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
 

@@ -13,6 +13,7 @@
     <ProjectReference Include="../Psps.Adapters.Dropbox/Psps.Adapters.Dropbox.csproj" />
     <PackageReference Include="Serilog.AspNetCore" />
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
+    <PackageReference Include="Konscious.Security.Cryptography.Argon2" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Psps.Server.Tests" />

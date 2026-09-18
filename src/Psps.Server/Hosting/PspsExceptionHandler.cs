@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Http;
 using Psps.Core.Abstractions.Storage;
@@ -42,6 +43,12 @@ public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IE
         httpContext.Response.ContentType = "application/json; charset=utf-8";
         httpContext.Response.Headers[RequestIdMiddleware.HeaderName] = httpContext.TraceIdentifier;
 
+        if (exception is RateLimitedException rateLimited)
+        {
+            httpContext.Response.Headers.RetryAfter =
+                ((int)Math.Ceiling(rateLimited.RetryAfter.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
+        }
+
         if (status == StatusCodes.Status416RangeNotSatisfiable &&
             details is not null &&
             details.TryGetValue("size", out var sizeValue) &&
@@ -78,6 +85,9 @@ public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IE
         InsufficientStorageException e => (507, e.Code, e.Message, e.Details),
         PartitionUnavailableException e => (StatusCodes.Status503ServiceUnavailable, e.Code, e.Message, e.Details),
         UnauthorizedException e => (StatusCodes.Status401Unauthorized, e.Code, e.Message, e.Details),
+        // The share endpoint's IP/token limits and the per-token password lockout (DS §9.4); Retry-After is
+        // written above, from the exception's own interval.
+        RateLimitedException e => (StatusCodes.Status429TooManyRequests, e.Code, e.Message, e.Details),
         ForbiddenException e => (StatusCodes.Status403Forbidden, e.Code, e.Message, e.Details),
         // InvalidPath, Validation, RuleValidation and any future PspsException not called out above (FS §15
         // codes are non-exhaustive) all default to 400 with their own code — a domain exception is never

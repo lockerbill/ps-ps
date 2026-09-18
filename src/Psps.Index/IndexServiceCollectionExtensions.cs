@@ -29,6 +29,7 @@ public static class IndexServiceCollectionExtensions
         services.AddScoped<IPartitionRepository, PartitionRepository>();
         services.AddScoped<IApiKeyRepository, ApiKeyRepository>();
         services.AddScoped<IS3CredentialRepository, S3CredentialRepository>();
+        services.AddScoped<IShareRepository, ShareRepository>();
         services.AddScoped<ISettingsRepository, SettingsRepository>();
         services.AddScoped<ISchemaMetaRepository, SchemaMetaRepository>();
         services.AddScoped<IReservationRepository, ReservationRepository>();

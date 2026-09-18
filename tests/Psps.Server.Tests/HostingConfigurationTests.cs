@@ -6,6 +6,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Psps.Core.Abstractions.Storage;
+using Psps.Core.Errors;
 using Psps.Core.Ids;
 using Psps.Server.Hosting;
 
@@ -84,5 +85,28 @@ public sealed class HostingConfigurationTests
 
         // The whole body, not just the message: nothing may echo the path back to the caller.
         System.Text.Encoding.UTF8.GetString(body.ToArray()).Should().NotContain("secret");
+    }
+
+    [Fact]
+    public async Task RateLimited_is_a_429_carrying_Retry_After()
+    {
+        var context = new DefaultHttpContext { TraceIdentifier = "req-2" };
+        using var body = new MemoryStream();
+        context.Response.Body = body;
+
+        var handler = new PspsExceptionHandler(NullLogger<PspsExceptionHandler>.Instance);
+        var handled = await handler.TryHandleAsync(
+            context,
+            new RateLimitedException("too many failed password attempts", TimeSpan.FromSeconds(90)),
+            TestContext.Current.CancellationToken);
+
+        handled.Should().BeTrue();
+        context.Response.StatusCode.Should().Be(429);
+        context.Response.Headers.RetryAfter.ToString().Should().Be("90");
+
+        var json = JsonSerializer.Deserialize<JsonElement>(body.ToArray());
+        var error = json.GetProperty("error");
+        error.GetProperty("code").GetString().Should().Be("RateLimited");
+        error.GetProperty("message").GetString().Should().Be("too many failed password attempts");
     }
 }
