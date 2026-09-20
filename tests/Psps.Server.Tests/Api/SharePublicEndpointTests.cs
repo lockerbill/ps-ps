@@ -356,6 +356,13 @@ public sealed class SharePublicEndpointTests : IAsyncLifetime
             unknown.StatusCode.Should().Be(HttpStatusCode.NotFound);
         }
 
+        // ASP.NET Core matches route literals case-insensitively, so this reaches the share route and serves
+        // the file just as `/s/` does. A redaction that only knows one spelling of the path is not one.
+        using (var shouted = await anonymous.GetAsync($"/S/{token}?p={Uri.EscapeDataString(Password)}", ct))
+        {
+            shouted.StatusCode.Should().Be(HttpStatusCode.OK, "an uppercase /S/ is the same route");
+        }
+
         var logged = CapturingLogSink.Shared.TextSince(mark);
         logged.Should().Contain("/s/{token}", "every share request is logged as the route, which is what proves the lines were written at all");
         logged.Should().NotContain(token, "the share token is a bearer credential and must never reach a log");

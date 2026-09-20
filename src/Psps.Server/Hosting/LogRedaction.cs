@@ -71,7 +71,11 @@ public sealed class LogRedactionEnricher : ILogEventEnricher
 /// <c>HttpContext</c> — and it is a sound signal: <c>s</c> is in <c>PathRules.ReservedVolumeNames</c>
 /// precisely so nothing else can ever be addressed under it. Replacing the whole value also drops any query
 /// string, which is what keeps a password sent as <c>?p=</c> out of the log whichever way
-/// <c>IncludeQueryInRequestPath</c> is set.</para></summary>
+/// <c>IncludeQueryInRequestPath</c> is set.</para>
+///
+/// <para>The comparison is case-INSENSITIVE because ASP.NET Core matches route literals that way:
+/// <c>GET /S/&lt;token&gt;</c> reaches the share route and serves the file, so it has to be redacted like any
+/// other spelling of it. A redaction a caller can step around by holding down shift is not one.</para></summary>
 public sealed class RequestPathRedactionEnricher : ILogEventEnricher
 {
     private const string PropertyName = "RequestPath";
@@ -85,7 +89,7 @@ public sealed class RequestPathRedactionEnricher : ILogEventEnricher
         if (logEvent.Properties.TryGetValue(PropertyName, out var value) &&
             value is ScalarValue { Value: string path } &&
             path.Length > SharePrefix.Length &&
-            path.StartsWith(SharePrefix, StringComparison.Ordinal))
+            path.StartsWith(SharePrefix, StringComparison.OrdinalIgnoreCase))
         {
             // A ScalarValue, not propertyFactory.CreateProperty: this is a literal replacement, and the
             // rendered message is built from the properties, so the template's {RequestPath} renders this.
