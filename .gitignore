@@ -58,3 +58,6 @@ TestResults/
 *.db
 *.db-wal
 *.db-shm
+
+# SDD controller workspace (ledgers, briefs, review packages)
+.superpowers/
