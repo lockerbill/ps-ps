@@ -17,7 +17,6 @@ internal sealed class FilesEndpointsMarker;
 public static class FilesEndpoints
 {
     private const int DefaultLimit = 1000;
-    private const int CopyBufferSize = 81920;
 
     public static IEndpointRouteBuilder MapFilesEndpoints(this IEndpointRouteBuilder app)
     {
@@ -101,47 +100,21 @@ public static class FilesEndpoints
         var etag = blob.ETag;
         var lastModified = info.Node.Mtime;
 
-        if (IsNotModified(http.Request, etag, lastModified))
+        if (ContentStreaming.IsNotModified(http.Request, etag, lastModified))
         {
             http.Response.Headers.ETag = etag;
-            http.Response.Headers.LastModified = FormatHttpDate(lastModified);
+            http.Response.Headers.LastModified = ContentStreaming.FormatHttpDate(lastModified);
             return Results.StatusCode(StatusCodes.Status304NotModified);
         }
 
-        var start = 0L;
-        var end = size - 1;
-        var isPartial = false;
-
-        if (RangeHeader.TryParse(http.Request.Headers.Range, out var rangeStart, out var rangeEnd, out var suffixLength))
+        if (!ContentStreaming.TryResolveRange(http.Request, size, out var start, out var end, out var isPartial))
         {
-            if (suffixLength is { } n)
-            {
-                var effective = Math.Min(n, size);
-                start = size - effective;
-                end = size - 1;
-            }
-            else
-            {
-                start = rangeStart!.Value;
-                end = rangeEnd ?? size - 1;
-            }
-
-            if (start < 0 || start >= size || end < start)
-            {
-                http.Response.Headers.ContentRange = $"bytes */{size}";
-                return Results.StatusCode(StatusCodes.Status416RangeNotSatisfiable);
-            }
-
-            if (end > size - 1)
-            {
-                end = size - 1;
-            }
-
-            isPartial = true;
+            http.Response.Headers.ContentRange = $"bytes */{size}";
+            return Results.StatusCode(StatusCodes.Status416RangeNotSatisfiable);
         }
 
         var length = end - start + 1;
-        SetContentHeaders(http.Response, info, size, isPartial, start, end, length);
+        ContentStreaming.SetContentHeaders(http.Response, info, size, isPartial, start, end, length);
 
         if (HttpMethods.IsHead(http.Request.Method))
         {
@@ -153,21 +126,7 @@ public static class FilesEndpoints
         var result = await download.OpenAsync(vp, range, ct).ConfigureAwait(false);
         await using (result.ConfigureAwait(false))
         {
-            http.Response.StatusCode = isPartial ? StatusCodes.Status206PartialContent : StatusCodes.Status200OK;
-
-            try
-            {
-                // The stream DownloadService hands back is already held to `length` and throws when the
-                // provider ends early (having flagged the blob size-mismatch), so this is a plain copy.
-                await result.Content.CopyToAsync(http.Response.Body, CopyBufferSize, ct).ConfigureAwait(false);
-            }
-            catch (TruncatedContentException ex)
-            {
-                // Headers (including Content-Length) are already on the wire, so the only honest signal
-                // left is to kill the connection: a short body must never look like a complete one.
-                log.LogError(ex, "Adapter stream for {Path} ended early; aborting the response", vp.Value);
-                http.Abort();
-            }
+            await ContentStreaming.CopyAsync(http, result, log, vp.Value, ct).ConfigureAwait(false);
         }
 
         return Results.Empty;
@@ -321,69 +280,4 @@ public static class FilesEndpoints
 
         return parsed;
     }
-
-    private static bool IsNotModified(HttpRequest request, string etag, DateTimeOffset lastModified)
-    {
-        var ifNoneMatch = request.Headers.IfNoneMatch;
-        if (ifNoneMatch.Count > 0)
-        {
-            foreach (var candidate in ifNoneMatch)
-            {
-                if (candidate is null)
-                {
-                    continue;
-                }
-
-                foreach (var rawToken in candidate.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
-                {
-                    // RFC 7232 §2.3: a weak validator is prefixed "W/"; If-None-Match comparison against our
-                    // (always strong) ETag is defined to ignore that prefix rather than treat it as a mismatch.
-                    var token = rawToken.StartsWith("W/", StringComparison.Ordinal) ? rawToken[2..] : rawToken;
-                    if (token == "*" || string.Equals(token, etag, StringComparison.Ordinal))
-                    {
-                        return true;
-                    }
-                }
-            }
-
-            return false;
-        }
-
-        var ifModifiedSince = request.Headers.IfModifiedSince;
-        if (ifModifiedSince.Count > 0 &&
-            DateTimeOffset.TryParse(ifModifiedSince[0], CultureInfo.InvariantCulture, DateTimeStyles.None, out var since))
-        {
-            return TruncateToSeconds(lastModified) <= TruncateToSeconds(since);
-        }
-
-        return false;
-    }
-
-    private static DateTimeOffset TruncateToSeconds(DateTimeOffset value) =>
-        new(value.Year, value.Month, value.Day, value.Hour, value.Minute, value.Second, value.Offset);
-
-    private static string FormatHttpDate(DateTimeOffset value) =>
-        value.ToUniversalTime().ToString("R", CultureInfo.InvariantCulture);
-
-    private static void SetContentHeaders(HttpResponse response, NodeInfo info, long size, bool isPartial, long start, long end, long length)
-    {
-        var blob = info.Blob!;
-        response.ContentType = info.Node.ContentType ?? "application/octet-stream";
-        response.ContentLength = length;
-        response.Headers.ETag = blob.ETag;
-        response.Headers.LastModified = FormatHttpDate(info.Node.Mtime);
-        response.Headers.AcceptRanges = "bytes";
-        response.Headers["X-Psps-Sha256"] = blob.Sha256;
-
-        if (info.Partition is not null)
-        {
-            response.Headers["X-Psps-Partition"] = info.Partition.Name;
-        }
-
-        if (isPartial)
-        {
-            response.Headers.ContentRange = $"bytes {start}-{end}/{size}";
-        }
-    }
-
 }

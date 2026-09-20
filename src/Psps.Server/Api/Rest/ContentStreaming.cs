@@ -1,0 +1,160 @@
+using System.Globalization;
+using Psps.Core.Errors;
+using Psps.Core.Services;
+
+namespace Psps.Server.Api.Rest;
+
+/// <summary>The download half of <c>GET /v1/files/content</c> (FS §6.3, DS §10.3), factored out of
+/// <see cref="FilesEndpoints"/> so the public <c>GET /s/{token}</c> route streams through exactly the same
+/// code: conditional handling, range resolution, the response headers and the copy-with-abort.
+///
+/// <para>Nothing here decides WHAT may be read — that is the caller's (an API key's scope, or a share's
+/// token, password and download count). These helpers only turn a resolved <see cref="NodeInfo"/> plus the
+/// request's conditional/range headers into the right response.</para></summary>
+internal static class ContentStreaming
+{
+    private const int CopyBufferSize = 81920;
+
+    /// <summary>RFC 7232 §3.2/§3.3: <c>If-None-Match</c> wins outright when present (an <c>If-Modified-Since</c>
+    /// beside it is ignored), and only then is the date considered.</summary>
+    public static bool IsNotModified(HttpRequest request, string etag, DateTimeOffset lastModified)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        var ifNoneMatch = request.Headers.IfNoneMatch;
+        if (ifNoneMatch.Count > 0)
+        {
+            foreach (var candidate in ifNoneMatch)
+            {
+                if (candidate is null)
+                {
+                    continue;
+                }
+
+                foreach (var rawToken in candidate.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+                {
+                    // RFC 7232 §2.3: a weak validator is prefixed "W/"; If-None-Match comparison against our
+                    // (always strong) ETag is defined to ignore that prefix rather than treat it as a mismatch.
+                    var token = rawToken.StartsWith("W/", StringComparison.Ordinal) ? rawToken[2..] : rawToken;
+                    if (token == "*" || string.Equals(token, etag, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        var ifModifiedSince = request.Headers.IfModifiedSince;
+        if (ifModifiedSince.Count > 0 &&
+            DateTimeOffset.TryParse(ifModifiedSince[0], CultureInfo.InvariantCulture, DateTimeStyles.None, out var since))
+        {
+            return TruncateToSeconds(lastModified) <= TruncateToSeconds(since);
+        }
+
+        return false;
+    }
+
+    /// <summary>Turns the request's <c>Range</c> header into the byte window to serve. A missing or malformed
+    /// header is ignored per RFC 7233's leniency: <see langword="true"/> with <paramref name="isPartial"/>
+    /// false, i.e. the whole entity. <see langword="false"/> is the one case the caller must answer itself —
+    /// a well-formed range this resource cannot satisfy, which is a <c>416</c> carrying
+    /// <c>Content-Range: bytes */&lt;size&gt;</c>.</summary>
+    public static bool TryResolveRange(HttpRequest request, long size, out long start, out long end, out bool isPartial)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        start = 0L;
+        end = size - 1;
+        isPartial = false;
+
+        if (!RangeHeader.TryParse(request.Headers.Range, out var rangeStart, out var rangeEnd, out var suffixLength))
+        {
+            return true;
+        }
+
+        if (suffixLength is { } n)
+        {
+            var effective = Math.Min(n, size);
+            start = size - effective;
+            end = size - 1;
+        }
+        else
+        {
+            start = rangeStart!.Value;
+            end = rangeEnd ?? size - 1;
+        }
+
+        if (start < 0 || start >= size || end < start)
+        {
+            return false;
+        }
+
+        if (end > size - 1)
+        {
+            end = size - 1;
+        }
+
+        isPartial = true;
+        return true;
+    }
+
+    /// <summary>The FS §6.3 response headers. <c>Content-Length</c> is set here, before the first write
+    /// (DS §10.3), so a body is never sent without the length the client is entitled to.</summary>
+    public static void SetContentHeaders(HttpResponse response, NodeInfo info, long size, bool isPartial, long start, long end, long length)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+        ArgumentNullException.ThrowIfNull(info);
+
+        var blob = info.Blob!;
+        response.ContentType = info.Node.ContentType ?? "application/octet-stream";
+        response.ContentLength = length;
+        response.Headers.ETag = blob.ETag;
+        response.Headers.LastModified = FormatHttpDate(info.Node.Mtime);
+        response.Headers.AcceptRanges = "bytes";
+        response.Headers["X-Psps-Sha256"] = blob.Sha256;
+
+        if (info.Partition is not null)
+        {
+            response.Headers["X-Psps-Partition"] = info.Partition.Name;
+        }
+
+        if (isPartial)
+        {
+            response.Headers.ContentRange = $"bytes {start}-{end}/{size}";
+        }
+    }
+
+    /// <summary>Streams the body. <paramref name="logName"/> names the thing being downloaded in the one log
+    /// line this can write — a virtual path for <c>/v1/files/content</c>, a share id for <c>/s/{token}</c>,
+    /// where the path is not the anonymous caller's to have.</summary>
+    public static async Task CopyAsync(HttpContext http, DownloadResult result, ILogger log, string logName, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(result);
+        ArgumentNullException.ThrowIfNull(log);
+
+        http.Response.StatusCode = result.IsPartial ? StatusCodes.Status206PartialContent : StatusCodes.Status200OK;
+
+        try
+        {
+            // The stream DownloadService hands back is already held to `length` and throws when the
+            // provider ends early (having flagged the blob size-mismatch), so this is a plain copy.
+            await result.Content.CopyToAsync(http.Response.Body, CopyBufferSize, ct).ConfigureAwait(false);
+        }
+        catch (TruncatedContentException ex)
+        {
+            // Headers (including Content-Length) are already on the wire, so the only honest signal
+            // left is to kill the connection: a short body must never look like a complete one.
+            log.LogError(ex, "Adapter stream for {Subject} ended early; aborting the response", logName);
+            http.Abort();
+        }
+    }
+
+    public static string FormatHttpDate(DateTimeOffset value) =>
+        value.ToUniversalTime().ToString("R", CultureInfo.InvariantCulture);
+
+    private static DateTimeOffset TruncateToSeconds(DateTimeOffset value) =>
+        new(value.Year, value.Month, value.Day, value.Hour, value.Minute, value.Second, value.Offset);
+}
