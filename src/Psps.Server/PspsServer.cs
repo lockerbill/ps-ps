@@ -322,6 +322,10 @@ public static class PspsServer
         // The share password lockout counts across requests and across connections (DS §9.4), so it is one
         // per process — a scoped counter would reset on every guess.
         builder.Services.AddSingleton<ShareLockout>();
+
+        // The share route's per-IP and per-token limits (DS §9.4). Registered as the global limiter; every
+        // other route is answered with no limiter at all (see ShareRateLimiting).
+        builder.Services.AddShareRateLimiting();
         builder.Services.AddScoped<S3CredentialService>();
         builder.Services.AddScoped<SigV4Verifier>();
         builder.Services.AddScoped<BucketHandlers>();
@@ -423,6 +427,11 @@ public static class PspsServer
         // every middleware registered above, which would put endpoint selection before the relabelling.
         app.UseRouting();
 
+        // Between routing and authentication: the limiter has to know which endpoint was chosen (it keys
+        // off the share route's marker and its {token} route value), and a flood must be refused before it
+        // costs an index read for an API key it may not even have sent.
+        app.UseRateLimiter();
+
         app.UseAuthentication();
         app.UseAuthorization();
 
@@ -442,6 +451,11 @@ public static class PspsServer
         app.MapConfigEndpoints();
         app.MapJobsEndpoints();
         app.MapTrashEndpoints();
+        app.MapShareEndpoints();
+
+        // The public share route is mapped with the rest of the routes and before the S3 catch-all, so
+        // `/s/...` is never read as a bucket named "s" (which PathRules reserves for exactly this reason).
+        app.MapSharePublicEndpoints();
 
         // Last of the routes: its catch-all pattern would otherwise be a candidate for every REST path,
         // and anything a REST route does not claim is an S3 request (DS §10.2).

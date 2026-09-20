@@ -52,6 +52,22 @@ internal static class HttpExtensions
         return await response.Content.ReadFromJsonAsync<JsonElement>(PspsJsonOptions.Web, ct).ConfigureAwait(false);
     }
 
+    /// <summary>One lookup for a header wherever <see cref="HttpResponseMessage"/> filed it — content
+    /// headers (<c>Content-Range</c>, <c>Content-Disposition</c>) and response headers alike.</summary>
+    public static string? Header(this HttpResponseMessage response, string name)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+
+        if (response.Headers.TryGetValues(name, out var values))
+        {
+            return string.Join(", ", values);
+        }
+
+        return response.Content.Headers.TryGetValues(name, out var contentValues)
+            ? string.Join(", ", contentValues)
+            : null;
+    }
+
     public static string ContentUri(string path) => $"/v1/files/content?path={Uri.EscapeDataString(path)}";
 
     public static string StatUri(string path) => $"/v1/files/stat?path={Uri.EscapeDataString(path)}";

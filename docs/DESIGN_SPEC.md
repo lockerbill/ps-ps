@@ -760,12 +760,15 @@ Implemented in `Psps.Server.Api.S3.Auth.SigV4Verifier`, no external dependency:
 
 ### 9.4 Hardening
 
-- Share endpoint: rate limit per IP (`share.rateLimitPerMinute`) and per token (10/min) via `Microsoft.AspNetCore.RateLimiting`; failed password attempts counted per token, lock 15 min after 10.
+- Share endpoint: rate limit per IP (`share.rateLimitPerMinute`) and per token (`share.tokenRateLimitPerMinute`, 10/min) via `Microsoft.AspNetCore.RateLimiting`; failed password attempts counted per token, lock 15 min after 10.
+  **As built** (`ShareRateLimiting`): one GLOBAL `PartitionedRateLimiter.CreateChained(perAddress, perToken)`, both fixed windows of one minute with no queue, so a request needs a permit from its address's budget AND the token's. Both partitioners answer `GetNoLimiter` unless the chosen endpoint carries `ShareRouteMarker` — endpoint metadata, never a path prefix — so the REST and S3 surfaces cost one metadata lookup and are never limited. The per-token partition is keyed by the token's SHA-256, not the token: that table outlives the request. `UseRateLimiter` sits between `UseRouting` (which supplies both the marker and the `{token}` route value) and `UseAuthentication` (so a flood is refused before it costs an index read). The rejection is written by `OnRejected`, not thrown, so it goes through the shared `ErrorEnvelope` writer with `Retry-After` from the lease's metadata and the share headers applied by hand — an endpoint filter never runs for a request that was refused before the endpoint.
+  The per-token limit is configurable, and not the flat 10 it reads as above, for one reason: the lockout trips on the tenth failure, which at 10/min is the last request the window allows, so the lockout's own `429` would only ever be observable in the NEXT minute. The default is 10 either way.
+  The lockout itself is `ShareLockout`, in memory and process-wide (§8.5) — not a table, because it defends against online guessing and a row per wrong password would hand an anonymous endpoint a write amplifier.
 - Request size limits: REST single-shot and part uploads unlimited body (streamed) but `Content-Length` required; JSON bodies ≤ 1 MiB; S3 `PutObject` ≤ 5 GiB single request (`EntityTooLarge`).
 - Path validation before any DB or adapter call; `VirtualPath.Parse` is the only constructor.
 - Forwarded headers processed only when `RemoteIpAddress ∈ server.trustedProxies`.
 - Logs: Serilog with a destructuring policy that redacts any property named like `*secret*`, `*token*`, `*key*`, `authorization`.
-- Security headers on share responses: `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox`, `Content-Disposition: attachment` always (never render in-browser).
+- Security headers on share responses: `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox`, `Content-Disposition: attachment` always (never render in-browser). The first two are put on by `ShareResponseHeadersFilter` through `Response.OnStarting` rather than set outright, because `UseExceptionHandler` calls `Response.Clear()` before `PspsExceptionHandler` writes: a callback registered on the response feature survives that, so the `401`, `404`, `416`, `429` and `503` carry them as surely as the `200`. The same callback adds `WWW-Authenticate: Bearer realm="psps-share"` to a `401`, for the same reason — that answer is thrown, not returned.
 - CI: `dotnet list package --vulnerable`, CodeQL or Semgrep default rules.
 
 ---
@@ -774,7 +777,9 @@ Implemented in `Psps.Server.Api.S3.Auth.SigV4Verifier`, no external dependency:
 
 ### 10.1 REST (`/v1`)
 
-Minimal APIs grouped per feature (`MapFilesEndpoints`, `MapUploadsEndpoints`, …) with `TypedResults`. Request DTOs are records validated with `System.ComponentModel.DataAnnotations` + a tiny validator filter. Errors: an `IExceptionHandler` maps Core exceptions to the FS §15 envelope; unknown exceptions → `500 Internal` with request id and full log. `X-Request-Id` middleware first in pipeline. OpenAPI document generated (`Microsoft.AspNetCore.OpenApi`) and served at `/openapi/v1.json` for the client generator and for the user.
+Minimal APIs grouped per feature (`MapFilesEndpoints`, `MapUploadsEndpoints`, `MapShareEndpoints`, …) with `TypedResults`. Request DTOs are records validated with `System.ComponentModel.DataAnnotations` + a tiny validator filter. Errors: an `IExceptionHandler` maps Core exceptions to the FS §15 envelope; unknown exceptions → `500 Internal` with request id and full log. `X-Request-Id` middleware first in pipeline. OpenAPI document generated (`Microsoft.AspNetCore.OpenApi`) and served at `/openapi/v1.json` for the client generator and for the user.
+
+`/v1/shares` (`ShareEndpoints`) is an ordinary `rw` group. The one route that is not is `GET|HEAD /s/{token}` (`SharePublicEndpoints`): `AllowAnonymous`, carrying `ShareRouteMarker` and `ShareResponseHeadersFilter`, mapped with the other routes and therefore before the S3 catch-all — which is why `s` is a reserved volume name (§10.2). It streams through the same `ContentStreaming` helpers `GET /v1/files/content` uses (conditional → range → headers → `HEAD` → count the download → copy), so ranges, conditionals and `Content-Length`-before-the-first-byte cannot drift between the authenticated and the public download. A `PartitionUnavailableException` raised under it is re-thrown with the message `storage unavailable`, the original (which names the partition) going to the log against the request id: the `503` is honest that the backend is down and silent about what the backend is (FS §10).
 
 ### 10.2 S3 (`/` for path-style, host-based for virtual-hosted)
 

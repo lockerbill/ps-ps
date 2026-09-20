@@ -1,6 +1,3 @@
-using Psps.Server.Api.Json;
-using Psps.Server.Api.Rest;
-
 namespace Psps.Server.Hosting;
 
 /// <summary>Fills in the FS §15 error envelope for a specific ASP.NET Core framework behaviour: when a
@@ -32,14 +29,12 @@ public sealed class PayloadTooLargeEnvelopeMiddleware(RequestDelegate next)
             return;
         }
 
-        context.Response.ContentType = "application/json; charset=utf-8";
-        context.Response.Headers[RequestIdMiddleware.HeaderName] = context.TraceIdentifier;
-
-        var body = new ErrorEnvelopeJson(new ErrorBodyJson(
-            "PayloadTooLarge",
-            "request body exceeds the endpoint's size limit",
-            null,
-            context.TraceIdentifier));
-        await context.Response.WriteAsJsonAsync(body, PspsJsonOptions.Web, context.RequestAborted).ConfigureAwait(false);
+        await ErrorEnvelope
+            .WriteAsync(
+                context,
+                StatusCodes.Status413PayloadTooLarge,
+                "PayloadTooLarge",
+                "request body exceeds the endpoint's size limit")
+            .ConfigureAwait(false);
     }
 }

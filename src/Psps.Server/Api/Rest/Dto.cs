@@ -412,6 +412,82 @@ public sealed record StatusJson(
     IReadOnlyList<StatusPartitionJson> Partitions,
     IntegrityCountsJson Integrity);
 
+// ---- Shares (FS §10) ----
+
+/// <summary>Request body for <c>POST /v1/shares</c> (FS §10). Exactly one of <c>expiresIn</c> (an ISO-8601
+/// duration, <c>P7D</c>) and <c>expiresAt</c> (RFC 3339) must be given. Both are text rather than bound
+/// types so a malformed value is a 400 <c>Validation</c> naming the field, the same way
+/// <see cref="UploadBeginRequest"/>'s <c>mtime</c> is.
+///
+/// <para><c>password</c> is named so <c>LogRedaction</c> masks it: it is never logged, never stored in the
+/// clear and never echoed back.</para></summary>
+public sealed record CreateShareRequestJson(
+    string? Path,
+    string? ExpiresIn,
+    string? ExpiresAt,
+    int? MaxDownloads,
+    string? Password);
+
+/// <summary>Response of <c>POST /v1/shares</c> — the ONE place the share token is ever returned (FS §10).
+/// It is inside <c>url</c>; nothing else in the API ever gives it out again, and the server stores only its
+/// SHA-256.</summary>
+public sealed record CreatedShareJson(
+    string Id,
+    string Url,
+    DateTimeOffset ExpiresAt,
+    string Path,
+    int? MaxDownloads,
+    bool HasPassword);
+
+/// <summary>One share as <c>GET /v1/shares</c> and <c>DELETE /v1/shares/{id}</c> report it. Deliberately
+/// carries NO token and NO url: the token is unrecoverable after creation, so a leaked list is not a leaked
+/// set of links. <c>path</c> is null when the share is dangling (the node it points at is gone).</summary>
+public sealed record ShareJson(
+    string Id,
+    string NodeId,
+    string? Path,
+    string State,
+    DateTimeOffset ExpiresAt,
+    int? MaxDownloads,
+    int Downloads,
+    bool HasPassword,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? RevokedAt,
+    DateTimeOffset? LastAccessAt)
+{
+    public static ShareJson From(ShareInfo info)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+
+        var share = info.Share;
+        return new ShareJson(
+            share.Id,
+            share.NodeId,
+            info.Node?.Path,
+            ToStateText(info.State),
+            share.ExpiresAt,
+            share.MaxDownloads,
+            share.Downloads,
+            share.PasswordHash is not null,
+            share.CreatedAt,
+            share.RevokedAt,
+            share.LastAccessAt);
+    }
+
+    public static string ToStateText(ShareState state) => state switch
+    {
+        ShareState.Active => "active",
+        ShareState.Expired => "expired",
+        ShareState.Revoked => "revoked",
+        ShareState.Exhausted => "exhausted",
+        ShareState.Dangling => "dangling",
+        _ => state.ToString().ToLowerInvariant(),
+    };
+}
+
+/// <summary>Response of <c>GET /v1/shares</c>.</summary>
+public sealed record SharePageJson(IReadOnlyList<ShareJson> Items, string? NextCursor);
+
 // ---- Error envelope (FS §15) ----
 
 public sealed record ErrorBodyJson(string Code, string Message, IReadOnlyDictionary<string, object?>? Details, string RequestId);

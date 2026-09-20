@@ -269,13 +269,13 @@ The proxy computes SHA-256 and MD5 of every blob while streaming it in. `sha256`
 
 ## 10. Share links
 
-- `POST /v1/shares` `{ "path", "expiresIn": "P7D" | "expiresAt": "…", "maxDownloads"?: 10, "password"?: "…" }` → `{ "id", "url", "expiresAt" }`. Only files can be shared in v1.
+- `POST /v1/shares` `{ "path", "expiresIn": "P7D" | "expiresAt": "…", "maxDownloads"?: 10, "password"?: "…" }` → `201` `{ "id", "url", "expiresAt", "path", "maxDownloads", "hasPassword" }`. Only files can be shared in v1, and a share always expires: exactly one of `expiresIn` (an ISO-8601 duration) and `expiresAt` (RFC 3339) must be given — neither, both, or a `maxDownloads` below 1 is a `400 Validation`. `url` is `<origin>/s/<token>`, where the origin is `server.publicUrl` (§18) or, when that is unset, the scheme and host of the request that asked for the link — a guess, so the server logs one Warning per process when it makes it. **This response is the only place the token is ever returned**: the index keeps only its SHA-256, so a lost link cannot be recovered, only replaced.
 - `GET /s/{token}` (and `HEAD`) is **unauthenticated**, streams the file with the same headers as §6.3 including `Range` support and `Content-Disposition: attachment; filename*=…`. If a password is set, the request MUST carry `?p=<password>` or `Authorization: Bearer <password>`; otherwise `401`. Expired, revoked, exhausted, or dangling (file trashed) links return `404` with no further detail.
 - A share follows the **node**, not the path: moving/renaming the file keeps the link valid; trashing it invalidates the link until restored.
 - **What counts as a download**: one `GET` that actually starts streaming a body (`200` or `206`), counted after the password and conditional checks and before the first byte. A `HEAD` and a `304 Not Modified` never count, and neither does a request that fails any check. A range request counts as one download however many bytes it asks for. The count is a single conditional update, so two requests racing for the last permit cannot both get it: the loser is answered `404`, not a truncated body.
 - **The answers.** `401` when a password is required and the request carried none or the wrong one (`WWW-Authenticate: Bearer realm="psps-share"`); `404` `share not found` for a token that is unknown, malformed, revoked, expired, exhausted or dangling — identical in every case, so holding a token tells you nothing about a share you do not have; `429` with `Retry-After` when the IP or token rate limit trips, or after 10 wrong passwords for one share, which locks that share for 15 minutes (DESIGN §9.4). The one other answer the route can give is `503`, when the partition holding the file is disabled or unreachable (§4.2). That is a backend outage rather than a fact about the share, so it is reported honestly instead of being disguised as a `404` — an operator disabling a partition is routine, and a real outage has to stay debuggable. Its envelope says only that the storage is unavailable: no share detail, and no internal partition name. Revoking or expiring a share touches the share record only — the file itself is never deleted.
-- `GET /v1/shares`, `DELETE /v1/shares/{id}` (revoke). Revoke is idempotent: a second revoke keeps the first one's timestamp. Download count and last access are recorded.
-- Share endpoints are rate-limited per client IP and per token (DESIGN §9.4).
+- `GET /v1/shares?cursor=&limit=` (default `limit` 100, max 1000) → `{ "items": […], "nextCursor" }`, newest first. Each item is `{ id, nodeId, path, state, expiresAt, maxDownloads, downloads, hasPassword, createdAt, revokedAt, lastAccessAt }` — `state` is one of `active` · `expired` · `revoked` · `exhausted` · `dangling`, computed and never stored, and `path` is null for a dangling share. No item carries a token or a URL. `DELETE /v1/shares/{id}` → `200` with that same shape, `state: "revoked"`; it is idempotent, a second revoke keeps the first one's timestamp, and an unknown id is `404`. Download count and last access are recorded. All three need `rw`.
+- Share endpoints are rate-limited per client IP (`share.rateLimitPerMinute`) and per token (`share.tokenRateLimitPerMinute`, DESIGN §9.4). A refused request is the §15 envelope with code `RateLimited` and a `Retry-After` header in seconds — the same pair the password lockout answers with, so a client backs off the same way whichever tripped.
 
 ---
 
@@ -350,7 +350,7 @@ Base path `/v1`. JSON request/response bodies, `application/json; charset=utf-8`
 | `GET /v1/rules/evaluate?path=&size=` | ro | Dry-run placement (§5.6). |
 | `POST /v1/rebalance/plan`, `GET /v1/rebalance/plans/{id}`, `POST /v1/rebalance/apply` | admin | §9. |
 | `GET /v1/shares`, `POST /v1/shares`, `DELETE /v1/shares/{id}` | rw | §10. |
-| `GET /s/{token}` | none | Public share download. |
+| `GET /s/{token}`, `HEAD /s/{token}` | none | Public share download (§10). Ranges and conditionals as §6.3; always `Content-Disposition: attachment`. A `HEAD` returns the headers and counts as no download. |
 | `GET /v1/jobs?status=&kind=`, `GET /v1/jobs/{id}`, `POST /v1/jobs/{id}/cancel`, `POST /v1/jobs/{id}/requeue` | ro / admin | Jobs (§16). `requeue` answers `202` with the queued row and `Location: /v1/jobs/{id}`; it is a `409 Conflict` for anything that is not `failed` or `cancelled`, and a `409 JobConflict` when the kind is a singleton with one already active. |
 | `POST /v1/integrity/scrub` `{level, partition?, samplePercent?}` | admin | Start a scrub job. `GET /v1/integrity/issues` lists non-ok blobs. |
 | `POST /v1/index/snapshot`, `GET /v1/index/snapshots` | admin | §11. |
@@ -426,6 +426,8 @@ REST errors return the appropriate HTTP status with:
 
 Codes (non-exhaustive): `InvalidPath`, `NotFound`, `BlobNotFound`, `AlreadyExists`, `Conflict`, `PreconditionFailed`, `ChecksumMismatch`, `LengthRequired`, `PartOutOfOrder`, `InvalidPart`, `UploadExpired`, `UploadCorrupted`, `InsufficientStorage`, `PartitionUnavailable`, `PartitionReadOnly`, `RuleValidation`, `Unauthorized`, `Forbidden`, `RateLimited`, `ProviderError` (with `provider`, `providerStatus`, `retryable`), `JobConflict` (e.g. draining a partition that is already draining), `Internal`.
 
+A `RateLimited` response also carries `Retry-After`, in seconds: the time left in the rate-limit window, or the time left on a share's password lockout (§10).
+
 Every response carries `X-Request-Id`; every log line for that request carries the same id.
 
 ---
@@ -479,7 +481,7 @@ Sources in precedence order: runtime overrides stored in the index `settings` ta
 | `PSPS_SEED_PARTITIONS` (env only) | unset | JSON list of partitions to create on first start (dev/compose). |
 | `server.listen` | `http://0.0.0.0:8080` | |
 | `server.allowInsecure` | `false` | Accept non-loopback plain HTTP without a trusted proxy. |
-| `server.publicUrl` | required | Used in share URLs and OAuth redirect URIs. |
+| `server.publicUrl` | required | Used in share URLs and OAuth redirect URIs. Unset, a share URL falls back to the requesting scheme and host and the server logs one Warning per process saying so. |
 | `server.trustedProxies` | `[]` | Addresses allowed to set `X-Forwarded-*`. |
 | `s3.virtualHostBase` | unset | e.g. `s3.example.com` to enable `bucket.s3.example.com`. |
 | `upload.partSize` | 32 MiB | REST resumable part size. |
@@ -499,7 +501,8 @@ Sources in precedence order: runtime overrides stored in the index `settings` ta
 | `index.snapshotsToKeep` | 14 | |
 | `health.interval` | 5 m | |
 | `jobs.maxBytesPerSecond` | 0 (unlimited) | |
-| `share.rateLimitPerMinute` | 60 | Per IP. |
+| `share.rateLimitPerMinute` | 60 | `/s/{token}` requests per client IP per minute. |
+| `share.tokenRateLimitPerMinute` | 10 | `/s/{token}` requests per token per minute, on top of the per-IP budget. |
 | `providers.gdrive.clientId/clientSecret` | required to add Drive partitions | Your own Google Cloud OAuth client. Likewise `providers.onedrive.*`, `providers.dropbox.*`. |
 
 ---

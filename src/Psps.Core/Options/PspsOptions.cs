@@ -120,6 +120,11 @@ public sealed class ShareOptions
 {
     /// <summary>Per IP.</summary>
     public int RateLimitPerMinute { get; set; } = 60;
+
+    /// <summary>Per token (DESIGN §9.4). Configurable so the password lockout stays reachable: it trips on
+    /// the tenth failure, which at the default of ten requests a minute is the last request the window
+    /// allows, so its own 429 would otherwise only ever be seen in the NEXT minute.</summary>
+    public int TokenRateLimitPerMinute { get; set; } = 10;
 }
 
 public sealed class S3Options
