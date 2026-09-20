@@ -494,6 +494,23 @@ Trash = node with `state = trashed`, `trash_original_path`, `trash_reason`, and 
 
 Token = 32 random bytes base64url (43 chars, `ShareToken`); store SHA-256 hex. URL = `{publicUrl}/s/{token}`. Download increments `downloads` atomically with `UPDATE … WHERE downloads < max_downloads` semantics — one conditional statement (`IShareRepository.TryConsumeDownloadAsync`), so two downloads racing for the last permit cannot both win; "no row updated" is the answer that refuses the body.
 
+**State**, computed by `ShareService.StateOf(share, node, now)` and never stored, with precedence `Revoked > Expired > Exhausted > Dangling > Active`: *Revoked* = `revoked_at` set; *Expired* = `expires_at <= now` — EXCLUSIVE, the same predicate as the counter's `expires_at > now`, so no share can read `Active` and then be refused its body; *Exhausted* = `max_downloads` set and `downloads >= max_downloads`; *Dangling* = the node is gone, not `live`, or not a file.
+
+**Counting a download.** `ShareService.TryConsumeAsync` is called once per `GET` that is about to stream a body (200 or 206), after the password and conditional checks and before the first byte. `HEAD` and `304` never call it. A `false` — the row stopped qualifying between the resolve and the stream, e.g. a concurrent download took the last permit — is a `404`, not a short body.
+
+**Resolve order** (`ShareService.ResolveAsync`), fixed because each step leaks less than the one after it:
+
+1. `ShareToken.LooksValid` — shape only, so a garbage path never costs a query;
+2. `GetByTokenHash(SHA-256(token))`; no row → gone;
+3. **the lockout, before the state** — otherwise a locked-out guesser could read off the answer whether the share is still alive;
+4. `StateOf != Active` → gone;
+5. the password: none supplied → `UnauthorizedException`; wrong → one `ShareLockout.RecordFailure` then the same `UnauthorizedException`; right → `ShareLockout.Reset`;
+6. blob + partition exactly as `DownloadService` resolves them (`BlobNotFound` / `PartitionUnavailable` propagate) → `ShareAccess`, which `DownloadService.OpenAsync(NodeInfo, …)` then streams without looking the file up again.
+
+"Gone" is always `NotFoundException("share not found")` — revoked, expired, exhausted, dangling and never-existed are indistinguishable (FS §10).
+
+**The lockout store.** `ShareLockout` is a process-wide singleton: a `ConcurrentDictionary` keyed by **share id** (never by the token, which is a secret and outlives no request) of `(failures, lockedUntil?)`. The 10th consecutive failure sets `lockedUntil = now + 15 min` and resets the counter, so a lock that elapses costs the next attempt the full ten again; `IsLocked` reports the time left, which the HTTP layer sends as `Retry-After` on the `429`. In memory and not in the index on purpose — it defends against online guessing, which a restart does not help an attacker resume any faster than starting over, and a row per wrong password would hand an anonymous endpoint a write amplifier. Entries whose lock has elapsed are swept opportunistically on `RecordFailure`; the rest are bounded by the number of shares that exist, since a failure is only recorded for a share that was found.
+
 **Password hashing.** `Konscious.Security.Cryptography.Argon2` (the spec's first option; chosen over Isopoh as the narrower dependency), behind `IPasswordHasher` so `Psps.Core` references no hashing package. Argon2id, **m = 65536 KiB, t = 3, p = 1**, a fresh 16-byte salt and a 32-byte tag, stored as the standard PHC string:
 
 ```

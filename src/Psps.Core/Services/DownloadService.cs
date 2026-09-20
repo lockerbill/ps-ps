@@ -39,6 +39,34 @@ public sealed class DownloadService(
         var partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false)
             ?? throw new NotFoundException($"Partition '{blob.PartitionId}' not found.");
 
+        return await OpenAsync(new NodeInfo(node, blob, partition), range, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The same download from a node that has ALREADY been resolved — what the share route hands
+    /// over (<c>ShareAccess.Info</c>), so a public request does not look the same file up twice.
+    ///
+    /// <para>The caller's <see cref="NodeInfo"/> is a snapshot, so the checks are repeated here rather than
+    /// trusted: a node that has since gone to the trash must not still stream.</para></summary>
+    public async Task<DownloadResult> OpenAsync(NodeInfo info, ByteRange? range, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+
+        var node = info.Node;
+        var path = node.Path;
+
+        if (node.State != NodeState.Live)
+        {
+            throw new NotFoundException($"'{path}' does not exist.");
+        }
+
+        if (node.Kind != NodeKind.File)
+        {
+            throw new ConflictException($"'{path}' is a folder.");
+        }
+
+        var blob = info.Blob ?? throw new BlobNotFoundException($"'{path}' has no content.");
+        var partition = info.Partition ?? throw new NotFoundException($"Partition '{blob.PartitionId}' not found.");
+
         if (partition.State is PartitionState.Disabled or PartitionState.Unreachable)
         {
             throw new PartitionUnavailableException(partition.Name, $"Partition '{partition.Name}' is {partition.State}.");
@@ -77,7 +105,6 @@ public sealed class DownloadService(
         var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
         var stream = await adapter.OpenReadAsync(new ProviderRef(blob.ProviderRef), adapterRange, ct).ConfigureAwait(false);
 
-        var nodeInfo = new NodeInfo(node, blob, partition);
         var length = size == 0 ? 0 : end - start + 1;
 
         // The provider's stream is held to the length the index says the blob has. Ending early means the
@@ -90,7 +117,7 @@ public sealed class DownloadService(
             // the time a broken download unwinds, and the flag has to survive that.
             (copied, _) => FlagSizeMismatchAsync(blob, copied, length, CancellationToken.None));
 
-        return new DownloadResult(nodeInfo, checkedStream, start, length, size, isPartial);
+        return new DownloadResult(info, checkedStream, start, length, size, isPartial);
     }
 
     /// <summary>Records that the provider returned fewer bytes than the index expects (FS §10

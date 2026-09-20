@@ -7,6 +7,7 @@ using Psps.Core.Jobs;
 using Psps.Core.Jobs.Handlers;
 using Psps.Core.Paths;
 using Psps.Core.Placement;
+using Psps.Core.Security;
 using Psps.Core.Services;
 using Psps.Core.Tests.Fakes;
 
@@ -40,6 +41,17 @@ internal sealed class ServiceTestHarness : IDisposable
     public CapturingLogger<PartitionService> PartitionLog { get; } = new();
 
     public ApiKeyService ApiKeys { get; }
+
+    /// <summary>The M9 share links (DS §8.5).</summary>
+    public ShareService Shares { get; }
+
+    /// <summary>The per-share password lockout <see cref="Shares"/> consults and feeds. In the server this is
+    /// a singleton; here it is per-harness, so one test's failed attempts never lock another's.</summary>
+    public ShareLockout Lockout { get; }
+
+    /// <summary>Argon2id costs 64 MiB and three passes per check; a Core test asserting share behaviour is not
+    /// paying that, so it hashes to a string the test can read instead.</summary>
+    public FakePasswordHasher PasswordHasher { get; } = new();
 
     public PlacementService Placement { get; }
 
@@ -182,6 +194,9 @@ internal sealed class ServiceTestHarness : IDisposable
         Upload = new UploadService(Index, Namespace, Preparer, Committer, Jobs, NullLogger<UploadService>.Instance);
         Download = new DownloadService(Index, Index, Index, Registry, Clock, NullLogger<DownloadService>.Instance);
         ApiKeys = new ApiKeyService(Index, Clock);
+        Lockout = new ShareLockout(Clock);
+        Shares = new ShareService(
+            Index, Index, Index, Index, PasswordHasher, Lockout, Clock, NullLogger<ShareService>.Instance);
         Health = new HealthService(Index, Registry, Clock, HealthState, NullLogger<HealthService>.Instance);
         Partitions = new PartitionService(
             Index, Index, Index, Registry, Protector, Index, Settings, Clock, HealthState, Index, Sessions, OAuthStates, Health,

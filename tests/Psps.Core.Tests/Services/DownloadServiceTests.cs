@@ -3,6 +3,7 @@ using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Paths;
+using Psps.Core.Services;
 
 namespace Psps.Core.Tests.Services;
 
@@ -151,5 +152,47 @@ public sealed class DownloadServiceTests
         blob.VerifyStatus.Should().Be(VerifyStatus.SizeMismatch);
         blob.VerifyDetail.Should().Be("download returned 4 of 10 bytes");
         blob.LastVerifiedAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task OpenAsync_over_a_NodeInfo_returns_what_the_path_overload_returns()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        var content = "0123456789"u8.ToArray();
+        await TestSupport.UploadAsync(harness, "/vol/file.txt", content);
+        var info = await harness.Namespace.StatAsync(VirtualPath.Parse("/vol/file.txt"), ct);
+
+        await using var byPath = await harness.Download.OpenAsync(VirtualPath.Parse("/vol/file.txt"), new ByteRange(2, 5), ct);
+        await using var byNode = await harness.Download.OpenAsync(info, new ByteRange(2, 5), ct);
+
+        byNode.Node.Node.Id.Should().Be(byPath.Node.Node.Id);
+        byNode.Start.Should().Be(byPath.Start);
+        byNode.Length.Should().Be(byPath.Length);
+        byNode.TotalSize.Should().Be(byPath.TotalSize);
+        byNode.IsPartial.Should().Be(byPath.IsPartial);
+
+        using var reader = new StreamReader(byNode.Content);
+        (await reader.ReadToEndAsync(ct)).Should().Be("2345");
+    }
+
+    [Fact]
+    public async Task OpenAsync_over_a_NodeInfo_whose_node_is_trashed_throws_NotFound()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var harness = new ServiceTestHarness();
+        harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/file.txt", "0123456789"u8.ToArray());
+        var info = await harness.Namespace.StatAsync(VirtualPath.Parse("/vol/file.txt"), ct);
+
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/file.txt"), recursive: false, permanent: false, ct);
+
+        // A NodeInfo is a snapshot the caller carries: a share resolved a moment ago must not still stream a
+        // file that has since gone to the trash.
+        var trashed = new NodeInfo(harness.Index.Nodes[info.Node.Id], info.Blob, info.Partition);
+        var act = () => harness.Download.OpenAsync(trashed, null, ct);
+
+        await act.Should().ThrowAsync<NotFoundException>();
     }
 }

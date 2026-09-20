@@ -317,6 +317,11 @@ public static class PspsServer
         // finishes on another, so the store cannot be scoped to either.
         builder.Services.AddSingleton<OAuthStateStore>();
         builder.Services.AddScoped<ApiKeyService>();
+        builder.Services.AddScoped<ShareService>();
+
+        // The share password lockout counts across requests and across connections (DS §9.4), so it is one
+        // per process — a scoped counter would reset on every guess.
+        builder.Services.AddSingleton<ShareLockout>();
         builder.Services.AddScoped<S3CredentialService>();
         builder.Services.AddScoped<SigV4Verifier>();
         builder.Services.AddScoped<BucketHandlers>();
