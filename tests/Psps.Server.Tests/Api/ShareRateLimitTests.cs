@@ -75,10 +75,17 @@ public sealed class ShareRateLimitTests
         await using var factory = await StartAsync(perIpPerMinute: 3);
         var url = await CreateShareAsync(factory, FilePath, ct);
 
+        // Spend the share budget and confirm it IS spent — otherwise the REST assertions below would pass
+        // just as happily against a limiter that was never switched on.
         using var anonymous = factory.CreateClient("");
-        for (var i = 0; i < 4; i++)
+        for (var i = 0; i < 3; i++)
         {
             using (await anonymous.GetAsync(url, ct)) { }
+        }
+
+        using (var exhausted = await anonymous.GetAsync(url, ct))
+        {
+            exhausted.StatusCode.Should().Be(HttpStatusCode.TooManyRequests, "the share limit is in force for this address");
         }
 
         using var authenticated = factory.CreateClient();
@@ -89,6 +96,10 @@ public sealed class ShareRateLimitTests
         }
     }
 
+    /// <summary>Under <c>TestServer</c> there is no connection, so <c>RemoteIpAddress</c> is null and every
+    /// client keys to the same <c>ip:unknown</c> partition. This fact therefore proves that the two tokens
+    /// draw on ONE shared budget rather than one each — not that the budget is partitioned by address. The
+    /// partitioning itself is <c>ShareRateLimiting.PerAddress</c>, read there.</summary>
     [Fact]
     public async Task Two_tokens_from_one_address_share_one_ip_budget()
     {

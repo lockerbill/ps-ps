@@ -56,3 +56,40 @@ public sealed class LogRedactionEnricher : ILogEventEnricher
         return false;
     }
 }
+
+/// <summary>Keeps a share token out of every log line (FS §10, DS §9.4).
+///
+/// <para>A share token is a bearer credential that travels in the URL PATH, so it lands in the
+/// <c>RequestPath</c> property — and not only on Serilog's own request-completion line. ASP.NET Core opens a
+/// logging scope per request carrying <c>RequestId</c> and <c>RequestPath</c>, which
+/// <c>Enrich.FromLogContext</c> attaches to EVERY event written while that request is in flight: a framework
+/// warning, an S3Router refusal, our own `Served share` line. Sanitising the request logger's own properties
+/// (<c>RequestLoggingOptions.GetMessageTemplateProperties</c>) fixes exactly one of those and leaves the
+/// rest, so the rewrite belongs here, where it sees them all before any sink does.</para>
+///
+/// <para>The match is the path prefix rather than the route's endpoint metadata because an enricher has no
+/// <c>HttpContext</c> — and it is a sound signal: <c>s</c> is in <c>PathRules.ReservedVolumeNames</c>
+/// precisely so nothing else can ever be addressed under it. Replacing the whole value also drops any query
+/// string, which is what keeps a password sent as <c>?p=</c> out of the log whichever way
+/// <c>IncludeQueryInRequestPath</c> is set.</para></summary>
+public sealed class RequestPathRedactionEnricher : ILogEventEnricher
+{
+    private const string PropertyName = "RequestPath";
+    private const string SharePrefix = "/s/";
+    private const string ShareRoute = "/s/{token}";
+
+    public void Enrich(LogEvent logEvent, ILogEventPropertyFactory propertyFactory)
+    {
+        ArgumentNullException.ThrowIfNull(logEvent);
+
+        if (logEvent.Properties.TryGetValue(PropertyName, out var value) &&
+            value is ScalarValue { Value: string path } &&
+            path.Length > SharePrefix.Length &&
+            path.StartsWith(SharePrefix, StringComparison.Ordinal))
+        {
+            // A ScalarValue, not propertyFactory.CreateProperty: this is a literal replacement, and the
+            // rendered message is built from the properties, so the template's {RequestPath} renders this.
+            logEvent.AddOrUpdateProperty(new LogEventProperty(PropertyName, new ScalarValue(ShareRoute)));
+        }
+    }
+}

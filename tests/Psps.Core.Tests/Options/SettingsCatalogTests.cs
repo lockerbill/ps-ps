@@ -31,6 +31,7 @@ public sealed class SettingsCatalogTests
             "integrity.fullScrubSchedule",
             "integrity.fullScrubSamplePercent",
             "share.rateLimitPerMinute",
+            "share.tokenRateLimitPerMinute",
             "s3.virtualHostBase",
         ]);
     }

@@ -307,6 +307,11 @@ public sealed class PspsFactory : IAsyncDisposable
                     builder.WebHost.UseTestServer();
                 }
 
+                // Every host writes to the one shared sink, so a test can assert on what was (and was not)
+                // logged regardless of which host owns Serilog's static logger at the time — see
+                // CapturingLogSink for why that matters.
+                builder.Services.AddSingleton<Serilog.Core.ILogEventSink>(Support.CapturingLogSink.Shared);
+
                 if (_options.RegisterFaultyLocalFs)
                 {
                     builder.Services.AddSingleton<IStorageAdapterFactory, FaultyLocalFsAdapterFactory>();

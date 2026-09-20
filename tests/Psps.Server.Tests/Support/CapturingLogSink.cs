@@ -1,0 +1,74 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using Serilog.Core;
+using Serilog.Events;
+
+namespace Psps.Server.Tests.Support;
+
+/// <summary>Collects what the server logs, so a test can assert on it. Every <see cref="PspsFactory"/> host
+/// registers <see cref="Shared"/> as an <see cref="ILogEventSink"/>, which <c>PspsServer.BuildApp</c>
+/// attaches to that host's logger alongside the console.
+///
+/// <para><b>Why one shared instance and not one per host.</b> Serilog's request-logging middleware leaves
+/// <c>RequestLoggingOptions.Logger</c> unset, so it emits through the process-global <c>Log.Logger</c> —
+/// which is whichever host was built most recently, since <c>UseSerilog</c> assigns it. A sink attached to
+/// only one host would therefore catch another class's access log and miss its own, at random. With every
+/// host feeding the same sink it does not matter which one owns the static logger: the line is captured
+/// either way, and a fact about what may never appear in a log becomes a fact about the whole process, which
+/// is the honest scope for it anyway.</para>
+///
+/// <para>Bounded, because it is on for the entire test run: the oldest events are dropped past
+/// <see cref="Capacity"/>. Use <see cref="Mark"/> before the code under test and
+/// <see cref="TextSince"/> after it, so an assertion reads only what that test provoked.</para></summary>
+internal sealed class CapturingLogSink : ILogEventSink
+{
+    private const int Capacity = 8192;
+
+    private readonly ConcurrentQueue<(long Sequence, LogEvent Event)> _events = new();
+    private long _sequence;
+
+    public static CapturingLogSink Shared { get; } = new();
+
+    public void Emit(LogEvent logEvent)
+    {
+        _events.Enqueue((Interlocked.Increment(ref _sequence), logEvent));
+
+        while (_events.Count > Capacity && _events.TryDequeue(out _))
+        {
+            // Drop the oldest; the queue is a rolling window, not a transcript of the whole run.
+        }
+    }
+
+    /// <summary>A point in the log to read forward from.</summary>
+    public long Mark() => Interlocked.Read(ref _sequence);
+
+    /// <summary>Everything logged after <paramref name="mark"/>, as a sink would be able to write it out:
+    /// each event's rendered message plus every property VALUE. A secret that reached the logger at all
+    /// shows up here, whether it went into the message or rode along as a structured property that the JSON
+    /// formatter would emit.</summary>
+    public string TextSince(long mark)
+    {
+        var writer = new StringWriter(CultureInfo.InvariantCulture);
+
+        foreach (var (sequence, logEvent) in _events)
+        {
+            if (sequence <= mark)
+            {
+                continue;
+            }
+
+            logEvent.RenderMessage(writer, CultureInfo.InvariantCulture);
+            writer.WriteLine();
+
+            foreach (var (name, value) in logEvent.Properties)
+            {
+                writer.Write(name);
+                writer.Write('=');
+                value.Render(writer, formatProvider: CultureInfo.InvariantCulture);
+                writer.WriteLine();
+            }
+        }
+
+        return writer.ToString();
+    }
+}

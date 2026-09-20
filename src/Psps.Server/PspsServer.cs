@@ -26,6 +26,7 @@ using Psps.Server.Api.S3.Handlers;
 using Psps.Server.Hosting;
 using Psps.Server.Security;
 using Serilog;
+using Serilog.Core;
 using Serilog.Events;
 using Serilog.Formatting.Compact;
 
@@ -53,15 +54,27 @@ public static class PspsServer
             kestrel.Limits.MinRequestBodyDataRate = new MinDataRate(240, TimeSpan.FromSeconds(30));
         });
 
-        builder.Host.UseSerilog((context, services, loggerConfig) => loggerConfig
-            .MinimumLevel.Information()
-            .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
-            // EF Core logs every executed command (with its full SQL) at Information; that is one line per
-            // query on every request, which drowns the server's own log and any test output.
-            .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
-            .Enrich.FromLogContext()
-            .Enrich.With<LogRedactionEnricher>()
-            .WriteTo.Console(new CompactJsonFormatter()));
+        builder.Host.UseSerilog((context, services, loggerConfig) =>
+        {
+            loggerConfig
+                .MinimumLevel.Information()
+                .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
+                // EF Core logs every executed command (with its full SQL) at Information; that is one line per
+                // query on every request, which drowns the server's own log and any test output.
+                .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
+                .Enrich.FromLogContext()
+                .Enrich.With<LogRedactionEnricher>()
+                .Enrich.With<RequestPathRedactionEnricher>()
+                .WriteTo.Console(new CompactJsonFormatter());
+
+            // Nothing registers an ILogEventSink in production, so this loop does nothing there. It is the
+            // one seam Psps.Server.Tests has for asserting on what is — and is not — logged: a secrets rule
+            // that no test checks is one refactor away from being untrue again (DS §9.4).
+            foreach (var sink in services.GetServices<ILogEventSink>())
+            {
+                loggerConfig.WriteTo.Sink(sink);
+            }
+        });
 
         var trustedProxies = ConfigureServices(builder, dataDir, settingsSource);
 

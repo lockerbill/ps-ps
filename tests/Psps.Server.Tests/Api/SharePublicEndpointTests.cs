@@ -326,6 +326,43 @@ public sealed class SharePublicEndpointTests : IAsyncLifetime
         AssertSecurityHeaders(response);
     }
 
+    /// <summary>The token is a bearer credential that travels in the PATH and the password can travel in the
+    /// QUERY, so the access log — which FS §18 puts in the data directory, beside the index that deliberately
+    /// stores only the token's SHA-256 — must record neither. Every share request is logged as the route
+    /// template instead.</summary>
+    [Fact]
+    public async Task The_access_log_records_neither_the_token_nor_the_password()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var share = await CreateShareAsync(ct, password: Password);
+        var token = share.Url["/s/".Length..];
+        using var anonymous = _factory.CreateClient("");
+        var mark = CapturingLogSink.Shared.Mark();
+
+        // One of each answer the route can give with a secret in the request: a success, a 401 that the
+        // exception handler writes (having cleared the endpoint on the way), and a miss.
+        using (var ok = await anonymous.GetAsync($"{share.Url}?p={Uri.EscapeDataString(Password)}", ct))
+        {
+            ok.StatusCode.Should().Be(HttpStatusCode.OK);
+        }
+
+        using (var wrong = await anonymous.GetAsync($"{share.Url}?p={Uri.EscapeDataString(Password)}-no", ct))
+        {
+            wrong.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        }
+
+        using (var unknown = await anonymous.GetAsync("/s/" + new string('A', 43), ct))
+        {
+            unknown.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        }
+
+        var logged = CapturingLogSink.Shared.TextSince(mark);
+        logged.Should().Contain("/s/{token}", "every share request is logged as the route, which is what proves the lines were written at all");
+        logged.Should().NotContain(token, "the share token is a bearer credential and must never reach a log");
+        logged.Should().NotContain(Password, "a share password must never reach a log");
+        logged.Should().Contain(share.Id, "the share is still identifiable in the log, by its id");
+    }
+
     [Fact]
     public async Task The_route_needs_no_api_key_and_a_valid_one_changes_nothing()
     {

@@ -78,6 +78,7 @@ public static class SettingsCatalog
         Cron("integrity.fullScrubSchedule", "Integrity:FullScrubSchedule", o => o.Integrity.FullScrubSchedule),
         Number("integrity.fullScrubSamplePercent", "Integrity:FullScrubSamplePercent", o => o.Integrity.FullScrubSamplePercent, 0, 100),
         Integer("share.rateLimitPerMinute", "Share:RateLimitPerMinute", o => o.Share.RateLimitPerMinute, 1, 10_000),
+        Integer("share.tokenRateLimitPerMinute", "Share:TokenRateLimitPerMinute", o => o.Share.TokenRateLimitPerMinute, 1, 10_000),
         OptionalText("s3.virtualHostBase", "S3:VirtualHostBase", o => o.S3.VirtualHostBase),
     ];
 
