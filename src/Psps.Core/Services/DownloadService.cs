@@ -28,9 +28,25 @@ public sealed class DownloadService(
             throw new ConflictException($"'{path}' is a folder.");
         }
 
+        var info = await ResolveContentAsync(node, blobs, partitions, ct).ConfigureAwait(false);
+        return await OpenAsync(info, range, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The one definition of "what it takes to read this node's bytes": its blob, that blob's
+    /// partition, and the partition being in a state that can serve. <see cref="ShareService"/> uses this
+    /// too, so the anonymous <c>/s/{token}</c> route cannot drift from the authenticated one when the rule
+    /// changes.</summary>
+    internal static async Task<NodeInfo> ResolveContentAsync(
+        Node node,
+        IBlobRepository blobs,
+        IPartitionRepository partitions,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+
         if (node.BlobId is null)
         {
-            throw new BlobNotFoundException($"'{path}' has no content.");
+            throw new BlobNotFoundException($"'{node.Path}' has no content.");
         }
 
         var blob = await blobs.GetByIdAsync(node.BlobId, ct).ConfigureAwait(false)
@@ -39,7 +55,20 @@ public sealed class DownloadService(
         var partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false)
             ?? throw new NotFoundException($"Partition '{blob.PartitionId}' not found.");
 
-        return await OpenAsync(new NodeInfo(node, blob, partition), range, ct).ConfigureAwait(false);
+        EnsureReadable(partition);
+        return new NodeInfo(node, blob, partition);
+    }
+
+    /// <summary>FS §4.2: a partition an operator has disabled, or one the health check cannot reach, serves
+    /// nothing — 503, not a failed read halfway through a body.</summary>
+    internal static void EnsureReadable(Partition partition)
+    {
+        ArgumentNullException.ThrowIfNull(partition);
+
+        if (partition.State is PartitionState.Disabled or PartitionState.Unreachable)
+        {
+            throw new PartitionUnavailableException(partition.Name, $"Partition '{partition.Name}' is {partition.State}.");
+        }
     }
 
     /// <summary>The same download from a node that has ALREADY been resolved — what the share route hands
@@ -67,10 +96,7 @@ public sealed class DownloadService(
         var blob = info.Blob ?? throw new BlobNotFoundException($"'{path}' has no content.");
         var partition = info.Partition ?? throw new NotFoundException($"Partition '{blob.PartitionId}' not found.");
 
-        if (partition.State is PartitionState.Disabled or PartitionState.Unreachable)
-        {
-            throw new PartitionUnavailableException(partition.Name, $"Partition '{partition.Name}' is {partition.State}.");
-        }
+        EnsureReadable(partition);
 
         var size = blob.Size;
         long start = 0;

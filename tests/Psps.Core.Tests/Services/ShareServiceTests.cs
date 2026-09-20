@@ -251,6 +251,22 @@ public sealed class ShareServiceTests
     }
 
     [Fact]
+    public async Task ResolveAsync_hides_a_share_whose_file_holds_no_blob()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var harness = await NewHarnessAsync();
+        var created = await CreateShareAsync(harness);
+
+        // An index inconsistency, forced directly because nothing the services do can produce it. The point
+        // is what an anonymous caller is told: the same "gone" as every other dead end, not a description of
+        // the inconsistency and not the user's path.
+        harness.Index.Nodes[created.Share.NodeId].BlobId = null;
+
+        var act = () => harness.Shares.ResolveAsync(created.Token, null, ct);
+        (await act.Should().ThrowAsync<NotFoundException>()).Which.Message.Should().Be("share not found");
+    }
+
+    [Fact]
     public async Task ResolveAsync_demands_the_password_when_one_is_set()
     {
         var ct = TestContext.Current.CancellationToken;

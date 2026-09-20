@@ -131,7 +131,7 @@ public sealed class ShareService(
     /// <item>the lockout, BEFORE the state, so a locked-out guesser learns nothing about the share;</item>
     /// <item>the state — every non-active reason answers identically;</item>
     /// <item>the password;</item>
-    /// <item>the blob and partition, exactly as <see cref="DownloadService"/> resolves them.</item>
+    /// <item>the blob and partition, through the one helper <see cref="DownloadService"/> itself uses.</item>
     /// </list></summary>
     public async Task<ShareAccess> ResolveAsync(string token, string? password, CancellationToken ct)
     {
@@ -183,21 +183,15 @@ public sealed class ShareService(
 
         if (file.BlobId is null)
         {
-            throw new BlobNotFoundException($"Share '{share.Id}' points at a file with no content.");
+            // A live file node holding no blob is an index inconsistency, not a fact about this share. The
+            // helper below would describe it — and name the user's path — to an anonymous caller, so this one
+            // branch is answered with the same "gone" as every other dead end.
+            throw new NotFoundException(GoneMessage);
         }
 
-        var blob = await blobs.GetByIdAsync(file.BlobId, ct).ConfigureAwait(false)
-            ?? throw new BlobNotFoundException($"Blob '{file.BlobId}' not found.");
-
-        var partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false)
-            ?? throw new NotFoundException($"Partition '{blob.PartitionId}' not found.");
-
-        if (partition.State is PartitionState.Disabled or PartitionState.Unreachable)
-        {
-            throw new PartitionUnavailableException(partition.Name, $"Partition '{partition.Name}' is {partition.State}.");
-        }
-
-        return new ShareAccess(share, new NodeInfo(file, blob, partition));
+        return new ShareAccess(share, await DownloadService
+            .ResolveContentAsync(file, blobs, partitions, ct)
+            .ConfigureAwait(false));
     }
 
     /// <summary>Counts one download, immediately before a body is streamed (FS §10). One conditional

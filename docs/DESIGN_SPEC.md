@@ -505,7 +505,9 @@ Token = 32 random bytes base64url (43 chars, `ShareToken`); store SHA-256 hex. U
 3. **the lockout, before the state** — otherwise a locked-out guesser could read off the answer whether the share is still alive;
 4. `StateOf != Active` → gone;
 5. the password: none supplied → `UnauthorizedException`; wrong → one `ShareLockout.RecordFailure` then the same `UnauthorizedException`; right → `ShareLockout.Reset`;
-6. blob + partition exactly as `DownloadService` resolves them (`BlobNotFound` / `PartitionUnavailable` propagate) → `ShareAccess`, which `DownloadService.OpenAsync(NodeInfo, …)` then streams without looking the file up again.
+6. blob + partition through `DownloadService.ResolveContentAsync` — the same helper the authenticated download uses, so the public route cannot drift from it when the rule changes → `ShareAccess`, which `DownloadService.OpenAsync(NodeInfo, …)` then streams without looking the file up again.
+
+A live file node holding no blob is an index inconsistency, not a fact about the share, so that one branch answers `share not found` rather than naming the user's path to an anonymous caller. A missing blob row still propagates as `BlobNotFound`, and a disabled or unreachable partition as `PartitionUnavailable` → 503 (FS §10: honest about a backend outage, silent about which partition).
 
 "Gone" is always `NotFoundException("share not found")` — revoked, expired, exhausted, dangling and never-existed are indistinguishable (FS §10).
 
