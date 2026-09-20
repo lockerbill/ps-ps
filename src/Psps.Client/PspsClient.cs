@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Xml;
 using Psps.Core.Abstractions.Storage;
 
 namespace Psps.Client;
@@ -692,6 +693,61 @@ public sealed class PspsClient(HttpClient http)
 
         var result = await SendJsonAsync<PurgeResultModel>(HttpMethod.Post, "v1/trash/purge", new { olderThan }, ct).ConfigureAwait(false);
         return result.Purged;
+    }
+
+    // ---- Shares (FS §10) ----
+
+    /// <summary><c>POST /v1/shares</c>: exactly one of <paramref name="expiresIn"/> and
+    /// <paramref name="expiresAt"/> must be given — the server answers 400 <c>Validation</c> otherwise.
+    /// <see cref="CreatedShareModel.Url"/> carries the only copy of the share token this call, or anything
+    /// else, will ever hand back (FS §10).</summary>
+    public Task<CreatedShareModel> CreateShareAsync(
+        string path,
+        TimeSpan? expiresIn,
+        DateTimeOffset? expiresAt,
+        int? maxDownloads,
+        string? password,
+        CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(path);
+
+        var body = new
+        {
+            path,
+            expiresIn = expiresIn is { } duration ? XmlConvert.ToString(duration) : null,
+            expiresAt = expiresAt?.ToString("O", CultureInfo.InvariantCulture),
+            maxDownloads,
+            password,
+        };
+
+        return SendJsonAsync<CreatedShareModel>(HttpMethod.Post, "v1/shares", body, ct);
+    }
+
+    /// <summary><c>GET /v1/shares?cursor=&amp;limit=</c>, newest first (FS §10). Never carries a token or a
+    /// url — the server does not return them here.</summary>
+    public Task<PageModel<ShareModel>> ListSharesAsync(string? cursor, int? limit, CancellationToken ct)
+    {
+        var query = new List<string>();
+        if (!string.IsNullOrEmpty(cursor))
+        {
+            query.Add($"cursor={Uri.EscapeDataString(cursor)}");
+        }
+
+        if (limit is not null)
+        {
+            query.Add($"limit={limit.Value.ToString(CultureInfo.InvariantCulture)}");
+        }
+
+        var uri = query.Count == 0 ? "v1/shares" : "v1/shares?" + string.Join('&', query);
+        return SendJsonAsync<PageModel<ShareModel>>(HttpMethod.Get, uri, null, ct);
+    }
+
+    /// <summary><c>DELETE /v1/shares/{id}</c> (FS §10): idempotent — revoking an already-revoked share returns
+    /// it unchanged rather than failing. An unknown id is <c>PspsApiException</c> with code <c>NotFound</c>.</summary>
+    public Task<ShareModel> RevokeShareAsync(string id, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(id);
+        return SendJsonAsync<ShareModel>(HttpMethod.Delete, $"v1/shares/{Uri.EscapeDataString(id)}", null, ct);
     }
 
     // ---- Jobs (FS §16) ----

@@ -326,6 +326,34 @@ public sealed record JobModel(
     public bool IsTerminal => Status is "succeeded" or "failed" or "cancelled";
 }
 
+// ---- Shares (FS §10) ----
+
+/// <summary>Response of <c>POST /v1/shares</c> — the ONE place the share token is ever returned, inside
+/// <see cref="Url"/>. Nothing else in the API, and no other model in this client, ever carries it again.</summary>
+public sealed record CreatedShareModel(
+    string Id,
+    string Url,
+    DateTimeOffset ExpiresAt,
+    string Path,
+    int? MaxDownloads,
+    bool HasPassword);
+
+/// <summary>Mirrors the server's <c>ShareJson</c> (<c>GET /v1/shares</c>, <c>DELETE /v1/shares/{id}</c>).
+/// Deliberately carries no token and no url — the server never returns them here, and this model does not
+/// reconstruct one. <see cref="Path"/> is null when the share is dangling (the node it points at is gone).</summary>
+public sealed record ShareModel(
+    string Id,
+    string NodeId,
+    string? Path,
+    string State,
+    DateTimeOffset ExpiresAt,
+    int? MaxDownloads,
+    int Downloads,
+    bool HasPassword,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? RevokedAt,
+    DateTimeOffset? LastAccessAt);
+
 /// <summary>What <c>POST /v1/files/move</c>, <c>POST /v1/files/copy</c> and <c>DELETE /v1/files</c> answer
 /// since M6 (FS §3.3). A synchronous operation reports the node it produced (<see cref="Job"/> null); a folder
 /// operation over a subtree that holds files reports the job it became, answered <c>202</c>, which the caller

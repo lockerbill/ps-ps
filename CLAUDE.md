@@ -50,6 +50,7 @@ dotnet run --project src/Psps.Cli -- --server http://localhost:8080 --key psps_.
 #   psps partition drain <name|id> [--no-wait] · psps partition rescan <name> [--adopt-missing-as-deleted]
 #   psps index snapshot [--no-wait] · psps index list · psps index rescan · psps index rebuild
 #   psps jobs requeue <id>                                     # a failed|cancelled job, from its checkpoint
+#   psps share create ps:/path [--expires 7d] [--expires-at <RFC3339>] [--max-downloads n] [--password pw]  # prints the one-time URL
 dotnet run --project src/Psps.Cli -- index restore --from localfs --path /srv/backup --data-dir ./.data   # no server needed; --list first to see what is there
 PSPS_RESTORE_FROM=/tmp/psps-index-20260916T030000Z.db.gz dotnet run --project src/Psps.Cli -- serve --data-dir ./.data   # same thing, server-side; refuses if ./.data already holds an index
 docker compose -f deploy/docker-compose.yml --profile dev up      # server + caddy + minio + seeded localfs partitions
