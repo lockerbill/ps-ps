@@ -101,8 +101,22 @@ internal static class ContentStreaming
     }
 
     /// <summary>The FS §6.3 response headers. <c>Content-Length</c> is set here, before the first write
-    /// (DS §10.3), so a body is never sent without the length the client is entitled to.</summary>
-    public static void SetContentHeaders(HttpResponse response, NodeInfo info, long size, bool isPartial, long start, long end, long length)
+    /// (DS §10.3), so a body is never sent without the length the client is entitled to.
+    ///
+    /// <para><paramref name="includePspsHeaders"/> is false for the public <c>GET /s/{token}</c> route: the
+    /// <c>X-Psps-*</c> headers are operator metadata (which partition holds the file, its SHA-256) and an
+    /// anonymous recipient has no use for either. The partition name in particular is the one thing the
+    /// share route's <c>503</c> goes out of its way not to say (FS §10), so the success path must not hand
+    /// it over instead. The rule is flat — the share route emits no <c>X-Psps-*</c> header at all.</para></summary>
+    public static void SetContentHeaders(
+        HttpResponse response,
+        NodeInfo info,
+        long size,
+        bool isPartial,
+        long start,
+        long end,
+        long length,
+        bool includePspsHeaders = true)
     {
         ArgumentNullException.ThrowIfNull(response);
         ArgumentNullException.ThrowIfNull(info);
@@ -113,11 +127,15 @@ internal static class ContentStreaming
         response.Headers.ETag = blob.ETag;
         response.Headers.LastModified = FormatHttpDate(info.Node.Mtime);
         response.Headers.AcceptRanges = "bytes";
-        response.Headers["X-Psps-Sha256"] = blob.Sha256;
 
-        if (info.Partition is not null)
+        if (includePspsHeaders)
         {
-            response.Headers["X-Psps-Partition"] = info.Partition.Name;
+            response.Headers["X-Psps-Sha256"] = blob.Sha256;
+
+            if (info.Partition is not null)
+            {
+                response.Headers["X-Psps-Partition"] = info.Partition.Name;
+            }
         }
 
         if (isPartial)

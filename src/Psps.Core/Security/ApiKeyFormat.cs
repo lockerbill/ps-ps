@@ -6,7 +6,11 @@ namespace Psps.Core.Security;
 /// <summary>API key tokens: "psps_&lt;8-char prefix&gt;_&lt;43-char base64url of 32 random bytes&gt;" (DS §9.2, FS §12.1).</summary>
 public static class ApiKeyFormat
 {
-    private const string TokenPrefix = "psps_";
+    /// <summary>The literal every API key token starts with. Public because one place outside this type has
+    /// to recognise an API key WITHOUT parsing it: the anonymous <c>/s/{token}</c> route, where a Bearer
+    /// value carrying this prefix is an operator's key attached by their tooling and not a share password
+    /// (FS §10).</summary>
+    public const string TokenPrefix = "psps_";
     private const int PrefixLength = 8;
     private const int SecretBytesLength = 32;
     private const int SecretEncodedLength = 43; // 32 bytes base64url, no padding

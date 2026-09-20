@@ -73,10 +73,33 @@ public sealed class StartupInitializer(
 
         await BootstrapAdminKeyAsync(scope.ServiceProvider, cancellationToken).ConfigureAwait(false);
 
+        WarnIfShareRateLimitIsGlobal();
+
         readiness.Ready = true;
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    /// <summary>FS §18, DS §9.4: <c>X-Forwarded-*</c> is only honoured for an address in
+    /// <c>server.trustedProxies</c>, so with that list empty every request behind a reverse proxy carries the
+    /// PROXY's address — and the per-IP share limit (<c>share.rateLimitPerMinute</c>) becomes one budget
+    /// shared by every downloader, where one of them can <c>429</c> all the others.
+    ///
+    /// <para>Announced when <c>server.publicUrl</c> is set, which is the configuration that says clients do
+    /// not reach this server directly. A security control that quietly degrades is worth a line in the log
+    /// the operator already reads.</para></summary>
+    private void WarnIfShareRateLimitIsGlobal()
+    {
+        var server = settings.Current.Server;
+        if (!string.IsNullOrEmpty(server.PublicUrl) && server.TrustedProxies.Count == 0)
+        {
+            // The URL rides along as a property so the line names WHICH server this is about in a log that
+            // may hold several; it is configuration, not a secret, and no redaction rule covers it.
+            log.LogWarning(
+                "server.publicUrl is set ({PublicUrl}) but server.trustedProxies is empty, so X-Forwarded-For is not honoured: every /s/{{token}} request keys to the proxy's address and share.rateLimitPerMinute becomes one budget for all share traffic (FS §18)",
+                server.PublicUrl);
+        }
+    }
 
     private async Task BootstrapAdminKeyAsync(IServiceProvider scopedServices, CancellationToken ct)
     {

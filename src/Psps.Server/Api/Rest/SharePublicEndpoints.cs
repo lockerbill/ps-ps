@@ -1,5 +1,6 @@
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Errors;
+using Psps.Core.Security;
 using Psps.Core.Services;
 using Psps.Server.Hosting;
 
@@ -66,9 +67,10 @@ public static class SharePublicEndpoints
     }
 
     /// <summary>The order here is the contract (FS §10): resolve (which settles the token, the state and the
-    /// password) → conditional → range → headers → HEAD → count the download → stream. The count is the last
-    /// thing before the first byte and the first thing after every check, so a <c>HEAD</c> and a <c>304</c>
-    /// never spend a permit and a body is never sent without one.</summary>
+    /// password) → conditional → range → headers → HEAD → open → count the download → stream. The count is
+    /// the last thing before the first byte and comes after every check, so a <c>HEAD</c> and a <c>304</c>
+    /// never spend a permit, a body is never sent without one, and a backend that fails to open costs the
+    /// caller a <c>502</c>/<c>503</c> rather than the share.</summary>
     private static async Task<IResult> StreamAsync(
         HttpContext http,
         string token,
@@ -96,7 +98,11 @@ public static class SharePublicEndpoints
         }
 
         var length = end - start + 1;
-        ContentStreaming.SetContentHeaders(http.Response, info, size, isPartial, start, end, length);
+
+        // includePspsHeaders: false — no X-Psps-Partition and no X-Psps-Sha256. Both are operator metadata,
+        // and the partition name is exactly what the 503 below refuses to name (FS §10); handing it to the
+        // same anonymous caller on the success path would undo that.
+        ContentStreaming.SetContentHeaders(http.Response, info, size, isPartial, start, end, length, includePspsHeaders: false);
         http.Response.Headers.ContentDisposition = Attachment(info.Node.Name);
 
         if (HttpMethods.IsHead(http.Request.Method))
@@ -105,24 +111,30 @@ public static class SharePublicEndpoints
             return Results.Empty;
         }
 
-        if (!await shares.TryConsumeAsync(access.Share, ct).ConfigureAwait(false))
-        {
-            // The row stopped qualifying between the resolve and now — a concurrent download took the last
-            // permit. That is the share being gone, and it reads exactly like every other way it can be.
-            throw new NotFoundException(GoneMessage);
-        }
-
-        // The id, never the token: this line ends up in a file somebody else can read.
-        log.LogInformation(
-            "Served share {ShareId}, download {Downloads} of {MaxDownloads}",
-            access.Share.Id,
-            access.Share.Downloads,
-            access.Share.MaxDownloads);
-
         var range = isPartial ? new ByteRange(start, end) : (ByteRange?)null;
+
+        // Opened BEFORE the permit is spent. OpenAsync writes no byte of the response, so "counted before
+        // the first byte" still holds — but a partition that went disabled, or a provider that errors, now
+        // costs a 502/503 and not the share itself: on a max-downloads-of-1 link a spent permit would have
+        // destroyed it permanently, and the recipient's retry would read as "already used".
         var result = await download.OpenAsync(info, range, ct).ConfigureAwait(false);
         await using (result.ConfigureAwait(false))
         {
+            if (!await shares.TryConsumeAsync(access.Share, ct).ConfigureAwait(false))
+            {
+                // The row stopped qualifying between the resolve and now — a concurrent download took the
+                // last permit. That is the share being gone, and it reads exactly like every other way it
+                // can be. The `await using` closes the stream this never read from.
+                throw new NotFoundException(GoneMessage);
+            }
+
+            // The id, never the token: this line ends up in a file somebody else can read.
+            log.LogInformation(
+                "Served share {ShareId}, download {Downloads} of {MaxDownloads}",
+                access.Share.Id,
+                access.Share.Downloads,
+                access.Share.MaxDownloads);
+
             await ContentStreaming.CopyAsync(http, result, log, access.Share.Id, ct).ConfigureAwait(false);
         }
 
@@ -130,7 +142,13 @@ public static class SharePublicEndpoints
     }
 
     /// <summary>FS §10: <c>?p=&lt;password&gt;</c> or <c>Authorization: Bearer &lt;password&gt;</c>. The
-    /// query parameter wins, because it is the one a shared link can carry.</summary>
+    /// query parameter wins, because it is the one a shared link can carry.
+    ///
+    /// <para>A Bearer value that starts <c>psps_</c> is read as "no password supplied", not as a wrong one.
+    /// On this route the Bearer channel carries the share password and nothing else, so a ps-ps API key in
+    /// that header is an operator's tooling attaching its own credential — counting it as a guess would let
+    /// an operator testing their own link lock the share for fifteen minutes in ten requests. A password
+    /// that legitimately begins <c>psps_</c> is still accepted through <c>?p=</c>.</para></summary>
     private static string? ReadPassword(HttpRequest request)
     {
         if (request.Query.TryGetValue("p", out var fromQuery) && !string.IsNullOrEmpty(fromQuery[0]))
@@ -145,7 +163,12 @@ public static class SharePublicEndpoints
         }
 
         var value = authorization["Bearer ".Length..];
-        return string.IsNullOrEmpty(value) ? null : value;
+        if (string.IsNullOrEmpty(value) || value.StartsWith(ApiKeyFormat.TokenPrefix, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        return value;
     }
 
     /// <summary>DS §9.4: a shared body is always a download, never something a browser renders. Both forms

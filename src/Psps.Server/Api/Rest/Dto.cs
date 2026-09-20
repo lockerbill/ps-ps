@@ -441,7 +441,10 @@ public sealed record CreatedShareJson(
 
 /// <summary>One share as <c>GET /v1/shares</c> and <c>DELETE /v1/shares/{id}</c> report it. Deliberately
 /// carries NO token and NO url: the token is unrecoverable after creation, so a leaked list is not a leaked
-/// set of links. <c>path</c> is null when the share is dangling (the node it points at is gone).</summary>
+/// set of links. <c>path</c> is null when the share is <c>dangling</c> — the node it points at is trashed,
+/// missing or no longer a file, and where the file USED to live is not something a dead link should keep
+/// advertising (FS §10). The decision is made here and not in <c>ShareService</c>, which deliberately keeps
+/// the node on <c>ShareInfo</c> so each presentation layer can choose for itself.</summary>
 public sealed record ShareJson(
     string Id,
     string NodeId,
@@ -463,7 +466,7 @@ public sealed record ShareJson(
         return new ShareJson(
             share.Id,
             share.NodeId,
-            info.Node?.Path,
+            info.State == ShareState.Dangling ? null : info.Node?.Path,
             ToStateText(info.State),
             share.ExpiresAt,
             share.MaxDownloads,

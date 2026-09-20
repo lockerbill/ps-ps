@@ -113,8 +113,10 @@ public sealed partial class InMemoryIndex : IShareRepository
         }
     }
 
-    /// <summary>The <c>shares.node_id</c> cascade: unlike every other FK in the schema, a deleted node does
-    /// not refuse to go because shares point at it — it takes them with it.</summary>
+    /// <summary>The <c>shares.node_id</c> cascade: unlike the RESTRICT FKs that guard user data (it is one of
+    /// the schema's three cascades, with <c>upload_parts.upload_id</c> and
+    /// <c>index_snapshots.partition_id</c>), a deleted node does not refuse to go because shares point at
+    /// it — it takes them with it.</summary>
     private void CascadeSharesOf(string nodeId)
     {
         lock (_sharesGate)

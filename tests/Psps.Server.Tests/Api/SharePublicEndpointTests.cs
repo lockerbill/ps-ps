@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using FluentAssertions;
+using Psps.Core.Security;
 using Psps.Server.Api.Json;
 using Psps.Server.Tests.Support;
 
@@ -66,8 +67,7 @@ public sealed class SharePublicEndpointTests : IAsyncLifetime
         response.Headers.ETag.Should().NotBeNull();
         response.Content.Headers.LastModified.Should().NotBeNull();
         response.Header("Accept-Ranges").Should().Be("bytes");
-        response.Header("X-Psps-Sha256").Should().NotBeNullOrEmpty();
-        response.Header("X-Psps-Partition").Should().Be("local-1");
+        AssertNoInternalHeaders(response);
 
         var disposition = response.Header("Content-Disposition")!;
         disposition.Should().StartWith("attachment;");
@@ -93,6 +93,7 @@ public sealed class SharePublicEndpointTests : IAsyncLifetime
         response.Header("Accept-Ranges").Should().Be("bytes");
         response.Header("Content-Disposition").Should().Contain(ExpectedFileNameStar);
         AssertSecurityHeaders(response);
+        AssertNoInternalHeaders(response);
 
         (await DownloadsAsync(share.Id, ct)).Should().Be(0, "a HEAD never counts as a download");
     }
@@ -112,6 +113,7 @@ public sealed class SharePublicEndpointTests : IAsyncLifetime
         (await response.Content.ReadAsByteArrayAsync(ct)).Should().Equal(Payload.Skip(10).Take(10));
         response.Header("Content-Range").Should().Be($"bytes 10-19/{FileSize}");
         AssertSecurityHeaders(response);
+        AssertNoInternalHeaders(response);
     }
 
     [Fact]
@@ -302,6 +304,32 @@ public sealed class SharePublicEndpointTests : IAsyncLifetime
         viaHeader.StatusCode.Should().Be(HttpStatusCode.OK);
     }
 
+    /// <summary>FS §10: on this route the Bearer channel carries the share password and nothing else, so a
+    /// <c>psps_</c> API key in that header is read as "no password supplied" rather than as a wrong one.
+    /// Without that, an operator testing their own link with a tool that attaches their API key would burn
+    /// ten lockout attempts and lock the share for fifteen minutes — and be told nothing about why.</summary>
+    [Fact]
+    public async Task An_api_key_bearer_is_not_a_password_attempt_on_a_protected_share()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var share = await CreateShareAsync(ct, password: Password);
+
+        // The authenticated client's own bearer token is a psps_ API key, which is exactly the situation.
+        using var authenticated = _factory.CreateClient();
+
+        for (var attempt = 0; attempt < ShareLockout.MaxFailures + 2; attempt++)
+        {
+            using var response = await authenticated.GetAsync(share.Url, ct);
+            response.StatusCode.Should().Be(HttpStatusCode.Unauthorized, "an API key is not a password");
+            response.Headers.WwwAuthenticate.ToString().Should().Be("Bearer realm=\"psps-share\"");
+        }
+
+        // Not locked out: the right password still works, which it would not if those had been counted.
+        using var right = await authenticated.GetAsync($"{share.Url}?p={Uri.EscapeDataString(Password)}", ct);
+        right.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await right.Content.ReadAsByteArrayAsync(ct)).Should().Equal(Payload);
+    }
+
     /// <summary>DS §9.4: ten wrong passwords lock that one share for fifteen minutes, and the lock is
     /// checked before anything else — so even the RIGHT password is refused until it elapses.</summary>
     [Fact]
@@ -490,5 +518,16 @@ public sealed class SharePublicEndpointTests : IAsyncLifetime
     {
         response.Header("X-Content-Type-Options").Should().Be("nosniff");
         response.Header("Content-Security-Policy").Should().Be("sandbox");
+    }
+
+    /// <summary>FS §10: the public route emits NO <c>X-Psps-*</c> header. <c>X-Psps-Partition</c> would hand
+    /// an anonymous token holder the operator's partition name — the one thing the <c>503</c> on this route
+    /// goes out of its way not to say — and <c>X-Psps-Sha256</c> is internal metadata of the same class. The
+    /// authenticated <c>GET /v1/files/content</c> still sends both — operators need them — which
+    /// <c>FilesApiTests.Put_then_get_round_trips_bytes_and_headers</c> pins.</summary>
+    private static void AssertNoInternalHeaders(HttpResponseMessage response)
+    {
+        response.Header("X-Psps-Partition").Should().BeNull("the share route names no partition");
+        response.Header("X-Psps-Sha256").Should().BeNull("the share route emits no X-Psps-* header at all");
     }
 }

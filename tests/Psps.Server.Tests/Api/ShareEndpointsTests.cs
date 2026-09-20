@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using FluentAssertions;
 using Psps.Core.Domain;
@@ -249,6 +250,47 @@ public sealed class ShareEndpointsTests : IAsyncLifetime
         (await Envelope.ReadAsync(unknown, ct)).Code.Should().Be("NotFound");
     }
 
+    /// <summary>FS §10: "<c>path</c> is null for a dangling share". The share still names its node — the id
+    /// is how an operator ties the row to the file if it comes back out of the trash — but a dead link does
+    /// not keep advertising where that file used to live. The state itself is unchanged: the node is still
+    /// on <c>ShareInfo</c>, and this is the DTO deciding not to publish it.</summary>
+    [Fact]
+    public async Task A_dangling_share_reports_a_null_path_and_still_names_its_node()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var client = RwClient();
+        await UploadAsync(client, "/vol/dangling.bin", ct);
+        var created = await CreateAndReadAsync(client, "/vol/dangling.bin", ct);
+
+        using (var listed = await client.GetAsync("/v1/shares", ct))
+        {
+            var live = ItemOf(await listed.JsonAsync(ct), created.Id);
+            live.GetProperty("state").GetString().Should().Be("active");
+            live.GetProperty("path").GetString().Should().Be("/vol/dangling.bin");
+        }
+
+        // Trashing the file leaves the row pointing at a node the index still holds, so the FK cascade does
+        // not fire and `info.Node` is non-null: exactly the case the spec's sentence is about.
+        using (await client.DeleteAsync(HttpExtensions.DeleteUri("/vol/dangling.bin"), ct)) { }
+
+        using var after = await client.GetAsync("/v1/shares", ct);
+        var item = ItemOf(await after.JsonAsync(ct), created.Id);
+        item.GetProperty("state").GetString().Should().Be("dangling");
+        item.GetProperty("path").ValueKind.Should().Be(JsonValueKind.Null);
+        item.GetProperty("nodeId").GetString().Should().NotBeNullOrEmpty();
+
+        // The same shape on the revoke answer, which is the other place ShareJson is written.
+        using var revoked = await client.DeleteAsync($"/v1/shares/{created.Id}", ct);
+        revoked.StatusCode.Should().Be(HttpStatusCode.OK);
+        var revokedJson = await revoked.JsonAsync(ct);
+
+        // Revoked outranks Dangling (DS §8.5), so this row reads "revoked" — and the one state this DTO
+        // nulls the path for is Dangling, so the path comes back with it.
+        revokedJson.GetProperty("state").GetString().Should().Be("revoked");
+        revokedJson.GetProperty("nodeId").GetString().Should().NotBeNullOrEmpty();
+        revokedJson.GetProperty("path").GetString().Should().Be("/vol/dangling.bin");
+    }
+
     /// <summary>FS §18: <c>server.publicUrl</c> is required in production precisely because the alternative
     /// is a guess. Unset, the URL is built from the request that asked for it — which is right often enough
     /// to be useful and wrong often enough to warrant the Warning the server logs alongside it.</summary>
@@ -268,6 +310,9 @@ public sealed class ShareEndpointsTests : IAsyncLifetime
     }
 
     private HttpClient RwClient() => _factory.CreateClient(_rwToken);
+
+    private static JsonElement ItemOf(JsonElement page, string shareId) =>
+        page.GetProperty("items").EnumerateArray().Single(i => i.GetProperty("id").GetString() == shareId);
 
     private static async Task UploadAsync(HttpClient client, string path, CancellationToken ct)
     {

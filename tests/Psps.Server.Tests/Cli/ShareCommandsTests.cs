@@ -85,6 +85,24 @@ public sealed class ShareCommandsTests : IAsyncLifetime
             .Should().BeCloseTo(new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero), TimeSpan.FromMinutes(1));
     }
 
+    /// <summary>A duration the shorthand MATCHES but no <c>TimeSpan</c> can hold is still the user mistyping
+    /// a duration, so it is exit 2 with the usage message — not exit 1 carrying a raw .NET overflow. The
+    /// guard has to wrap the shorthand branch too, which is the whole of this fact.</summary>
+    [Theory]
+    [InlineData("99999999999d")]  // overflows int.Parse
+    [InlineData("2000000000d")]   // parses as an int, then overflows TimeSpan
+    [InlineData("2000000000h")]
+    [InlineData("P99999999999D")] // the ISO-8601 branch, which was already guarded
+    [InlineData("not-a-duration")]
+    public async Task Create_rejects_an_unusable_expires_as_a_usage_error(string expires)
+    {
+        // No upload: --expires is parsed before the request is built, so the path never has to exist.
+        var run = await _cli.RunAsync(Ct, "share", "create", "ps:/vol/overflow.txt", "--expires", expires);
+
+        run.Exit.Should().Be(ExitCodes.Usage, run.Err);
+        run.Err.Should().Contain("is not a valid duration");
+    }
+
     [Fact]
     public async Task Create_rejects_expires_and_expires_at_together()
     {
@@ -168,6 +186,14 @@ public sealed class ShareCommandsTests : IAsyncLifetime
         run.Out.Should().Contain("active");
         run.Out.Should().Contain("/vol/h.txt");
         run.Out.Should().Contain("0/3");
+
+        // A share id is "sh_" + a 26-character ULID = 29 characters, so an ID column narrower than that
+        // pushes every row's remaining columns out of line with the header.
+        var lines = Lines(run.Out);
+        var row = lines.Single(l => l.StartsWith(id, StringComparison.Ordinal));
+        id.Length.Should().Be(29);
+        row.IndexOf("active", StringComparison.Ordinal)
+            .Should().Be(lines[0].IndexOf("STATE", StringComparison.Ordinal), "the STATE column has to line up with its header");
     }
 
     [Fact]

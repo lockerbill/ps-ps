@@ -27,8 +27,10 @@ internal sealed class ShareConfiguration : IEntityTypeConfiguration<Share>
         builder.HasIndex(s => s.TokenHash).IsUnique().HasDatabaseName("ix_shares_token_hash");
         builder.HasIndex(s => s.NodeId).HasDatabaseName("ix_shares_node_id");
 
-        // ON DELETE CASCADE, unlike every other FK in the schema: a share is a link to user data, never user
-        // data itself, so a purged node must take its dangling shares with it rather than be refused by them.
+        // ON DELETE CASCADE, unlike the RESTRICT FKs that guard user data — this is the third cascade in the
+        // schema, beside upload_parts.upload_id and index_snapshots.partition_id, and for the same reason:
+        // a share is a link to user data, never user data itself, so a purged node must take its dangling
+        // shares with it rather than be refused by them (DS §3.2).
         builder.HasOne<Node>().WithMany().HasForeignKey(s => s.NodeId).OnDelete(DeleteBehavior.Cascade);
     }
 }

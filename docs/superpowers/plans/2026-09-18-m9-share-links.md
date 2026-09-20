@@ -251,6 +251,51 @@ either):
 
 ## Rulings made during execution (controller decisions, in the order they were made; each ends with what it costs if wrong)
 
+1. **Ruling: the `JobsApiTests` progress race stays deferred to M10.** It is the M8 carried minor already named in the plan's carry list, it touches no share code, and one implementer's "failed 2 of 3 runs" report was later retracted as self-inflicted (orphaned `dotnet` processes contending for the same SQLite files) — cost if wrong: an intermittent red CI run on an unrelated M8 endpoint.
+2. **Ruling: `ShareService.ResolveAsync` lets `BlobNotFound`/`PartitionUnavailable` propagate**, as the plan's contract line mandates; the question of whether that leaks a distinguisher went to the Task 2 reviewer rather than being settled by fiat — cost if wrong: a public route that distinguishes one broken share from a missing one.
+3. **Ruling: `ShareLockout` sweeping only zero-failure entries is the `Entry` shape the brief dictates**; the footprint is bounded by the number of shares that exist — cost if wrong: a few hundred bytes per share held until process restart.
+4. **Ruling: `ShareService.ListAsync` not clamping `limit` is correct layering**; Task 3's brief owns query-string parsing — cost if wrong: an unclamped limit reaching the repository, caught by the Task 3 review.
+5. **Ruling: FS §10's "401/404/429 and nothing more" line was wrong and the fix splits across two tasks.** A disabled partition is routine, and `PartitionUnavailableException` reached the wire as a 503 naming the internal partition. Task 2 corrected the doc to state that a backend outage answers 503 with no share detail; Task 3 made the `/s` envelope carry a generic message and both security headers. Normalising the 503 into a 404 was refused: an outage is not a share-state distinguisher, and hiding it makes a real outage undebuggable — cost if wrong: the public route named an internal partition to an anonymous token holder until Task 3 landed.
+6. **Ruling: the reviewer's Minor about `BlobNotFoundException` embedding the share id was folded into that same fix** rather than deferred, because it is the same non-uniform public-surface question and is one line — cost if wrong: a wasted line of churn.
+7. **Ruling: a review finding about RED evidence being a compile error is an accuracy defect in the report, not in the code.** The fix was to correct the report's contradicted claim, not to re-run TDD, because the reviewer had independently verified the tests exercise real services — cost if wrong: a weaker recorded TDD guarantee for two of forty tests.
+8. **Ruling: `share.tokenRateLimitPerMinute` is accepted with no ADR.** The brief's Step 3 and Step 4 facts are mutually unreachable with a hard 10/min per-token window — `ShareLockout.MaxFailures = 10` is a fixed Task 1/2 contract, so the eleventh request is refused by the limiter before `ShareService` ever sees it, and the lockout's own `Retry-After ≈ 900` becomes unobservable. One `int` defaulting to the spec's existing value is the minimum resolution, DS §9.4, FS §10 and FS §18 were updated in the same commit, and behaviour at defaults is unchanged, so it is additive rather than a deviation — cost if wrong: one user-facing config key to remove and three spec lines to revert.
+9. **Ruling: the identical `X-Amz-Signature`-in-query exposure on the S3 presigned path is pre-existing and out of M9's scope**, and carries to M10 — cost if wrong: a second secret stays in the access log until then.
+10. **Ruling: three of the Task 3 reviewer's Minors were folded into the fix round rather than deferred** — the `SettingsCatalog` omission (it is the asymmetry ruling 8 created, and `Math.Max(1, …)` silently turns a `0` into one request per minute), the missing 429 assertion in the REST-not-limited test (that fact is load-bearing for a security claim and proved less than it appeared to), and a one-line comment recording that `RemoteIpAddress` is null under `TestServer` — cost if wrong: a slightly larger fix diff than the loop strictly required.
+11. **Ruling: the case-sensitive `/s/` prefix match was ruled up from Minor into a second fix round.** `GET /S/<token>` is the same route to ASP.NET, so the redaction walked straight through it and logged the token verbatim. A guarantee a change of capitalisation defeats is not the guarantee FS §10 now claims, and the fix was one word plus a test case — cost if wrong: one extra round for a bounded leak only a token holder can trigger.
+12. **Ruling: `psps share create` on a folder exits 2, not the plan's 1.** `src/Psps.Cli/ExitCodes.cs:34` maps `Validation` to `Usage` for every command, already pinned by a passing `TrashCommandsTests` fact; honouring the plan would mean special-casing one command or changing a global mapping — cost if wrong: one CLI exit code disagrees with the plan text until someone re-reads FS §17.
+13. **Ruling: the plan's instruction to reuse "the TrashCommands duration parser" is a plan defect, not an implementer defect, and needs no fix round.** `TrashCommands.cs` has no such parser — `--older-than` is forwarded to the server as a raw ISO-8601 string — so Task 4's single fresh implementation creates no duplicate and no drift. It is recorded in the acceptance table's surrounding text instead — cost if wrong: a future reader hunts for a parser that was never there.
+
 ## Deferred minors carried forward (triaged by the final review)
+
+From Task 1:
+- `ShareRepository.UpdateAsync` is a whole-row `Update` while the interface promises revoke touches `revoked_at` alone; an `AsNoTracking` read racing a download writes back a stale `Downloads`. Matches the `ApiKeyRepository` convention.
+- Comments at `ShareConfiguration.cs:30` and `InMemoryIndex.M9.cs:116` claim the cascade is "unlike every other FK in the schema" — false; `upload_parts.upload_id` and `index_snapshots.partition_id` cascade too.
+- `Argon2PasswordHasherTests.cs:45`'s truncated-hash case fails on `FixedTimeEquals`, not on `TryParse`; the parse guards are uncovered.
+- `ShareToken.HashOf`/`Base64UrlEncode` are byte-identical to `ApiKeyFormat.cs:66,80` (deliberate mirroring; a shared helper would stop drift).
+- Pre-existing and codebase-wide: `InMemoryIndex` returns `NextCursor == null` on a last page that exactly fills `limit`, while the SQLite repositories return non-null.
+
+From Task 2:
+- `ShareLockout` entries at 1-9 failures are never swept.
+- `ShareLockout.RecordFailure` evaluates `ConcurrentDictionary.Count` on every call, taking every bucket lock — the threshold test costs more than the sweep it guards.
+- DS §8.5 describes the opportunistic sweep without noting it only runs above 64 tracked shares.
+- `ShareService.ListAsync` does one `nodes.GetByIdAsync` per row, sequentially awaited — an N+1 a batch `GetByIdsAsync` would fix.
+- No test reads back what `ShareService` logs; "never the token, never the password" is asserted only by inspection, though `CapturingLogger<T>` exists for exactly this.
+
+From Task 3:
+- The redaction enricher rewrites `RequestPath` for `/s/a/b` (and case variants) S3 fall-throughs too, costing log fidelity on a path that 404s. Documented in place; the enricher cannot read endpoint metadata.
+- Pre-existing: `ShareRateLimiting.cs:107`'s `Math.Max(1, …)` turns a `0` in appsettings into one request per minute with no startup complaint — identical for `share.rateLimitPerMinute`. Closing it properly means a startup range check over `PspsOptions`.
+- Pre-existing: S3 presigned URLs carry `X-Amz-Signature` in the query string, with the same access-log exposure the share fix closed. The share enricher is prefix-scoped by design and does not cover it.
+- `SharePublicEndpoints.cs:85-96` duplicates the 304 and 416 blocks verbatim from `FilesEndpoints.cs:103-113` — the only two pieces of the download flow the `ContentStreaming` extraction did not unify, so drift between the authenticated and public download stays possible exactly there.
+- The truncated-stream log property changed from `{Path}` to `{Subject}` inside a commit labelled "no behaviour change" — an observable schema change for anyone querying that line.
+- On a password-protected share, an `Authorization: Bearer <api key>` from an authenticated operator is read as a wrong password and burns one of the ten lockout attempts; the channel ambiguity is FS §10's and is neither tested nor documented.
+- `ShareEndpointsTests.cs:235` adds a second real sleep (`Task.Delay(50)`) beyond the 2.5 s the plan allowed — justified, and matching `IntegrityEndpointTests.cs:119`.
+- The `publicUrl` Warning is never asserted; the test pins only the URL. `CapturingLogSink` now exists, so the fact is cheap to close.
+
+From Task 4:
+- `ShareCommands.cs:246-260` leaves `int.Parse` and the `TimeSpan.From*` calls outside the try/catch that wraps the ISO-8601 branch, so `--expires 99999999999d` surfaces a raw .NET overflow message at exit 1 instead of a clean `CliUsageException`. One-line fix.
+- `ShareCommands.cs:197-205` fixes the `list` table's ID column at 24 chars while a real share id is 29 (`sh_` + a 26-char ULID), so real output will not align.
+
+From Task 5:
+- `POST /v1/partitions` returns the same 201 whether or not the initial rescan was skipped for an active drain; only the Warning says so. The plan's own ruling accepted this; surfacing it on `psps status` or a partition GET is an M10 follow-up.
 
 ## Final review

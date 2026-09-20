@@ -119,7 +119,9 @@ public static partial class ShareCommands
                 return ExitCodes.Ok;
             }
 
-            ctx.Env.Out.WriteLine($"{"ID",-24}{"STATE",-10}{"PATH",-40}{"DOWNLOADS",-11}{"EXPIRES",-17}CREATED");
+            // 31, not 24: a share id is "sh_" plus a 26-character ULID (29), so a narrower column pushed
+            // every real row's remaining columns out of line with the header.
+            ctx.Env.Out.WriteLine($"{"ID",-31}{"STATE",-10}{"PATH",-40}{"DOWNLOADS",-11}{"EXPIRES",-17}CREATED");
             foreach (var share in page.Items)
             {
                 var downloads = share.MaxDownloads is { } max
@@ -127,7 +129,7 @@ public static partial class ShareCommands
                     : share.Downloads.ToString(CultureInfo.InvariantCulture);
 
                 ctx.Env.Out.WriteLine(
-                    $"{share.Id,-24}{share.State,-10}{share.Path ?? "(dangling)",-40}{downloads,-11}{Output.FormatMtime(share.ExpiresAt),-17}{Output.FormatMtime(share.CreatedAt)}");
+                    $"{share.Id,-31}{share.State,-10}{share.Path ?? "(dangling)",-40}{downloads,-11}{Output.FormatMtime(share.ExpiresAt),-17}{Output.FormatMtime(share.CreatedAt)}");
             }
 
             if (!string.IsNullOrEmpty(page.NextCursor))
@@ -167,28 +169,33 @@ public static partial class ShareCommands
     }
 
     /// <summary><c>--expires</c>: the shorthand <c>30s</c>/<c>45m</c>/<c>12h</c>/<c>7d</c>, or an ISO-8601
-    /// duration (<c>P7D</c>, <c>PT30M</c>) for anything the shorthand cannot say.</summary>
+    /// duration (<c>P7D</c>, <c>PT30M</c>) for anything the shorthand cannot say.
+    ///
+    /// <para>The whole body is guarded, not just the ISO-8601 branch: <c>99999999999d</c> matches the
+    /// shorthand and then overflows the parse — and a smaller but still absurd number overflows the
+    /// <c>TimeSpan.From*</c> that follows it. Both are the user mistyping a duration, which is exit 2 with
+    /// an explanation, not exit 1 with a raw .NET message.</para></summary>
     private static TimeSpan ParseExpires(string value)
     {
-        var shorthand = ShorthandPattern().Match(value);
-        if (shorthand.Success)
-        {
-            var amount = int.Parse(shorthand.Groups[1].Value, CultureInfo.InvariantCulture);
-            return shorthand.Groups[2].Value switch
-            {
-                "s" => TimeSpan.FromSeconds(amount),
-                "m" => TimeSpan.FromMinutes(amount),
-                "h" => TimeSpan.FromHours(amount),
-                "d" => TimeSpan.FromDays(amount),
-                _ => throw new CliUsageException($"'{value}' is not a valid duration (e.g. 30s, 45m, 12h, 7d, or P7D)."),
-            };
-        }
-
         try
         {
+            var shorthand = ShorthandPattern().Match(value);
+            if (shorthand.Success)
+            {
+                var amount = int.Parse(shorthand.Groups[1].Value, CultureInfo.InvariantCulture);
+                return shorthand.Groups[2].Value switch
+                {
+                    "s" => TimeSpan.FromSeconds(amount),
+                    "m" => TimeSpan.FromMinutes(amount),
+                    "h" => TimeSpan.FromHours(amount),
+                    "d" => TimeSpan.FromDays(amount),
+                    _ => throw new CliUsageException($"'{value}' is not a valid duration (e.g. 30s, 45m, 12h, 7d, or P7D)."),
+                };
+            }
+
             return XmlConvert.ToTimeSpan(value);
         }
-        catch (Exception ex) when (ex is FormatException or OverflowException)
+        catch (Exception ex) when (ex is FormatException or OverflowException or ArgumentOutOfRangeException)
         {
             throw new CliUsageException($"'{value}' is not a valid duration (e.g. 30s, 45m, 12h, 7d, or P7D).");
         }

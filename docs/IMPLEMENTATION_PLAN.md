@@ -196,7 +196,25 @@ endpoint without the share route's marker, and ten wrong passwords lock a share 
 milestone also closed the M8 carry: `PartitionService.AddAsync` now skips its initial rescan with a Warning
 while a `drain` is queued or running (FS §4.4). Gate: `dotnet build -warnaserror` clean,
 `dotnet test -- --filter-not-trait Category=Conformance --filter-not-trait Category=Perf`
-2741 / 2663 passed / 78 Live-gated skips.
+2770 / 2692 passed / 78 Live-gated skips.
+
+**Notes for operators.**
+
+- **Rollback is one-way for every live link.** The `shares` migration's `Down()` drops the `shares` table.
+  Because the index stores only each token's SHA-256 and never the token, a down-migration destroys every
+  live share link irrecoverably: re-applying `Up()` gives an empty table, and every link that was handed out
+  can only be re-minted (with a new URL). This is correct — a token nobody can read back is the point — but
+  it is a different rollback story from every migration before it, where a `Down()` loses structure and not
+  secrets, so it should not be discovered by accident.
+- **The truncated-stream log line renamed its subject property.** `ContentStreaming.CopyAsync` logs
+  "Adapter stream for {Subject} ended early; aborting the response". The property was `{Path}` while the code
+  lived in `FilesEndpoints`; it became `{Subject}` when the helper was extracted, because on `/s/{token}` it
+  carries a share id and the user's path is not the anonymous caller's to have. Anything querying that line
+  by property name has to follow the rename.
+- **The per-IP share limit needs `server.trustedProxies`.** Behind a reverse proxy with that list empty,
+  every `/s/{token}` request keys to the proxy and `share.rateLimitPerMinute` becomes one global budget
+  (FS §10, §18, DS §9.4). The server now logs one Warning at startup when `server.publicUrl` is set while
+  `server.trustedProxies` is empty.
 
 **Gap.** Nothing in M9 is live-gated, and the M7 gaps are unchanged: the Drive live contract suite and the
 2 GiB restart-resume both still need `PSPS_LIVE_GDRIVE_CONFIG`, and `psps index restore` remains implemented
@@ -208,6 +226,12 @@ falls back to the request's scheme and host, with one Warning, when `server.publ
 Steps: implement DS §7.4 and §7.5 including OAuth flows, upload sessions with fragment alignment (OneDrive 320 KiB; Dropbox sequential ≤ 150 MiB), quota, async copy polling (OneDrive), case-insensitivity guard (Dropbox), hash capabilities; CLI `partition add onedrive|dropbox`; provider docs; live contract tests env-gated.
 
 Acceptance: live contract suite green on one account each; a mixed deployment (Drive + R2 + OneDrive + Dropbox + LocalFs) passes a manual run of FS §20 scenarios 1–3, 7 documented in `docs/providers/README.md` with the observed throughput numbers.
+
+**Carried in from M9** (each reviewed on its own, not folded into another change):
+
+1. **The S3 presigned `X-Amz-Signature` reaches the access log.** A presigned S3 URL carries a live credential in its query string, and `RequestPathRedactionEnricher` redacts by value only under `/s/`, so a presigned request writes its signature into a file on disk. This is the same class of leak M9 closed for share tokens — the difference is only which surface it is on — and it is the one remaining place a live credential is written to the log.
+2. **A uniform error surface on `/s/{token}`.** FS §10 says every dead end on the public route is an identical `404 share not found`, but `DownloadService.ResolveContentAsync` can still reach an anonymous caller with `BlobNotFoundException("Blob 'bl_…' not found.")` (code `BlobNotFound`, not `NotFound`) or `NotFoundException("Partition 'pt_…' not found.")`, and an adapter `StorageException` answers `502` carrying `details.provider`. All three need an FK-violating index state, so none is urgent; one defensive `catch (PspsException) when (…) → NotFoundException(GoneMessage)` in `SharePublicEndpoints.ServeAsync`, carefully written so the deliberate `503` still gets through, would close the class.
+3. Everything the M9 whole-branch review ruled "carry": the whole-row `ShareRepository.UpdateAsync`, the `ShareToken`/`ApiKeyFormat` mirroring, the `InMemoryIndex` cursor split, the `ShareLockout` sweep threshold and its `Count` cost, the `ShareService.ListAsync` N+1, the missing log-readback test, the `/s/a/b` enricher over-redaction, the `Math.Max(1, …)` floor in the limiter, the duplicated 304/416 blocks, `Task.Delay(50)` in the revoke test, and `POST /v1/partitions` answering `201`. The intermittent `JobsApiTests.An_enqueued_job_appears_in_the_list_with_its_params_and_progress` (an M8 progress race) is carried with them.
 
 ## M11 — Deployment, hardening, release
 
