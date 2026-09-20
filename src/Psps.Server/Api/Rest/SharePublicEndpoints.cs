@@ -117,6 +117,7 @@ public static class SharePublicEndpoints
         // the first byte" still holds — but a partition that went disabled, or a provider that errors, now
         // costs a 502/503 and not the share itself: on a max-downloads-of-1 link a spent permit would have
         // destroyed it permanently, and the recipient's retry would read as "already used".
+        // Pinned by A_backend_failure_at_open_does_not_spend_the_download.
         var result = await download.OpenAsync(info, range, ct).ConfigureAwait(false);
         await using (result.ConfigureAwait(false))
         {

@@ -171,6 +171,50 @@ public sealed class SharePublicEndpointTests : IAsyncLifetime
         (await DownloadsAsync(share.Id, ct)).Should().Be(1);
     }
 
+    /// <summary>FS §10: "neither does a request that fails any check" count. A backend that fails at OPEN is
+    /// the case that rule is easiest to get wrong, because the failure lands after every check has passed —
+    /// which is why <c>TryConsumeAsync</c> runs after <c>DownloadService.OpenAsync</c> and not before it
+    /// (DS §8.5). On a <c>maxDownloads: 1</c> share the old order spent the only permit on the outage, so the
+    /// link was destroyed by a transient fault and the recipient's retry was indistinguishable from the link
+    /// having been used.
+    ///
+    /// <para>The outage is made with no fault-injecting adapter: <c>LocalFsAdapter.OpenReadAsync</c> throws
+    /// <c>StorageNotFoundException</c> when the backing file is gone, and the provider tree mirrors the
+    /// virtual path (ADR-0002), so deleting the file under the partition root fails the open and nothing
+    /// else. Note this is NOT what <see cref="An_unavailable_partition_is_a_503_that_names_no_partition"/>
+    /// does: disabling a partition throws inside <c>ShareService.ResolveAsync</c>, before the handler reaches
+    /// the counter under either order, so that test distinguishes the two orderings not at all.</para></summary>
+    [Fact]
+    public async Task A_backend_failure_at_open_does_not_spend_the_download()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var share = await CreateShareAsync(ct, maxDownloads: 1);
+        using var anonymous = _factory.CreateClient("");
+
+        var backingFile = Path.Combine(
+            _factory.PartitionDir("local-1"), "ps-ps", "vol", FileName);
+        File.Exists(backingFile).Should().BeTrue("the fixture upload mirrors the virtual path onto the partition");
+        var stored = await File.ReadAllBytesAsync(backingFile, ct);
+        File.Delete(backingFile);
+
+        using (var outage = await anonymous.GetAsync(share.Url, ct))
+        {
+            outage.StatusCode.Should().NotBe(HttpStatusCode.OK, "the provider cannot open the blob");
+            AssertSecurityHeaders(outage);
+        }
+
+        (await DownloadsAsync(share.Id, ct))
+            .Should().Be(0, "a request that never sent a byte must not spend the share's only permit");
+
+        // The outage passes: the one permitted download is still there to be spent.
+        await File.WriteAllBytesAsync(backingFile, stored, ct);
+
+        using var recovered = await anonymous.GetAsync(share.Url, ct);
+        recovered.StatusCode.Should().Be(HttpStatusCode.OK, "the share survived the outage");
+        (await recovered.Content.ReadAsByteArrayAsync(ct)).Should().Equal(Payload);
+        (await DownloadsAsync(share.Id, ct)).Should().Be(1);
+    }
+
     [Fact]
     public async Task An_unknown_token_is_share_not_found()
     {
