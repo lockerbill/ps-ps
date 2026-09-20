@@ -41,7 +41,9 @@ public sealed partial class PartitionService(
             ?? throw new NotFoundException($"Partition '{idOrName}' not found.");
 
     /// <summary>Validates name uniqueness and config schema, encrypts secret config fields, then runs a
-    /// pre-flight (health check, root folder, quota) against a throwaway adapter before persisting.</summary>
+    /// pre-flight (health check, root folder, quota) against a throwaway adapter before persisting. A root
+    /// that already holds content is imported by an initial <c>rescan</c> job — unless a <c>drain</c> is
+    /// active, in which case the import is skipped with a Warning (FS §4.4) rather than run beside it.</summary>
     public async Task<Partition> AddAsync(PartitionCreate create, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(create);
@@ -130,6 +132,26 @@ public sealed partial class PartitionService(
         // unbounded number of provider round trips — so it is a job, enqueued once the row it names exists.
         if (rootHasContent)
         {
+            // The other half of the drain↔rescan exclusion RescanAsync states (FS §11). The add itself is
+            // never refused over a drain — a partition may well be added precisely to give the drain
+            // somewhere to go — but the partition is `active` from this moment, so placement can hand the
+            // drain blobs to write onto it, and a rescan walking it would meet one of them mid-move. The
+            // import is therefore skipped, loudly, and FS §4.4 leaves it to the operator's
+            // `psps partition rescan` once the drain has finished.
+            if (await jobs.FindActiveByKindAsync(JobKinds.Drain, ct).ConfigureAwait(false) is { } drain)
+            {
+                log.LogWarning(
+                    "Partition {PartitionName} ({PartitionId}) was added over a root that already holds content, " +
+                    "but job {JobId} ({JobKind}) is active; no initial rescan was started — " +
+                    "run `psps partition rescan` once it has finished",
+                    partition.Name,
+                    partition.Id,
+                    drain.Id,
+                    JobKinds.Drain);
+
+                return partition;
+            }
+
             var rescan = await jobs.EnqueueAsync(
                 new EnqueueJob(JobKinds.Rescan, new RescanParams(partition.Id, false), [partition.Id], []),
                 ct).ConfigureAwait(false);

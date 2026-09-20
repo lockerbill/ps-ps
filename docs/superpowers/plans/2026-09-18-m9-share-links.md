@@ -213,11 +213,27 @@ internal static class ContentStreaming
 
 | Criterion (IP M9 / FS §20) | Evidence |
 |---|---|
-| Scenario 10: `--max-downloads 1` → first anonymous download succeeds with correct bytes and `Content-Disposition`; second returns 404 | |
-| Rate limiter returns 429 after the configured burst in an integration test | |
-| A share on a trashed file returns 404 and works again after restore | |
-| Share follows the node through a rename; password 401/lockout 429; `HEAD`/`304` do not count | |
-| Gate | |
+| Scenario 10: `--max-downloads 1` → first anonymous download succeeds with correct bytes and `Content-Disposition`; second returns 404 | `Psps.Server.Tests.Acceptance.Scenario10ShareTests.A_one_download_share_serves_the_file_once_and_is_share_not_found_afterwards` — `psps share create ps:/docs/report.pdf --max-downloads 1` over a 200 KiB file uploaded with an `rw` key; a client carrying no `Authorization` header gets 200 with the bytes equal and `Content-Disposition: attachment; …filename*=UTF-8''report.pdf`, the second GET gets 404 `NotFound` / "share not found", and `psps share list` then prints that row as `exhausted` with `1/1`. The counter's race is pinned separately by `Api.SharePublicEndpointTests.The_last_permitted_download_is_served_and_the_next_is_share_not_found` and `Core.Tests.Services.ShareServiceTests` over `TryConsumeDownloadAsync`. |
+| Rate limiter returns 429 after the configured burst in an integration test | `Scenario10ShareTests.The_third_download_in_a_minute_is_429_when_two_are_configured` (`Share:RateLimitPerMinute = 2` → 200, 200, 429 with `Retry-After` and the `RateLimited` envelope). The limiter's shape is pinned by the five facts in `Api.ShareRateLimitTests`: the envelope and security headers on the rejection, a `HEAD` spending IP budget, the REST surface staying unlimited, two tokens sharing one address budget, and a token's own 10-a-minute ceiling. |
+| A share on a trashed file returns 404 and works again after restore | `Scenario10ShareTests.A_trashed_file_takes_the_link_down_and_a_cli_restore_brings_it_back` — `DELETE /v1/files` makes the link answer 404 "share not found" (indistinguishable from an unknown token), and `psps trash restore <id>` makes the same URL serve the same bytes again. Same fact over pure HTTP in `Api.SharePublicEndpointTests.A_trashed_file_takes_the_link_down_and_a_restore_brings_it_back`; `ShareService.StateOf` → `Dangling` is unit-covered in `Core.Tests.Services.ShareServiceTests`. |
+| Share follows the node through a rename; password 401/lockout 429; `HEAD`/`304` do not count | `Api.SharePublicEndpointTests.A_moved_file_still_serves_at_the_same_url` (the disposition follows the NEW name), `.A_password_protected_share_answers_401_until_the_password_is_right` (`WWW-Authenticate: Bearer realm="psps-share"`, `?p=` and `Authorization: Bearer` both accepted), `.Ten_wrong_passwords_lock_the_share_for_fifteen_minutes` (429 + `Retry-After` even once the password is right), `.Head_returns_the_same_headers_with_no_body_and_is_not_counted` and `.A_matching_if_none_match_is_304_and_is_not_counted`. Underneath: `Core.Tests.Security.ShareLockoutTests`, `Core.Tests.Security.ShareTokenTests`, `Server.Tests.Security.Argon2PasswordHasherTests`, `Index.Tests.ShareRepositoryTests`. Secrets: `.The_access_log_records_neither_the_token_nor_the_password` (via `RequestPathRedactionEnricher`) and `Cli.ShareCommandsTests.List_never_prints_a_token_or_a_url`. |
+| M8 carry: `AddAsync`'s initial rescan yields to an active drain | `Core.Tests.Jobs.RescanJobTests.An_active_drain_holds_back_the_initial_rescan_and_says_so` (`Queued` and `Running`): the partition is still created `active`, no `rescan` is enqueued, and one Warning names the partition and the drain. The unguarded paths are unchanged — `.Adding_a_partition_over_a_root_that_already_holds_files_enqueues_a_rescan` and `.Adding_a_partition_over_an_empty_root_starts_nothing`. FS §4.4 records the rule. |
+| Gate | `dotnet build -warnaserror` clean (0 warnings, 0 errors); `dotnet test -- --filter-not-trait Category=Conformance --filter-not-trait Category=Perf` — **2741 total / 2663 passed / 78 skipped / 0 failed** (4 m 06 s). All 78 skips are the `PSPS_LIVE_*` gates. Baseline at 700081d was 2736 / 2658 / 78; M9.5 adds exactly the 3 scenario facts and the 2 `RescanJobTests` theory cases. |
+
+**Two plan defects corrected during execution** (recorded here so a later reader does not go looking for
+either):
+
+1. **`psps share create` over a folder exits `2` (`Usage`), not `1`.** Task 4's brief said exit 1. The server
+   answers a folder with `400 Validation` ("only files can be shared"), and `src/Psps.Cli/ExitCodes.cs:34`
+   maps `Validation` to `Usage` for *every* command; exit 1 would have meant special-casing one command or
+   changing a global mapping. Exit 2 is correct and is what
+   `Cli.ShareCommandsTests.Create_over_a_folder_surfaces_the_servers_validation_message` asserts, alongside
+   the message. The same mapping already governs
+   `Cli.TrashCommandsTests.Trash_purge_rejects_a_window_that_is_not_a_duration`.
+2. **There is no "TrashCommands duration parser" to reuse.** Both `task-4-brief.md` and `plan-context.md`
+   told Task 4 to reuse one; `src/Psps.Cli/Commands/TrashCommands.cs` has none — its `--older-than` is
+   forwarded to the server as a raw ISO-8601 string. Task 4 therefore wrote the `30s|45m|12h|7d` + ISO-8601
+   parser once, in `ShareCommands.cs`. There is no duplicate and no drift to reconcile.
 
 ## Rulings made while writing this plan (the executor's ledger records execution rulings)
 

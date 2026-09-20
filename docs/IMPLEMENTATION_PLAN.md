@@ -179,6 +179,30 @@ Steps: `shares` table, `ShareService` (DS §8.5), `POST/GET/DELETE /v1/shares`, 
 
 Acceptance: FS §20 scenario 10; rate limiter returns 429 after the configured burst in an integration test; a share on a trashed file returns 404 and works again after restore.
 
+**Done.** Evidence, criterion by criterion, is the Acceptance table in
+`docs/superpowers/plans/2026-09-18-m9-share-links.md`: scenario 10 end to end through the CLI and anonymous
+HTTP in `tests/Psps.Server.Tests/Acceptance/Scenario10ShareTests.cs`, which also carries the 429-after-the-
+burst and trashed-then-restored facts at the scenario level, with the finer-grained versions in
+`Api/ShareRateLimitTests.cs` and `Api/SharePublicEndpointTests.cs`. A share is a `shares` row holding only the
+token's SHA-256 and an Argon2id PHC password hash, so a link's URL exists exactly once, in the `POST
+/v1/shares` response, and `RequestPathRedactionEnricher` keeps the token out of the access log as well. The
+public `/s/{token}` route is the same streaming path as `/v1/files/content` (`ContentStreaming`, extracted
+from `FilesEndpoints`), anonymous, with range, conditionals, `Content-Disposition: attachment`, the two
+security headers on every answer including the error ones, and one identical `404 share not found` for a
+token that is unknown, malformed, revoked, expired, exhausted or dangling. A download is counted by one
+atomic conditional update, so two requests racing for the last permit cannot both win; `HEAD` and `304` never
+count. Per-IP and per-token limits are one chained global `PartitionedRateLimiter` that no-ops for every
+endpoint without the share route's marker, and ten wrong passwords lock a share for fifteen minutes. The
+milestone also closed the M8 carry: `PartitionService.AddAsync` now skips its initial rescan with a Warning
+while a `drain` is queued or running (FS §4.4). Gate: `dotnet build -warnaserror` clean,
+`dotnet test -- --filter-not-trait Category=Conformance --filter-not-trait Category=Perf`
+2741 / 2663 passed / 78 Live-gated skips.
+
+**Gap.** Nothing in M9 is live-gated, and the M7 gaps are unchanged: the Drive live contract suite and the
+2 GiB restart-resume both still need `PSPS_LIVE_GDRIVE_CONFIG`, and `psps index restore` remains implemented
+for `localfs` and `s3` only. Folder shares stay an M11 stretch item (FS §10 shares one file); the share URL
+falls back to the request's scheme and host, with one Warning, when `server.publicUrl` is unset.
+
 ## M10 — OneDrive and Dropbox adapters
 
 Steps: implement DS §7.4 and §7.5 including OAuth flows, upload sessions with fragment alignment (OneDrive 320 KiB; Dropbox sequential ≤ 150 MiB), quota, async copy polling (OneDrive), case-insensitivity guard (Dropbox), hash capabilities; CLI `partition add onedrive|dropbox`; provider docs; live contract tests env-gated.

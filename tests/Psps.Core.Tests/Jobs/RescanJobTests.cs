@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using FluentAssertions;
+using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
@@ -220,6 +221,41 @@ public sealed class RescanJobTests
         await harness.Partitions.AddAsync(NewCreate("a"), Ct);
 
         (await harness.Jobs.ListAsync(null, JobKinds.Rescan, null, 10, Ct)).Items.Should().BeEmpty();
+    }
+
+    /// <summary>The other half of the drain↔rescan exclusion, carried out of M8: <see cref="PartitionService.RescanAsync"/>
+    /// refuses an on-demand rescan while a drain is active, but the INITIAL rescan is enqueued by
+    /// <see cref="PartitionService.AddAsync"/>, which never went through that check — so a partition added
+    /// mid-drain could be both a drain target (placement picks it the moment it is active) and under rescan.
+    /// The add itself must keep working, so the rescan is skipped with a Warning and the operator runs
+    /// <c>psps partition rescan</c> once the drain is over (FS §4.4).</summary>
+    [Theory]
+    [InlineData(JobStatus.Queued)]
+    [InlineData(JobStatus.Running)]
+    public async Task An_active_drain_holds_back_the_initial_rescan_and_says_so(string status)
+    {
+        using var harness = new ServiceTestHarness(new FakeAdapterFactory(), new FakeAdapterFactory("fake-b"));
+        var draining = harness.AddPartition("b", new InMemoryAdapter(), provider: "fake-b");
+
+        var drain = await harness.Jobs.EnqueueAsync(new EnqueueJob(JobKinds.Drain, new object(), [draining.Id], []), Ct);
+        if (status == JobStatus.Running)
+        {
+            harness.Index.Jobs[drain.Id].Status = JobStatus.Running;
+        }
+
+        var adapter = (InMemoryAdapter)harness.Factories[0].Adapter;
+        await PutAsync(adapter, "vol/already-here.txt", "content nobody told the index about");
+
+        var partition = await harness.Partitions.AddAsync(NewCreate("a"), Ct);
+
+        partition.State.Should().Be(PartitionState.Active, "the add itself is never refused over a drain");
+        (await harness.Jobs.ListAsync(null, JobKinds.Rescan, null, 10, Ct)).Items
+            .Should().BeEmpty("a rescan started here would walk a partition the drain can be writing onto");
+
+        harness.PartitionLog.Entries.Should().ContainSingle(e =>
+            e.Level == LogLevel.Warning
+            && e.Message.Contains(partition.Id, StringComparison.Ordinal)
+            && e.Message.Contains(drain.Id, StringComparison.Ordinal));
     }
 
     // ── helpers ─────────────────────────────────────────────────────────────────────────────────────

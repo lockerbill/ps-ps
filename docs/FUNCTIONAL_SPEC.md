@@ -131,6 +131,8 @@ An imported file needs a `sha256` and an `md5` (the latter is its ETag, §6.1). 
 
 Adding a partition tests the root with ONE non-recursive listing stopped at its first item; when the root turns out to hold something, the import is a `rescan` job rather than part of the request, because the number of objects is unbounded. A listing that FAILS is treated as an empty root and logged as a Warning: the health check has already passed, and refusing to add the partition over an unreadable listing would be a worse answer than adding it and leaving `psps partition rescan` to an operator.
 
+The same is true while a `drain` is queued or running. `rescan` and `drain` are mutually exclusive whatever partition each one names (§11), and a partition is `active` — so a drain target — the moment it is added, so the initial import is **skipped**, with a Warning naming the partition and the drain, rather than started beside it. The add itself is never refused over a drain; the operator runs `psps partition rescan` once the drain has finished.
+
 ---
 
 ## 5. Placement
