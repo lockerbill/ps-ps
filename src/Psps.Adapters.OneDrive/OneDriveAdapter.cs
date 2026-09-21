@@ -122,16 +122,17 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
     /// (FS §4.3). A revoked grant is exactly that case — no number of further samples will fix it, and the
     /// user has to re-authorise — so it must propagate rather than be flattened into a report.</para>
     ///
-    /// <para>The probe runs with <c>retry: false</c>. A health check is a cadence-driven sample, not a
-    /// request a user is waiting on: against a dead account the retry ladder's backoff dominates the whole
-    /// check, which makes <c>partition add</c> crawl and pushes the check towards <c>HealthService</c>'s own
-    /// timeout, while telling us nothing the next sample would not. The circuit breaker still observes
-    /// it.</para></summary>
+    /// <para><b>This is the one drive read that runs with <c>retry: false</c></b>, and it is the only one
+    /// that should: a health check is a cadence-driven sample, not a request a user is waiting on. Against a
+    /// dead account the retry ladder's backoff would dominate the whole check and push it towards
+    /// <c>HealthService</c>'s own timeout, while telling us nothing the next sample would not.
+    /// <see cref="GetQuotaAsync"/> reads the SAME document and DOES retry, because a caller is waiting on
+    /// that one (DS §7.4). The circuit breaker observes both.</para></summary>
     public async Task<HealthResult> CheckHealthAsync(CancellationToken ct)
     {
         try
         {
-            var drive = await ReadDriveAsync(_client, _pipeline, "check health", ct).ConfigureAwait(false);
+            var drive = await ReadDriveAsync(_client, _pipeline, "check health", retry: false, ct).ConfigureAwait(false);
             return new HealthResult(true, null, new QuotaInfo(drive.Total, drive.Used));
         }
         catch (StorageAuthException)
@@ -144,28 +145,35 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
         }
     }
 
-    /// <summary>The same document the health probe reads, and with the same no-retry policy: the quota is a
-    /// sample too — <c>HealthService</c> and <c>partition add</c> are its only callers — and a ladder of
-    /// attempts against a dead drive would delay the answer without improving it.</summary>
+    /// <summary>The same Graph document <see cref="CheckHealthAsync"/> reads, but NOT the same retry policy:
+    /// this one climbs the ladder. A quota read is not a sample — it is on the <c>partition add</c> path and
+    /// in placement, where a caller is waiting on the answer and a transient <c>503</c> should be ridden out
+    /// rather than failed (DS §7.4; Drive's <c>GetQuotaAsync</c> does the same). Both values are nullable: an
+    /// unlimited drive reports neither.</summary>
     public async Task<QuotaInfo> GetQuotaAsync(CancellationToken ct)
     {
-        var drive = await ReadDriveAsync(_client, _pipeline, "get quota", ct).ConfigureAwait(false);
+        var drive = await ReadDriveAsync(_client, _pipeline, "get quota", retry: true, ct).ConfigureAwait(false);
         return new QuotaInfo(drive.Total, drive.Used);
     }
 
     /// <summary>Reads the drive document. Static because <see cref="OneDriveAdapterFactory"/> runs the same
-    /// call BEFORE the adapter exists, to learn which hash the partition will speak.</summary>
+    /// call BEFORE the adapter exists, to learn which hash the partition will speak.
+    ///
+    /// <para><paramref name="retry"/> is the caller's to choose, and the three callers choose differently:
+    /// the health probe does not retry, the quota read and the factory's drive probe do — both of the latter
+    /// are on a path where somebody is waiting for the answer.</para></summary>
     internal static async Task<GraphDrive> ReadDriveAsync(
         OneDriveClient client,
         OneDrivePipeline pipeline,
         string operation,
+        bool retry,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(client);
 
         var url = client.DriveUri($"?$select={DriveSelect}");
         var body = await RequestAsync(
-            client, pipeline, () => new HttpRequestMessage(HttpMethod.Get, url), retry: false, operation, ct).ConfigureAwait(false);
+            client, pipeline, () => new HttpRequestMessage(HttpMethod.Get, url), retry, operation, ct).ConfigureAwait(false);
 
         return GraphJson.ReadDrive(body, operation);
     }

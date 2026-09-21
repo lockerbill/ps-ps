@@ -118,11 +118,16 @@ public sealed partial class OneDriveAdapterFactory(IPspsSettings settings, ILogg
     }
 
     /// <summary>The drive probe, on a pipeline of its own: the adapter that will own one does not exist
-    /// yet, and this one call is all it is for.</summary>
+    /// yet, and this one call is all it is for. It retries, like <c>GetQuotaAsync</c> and unlike the health
+    /// probe — a <c>partition add</c> is a request somebody is waiting on, and a transient <c>503</c> should
+    /// be ridden out rather than turned into a failed add.</summary>
     private static async Task<string?> ProbeDriveTypeAsync(OneDriveClient client, CancellationToken ct)
     {
         using var pipeline = new OneDrivePipeline(OneDriveResilienceOptions.Default);
-        var drive = await OneDriveAdapter.ReadDriveAsync(client, pipeline, "resolve the drive", ct).ConfigureAwait(false);
+        var drive = await OneDriveAdapter
+            .ReadDriveAsync(client, pipeline, "resolve the drive", retry: true, ct)
+            .ConfigureAwait(false);
+
         return drive.DriveType;
     }
 

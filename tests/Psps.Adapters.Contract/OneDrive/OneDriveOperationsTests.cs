@@ -17,6 +17,15 @@ public sealed class OneDriveOperationsTests
 {
     private const string ItemId = "01ABCDEF!123";
 
+    /// <summary>A real retry ladder for the two facts that are ABOUT retrying. Every other fact in this file
+    /// runs on <c>NoResilience</c>, because what it is testing is not the pipeline.</summary>
+    private static readonly OneDriveResilienceOptions Ladder = OneDriveTestClient.NoResilience with
+    {
+        MaxAttempts = 3,
+        BaseDelay = TimeSpan.FromMilliseconds(10),
+        MaxDelay = TimeSpan.FromMilliseconds(50),
+    };
+
     // ---- CreateAsync: the drive probe ---------------------------------------
 
     /// <summary>A capability is a promise about every object on the partition, and which hash Graph fills
@@ -948,36 +957,64 @@ public sealed class OneDriveOperationsTests
         (await adapter.GetQuotaAsync(CancellationToken.None)).Should().Be(new QuotaInfo(null, null));
     }
 
-    /// <summary>A health check is a cadence-driven sample, not a request a user is waiting on: against a
-    /// dead account a retry ladder's backoff would dominate the check while telling us nothing the next
-    /// sample would not (DS §7.3's rule, which §7.4 follows).</summary>
+    /// <summary>The two drive reads take the SAME Graph document and DIFFERENT retry policies, so the
+    /// difference is pinned rather than assumed: one <c>503</c> followed by a good answer leaves the health
+    /// check reporting a failure after a single request, and the quota read succeeding on the second.
+    ///
+    /// <para>A health check is a cadence-driven sample, not a request a user is waiting on — against a dead
+    /// account a retry ladder's backoff would dominate the check while telling us nothing the next sample
+    /// would not. A quota read is the opposite: it is on the <c>partition add</c> path and in placement,
+    /// where a caller IS waiting and a transient failure should be ridden out (DS §7.4).</para></summary>
     [Fact]
-    public async Task CheckHealthAsync_runs_without_retry()
+    public async Task One_503_fails_the_health_check_but_the_quota_read_rides_it_out()
     {
         var handler = new ScriptedHandler().WithToken();
-        handler.Always(OneDriveTestClient.IsDrive, _ => OneDriveTestClient.GraphError(HttpStatusCode.ServiceUnavailable, "serviceNotAvailable"));
+        handler.On(OneDriveTestClient.IsDrive, _ => OneDriveTestClient.GraphError(HttpStatusCode.ServiceUnavailable, "serviceNotAvailable"));
+        handler.WithDrive(total: 5_000, used: 1_250);
 
-        await using var adapter = OneDriveTestClient.Adapter(handler, resilience: OneDriveResilienceOptions.Default with { MaxAttempts = 6, BaseDelay = TimeSpan.Zero, MaxDelay = TimeSpan.Zero });
+        await using var adapter = OneDriveTestClient.Adapter(handler, resilience: Ladder, timeProvider: new RecordingTimeProvider());
 
         var health = await adapter.CheckHealthAsync(CancellationToken.None);
 
-        health.Ok.Should().BeFalse();
+        health.Ok.Should().BeFalse("the health probe never retries");
         health.Error.Should().NotBeNullOrEmpty();
         handler.GraphRequests().Should().ContainSingle();
+
+        (await adapter.GetQuotaAsync(CancellationToken.None)).Should().Be(
+            new QuotaInfo(5_000, 1_250), "the quota read climbs the ladder and gets the good answer");
+        handler.GraphRequests().Should().HaveCount(2, "one failed health probe, then one successful quota read");
     }
 
+    /// <summary>And when the drive stays down, the quota read exhausts the ladder rather than failing on
+    /// the first attempt.</summary>
     [Fact]
-    public async Task GetQuotaAsync_runs_without_retry_too()
+    public async Task GetQuotaAsync_gives_up_only_after_the_whole_ladder()
     {
         var handler = new ScriptedHandler().WithToken();
         handler.Always(OneDriveTestClient.IsDrive, _ => OneDriveTestClient.GraphError(HttpStatusCode.ServiceUnavailable, "serviceNotAvailable"));
 
-        await using var adapter = OneDriveTestClient.Adapter(handler, resilience: OneDriveResilienceOptions.Default with { BaseDelay = TimeSpan.Zero, MaxDelay = TimeSpan.Zero });
+        await using var adapter = OneDriveTestClient.Adapter(handler, resilience: Ladder, timeProvider: new RecordingTimeProvider());
 
         var act = async () => await adapter.GetQuotaAsync(CancellationToken.None);
 
         await act.Should().ThrowAsync<StorageUnavailableException>();
-        handler.GraphRequests().Should().ContainSingle();
+        handler.GraphRequests().Should().HaveCount(Ladder.MaxAttempts);
+    }
+
+    /// <summary>The factory's drive probe retries too: a <c>partition add</c> is a request somebody is
+    /// waiting on, and a blip must not turn into a failed add.</summary>
+    [Fact]
+    public async Task The_drive_probe_rides_out_a_transient_failure()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(OneDriveTestClient.IsDrive, _ => OneDriveTestClient.GraphError(HttpStatusCode.ServiceUnavailable, "serviceNotAvailable"));
+        handler.WithDrive("personal");
+
+        await using var adapter = await OneDriveTestClient.Factory(handler)
+            .CreateAsync(OneDriveTestClient.Partition(), CancellationToken.None);
+
+        adapter.Capabilities.Should().HaveFlag(AdapterCapabilities.ProviderSha256);
+        handler.GraphRequests().Should().HaveCount(2);
     }
 
     [Fact]
