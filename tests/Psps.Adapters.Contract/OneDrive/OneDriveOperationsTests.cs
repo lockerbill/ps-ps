@@ -423,6 +423,74 @@ public sealed class OneDriveOperationsTests
         await resume.Should().ThrowAsync<StorageNotSupportedException>();
     }
 
+    // ---- the 401 replay -----------------------------------------------------
+
+    /// <summary>Graph can refuse a token this process still considers valid — a revoked session, a rotated
+    /// key, a clock skew. For a request with NO body the client answers that once: it invalidates the cached
+    /// access token, mints a fresh one and replays.</summary>
+    [Fact]
+    public async Task A_401_on_a_bodyless_request_mints_a_fresh_token_and_replays_once()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/a.bin"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Unauthorized, "invalidAuthenticationToken"));
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/a.bin"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, "a.bin", size: 5)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var info = await adapter.StatAsync(ProviderPath.Parse("a.bin"), CancellationToken.None);
+
+        info!.Size.Should().Be(5);
+        handler.GraphRequests().Should().HaveCount(2, "the refused request is replayed exactly once");
+        TokenRequests(handler).Should().Be(2, "the cached token was invalidated, so the replay carries a fresh one");
+    }
+
+    /// <summary>A second <c>401</c> is a real credential problem, not a stale token, so it is not replayed
+    /// again — a loop would spend the refresh token on it.</summary>
+    [Fact]
+    public async Task A_401_that_survives_the_replay_is_an_auth_failure()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/a.bin"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Unauthorized, "unauthenticated"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.StatAsync(ProviderPath.Parse("a.bin"), CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageAuthException>();
+        handler.GraphRequests().Should().HaveCount(2, "one attempt and one replay, and no more");
+    }
+
+    /// <summary>The dangerous half of the same rule, and the reason <c>replayable: false</c> at the put site
+    /// is not a bare bool: a request carrying the caller's forward-only stream has already SPENT it, so a
+    /// replay would send a truncated body that Graph would store without complaint. It is sent exactly once
+    /// and the failure goes back to the caller (FS §6.2).</summary>
+    [Fact]
+    public async Task A_401_on_a_request_carrying_a_body_is_never_replayed()
+    {
+        var payload = Encoding.UTF8.GetBytes("a body a replay would have spent");
+        var source = new EofRecordingStream(payload);
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Put, "/root:/ps-ps/b.bin:/content"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Unauthorized, "invalidAuthenticationToken"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.PutAsync(
+            ProviderPath.Parse("b.bin"), source, payload.Length, new PutOptions(), CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageAuthException>();
+        handler.RequestsMatching(OneDriveTestClient.WasGraph(HttpMethod.Put, "/root:/ps-ps/b.bin:/content"))
+            .Should().ContainSingle("a replay would send a stream that has already been read to its end");
+    }
+
     // ---- OpenReadAsync ------------------------------------------------------
 
     /// <summary>Graph answers <c>GET …/content</c> with a <c>302</c> to a pre-authenticated URL that REFUSES
@@ -794,6 +862,26 @@ public sealed class OneDriveOperationsTests
         await adapter.EnsureFolderAsync(ProviderPath.Parse("a/b"), CancellationToken.None);
     }
 
+    /// <summary>Only <c>nameAlreadyExists</c> means "the folder is there now". Another <c>409</c> —
+    /// <c>resourceModified</c>, <c>resourceLocked</c> — says nothing of the kind, and swallowing it would
+    /// leave the caller writing into a folder that does not exist.</summary>
+    [Theory]
+    [InlineData("resourceModified")]
+    [InlineData("resourceLocked")]
+    public async Task EnsureFolderAsync_lets_any_other_conflict_surface(string code)
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraphContaining(HttpMethod.Post, "/children"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Conflict, code));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.EnsureFolderAsync(ProviderPath.Parse("a/b"), CancellationToken.None);
+
+        (await act.Should().ThrowAsync<StorageConflictException>()).Which.Message.Should().Contain(code);
+    }
+
     /// <summary>Sixteen uploads racing into the same new folder must not each issue a create per level: the
     /// adapter remembers what it has made and serialises the first arrival per path.</summary>
     [Fact]
@@ -1046,6 +1134,9 @@ public sealed class OneDriveOperationsTests
 
         await act.Should().ThrowAsync<StorageAuthException>();
     }
+
+    private static int TokenRequests(ScriptedHandler handler) =>
+        handler.RequestsMatching(request => request.Uri.Host.Contains("login.microsoftonline.com", StringComparison.Ordinal)).Count;
 
     private static string NameOf(HttpRequestMessage request)
     {

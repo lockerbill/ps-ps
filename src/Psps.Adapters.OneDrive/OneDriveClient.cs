@@ -157,7 +157,13 @@ internal sealed class OneDriveClient : IDisposable
 
     /// <summary>Percent-escapes every segment of a provider path. Graph path addressing is part of the URL,
     /// so a name carrying <c>?</c>, <c>#</c>, <c>%</c> or a space would otherwise change which item — or
-    /// which resource — the request names.</summary>
+    /// which resource — the request names.
+    ///
+    /// <para>A file NAMED <c>a!b</c> goes out as <c>a%21b</c>, where an item ID keeping its <c>!</c> raw
+    /// goes out unescaped (<see cref="EscapeId"/>). Both are right and the asymmetry is deliberate: a
+    /// percent-encoded <c>!</c> in a path segment decodes back to <c>!</c> before Graph matches the name, so
+    /// over-escaping a name is free, while an id is an opaque token Microsoft's own examples pass raw and
+    /// which nothing promises to decode.</para></summary>
     private static string Escape(string path) =>
         string.Join('/', path.Split('/').Select(Uri.EscapeDataString));
 
@@ -165,7 +171,10 @@ internal sealed class OneDriveClient : IDisposable
     /// (<c>b!AbC…</c>) and item ids (<c>01ABC…!123</c>) both carry one, Graph's own documentation and SDKs
     /// put it in the path unescaped, and <c>!</c> is a sub-delimiter whose percent-encoded form a scheme is
     /// NOT obliged to treat as equivalent (RFC 3986 §2.2). Everything else is escaped, so an id that ever
-    /// carried a <c>/</c> or a <c>?</c> could not rewrite the URL.</summary>
+    /// carried a <c>/</c> or a <c>?</c> could not rewrite the URL.
+    ///
+    /// <para>That this differs from <see cref="Escape"/>, which does encode <c>!</c> in a NAME, is settled
+    /// and not a bug: see the note there.</para></summary>
     private static string EscapeId(string id) =>
         Uri.EscapeDataString(id).Replace("%21", "!", StringComparison.Ordinal);
 

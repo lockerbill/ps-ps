@@ -56,10 +56,19 @@ internal sealed partial class OneDriveAdapter
     private async Task<List<ObjectInfo>> ChildrenAsync(ProviderPath folder, CancellationToken ct)
     {
         var entries = new List<ObjectInfo>();
-        var url = _client.PathResource(Full(folder), "children", $"?$top={_limits.PageSize}&$select={SelectFields}");
+        var url = new Uri(_client.PathResource(Full(folder), "children", $"?$top={_limits.PageSize}&$select={SelectFields}"));
 
-        while (url is not null)
+        for (var page = 0; ; page++)
         {
+            // A circuit breaker, not a policy: OneDriveLimits.MaxListPages is far above anything a real
+            // drive can hold in one folder, so reaching it means the paging loop is not going to terminate.
+            if (page >= _limits.MaxListPages)
+            {
+                throw new StorageException(
+                    Provider,
+                    $"list objects failed: the folder listing did not end after {_limits.MaxListPages} pages.");
+            }
+
             var next = url;
 
             string body;
@@ -80,10 +89,36 @@ internal sealed partial class OneDriveAdapter
                 entries.Add(ToObjectInfo(folder.Combine(Nfc(item.Name)), item));
             }
 
-            url = nextLink;
+            if (nextLink is null)
+            {
+                break;
+            }
+
+            url = NextPage(nextLink, next);
         }
 
         entries.Sort((a, b) => StringComparer.Ordinal.Compare(a.Path.Name, b.Path.Name));
         return entries;
+    }
+
+    /// <summary>Checks a continuation link before the bearer token goes on it. <c>@odata.nextLink</c> is a
+    /// URL out of a response BODY, and the next request carries the account's access token — so a Graph bug,
+    /// a compromised front door or a proxy rewriting the field would otherwise be enough to have ps-ps post
+    /// that token to a host of someone else's choosing. It has to be absolute, HTTPS, and on the same host
+    /// as the page it continues.</summary>
+    private static Uri NextPage(string nextLink, Uri current)
+    {
+        if (!Uri.TryCreate(nextLink, UriKind.Absolute, out var next)
+            || !string.Equals(next.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal)
+            || !string.Equals(next.Host, current.Host, StringComparison.OrdinalIgnoreCase))
+        {
+            // Never the link itself: it travels out to the API surface, and a rewritten one is the last
+            // thing that should be echoed back.
+            throw new StorageException(
+                Provider,
+                "list objects failed: the provider's next-page link did not stay on the same host.");
+        }
+
+        return next;
     }
 }

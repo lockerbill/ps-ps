@@ -41,6 +41,12 @@ internal static class OneDriveErrors
     /// for, read back by <see cref="OneDrivePipeline"/>.</summary>
     internal const string RetryAfterKey = "psps.onedrive.retryAfter";
 
+    /// <summary>Where a mapped exception carries Graph's own <c>error.code</c>, for the one caller that has
+    /// to tell two failures of the same STATUS apart: <c>EnsureFolderAsync</c> treats a <c>409
+    /// nameAlreadyExists</c> as success and must let any other <c>409</c> surface. Read it through
+    /// <see cref="CodeOf"/> and never to choose an exception type — that decision is made once, here.</summary>
+    internal const string CodeKey = "psps.onedrive.errorCode";
+
     private const string WithheldMessage = "(provider message withheld: it contained a credential)";
 
     /// <summary>The Graph error codes the adapter reads, grouped by what Core has to do about them. Only
@@ -175,11 +181,16 @@ internal static class OneDriveErrors
     /// caller's content stream is forward-only, so a simple put or an upload fragment can never be replayed
     /// (DS §5.3).
     ///
-    /// <para>An already-open circuit is not a retry candidate — retrying it just burns attempts — and
-    /// neither is a permanently failed credential: every attempt would present the same dead refresh token.
-    /// A full queue maps to <see cref="StorageRateLimitedException"/> and so answers "yes" here, which is
-    /// right for the CALLER, but <see cref="OneDrivePipeline"/> still never retries it inside the adapter,
-    /// because a queue that is full stays full for as long as this call would sit in the ladder.</para></summary>
+    /// <para>An already-open circuit is not a retry candidate — retrying it just burns attempts. Neither is
+    /// a failed credential, permanently failed or not: every auth failure maps to
+    /// <see cref="StorageAuthException"/>, which is not in the set below, so <see cref="PermanentAuthKey"/>
+    /// needs no separate test here — the marker rides only on that type, and Core reads it to choose
+    /// between "re-authorise" and "try again later", not to decide whether the adapter retries.</para>
+    ///
+    /// <para>A full queue maps to <see cref="StorageRateLimitedException"/> and so answers "yes" here, which
+    /// is right for the CALLER, but <see cref="OneDrivePipeline"/> still never retries it inside the
+    /// adapter, because a queue that is full stays full for as long as this call would sit in the
+    /// ladder.</para></summary>
     public static bool IsRetryable(Exception ex)
     {
         if (ex is BrokenCircuitException)
@@ -187,14 +198,21 @@ internal static class OneDriveErrors
             return false;
         }
 
-        var mapped = Map(ex, "probe");
-        return mapped is StorageRateLimitedException or StorageUnavailableException
-            && !mapped.Data.Contains(PermanentAuthKey);
+        return Map(ex, "probe") is StorageRateLimitedException or StorageUnavailableException;
     }
 
     /// <summary>The wait Graph asked for, or null when the exception carries none.</summary>
     public static TimeSpan? RetryAfter(Exception? ex) =>
         ex?.Data[RetryAfterKey] as TimeSpan?;
+
+    /// <summary>Graph's own <c>error.code</c>, or null when the failure carried none (a transport failure, a
+    /// body that was not Graph's envelope).</summary>
+    public static string? CodeOf(Exception? ex) =>
+        ex?.Data[CodeKey] as string;
+
+    /// <summary>Whether a failure is Graph saying THIS EXACT code.</summary>
+    public static bool HasCode(Exception? ex, string code) =>
+        string.Equals(CodeOf(ex), code, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Drops a provider message that carries a credential. Internal so the adapter can run a
     /// response body it is about to surface through the same filter.</summary>
@@ -252,12 +270,43 @@ internal static class OneDriveErrors
     private static bool CarriesCredential(string? message) =>
         message is not null && Array.Exists(CredentialMarkers, marker => message.Contains(marker, StringComparison.OrdinalIgnoreCase));
 
-    /// <summary>The underlying exception is normally carried as the inner exception, but not when its
-    /// message carries a credential: <see cref="Exception.ToString"/> prints the inner exception, and
+    /// <summary>The underlying exception is normally carried as the inner exception, but not when anything
+    /// in its chain carries a credential: <see cref="Exception.ToString"/> prints the WHOLE chain, and
     /// <c>ToString</c> is what a logger writes — so keeping it would put the bearer token in the log that
-    /// the scrubbed <see cref="StorageException.ProviderMessage"/> just kept out of the API.</summary>
+    /// the scrubbed <see cref="StorageException.ProviderMessage"/> just kept out of the API.
+    ///
+    /// <para>The whole chain, not just the outer message: a transport wrapper's own message is bland
+    /// ("An error occurred while sending the request") while the socket or TLS exception underneath it can
+    /// quote the request line. Judging the wrapper alone would let exactly the case the <c>eyJ</c> marker
+    /// exists for straight through.</para></summary>
     private static Exception? SafeInner(Exception? ex) =>
-        ex is null || CarriesCredential(ex.Message) ? null : ex;
+        ex is null || CarriesCredentialAnywhere(ex) ? null : ex;
+
+    /// <summary>Whether any message in an exception's inner chain — <see cref="AggregateException"/>
+    /// branches included — carries a credential marker.</summary>
+    private static bool CarriesCredentialAnywhere(Exception ex)
+    {
+        for (var current = ex; current is not null; current = current.InnerException)
+        {
+            if (CarriesCredential(current.Message))
+            {
+                return true;
+            }
+
+            if (current is AggregateException aggregate)
+            {
+                foreach (var nested in aggregate.InnerExceptions)
+                {
+                    if (CarriesCredentialAnywhere(nested))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
 
     private static StorageException MapTokenRefusal(RefreshTokenRefusedException ex, string operation)
     {
@@ -289,6 +338,11 @@ internal static class OneDriveErrors
         if (retryAfter is { } wait)
         {
             mapped.Data[RetryAfterKey] = wait;
+        }
+
+        if (code is { Length: > 0 })
+        {
+            mapped.Data[CodeKey] = code;
         }
 
         return mapped;

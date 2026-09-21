@@ -730,9 +730,11 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
                 "create folder",
                 ct).ConfigureAwait(false);
         }
-        catch (StorageConflictException ex) when (ex.ProviderStatus == 409)
+        catch (StorageConflictException ex) when (OneDriveErrors.HasCode(ex, "nameAlreadyExists"))
         {
-            // Graph's own nameAlreadyExists: somebody created it first, which is exactly what mkdir -p wants.
+            // Somebody created it first, which is exactly what mkdir -p wants. Narrowed to THIS code rather
+            // than to the 409 status: `resourceModified` and `resourceLocked` are also conflicts, and
+            // neither of them means the folder is now there.
         }
     }
 

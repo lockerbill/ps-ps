@@ -244,8 +244,9 @@ public sealed class OneDriveResilienceTests
         await act.Should().ThrowAsync<ObjectDisposedException>();
     }
 
-    /// <summary>The one endpoint every ladder test drives: a <c>StatAsync</c>, which retries. The quota and
-    /// health probes deliberately do NOT (DS §7.4), so they cannot stand in for it here.</summary>
+    /// <summary>The one endpoint every ladder test drives: a <c>StatAsync</c>. The health probe is the only
+    /// drive read that deliberately does NOT retry (DS §7.4), so it cannot stand in for one here; the quota
+    /// read does retry, and <c>OneDriveOperationsTests</c> is where that difference is pinned.</summary>
     private static readonly Func<HttpRequestMessage, bool> Probe =
         OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/probe.bin");
 

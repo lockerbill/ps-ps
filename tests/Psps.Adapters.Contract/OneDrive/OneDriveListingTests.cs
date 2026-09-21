@@ -3,6 +3,7 @@ using System.Net;
 using FluentAssertions;
 using Psps.Adapters.Contract.Http;
 using Psps.Adapters.OneDrive;
+using Psps.Core.Abstractions.Storage;
 using Psps.Core.Paths;
 
 namespace Psps.Adapters.Contract.OneDrive;
@@ -192,6 +193,78 @@ public sealed class OneDriveListingTests
         var entries = await adapter.ListAsync(ProviderPath.Root, recursive: true, CancellationToken.None).ToListAsync();
 
         entries.Select(e => e.Path.Value).Should().Equal("alpha");
+    }
+
+    /// <summary><c>@odata.nextLink</c> is a URL out of a response BODY, and the request that follows it
+    /// carries the account's access token. A link that leaves the Graph host is refused before the token
+    /// goes anywhere near it — a Graph bug or a proxy rewriting the field would otherwise be enough to have
+    /// ps-ps post a bearer token to a host of someone else's choosing.</summary>
+    [Theory]
+    [InlineData("https://evil.example/v1.0/me/drive/root:/ps-ps:/children?$skiptoken=2")]
+    [InlineData("http://graph.microsoft.com/v1.0/me/drive/root:/ps-ps:/children?$skiptoken=2")]
+    [InlineData("/v1.0/me/drive/root:/ps-ps:/children?$skiptoken=2")]
+    public async Task A_next_link_that_leaves_the_graph_host_is_refused(string nextLink)
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps:/children"),
+            _ => Scripted.Json(OneDriveTestClient.ChildrenJson(Items(["a.bin"]), nextLink)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.ListAsync(ProviderPath.Root, recursive: false, CancellationToken.None).ToListAsync();
+
+        var thrown = (await act.Should().ThrowAsync<StorageException>()).Which;
+        thrown.Message.Should().Contain("next-page link");
+        thrown.Message.Should().NotContain("evil.example", "a rewritten link is the last thing to echo back");
+        handler.GraphRequests().Should().ContainSingle("nothing is sent to the link");
+    }
+
+    /// <summary>A link that stays on the host is followed, which is what the refusal above has to leave
+    /// working.</summary>
+    [Fact]
+    public async Task A_next_link_on_the_graph_host_is_followed()
+    {
+        const string SecondPage = "https://graph.microsoft.com/v1.0/me/drive/root:/ps-ps:/children?$skiptoken=2";
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps:/children"),
+            _ => Scripted.Json(OneDriveTestClient.ChildrenJson(Items(["a.bin"]), SecondPage)));
+        handler.On(
+            request => request.RequestUri?.ToString() == SecondPage,
+            _ => Scripted.Json(OneDriveTestClient.ChildrenJson(Items(["b.bin"]))));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var entries = await adapter.ListAsync(ProviderPath.Root, recursive: false, CancellationToken.None).ToListAsync();
+
+        entries.Select(e => e.Path.Value).Should().Equal("a.bin", "b.bin");
+        handler.Requests.Single(r => r.Uri.ToString() == SecondPage).Header("Authorization")
+            .Should().StartWith("Bearer ", "a link that passed the check is a Graph call like any other");
+    }
+
+    /// <summary>A folder whose listing never ends — a Graph bug, a proxy handing back the same link — is a
+    /// failure the caller is told about rather than one this process spins on for ever. The shipped cap is
+    /// far above anything a real drive can reach, so the test shrinks it rather than making ten thousand
+    /// scripted requests to prove the same thing.</summary>
+    [Fact]
+    public async Task A_listing_that_never_ends_is_refused_rather_than_spun_on()
+    {
+        const string Loop = "https://graph.microsoft.com/v1.0/me/drive/root:/ps-ps:/children?$skiptoken=loop";
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            request => request.RequestUri is { } uri && uri.Host == OneDriveTestClient.GraphHost,
+            _ => Scripted.Json(OneDriveTestClient.ChildrenJson(Items(["a.bin"]), Loop)));
+
+        await using var adapter = OneDriveTestClient.Adapter(
+            handler, limits: OneDriveTestClient.FastLimits with { MaxListPages = 4 });
+
+        var act = async () => await adapter.ListAsync(ProviderPath.Root, recursive: false, CancellationToken.None).ToListAsync();
+
+        (await act.Should().ThrowAsync<StorageException>()).Which.Message.Should().Contain("did not end after");
+        handler.GraphRequests().Should().HaveCount(4, "the cap is what stops it, not the provider");
     }
 
     private static IEnumerable<string> Items(IEnumerable<string> names) =>
