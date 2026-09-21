@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Text.Json;
 using FluentAssertions;
 using Psps.Adapters.Contract.Http;
 using Psps.Adapters.OneDrive;
@@ -69,6 +70,27 @@ public sealed class OneDriveUploadSessionTests
         item.GetProperty("fileSystemInfo").GetProperty("lastModifiedDateTime").GetString().Should().Be("2026-03-04T05:06:07.000Z");
 
         State(session).GetProperty("url").GetString().Should().Be(UploadUrl);
+    }
+
+    /// <summary>The upload URL is a pre-authenticated credential and every byte of the object goes to it, so
+    /// it has to be an absolute HTTPS URI. Anything else — a downgraded scheme from a compromised front door,
+    /// a relative path — would put the object on the wire in plaintext, or somewhere nobody chose.</summary>
+    [Theory]
+    [InlineData("http://upload.example.test/graph/session-1", "a plaintext scheme")]
+    [InlineData("/graph/session-1", "a relative URL")]
+    [InlineData("", "no URL at all")]
+    public async Task BeginUploadAsync_refuses_an_upload_url_that_is_not_absolute_https(string url, string why)
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            IsCreateSession,
+            _ => Scripted.Json($"{{\"uploadUrl\":{Scripted.Quote(url)},\"expirationDateTime\":\"2026-09-22T00:00:00Z\"}}"));
+
+        await using var adapter = Adapter(handler);
+
+        var act = async () => await adapter.BeginUploadAsync(TargetPath, PartSize, new PutOptions(), Ct);
+
+        (await act.Should().ThrowAsync<StorageException>(why)).Which.Message.Should().Contain("upload URL");
     }
 
     // ---- fragments ----------------------------------------------------------
@@ -197,6 +219,50 @@ public sealed class OneDriveUploadSessionTests
         session.BytesAccepted.Should().Be(0, "nothing about the session moved");
     }
 
+    /// <summary>The whole 416 loop, end to end: the fragment fails, the session does not move, and the
+    /// rewind on the next resume discovers that Graph holds those bytes after all and skips them. What the
+    /// client re-sends is the same part; what goes on the wire is only the bytes the provider is missing.</summary>
+    [Fact]
+    public async Task A_416_then_a_rewind_re_sends_only_the_bytes_the_provider_does_not_hold()
+    {
+        const int Held = FragmentSize;
+
+        var payload = TestBytes(PartSize, seed: 20);
+        var handler = Script();
+        handler.On(IsUpload(HttpMethod.Put), _ => OneDriveTestClient.GraphError(HttpStatusCode.RequestedRangeNotSatisfiable));
+
+        await using var adapter = Adapter(handler);
+
+        string state;
+        await using (var live = await adapter.BeginUploadAsync(TargetPath, Big, new PutOptions(), Ct))
+        {
+            var refused = async () => await live.WritePartAsync(1, new MemoryStream(payload), payload.Length, Ct);
+            await refused.Should().ThrowAsync<StorageException>();
+
+            live.BytesAccepted.Should().Be(0, "a 416 moves nothing; Core re-sends the same part");
+            state = live.Serialize();
+        }
+
+        // Graph did take that first fragment — the 416 was its way of saying so.
+        handler.On(IsUpload(HttpMethod.Get), _ => Status(Held, Big));
+        handler.On(IsUpload(HttpMethod.Put), _ => Accepted(Aligned, Big));
+
+        await using var resumed = await adapter.ResumeUploadAsync(state, Ct);
+        await resumed.RewindAsync(0, 1, Ct);
+
+        State(resumed).GetProperty("skip").GetInt64().Should().Be(Held);
+
+        var content = new EofRecordingStream(payload);
+        await resumed.WritePartAsync(1, content, payload.Length, Ct);
+
+        content.ReadToEof.Should().BeTrue("Core's hashing stream still observes every byte of the part");
+
+        var put = handler.UploadPuts().Last();
+        put.ContentRange.Should().Be($"bytes {Held}-{Aligned - 1}/{Big}");
+        put.Body.Should().Equal(payload[Held..Aligned], "only the bytes Graph was missing went back up");
+        State(resumed).GetProperty("skip").GetInt64().Should().Be(0);
+    }
+
     /// <summary>A fragment that Graph took only part of means the session and the provider disagree about
     /// where the object ends — never something to paper over.</summary>
     [Fact]
@@ -249,6 +315,56 @@ public sealed class OneDriveUploadSessionTests
         result.ProviderHash.Should().Be(QuickXor);
         result.ProviderHashKind.Should().Be(ProviderHashKinds.QuickXor);
         result.ETag.Should().Be("\"etag-1\"");
+    }
+
+    /// <summary>The upload URL is a host Graph picked, not <c>graph.microsoft.com</c>, so a 2xx that is not
+    /// Graph's JSON is a real answer to meet: an empty <c>201</c>, a proxy's error page, a captive portal.
+    /// It must fail the part as a <see cref="StorageException"/> and adopt nothing — an unparsed body would
+    /// be stored in the state and blow up later in <see cref="IUploadSession.Serialize"/>, which Core calls
+    /// outside any mapping.</summary>
+    [Theory]
+    [InlineData("", "an empty 201")]
+    [InlineData("<html><body>Sign in to the hotel wifi</body></html>", "a captive portal's page")]
+    [InlineData("{\"status\":\"ok\"}", "JSON that is not a driveItem")]
+    public async Task A_fragment_answered_2xx_with_a_body_that_is_not_a_driveItem_fails_the_part(string body, string why)
+    {
+        // On the LAST fragment, where an adoption is otherwise legitimate — so what this fact catches is the
+        // unreadable body and nothing else.
+        var handler = Script();
+        handler.On(IsUpload(HttpMethod.Put), _ => Accepted(FragmentSize, Aligned));
+        handler.On(
+            IsUpload(HttpMethod.Put),
+            _ => new HttpResponseMessage(HttpStatusCode.Created) { Content = new StringContent(body) });
+
+        await using var adapter = Adapter(handler);
+        await using var session = await adapter.BeginUploadAsync(TargetPath, Aligned, new PutOptions(), Ct);
+
+        var act = async () => await session.WritePartAsync(1, new MemoryStream(TestBytes(Aligned, seed: 21)), Aligned, Ct);
+
+        var thrown = (await act.Should().ThrowAsync<StorageException>(why)).Which;
+        thrown.GetType().Should().Be(typeof(StorageException), "a 2xx that cannot be read is neither an outage nor a lost session");
+
+        session.BytesAccepted.Should().Be(0);
+        State(session).GetProperty("item").ValueKind.Should().Be(JsonValueKind.Null, "nothing was adopted");
+    }
+
+    /// <summary>An adopted session has an object ON the drive already, so there is nothing to cancel: the
+    /// upload URL is spent, and a DELETE against it is at best a no-op. The temp object left behind is
+    /// <c>upload-cleanup</c>'s to sweep.</summary>
+    [Fact]
+    public async Task AbortAsync_after_an_adoption_sends_nothing()
+    {
+        var handler = AdoptedScript();
+
+        await using var adapter = Adapter(handler);
+        var session = await adapter.BeginUploadAsync(TargetPath, Aligned, new PutOptions(), Ct);
+        await session.WritePartAsync(1, new MemoryStream(TestBytes(Aligned, seed: 22)), Aligned, Ct);
+
+        var before = handler.Requests.Count;
+        await session.AbortAsync(Ct);
+
+        handler.Requests.Count.Should().Be(before, "the object exists; the upload URL is not ours to DELETE");
+        handler.RequestsMatching(WasUpload(HttpMethod.Delete)).Should().BeEmpty();
     }
 
     /// <summary>A part cannot be written once a fragment has finished the object — that is Core and the

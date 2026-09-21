@@ -69,15 +69,21 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
     private int _nextPart;
     private bool _finished;
 
-    /// <summary>The finished driveItem, as Graph's own JSON, when a FRAGMENT has already completed the
-    /// object — which happens whenever the total lands exactly on the 320 KiB grid, and is therefore the
-    /// ordinary path for a round-sized file rather than an edge case.
+    /// <summary>The finished driveItem, PARSED, when a FRAGMENT has already completed the object — which
+    /// happens whenever the total lands exactly on the 320 KiB grid, and is therefore the ordinary path for
+    /// a round-sized file rather than an edge case.
     ///
     /// <para>Persisted in the serialised state, unlike the Drive session's equivalent, precisely because it
     /// cannot be re-derived: Drive answers a status probe on a finished upload with the resource, while a
     /// spent Graph upload URL answers <c>404</c>. Losing it would turn a good upload into a lost
-    /// session.</para></summary>
-    private string? _item;
+    /// session.</para>
+    ///
+    /// <para>A <see cref="JsonNode"/> rather than the response text, because <see cref="Serialize"/> runs
+    /// OUTSIDE the pipeline — Core calls it the moment <see cref="WritePartAsync"/> returns — and parsing
+    /// there would let a <see cref="JsonException"/> escape an adapter that may throw only
+    /// <see cref="StorageException"/> (DS §5.4). The parse therefore happens at adoption, inside the pipeline
+    /// call that maps it, exactly as the Drive session adopts an already-deserialised resource.</para></summary>
+    private JsonNode? _item;
 
     private OneDriveUploadSession(
         OneDriveClient client,
@@ -102,7 +108,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
         _sent = state.Sent;
         _skip = state.Skip;
         _nextPart = state.NextPart;
-        _item = state.Item?.ToJsonString();
+        _item = state.Item;
     }
 
     /// <summary>What Core has handed over and had hashed: everything Graph holds, plus the tail this session
@@ -207,10 +213,14 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
             throw new StorageException(Provider, "invalid upload session state.", inner: ex);
         }
 
-        // A tail is by construction the remainder that could not be sent, so it is shorter than one
-        // alignment unit. One that reaches it describes a session this code could never have written, and
-        // following it would put the next fragment at the wrong offset.
-        if (tail.Length >= limits.FragmentAlignment)
+        // Three things this session can never have written, refused where the state is read rather than
+        // wherever they would first hurt. A tail is the remainder that could NOT be sent, so it is shorter
+        // than one alignment unit. What the provider holds is a whole number of fragments, because Graph
+        // accepts nothing else. And the two together cannot exceed the total the upload declared — a state
+        // that says otherwise would have the completing PUT quote a range past the end of the object.
+        if (tail.Length >= limits.FragmentAlignment ||
+            state.Sent % limits.FragmentAlignment != 0 ||
+            state.Sent + tail.Length > state.Total)
         {
             throw new StorageException(Provider, "invalid upload session state.");
         }
@@ -252,7 +262,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
         var body = new OneDriveBodyStream(content, length, _hasher);
         var aligner = new ChunkAligner(_tail, body, length, _skip, _limits.FragmentAlignment, _limits.FragmentSize);
         var sent = _sent;
-        string? item = null;
+        JsonNode? item = null;
         byte[] tail;
 
         try
@@ -315,7 +325,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
             _mtime,
             _nextPart,
             _skip,
-            _item is null ? null : JsonNode.Parse(_item)));
+            _item));
     }
 
     public ValueTask DisposeAsync()
@@ -346,6 +356,29 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
         return new JsonObject { ["item"] = item };
     }
 
+    /// <summary>The driveItem a fragment answered with, checked and parsed HERE — inside the pipeline call,
+    /// where a <see cref="JsonException"/> becomes a <see cref="StorageException"/> (DS §5.4). The upload URL
+    /// is a host Graph chose and not <c>graph.microsoft.com</c>, so a 2xx that is not Graph's JSON is a real
+    /// shape to meet: an empty <c>201</c>, a proxy's HTML page, a captive portal. Adopting one unvalidated
+    /// would push a raw parse failure through <see cref="Serialize"/>, which Core calls outside any mapping
+    /// the instant <see cref="WritePartAsync"/> returns.</summary>
+    private static JsonNode Adopted(string? body, string operation)
+    {
+        // Validates the driveItem's shape (an id, a name) and maps a malformed body itself; the parse below
+        // then only has to turn the same text into the node the state carries.
+        GraphJson.ReadItem(body, operation);
+
+        try
+        {
+            return JsonNode.Parse(body!)
+                ?? throw new StorageException(Provider, $"{operation} failed: the provider returned an empty driveItem.");
+        }
+        catch (JsonException ex)
+        {
+            throw OneDriveErrors.Map(ex, operation);
+        }
+    }
+
     private static SessionState ParseState(string serialized)
     {
         SessionState? state;
@@ -358,7 +391,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
             throw new StorageException(Provider, "invalid upload session state.", inner: ex);
         }
 
-        if (state is null || state.V != StateVersion || string.IsNullOrEmpty(state.Url) || state.Path is null ||
+        if (state is null || state.V != StateVersion || !GraphJson.IsUploadUrl(state.Url) || state.Path is null ||
             state.Tail is null || state.Sent < 0 || state.NextPart < 1 || state.Skip < 0 || state.Skip > state.Sent ||
             state.Total < state.Sent)
         {
@@ -399,7 +432,8 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
                 // it here. The item is adopted — the upload URL is spent from now on.
                 if (message.IsSuccessStatusCode)
                 {
-                    return new Fragment(end + 1, await message.Content.ReadAsStringAsync(token).ConfigureAwait(false));
+                    var answer = await message.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+                    return new Fragment(end + 1, Adopted(answer, WriteOperation));
                 }
 
                 // 416: the range is behind what Graph already holds — the crash window seen from the other
@@ -443,7 +477,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
 
     /// <summary>What one fragment's answer said: where the object stands, and the driveItem when that
     /// fragment finished it.</summary>
-    private sealed record Fragment(long Sent, string? Item);
+    private sealed record Fragment(long Sent, JsonNode? Item);
 
     /// <summary>What <c>uploads.provider_session_json</c> holds. <c>tail</c> is base64 and always under one
     /// <c>FragmentAlignment</c>; <c>skip</c> is the crash-window reconciliation of <see cref="RewindAsync"/>;

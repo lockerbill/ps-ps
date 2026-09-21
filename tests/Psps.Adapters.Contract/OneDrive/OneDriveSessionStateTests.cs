@@ -111,6 +111,8 @@ public sealed class OneDriveSessionStateTests
     [InlineData("\"skip\":0", "\"skip\":99999999", "a skip wider than what Graph holds")]
     [InlineData("\"tail\":\"", "\"tail\":\"not base64!!", "a tail that is not base64")]
     [InlineData("\"url\":\"https://upload.example.test/graph/session-1\"", "\"url\":\"\"", "a state with no upload URL")]
+    [InlineData("\"url\":\"https://upload.example.test/graph/session-1\"", "\"url\":\"http://upload.example.test/graph/session-1\"", "an upload URL downgraded to plaintext")]
+    [InlineData("\"url\":\"https://upload.example.test/graph/session-1\"", "\"url\":\"/graph/session-1\"", "an upload URL that is not absolute")]
     [InlineData("\"total\":5342880", "\"total\":1024", "a total below what the provider already holds")]
     public async Task Resume_refuses_a_tampered_state(string find, string replace, string why)
     {
@@ -133,17 +135,35 @@ public sealed class OneDriveSessionStateTests
     [Fact]
     public async Task Resume_refuses_a_tail_that_reaches_the_alignment()
     {
-        var handler = Script().AcceptFragments(0, Aligned, PartSize);
-        await using var adapter = Adapter(handler);
+        var tampered = await TamperedStateAsync(node => node["tail"] = Convert.ToBase64String(new byte[Alignment]));
 
-        var (state, _) = await WriteOnePartAsync(adapter);
-        var node = JsonNode.Parse(state)!;
-        node["tail"] = Convert.ToBase64String(new byte[Alignment]);
-        var tampered = node.ToJsonString();
+        await RefusesAsync(tampered);
+    }
 
-        var act = async () => await adapter.ResumeUploadAsync(tampered, Ct);
+    /// <summary>The tail is bytes the provider does NOT hold yet, so together with what it does hold it can
+    /// never exceed the total the upload declared. A state that says otherwise would have the completing PUT
+    /// quote a range running off the end of the object.</summary>
+    [Fact]
+    public async Task Resume_refuses_a_tail_that_runs_past_the_declared_total()
+    {
+        var tampered = await TamperedStateAsync(node => node["total"] = Aligned + 1);
 
-        (await act.Should().ThrowAsync<StorageException>()).Which.GetType().Should().Be(typeof(StorageException));
+        await RefusesAsync(tampered);
+    }
+
+    /// <summary>What the provider holds is always a whole number of fragments — Graph accepts nothing off
+    /// the 320 KiB grid — so a committed count that is not a multiple of it describes a session this code
+    /// could never have written, and would put every later fragment at the wrong offset.</summary>
+    [Fact]
+    public async Task Resume_refuses_a_committed_count_off_the_fragment_grid()
+    {
+        var tampered = await TamperedStateAsync(node =>
+        {
+            node["sent"] = Aligned + 1;
+            node["total"] = 20 * 1024 * 1024;
+        });
+
+        await RefusesAsync(tampered);
     }
 
     [Fact]
@@ -173,5 +193,32 @@ public sealed class OneDriveSessionStateTests
         var serialize = session.Serialize;
 
         serialize.Should().Throw<StorageException>();
+    }
+
+    /// <summary>A state a real part write produced, then edited as a document. The tampering theory above
+    /// works by string replacement, which cannot reach a base64 field: <see cref="JsonSerializer"/> escapes
+    /// <c>+</c> and <c>/</c>, so the text in the state is not the text the test would search for.</summary>
+    private static async Task<string> TamperedStateAsync(Action<JsonNode> edit)
+    {
+        ArgumentNullException.ThrowIfNull(edit);
+
+        var handler = Script().AcceptFragments(0, Aligned, PartSize);
+        await using var adapter = Adapter(handler);
+
+        var (state, _) = await WriteOnePartAsync(adapter);
+        var node = JsonNode.Parse(state)!;
+        edit(node);
+
+        return node.ToJsonString();
+    }
+
+    private static async Task RefusesAsync(string state)
+    {
+        await using var adapter = Adapter(Script());
+
+        var act = async () => await adapter.ResumeUploadAsync(state, Ct);
+
+        (await act.Should().ThrowAsync<StorageException>()).Which.GetType()
+            .Should().Be(typeof(StorageException), "corruption is neither a not-found nor an outage");
     }
 }

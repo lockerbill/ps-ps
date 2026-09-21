@@ -85,19 +85,21 @@ internal sealed partial class OneDriveUploadSession
                 $"cannot complete: this upload holds {Text(uploaded)} bytes, not the {Text(_total)} it declared.");
         }
 
-        var body = _item ?? await _pipeline.ExecuteAsync(
-            async token =>
-            {
-                using var request = new HttpRequestMessage(HttpMethod.Put, _url) { Content = FinalContent() };
-                using var message = await Send(request, token).ConfigureAwait(false);
+        var body = _item is { } adopted
+            ? adopted.ToJsonString()
+            : await _pipeline.ExecuteAsync(
+                async token =>
+                {
+                    using var request = new HttpRequestMessage(HttpMethod.Put, _url) { Content = FinalContent() };
+                    using var message = await Send(request, token).ConfigureAwait(false);
 
-                return message.IsSuccessStatusCode
-                    ? await message.Content.ReadAsStringAsync(token).ConfigureAwait(false)
-                    : throw await OneDriveErrors.FromSessionResponseAsync(message, CompleteOperation, token).ConfigureAwait(false);
-            },
-            retry: false,
-            CompleteOperation,
-            ct).ConfigureAwait(false);
+                    return message.IsSuccessStatusCode
+                        ? await message.Content.ReadAsStringAsync(token).ConfigureAwait(false)
+                        : throw await OneDriveErrors.FromSessionResponseAsync(message, CompleteOperation, token).ConfigureAwait(false);
+                },
+                retry: false,
+                CompleteOperation,
+                ct).ConfigureAwait(false);
 
         // From here the object exists on the drive whatever its driveItem says, so the session is spent.
         _finished = true;
@@ -126,7 +128,13 @@ internal sealed partial class OneDriveUploadSession
     /// <summary>Cancels the session with a <c>DELETE</c> of its upload URL. Best effort on purpose: Graph
     /// keeps no partial object for a cancelled session, so an upload URL it will not drop leaks nothing but
     /// itself and expires on its own — failing a caller's teardown over that would be worse than letting it
-    /// lapse.</summary>
+    /// lapse.
+    ///
+    /// <para><b>An adopted session sends nothing at all.</b> A fragment that answered with a driveItem has
+    /// already CREATED the object: the upload URL is spent, and a <c>DELETE</c> against it is at best a
+    /// no-op and at worst something this code cannot promise will leave the finished item alone. The temp
+    /// object that is left behind is <c>upload-cleanup</c>'s to sweep — exactly as it is on the Drive path
+    /// where a hash mismatch rejects an object that is already on the provider (FS §7).</para></summary>
     public async Task AbortAsync(CancellationToken ct)
     {
         if (_finished)
@@ -134,25 +142,28 @@ internal sealed partial class OneDriveUploadSession
             return;
         }
 
-        try
+        if (_item is null)
         {
-            await _pipeline.ExecuteAsync(
-                async token =>
-                {
-                    using var request = new HttpRequestMessage(HttpMethod.Delete, _url);
-                    using var message = await Send(request, token).ConfigureAwait(false);
+            try
+            {
+                await _pipeline.ExecuteAsync(
+                    async token =>
+                    {
+                        using var request = new HttpRequestMessage(HttpMethod.Delete, _url);
+                        using var message = await Send(request, token).ConfigureAwait(false);
 
-                    return message.IsSuccessStatusCode
-                        ? true
-                        : throw await OneDriveErrors.FromSessionResponseAsync(message, AbortOperation, token).ConfigureAwait(false);
-                },
-                retry: true,
-                AbortOperation,
-                ct).ConfigureAwait(false);
-        }
-        catch (StorageException)
-        {
-            // Already gone, refused, or unreachable — see the summary: there is nothing left to clean up.
+                        return message.IsSuccessStatusCode
+                            ? true
+                            : throw await OneDriveErrors.FromSessionResponseAsync(message, AbortOperation, token).ConfigureAwait(false);
+                    },
+                    retry: true,
+                    AbortOperation,
+                    ct).ConfigureAwait(false);
+            }
+            catch (StorageException)
+            {
+                // Already gone, refused, or unreachable — see the summary: there is nothing left to clean up.
+            }
         }
 
         _finished = true;

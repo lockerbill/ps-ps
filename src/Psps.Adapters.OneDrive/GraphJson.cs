@@ -83,9 +83,17 @@ internal static class GraphJson
     /// every fragment, probe, completion and cancel of that upload then goes to. It is the only thing that
     /// identifies the session, which is why it is the first thing the serialised state carries.</summary>
     public static string ReadUploadUrl(string? body, string operation) =>
-        Read(body, operation, root => String(root, "uploadUrl")) is { Length: > 0 } url
+        Read(body, operation, root => String(root, "uploadUrl")) is { } url && IsUploadUrl(url)
             ? url
-            : throw new StorageException(OneDriveErrors.Provider, $"{operation} failed: the provider returned no upload URL.");
+            : throw new StorageException(OneDriveErrors.Provider, $"{operation} failed: the provider returned no usable upload URL.");
+
+    /// <summary>Whether a value can be used as an upload URL: an absolute <c>https</c> URI, and nothing else.
+    /// The URL is a pre-authenticated credential pointing at a host Graph picks, and it lives in a database
+    /// row for as long as the upload does — so a tampered or downgraded one would stream the object in
+    /// plaintext to somewhere of an attacker's choosing. Checked where it is first read and again where a
+    /// session is rehydrated from its state.</summary>
+    internal static bool IsUploadUrl(string? value) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps;
 
     /// <summary>The first byte Graph still wants, out of the <c>nextExpectedRanges</c> an upload session
     /// reports — <c>nextExpectedRanges: ["12345-"]</c>, or with an end when Graph names one. Null when the
