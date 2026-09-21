@@ -30,6 +30,7 @@ public static class FaultyAdapterControl
         settings.FaultInjector = null;
         settings.Latency = TimeSpan.Zero;
         settings.TruncateReadsAt = null;
+        settings.AdditionalCapabilities = AdapterCapabilities.None;
     }
 }
 

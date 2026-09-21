@@ -11,6 +11,13 @@ using Psps.Core.Paths;
 using Psps.Core.Services;
 using Psps.Core.Tests.Fakes;
 
+// A local name for the domain record: the sibling Psps.Core.Upload namespace (ChunkAligner,
+// KeyedAsyncLock) is a member of the enclosing Psps.Core namespace, so an unqualified "Upload"
+// here would resolve to THAT namespace, not this type — enclosing-scope namespace members are
+// checked before using directives. The alias changes nothing about the type itself (still
+// Psps.Core.Domain.Upload everywhere else); it just gives this file a name that does not collide.
+using UploadRow = Psps.Core.Domain.Upload;
+
 namespace Psps.Core.Tests.Services;
 
 /// <summary>The rescan itself (FS §4.4, §11, DS §8.8): what one walk of a provider tree does to the index.
@@ -697,7 +704,7 @@ public sealed class RescanServiceTests
     /// that makes an old <c>.psps-upload-*</c> object somebody's rather than abandoned.</summary>
     private static Task SeedUploadAsync(ServiceTestHarness harness, Partition partition, string tempPath) =>
         ((IUploadRepository)harness.Index).AddAsync(
-            new Upload
+            new UploadRow
             {
                 Id = Id.New(Id.Upload),
                 Kind = "rest",

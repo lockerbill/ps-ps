@@ -15,4 +15,10 @@ public enum AdapterCapabilities
     ProviderDropboxHash = 1 << 8,
     PreservesMtime = 1 << 9,
     CaseSensitive = 1 << 10,
+
+    /// <summary>The provider's resumable/multipart upload must declare its total size up front (OneDrive's
+    /// Graph fragments and every <c>Content-Range</c> they carry). An S3 multipart upload never declares one
+    /// (FS §5.5), so a partition with this flag is filtered out of placement — a skip, not a failure — for
+    /// any upload whose <c>size</c> is unknown (FS §5.4 step 4a).</summary>
+    RequiresUploadLength = 1 << 11,
 }

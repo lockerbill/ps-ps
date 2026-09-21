@@ -24,3 +24,4 @@ Decisions from the design interview of 2026-09-03. Add new ADRs with the next nu
 - [ADR-0020: The server runs both halves of an OAuth flow; the CLI only relays the code](0020-server-mediated-oauth.md)
 - [ADR-0021: The Drive adapter clears the destination name before a move or a copy](0021-gdrive-move-copy-clear-destination.md)
 - [ADR-0022: OneDrive and Dropbox authenticate with PKCE; the verifier is an opaque, server-only `OAuthStart.FlowState`](0022-pkce-for-public-oauth-clients.md)
+- [ADR-0023: A provider that needs a declared upload size is a placement filter, not a prepare failure](0023-declared-upload-size-is-a-placement-filter.md)

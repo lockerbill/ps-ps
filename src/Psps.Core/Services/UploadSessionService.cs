@@ -12,6 +12,13 @@ using Psps.Core.Options;
 using Psps.Core.Paths;
 using Psps.Core.Time;
 
+// A local name for the domain record: the sibling Psps.Core.Upload namespace (ChunkAligner, KeyedAsyncLock)
+// is a member of the enclosing Psps.Core namespace, so an unqualified "Upload" here would resolve to THAT
+// namespace rather than this type, even with a `using Upload = ...;` alias of the same name — enclosing-scope
+// namespace members are checked before using directives. The alias changes nothing about the type itself
+// (still Psps.Core.Domain.Upload everywhere else); it just gives this file a name that does not collide.
+using UploadRow = Psps.Core.Domain.Upload;
+
 namespace Psps.Core.Services;
 
 /// <summary>Resumable REST uploads and (from M5) S3 multipart, both over the same <c>uploads</c> row
@@ -126,7 +133,7 @@ public sealed partial class UploadSessionService(
         await session.DisposeAsync().ConfigureAwait(false);
 
         var now = clock.UtcNow;
-        var row = new Upload
+        var row = new UploadRow
         {
             Id = uploadId,
             Kind = request.Kind,
@@ -427,7 +434,7 @@ public sealed partial class UploadSessionService(
     private static bool IsForwarded(UploadPart part) =>
         string.Equals(part.Status, StatusForwarded, StringComparison.Ordinal);
 
-    private static UploadStatus ToStatus(Upload row) =>
+    private static UploadStatus ToStatus(UploadRow row) =>
         new(
             row.Id,
             row.NextPart,
@@ -451,7 +458,7 @@ public sealed partial class UploadSessionService(
 
     /// <summary>The reservation the row owns, as the entity the committer/preparer need. Only its id is ever
     /// used (release is by id), so it is rebuilt from the row rather than re-read.</summary>
-    private static Reservation? ReservationHandle(Upload row, Partition partition) =>
+    private static Reservation? ReservationHandle(UploadRow row, Partition partition) =>
         row.ReservationId is null
             ? null
             : new Reservation
@@ -464,7 +471,7 @@ public sealed partial class UploadSessionService(
                 CreatedAt = row.CreatedAt,
             };
 
-    private async Task<Upload> LoadAsync(string uploadId, CancellationToken ct)
+    private async Task<UploadRow> LoadAsync(string uploadId, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrEmpty(uploadId);
 
@@ -472,7 +479,7 @@ public sealed partial class UploadSessionService(
             ?? throw new NotFoundException($"Upload '{uploadId}' was not found.");
     }
 
-    private async Task<Partition> LoadPartitionAsync(Upload row, CancellationToken ct) =>
+    private async Task<Partition> LoadPartitionAsync(UploadRow row, CancellationToken ct) =>
         await partitions.GetByIdAsync(row.PartitionId, ct).ConfigureAwait(false)
         ?? throw new NotFoundException($"Partition '{row.PartitionId}' for upload '{row.Id}' no longer exists.");
 
@@ -483,7 +490,7 @@ public sealed partial class UploadSessionService(
     /// refuses the persisted state, or cannot reach the recorded position (the object is gone, or holds fewer
     /// bytes than the row says were forwarded), means this upload can never be finished: it is torn down and
     /// the client is told to start again.</summary>
-    private async Task<IUploadSession> ResumeAsync(Upload row, IStorageAdapter adapter, CancellationToken ct)
+    private async Task<IUploadSession> ResumeAsync(UploadRow row, IStorageAdapter adapter, CancellationToken ct)
     {
         try
         {
@@ -528,7 +535,7 @@ public sealed partial class UploadSessionService(
     /// best effort, and the caller is told the upload expired. The provider session itself is NOT aborted —
     /// it is what the provider just said it no longer has. Returns the error so callers read as
     /// <c>throw await AbandonSessionLostAsync(...)</c>.</summary>
-    private async Task<UploadExpiredException> AbandonSessionLostAsync(Upload row, IStorageAdapter? adapter, StorageSessionLostException cause)
+    private async Task<UploadExpiredException> AbandonSessionLostAsync(UploadRow row, IStorageAdapter? adapter, StorageSessionLostException cause)
     {
         log.LogWarning(cause, "The provider dropped the session for upload {UploadId}", row.Id);
 
@@ -544,7 +551,7 @@ public sealed partial class UploadSessionService(
     /// exception, so callers read as <c>throw await AbandonCorruptedAsync(...)</c> and the compiler still
     /// sees the flow ending.</summary>
     private async Task<UploadCorruptedException> AbandonCorruptedAsync(
-        Upload row,
+        UploadRow row,
         IStorageAdapter? adapter,
         string reason,
         Exception? inner)
@@ -564,10 +571,10 @@ public sealed partial class UploadSessionService(
     /// business (temp object gone, reservation released — releasing twice is a no-op), so this only removes
     /// the row, its part rows and its buffer files. Uses <see cref="CancellationToken.None"/>: a client that
     /// gave up mid-complete is exactly when the zombie row most needs removing.</summary>
-    private Task AbandonAfterFailedCommitAsync(Upload row) =>
+    private Task AbandonAfterFailedCommitAsync(UploadRow row) =>
         DiscardSessionAsync(row, adapter: null, abortProviderSession: false, CancellationToken.None);
 
-    private void EnsureNotExpired(Upload row)
+    private void EnsureNotExpired(UploadRow row)
     {
         if (row.ExpiresAt <= clock.UtcNow)
         {
@@ -579,7 +586,7 @@ public sealed partial class UploadSessionService(
     /// just the temp object), the buffer files and the reservation go, and the row is deleted. Every provider
     /// step is best effort — the index must end up clean even when the provider is unreachable, and the
     /// upload-cleanup sweep collects any object left behind.</summary>
-    private async Task DiscardSessionAsync(Upload row, IStorageAdapter? adapter, bool abortProviderSession, CancellationToken ct)
+    private async Task DiscardSessionAsync(UploadRow row, IStorageAdapter? adapter, bool abortProviderSession, CancellationToken ct)
     {
         if (adapter is not null)
         {

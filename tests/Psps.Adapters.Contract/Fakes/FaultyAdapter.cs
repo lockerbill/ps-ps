@@ -22,6 +22,11 @@ public sealed class FaultyAdapterSettings
     /// <summary>When set, <see cref="FaultyAdapter.OpenReadAsync"/> hands back a stream that ends after this
     /// many bytes: a provider object shorter than the size the index records (DS §10.3 short read).</summary>
     public long? TruncateReadsAt { get; set; }
+
+    /// <summary>OR'd onto the wrapped adapter's own <see cref="AdapterCapabilities"/> — a test partition that
+    /// needs to look like it has a capability the real LocalFs adapter underneath does not (M10.3:
+    /// <see cref="AdapterCapabilities.RequiresUploadLength"/>) without standing up a whole fake provider.</summary>
+    public AdapterCapabilities AdditionalCapabilities { get; set; }
 }
 
 /// <summary>Decorator over any <see cref="IStorageAdapter"/> that can be made to fail, stall or truncate on
@@ -71,7 +76,7 @@ public sealed class FaultyAdapter(IStorageAdapter inner, FaultyAdapterSettings? 
         set => _settings.TruncateReadsAt = value;
     }
 
-    public AdapterCapabilities Capabilities => inner.Capabilities;
+    public AdapterCapabilities Capabilities => inner.Capabilities | _settings.AdditionalCapabilities;
 
     public async Task<HealthResult> CheckHealthAsync(CancellationToken ct)
     {

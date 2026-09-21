@@ -1,6 +1,6 @@
 using System.Collections.Concurrent;
 
-namespace Psps.Adapters.GoogleDrive;
+namespace Psps.Core.Upload;
 
 /// <summary>A mutex per string key, created on demand and dropped when the last waiter leaves (DS §5.2).
 /// <see cref="FolderIdCache"/> uses one keyed by provider path so that sixteen uploads racing into the same
@@ -10,7 +10,7 @@ namespace Psps.Adapters.GoogleDrive;
 ///
 /// <para>Reference counted rather than left to grow: a long-running server resolves a lot of distinct paths,
 /// and a dictionary that only ever gains entries is a slow leak.</para></summary>
-internal sealed class KeyedAsyncLock
+public sealed class KeyedAsyncLock
 {
     private readonly ConcurrentDictionary<string, Entry> _entries = new(StringComparer.Ordinal);
 

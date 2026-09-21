@@ -2,6 +2,13 @@ using Psps.Core.Abstractions.Index;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 
+// A local name for the domain record: the sibling Psps.Core.Upload namespace (ChunkAligner,
+// KeyedAsyncLock) is a member of the enclosing Psps.Core namespace, so an unqualified "Upload"
+// here would resolve to THAT namespace, not this type — enclosing-scope namespace members are
+// checked before using directives. The alias changes nothing about the type itself (still
+// Psps.Core.Domain.Upload everywhere else); it just gives this file a name that does not collide.
+using UploadRow = Psps.Core.Domain.Upload;
+
 namespace Psps.Core.Tests.Fakes;
 
 /// <summary>M3 additions: <see cref="IUploadRepository"/> plus <see cref="IReservationRepository.DeleteUploadOrphansAsync"/>.
@@ -9,10 +16,10 @@ namespace Psps.Core.Tests.Fakes;
 /// row (the real FK is <c>ON DELETE CASCADE</c>), and the S3 upload id unique constraint is enforced.</summary>
 public sealed partial class InMemoryIndex
 {
-    private readonly Dictionary<string, Upload> _uploads = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, UploadRow> _uploads = new(StringComparer.Ordinal);
     private readonly Dictionary<(string UploadId, int PartNumber), UploadPart> _uploadParts = new();
 
-    public IReadOnlyDictionary<string, Upload> Uploads => _uploads;
+    public IReadOnlyDictionary<string, UploadRow> Uploads => _uploads;
 
     // ---------------------------------------------------------------- IReservationRepository (cont'd)
 
@@ -34,10 +41,10 @@ public sealed partial class InMemoryIndex
 
     // ---------------------------------------------------------------- IUploadRepository
 
-    Task<Upload?> IUploadRepository.GetByIdAsync(string id, CancellationToken ct) =>
+    Task<UploadRow?> IUploadRepository.GetByIdAsync(string id, CancellationToken ct) =>
         Task.FromResult(_uploads.GetValueOrDefault(id));
 
-    Task IUploadRepository.AddAsync(Upload upload, CancellationToken ct)
+    Task IUploadRepository.AddAsync(UploadRow upload, CancellationToken ct)
     {
         if (_uploads.ContainsKey(upload.Id))
         {
@@ -49,7 +56,7 @@ public sealed partial class InMemoryIndex
         return Task.CompletedTask;
     }
 
-    Task IUploadRepository.UpdateAsync(Upload upload, CancellationToken ct)
+    Task IUploadRepository.UpdateAsync(UploadRow upload, CancellationToken ct)
     {
         CheckUploadS3IdUnique(upload);
         _uploads[upload.Id] = upload;
@@ -69,19 +76,19 @@ public sealed partial class InMemoryIndex
         return Task.CompletedTask;
     }
 
-    Task<IReadOnlyList<Upload>> IUploadRepository.ListByApiKeyAsync(string apiKeyId, CancellationToken ct) =>
-        Task.FromResult<IReadOnlyList<Upload>>(
+    Task<IReadOnlyList<UploadRow>> IUploadRepository.ListByApiKeyAsync(string apiKeyId, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<UploadRow>>(
             [.. _uploads.Values.Where(u => string.Equals(u.ApiKeyId, apiKeyId, StringComparison.Ordinal))]);
 
-    Task<IReadOnlyList<Upload>> IUploadRepository.ListAllAsync(CancellationToken ct) =>
-        Task.FromResult<IReadOnlyList<Upload>>([.. _uploads.Values]);
+    Task<IReadOnlyList<UploadRow>> IUploadRepository.ListAllAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<UploadRow>>([.. _uploads.Values]);
 
-    Task<IReadOnlyList<Upload>> IUploadRepository.ListByPartitionAsync(string partitionId, CancellationToken ct) =>
-        Task.FromResult<IReadOnlyList<Upload>>(
+    Task<IReadOnlyList<UploadRow>> IUploadRepository.ListByPartitionAsync(string partitionId, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<UploadRow>>(
             [.. _uploads.Values.Where(u => string.Equals(u.PartitionId, partitionId, StringComparison.Ordinal))]);
 
-    Task<IReadOnlyList<Upload>> IUploadRepository.ListExpiredAsync(DateTimeOffset now, CancellationToken ct) =>
-        Task.FromResult<IReadOnlyList<Upload>>([.. _uploads.Values.Where(u => u.ExpiresAt < now)]);
+    Task<IReadOnlyList<UploadRow>> IUploadRepository.ListExpiredAsync(DateTimeOffset now, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<UploadRow>>([.. _uploads.Values.Where(u => u.ExpiresAt < now)]);
 
     Task<IReadOnlyList<UploadPart>> IUploadRepository.GetPartsAsync(string uploadId, CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<UploadPart>>(
@@ -100,10 +107,10 @@ public sealed partial class InMemoryIndex
             .Where(p => string.Equals(p.Status, "buffered", StringComparison.Ordinal))
             .Sum(p => p.Size));
 
-    Task<Upload?> IUploadRepository.GetByS3UploadIdAsync(string s3UploadId, CancellationToken ct) =>
+    Task<UploadRow?> IUploadRepository.GetByS3UploadIdAsync(string s3UploadId, CancellationToken ct) =>
         Task.FromResult(_uploads.Values.FirstOrDefault(u => string.Equals(u.S3UploadId, s3UploadId, StringComparison.Ordinal)));
 
-    private void CheckUploadS3IdUnique(Upload upload)
+    private void CheckUploadS3IdUnique(UploadRow upload)
     {
         if (upload.S3UploadId is null)
         {

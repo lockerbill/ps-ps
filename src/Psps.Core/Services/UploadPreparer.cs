@@ -5,6 +5,7 @@ using Psps.Core.Adapters;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Ids;
+using Psps.Core.Paths;
 using Psps.Core.Time;
 
 namespace Psps.Core.Services;
@@ -32,6 +33,10 @@ public sealed class UploadPreparer(
     IClock clock,
     ILogger<UploadPreparer> log)
 {
+    /// <summary>FS §5.4 step 4a's rejection wording, verbatim: a candidate whose adapter set
+    /// <see cref="AdapterCapabilities.RequiresUploadLength"/> while the upload's size is unknown.</summary>
+    public const string LengthRequiredReason = "provider requires a declared upload size";
+
     public async Task<Prepared> PrepareAsync(PrepareRequest request, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -62,6 +67,13 @@ public sealed class UploadPreparer(
             try
             {
                 return await PrepareOneAsync(candidate, reservation, request, ct).ConfigureAwait(false);
+            }
+            catch (LengthRequiredException)
+            {
+                // Not a StorageException at all — the provider was never asked anything, so there is nothing
+                // to record on the partition beyond the placement rejection itself (FS §5.4 step 4a).
+                await ReleaseBestEffortAsync(reservation).ConfigureAwait(false);
+                rejected.Add(PlacementService.Rejection(candidate.Name, LengthRequiredReason));
             }
             catch (StorageException ex) when (ex is StorageQuotaExceededException or StorageUnavailableException or StorageRateLimitedException)
             {
@@ -159,13 +171,25 @@ public sealed class UploadPreparer(
         }
     }
 
-    /// <summary>The prepare step for one candidate (DS §6.1 step 4): build its adapter, create the destination
-    /// folder, pick the temp name the bytes will be written to, then run the caller's pre-flight (providers
-    /// with a real one — Drive/OneDrive/resumable sessions — open it here, so a quota rejection can still
-    /// fall back to the next candidate).</summary>
+    /// <summary>The prepare step for one candidate (DS §6.1 step 4): build its adapter, run the two
+    /// capability-driven guards (declared-size, case-insensitive sibling), create the destination folder, pick
+    /// the temp name the bytes will be written to, then run the caller's pre-flight (providers with a real one
+    /// — Drive/OneDrive/resumable sessions — open it here, so a quota rejection can still fall back to the
+    /// next candidate).</summary>
     private async Task<Prepared> PrepareOneAsync(Partition candidate, Reservation? reservation, PrepareRequest request, CancellationToken ct)
     {
         var adapter = await adapters.GetAsync(candidate, ct).ConfigureAwait(false);
+
+        if (request.Size is null && adapter.Capabilities.HasFlag(AdapterCapabilities.RequiresUploadLength))
+        {
+            throw new LengthRequiredException();
+        }
+
+        if (!adapter.Capabilities.HasFlag(AdapterCapabilities.CaseSensitive))
+        {
+            await GuardAgainstCaseOnlySiblingAsync(adapter, candidate, request.Path, ct).ConfigureAwait(false);
+        }
+
         var parentProviderPath = request.Path.Parent.ToProviderPath();
         await adapter.EnsureFolderAsync(parentProviderPath, ct).ConfigureAwait(false);
 
@@ -180,4 +204,31 @@ public sealed class UploadPreparer(
         var preflightResult = await request.Preflight(prepared, ct).ConfigureAwait(false);
         return prepared with { PreflightResult = preflightResult };
     }
+
+    /// <summary>DS §7.5: a provider that does not report <see cref="AdapterCapabilities.CaseSensitive"/> treats
+    /// two names differing only by case as one object, even though ps-ps' own tree keeps them apart. Stats the
+    /// exact destination path — which such a provider matches regardless of case (DS §5: its
+    /// <see cref="ObjectInfo.Path"/> then carries the provider's OWN spelling, not the one asked for) — and
+    /// throws when what comes back is spelled differently. An exact-case match is an ordinary overwrite, not a
+    /// conflict, and is let through. Runs before the parent folder is even created, so a rejected upload
+    /// leaves no trace at the provider; a <see cref="StorageException"/> raised by the stat itself is not
+    /// caught here and takes the normal prepare-failure path (fallback, or an immediate failure) instead of
+    /// becoming a conflict.</summary>
+    private static async Task GuardAgainstCaseOnlySiblingAsync(IStorageAdapter adapter, Partition candidate, VirtualPath path, CancellationToken ct)
+    {
+        var existing = await adapter.StatAsync(path.ToProviderPath(), ct).ConfigureAwait(false);
+        if (existing is not null && !string.Equals(existing.Path.Name, path.Name, StringComparison.Ordinal))
+        {
+            throw new ConflictException(
+                $"'{path}' differs from the existing '{existing.Path.Name}' on partition '{candidate.Name}' only by case, and that partition's provider is case-insensitive.");
+        }
+    }
+
+    /// <summary>Signals from <see cref="PrepareOneAsync"/> that this candidate's adapter needs the upload's
+    /// total length declared up front and <see cref="PrepareRequest.Size"/> does not have one (FS §5.4 step
+    /// 4a). Never a <see cref="StorageException"/> — the provider was never asked anything — so it is caught
+    /// by name in <see cref="PrepareAsync"/>'s loop rather than falling into the quota/availability handling,
+    /// and turned into an ordinary rejection: the candidate is skipped exactly like one the free-space filter
+    /// already removed.</summary>
+    private sealed class LengthRequiredException : Exception;
 }

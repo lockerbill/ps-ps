@@ -220,11 +220,18 @@ public interface IUploadSession : IAsyncDisposable
     ProviderDropboxHash = 1 << 8,
     PreservesMtime      = 1 << 9,   // can store modified time natively
     CaseSensitive       = 1 << 10,
+    RequiresUploadLength = 1 << 11, // resumable upload must declare its total size up front (OneDrive)
 }
 
 // ProviderHashKind names which algorithm ProviderHash is (md5|sha256|quickxor|dropbox|composite-etag),
 // null when the provider returned no hash. The adapter sets it; Core copies it verbatim to
 // blobs.provider_hash_kind and never infers it from the other fields (ADR-0016).
+//
+// Path carries the PROVIDER'S OWN spelling of the object's name, not necessarily the one StatAsync/ListAsync
+// was asked for: on an adapter that does not set CaseSensitive, a lookup by a name differing only in case
+// still matches (that is what "case-insensitive" means to the provider), and Path is what tells the caller
+// which spelling is actually stored. This is what lets UploadPreparer's case-only-sibling guard (§7.5) tell an
+// exact-case overwrite from a colliding sibling using nothing but StatAsync.
 public sealed record ObjectInfo(ProviderPath Path, ProviderRef Ref, bool IsFolder, long Size, DateTimeOffset? Modified,
                                 string? Md5, string? Sha256, string? ProviderHash, string? ETag,
                                 string? ProviderHashKind = null);
@@ -246,6 +253,8 @@ public sealed record ProviderRef(string Json);                                  
 | Quota | `GetQuotaAsync` (user may still set `capacityBytes` to cap it lower) | `capacityBytes` in the adapter config is required at partition add (`400` otherwise); Core copies it to `partitions.capacity_override_bytes` on add/patch and it wins over provider-reported values |
 | Metadata scrub | compare provider hash of matching kind | compare size only → `unverifiable` unless full scrub |
 | mtime | set on put | stored in index only |
+| Declared upload length | `UploadPreparer` skips the candidate (a rejection, not a failure) when the upload's size is unknown (FS §5.4 step 4a) | placement proceeds as usual, size known or not |
+| Name collision by case | `UploadPreparer` rejects a create whose name differs from an existing sibling only by case, via `StatAsync` before the put (409, §7.5) | no such check — two names differing only by case are two different objects |
 
 ### 5.2 Folder handling
 
@@ -399,11 +408,11 @@ Config: `{ "clientId"?, "clientSecret"? (fall back to server-wide), "refreshToke
 
 ### 7.4 OneDrive (Microsoft Graph)
 
-Config: `{ "clientId"?, "refreshToken", "driveId"?: "…", "accountEmail" }`. Scopes `Files.ReadWrite.All offline_access`. Root `/ps-ps` under drive root. Capabilities: `ServerSideMove | ServerSideCopy(async) | ReportsQuota | RangeRead | ProviderQuickXor | PreservesMtime (fileSystemInfo.lastModifiedDateTime)`. Upload: ≤ 4 MiB simple `PUT /content`; else `createUploadSession` with fragments in multiples of 320 KiB (same tail-buffer trick as Drive) — session URL is the serialised state. Quota: `GET /me/drive` → `quota.total/used`. Copy is asynchronous in Graph (monitor URL) — poll until complete. Graph throttling: honour `Retry-After`. *(agent's choice)*: `Microsoft.Graph` SDK or hand-written `HttpClient` calls; the latter is smaller and fully sufficient for ~10 endpoints.
+Config: `{ "clientId"?, "refreshToken", "driveId"?: "…", "accountEmail" }`. Scopes `Files.ReadWrite.All offline_access`. Root `/ps-ps` under drive root. Capabilities: `ServerSideMove | ServerSideCopy(async) | ReportsQuota | RangeRead | ProviderQuickXor | PreservesMtime (fileSystemInfo.lastModifiedDateTime) | RequiresUploadLength`. Upload: ≤ 4 MiB simple `PUT /content`; else `createUploadSession` with fragments in multiples of 320 KiB (same tail-buffer trick as Drive) — session URL is the serialised state. Every fragment's `Content-Range` MUST carry the total length, which Graph requires up front (`createUploadSession`'s body), so `RequiresUploadLength` is set: an upload whose size is unknown (an S3 multipart upload in particular, FS §5.5) is filtered out of placement before it ever reaches this adapter (FS §5.4 step 4a) rather than failing here. Quota: `GET /me/drive` → `quota.total/used`. Copy is asynchronous in Graph (monitor URL) — poll until complete. Graph throttling: honour `Retry-After`. OneDrive is case-insensitive like Dropbox (§7.5): `CaseSensitive` not set, and the same `UploadPreparer` guard applies. *(agent's choice)*: `Microsoft.Graph` SDK or hand-written `HttpClient` calls; the latter is smaller and fully sufficient for ~10 endpoints.
 
 ### 7.5 Dropbox
 
-Config: `{ "appKey"?, "refreshToken", "accountEmail" }`. Root `/ps-ps`. Capabilities: `ServerSideMove | ServerSideCopy | ReportsQuota | RangeRead | ProviderDropboxHash | PreservesMtime (client_modified)`. Upload: ≤ 150 MiB `files/upload`; else `files/upload_session/start|append_v2|finish` (chunks ≤ 150 MiB, must be sequential, offset in state). Quota: `users/get_space_usage`. Dropbox is case-insensitive: `CaseSensitive` not set; Core rejects creating a name that differs only by case from an existing sibling **on that partition's provider** (checked via `StatAsync` before put) and reports `409`.
+Config: `{ "appKey"?, "refreshToken", "accountEmail" }`. Root `/ps-ps`. Capabilities: `ServerSideMove | ServerSideCopy | ReportsQuota | RangeRead | ProviderDropboxHash | PreservesMtime (client_modified)`. Upload: ≤ 150 MiB `files/upload`; else `files/upload_session/start|append_v2|finish` (chunks ≤ 150 MiB, must be sequential, offset in state). Quota: `users/get_space_usage`. Dropbox is case-insensitive: `CaseSensitive` not set; Core rejects creating a name that differs only by case from an existing sibling **on that partition's provider** (checked via `StatAsync` before put) and reports `409` (ADR-0023).
 
 ### 7.6 Provider hash algorithms for scrub
 

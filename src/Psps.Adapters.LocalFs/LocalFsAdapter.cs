@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using Psps.Core.Abstractions.Storage;
@@ -16,6 +17,7 @@ internal sealed class LocalFsAdapter : IStorageAdapter
     private readonly string _root;
     private readonly string _rootPrefix;
     private readonly long? _capacityBytes;
+    private readonly bool _caseSensitive;
     private readonly long _usedBytesCacheTicks;
     private readonly Lock _usedBytesGate = new();
     private bool _usedBytesCacheValid;
@@ -27,6 +29,7 @@ internal sealed class LocalFsAdapter : IStorageAdapter
         _root = root;
         _rootPrefix = PathContainment.RootPrefix(root);
         _capacityBytes = capacityBytes;
+        _caseSensitive = caseSensitive;
         _usedBytesCacheTicks = Math.Max(0, usedBytesCacheSeconds) * 1000L;
 
         Capabilities = AdapterCapabilities.ServerSideMove
@@ -72,17 +75,51 @@ internal sealed class LocalFsAdapter : IStorageAdapter
             if (File.Exists(osPath))
             {
                 var info = new FileInfo(osPath);
+                var resolved = ResolveStoredSpelling(path, osPath);
                 // No hash: stat does not read the file, so there is no provider hash and no kind to name.
-                return new ObjectInfo(path, LocalFsProviderRef.ToRef(path), false, info.Length, info.LastWriteTimeUtc, null, null, null, null);
+                return new ObjectInfo(resolved, LocalFsProviderRef.ToRef(resolved), false, info.Length, info.LastWriteTimeUtc, null, null, null, null);
             }
 
             if (Directory.Exists(osPath))
             {
-                return new ObjectInfo(path, LocalFsProviderRef.ToRef(path), true, 0, null, null, null, null, null);
+                var resolved = ResolveStoredSpelling(path, osPath);
+                return new ObjectInfo(resolved, LocalFsProviderRef.ToRef(resolved), true, 0, null, null, null, null, null);
             }
 
             return null;
         }));
+    }
+
+    /// <summary>DS §5: on a case-insensitive host filesystem, <c>File.Exists</c>/<c>Directory.Exists</c> match
+    /// regardless of case, but <paramref name="path"/> is only the spelling the CALLER asked for — the object
+    /// itself may be stored under different case. Reports the spelling the filesystem actually holds, which is
+    /// what <c>UploadPreparer</c>'s case-only-sibling guard (DS §7.5) compares against. A no-op — and no extra
+    /// I/O — on a case-sensitive filesystem, where the two can never differ.</summary>
+    private ProviderPath ResolveStoredSpelling(ProviderPath requested, string osPath)
+    {
+        if (_caseSensitive)
+        {
+            return requested;
+        }
+
+        var parent = Path.GetDirectoryName(osPath);
+        var requestedName = Path.GetFileName(osPath);
+        if (parent is null)
+        {
+            return requested;
+        }
+
+        // A plain enumeration plus an explicit comparison, not Directory.GetFileSystemEntries(parent,
+        // requestedName): a name is free to contain '*' or '?' (PathRules.ValidateName allows them), which
+        // that overload treats as glob wildcards rather than literal characters.
+        var match = LocalFsErrors
+            .Wrap(() => Directory.EnumerateFileSystemEntries(parent))
+            .Select(Path.GetFileName)
+            .FirstOrDefault(name => string.Equals(name, requestedName, StringComparison.OrdinalIgnoreCase));
+
+        return match is null || string.Equals(match, requestedName, StringComparison.Ordinal)
+            ? requested
+            : requested.Parent.Combine(match);
     }
 
     public async IAsyncEnumerable<ObjectInfo> ListAsync(ProviderPath prefix, bool recursive, [EnumeratorCancellation] CancellationToken ct)

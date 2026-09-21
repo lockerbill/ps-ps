@@ -1,4 +1,4 @@
-namespace Psps.Adapters.GoogleDrive;
+namespace Psps.Core.Upload;
 
 /// <summary>Re-cuts one part of a resumable upload onto Drive's 256 KiB grid (DS §6.2, §7.3). Drive accepts
 /// a resumable chunk only when its size is a multiple of <c>ChunkAlignment</c> — except the last one, which
@@ -15,7 +15,7 @@ namespace Psps.Adapters.GoogleDrive;
 /// <see cref="Buffered"/> never grows past the two tails however large the object is. That is what keeps the
 /// resumable path inside the no-buffering rule (DS §6.2) — and why the sizes are computed from the DECLARED
 /// content length up front rather than by reading ahead to see what is there.</para></summary>
-internal sealed class ChunkAligner
+public sealed class ChunkAligner
 {
     private const int ScratchSize = 64 * 1024;
 
@@ -177,7 +177,7 @@ internal sealed class ChunkAligner
 
     /// <summary>One aligned chunk: the length to declare in <c>Content-Length</c>/<c>Content-Range</c>, and
     /// the body to send.</summary>
-    internal sealed record Chunk(long Length, Stream Body);
+    public sealed record Chunk(long Length, Stream Body);
 
     /// <summary>The body of one chunk: a forward-only window of exactly <c>length</c> bytes onto the
     /// aligner's logical stream. Not seekable and with no <see cref="Length"/>, like every other request body

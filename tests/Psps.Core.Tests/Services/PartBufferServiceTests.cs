@@ -3,6 +3,13 @@ using Psps.Core.Abstractions.Index;
 using Psps.Core.Domain;
 using Psps.Core.Ids;
 using Psps.Core.Services;
+
+// A local name for the domain record: the sibling Psps.Core.Upload namespace (ChunkAligner,
+// KeyedAsyncLock) is a member of the enclosing Psps.Core namespace, so an unqualified "Upload"
+// here would resolve to THAT namespace, not this type — enclosing-scope namespace members are
+// checked before using directives. The alias changes nothing about the type itself (still
+// Psps.Core.Domain.Upload everywhere else); it just gives this file a name that does not collide.
+using UploadRow = Psps.Core.Domain.Upload;
 using Psps.Core.Tests.Fakes;
 
 namespace Psps.Core.Tests.Services;
@@ -132,7 +139,7 @@ public sealed class PartBufferServiceTests : IDisposable
 
     private Task SeedUploadAsync(string uploadId) =>
         ((IUploadRepository)_index).AddAsync(
-            new Upload
+            new UploadRow
             {
                 Id = uploadId,
                 Kind = "rest",

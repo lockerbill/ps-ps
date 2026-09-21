@@ -312,6 +312,32 @@ public abstract class StorageAdapterContractTests
         await act.Should().NotThrowAsync();
     }
 
+    /// <summary>DS §5: on an adapter that does NOT report <see cref="AdapterCapabilities.CaseSensitive"/>,
+    /// <c>StatAsync</c> of a path spelled differently in case from what was written still finds the object —
+    /// that is what "case-insensitive" means to the provider — and reports it back under the STORED spelling,
+    /// not the one asked for. This is the fact <c>UploadPreparer</c>'s case-only-sibling guard (DS §7.5) relies
+    /// on to work at all: without it, the guard could never tell a same-named overwrite from a colliding
+    /// sibling. Skipped for an adapter that sets the flag, where the two spellings are simply two different
+    /// objects (or one of them doesn't exist).</summary>
+    [Fact]
+    public async Task StatAsync_of_a_differently_cased_path_reports_the_stored_spelling_when_case_insensitive()
+    {
+        await using var adapter = await CreateAdapterAsync();
+        if (adapter.Capabilities.HasFlag(AdapterCapabilities.CaseSensitive))
+        {
+            Assert.Skip("this adapter is case-sensitive: differently-cased paths never collide, so there is no stored spelling to reconcile");
+        }
+
+        var path = UniquePath("Casing").Combine("Report.TXT");
+        await PutTextAsync(adapter, path, "case me");
+
+        var requested = path.Parent.Combine("report.txt");
+        var stat = await adapter.StatAsync(requested, CancellationToken.None);
+
+        stat.Should().NotBeNull("a case-insensitive provider matches the object regardless of the case asked for");
+        stat!.Path.Name.Should().Be("Report.TXT", "DS §5: the provider's own spelling, not the one requested");
+    }
+
     [Fact]
     public async Task Capabilities_include_RangeRead()
     {
