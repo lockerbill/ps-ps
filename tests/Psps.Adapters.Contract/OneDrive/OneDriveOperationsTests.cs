@@ -1,0 +1,1025 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using FluentAssertions;
+using Psps.Adapters.Contract.Http;
+using Psps.Adapters.OneDrive;
+using Psps.Core.Abstractions.Storage;
+using Psps.Core.Hashing;
+using Psps.Core.Paths;
+
+namespace Psps.Adapters.Contract.OneDrive;
+
+/// <summary>Every non-resumable contract method against a scripted Microsoft Graph (DS §7.4). What is
+/// asserted is the WIRE: the URL, the query, the headers and the body that went out, because that is the
+/// only part of an adapter a live account can disagree with.</summary>
+public sealed class OneDriveOperationsTests
+{
+    private const string ItemId = "01ABCDEF!123";
+
+    // ---- CreateAsync: the drive probe ---------------------------------------
+
+    /// <summary>A capability is a promise about every object on the partition, and which hash Graph fills
+    /// depends on the DRIVE: business and document-library drives report <c>quickXorHash</c>, personal ones
+    /// <c>sha256Hash</c>. So the factory resolves the drive once, before the adapter exists.</summary>
+    [Theory]
+    [InlineData("business", AdapterCapabilities.ProviderQuickXor)]
+    [InlineData("documentLibrary", AdapterCapabilities.ProviderQuickXor)]
+    [InlineData("personal", AdapterCapabilities.ProviderSha256)]
+    public async Task CreateAsync_probes_the_drive_and_takes_its_hash_kind_from_the_drive_type(string driveType, AdapterCapabilities expected)
+    {
+        var handler = new ScriptedHandler().WithToken().WithDrive(driveType);
+
+        await using var adapter = await OneDriveTestClient.Factory(handler)
+            .CreateAsync(OneDriveTestClient.Partition(), CancellationToken.None);
+
+        adapter.Capabilities.Should().HaveFlag(expected);
+        adapter.Capabilities.Should().NotHaveFlag(
+            expected == AdapterCapabilities.ProviderQuickXor ? AdapterCapabilities.ProviderSha256 : AdapterCapabilities.ProviderQuickXor);
+
+        var probes = handler.RequestsMatching(request => request.Path.EndsWith("/me/drive", StringComparison.Ordinal));
+        probes.Should().ContainSingle();
+        probes[0].QueryValue("$select").Should().Be("id,driveType,quota,owner");
+    }
+
+    /// <summary>The rest of the capability set is exactly what DS §7.4 says, and nothing inferred. No
+    /// <c>CaseSensitive</c> — OneDrive matches names case-insensitively, so Core applies the sibling guard
+    /// (DS §7.5) — and no <c>UnorderedParts</c>.</summary>
+    [Fact]
+    public async Task The_capability_set_is_the_one_the_spec_names()
+    {
+        var handler = new ScriptedHandler().WithToken().WithDrive("business");
+
+        await using var adapter = await OneDriveTestClient.Factory(handler)
+            .CreateAsync(OneDriveTestClient.Partition(), CancellationToken.None);
+
+        adapter.Capabilities.Should().Be(
+            AdapterCapabilities.ServerSideMove
+            | AdapterCapabilities.ServerSideCopy
+            | AdapterCapabilities.ReportsQuota
+            | AdapterCapabilities.RangeRead
+            | AdapterCapabilities.PreservesMtime
+            | AdapterCapabilities.RequiresUploadLength
+            | AdapterCapabilities.ProviderQuickXor);
+    }
+
+    /// <summary>A config that already names both the drive and its type has told the factory everything the
+    /// probe would have learnt, so the probe is skipped: one fewer Graph call per adapter build, on every
+    /// rebuild of every partition.</summary>
+    [Fact]
+    public async Task CreateAsync_skips_the_probe_when_the_config_names_the_drive_and_its_type()
+    {
+        var handler = new ScriptedHandler().WithToken();
+
+        await using var adapter = await OneDriveTestClient.Factory(handler)
+            .CreateAsync(OneDriveTestClient.Partition("b!some-drive", "personal"), CancellationToken.None);
+
+        adapter.Capabilities.Should().HaveFlag(AdapterCapabilities.ProviderSha256);
+        handler.GraphRequests().Should().BeEmpty("nothing was left to ask");
+    }
+
+    [Fact]
+    public async Task CreateAsync_still_probes_when_only_the_drive_id_is_known()
+    {
+        var handler = new ScriptedHandler().WithToken().WithDrive("business");
+
+        await using var adapter = await OneDriveTestClient.Factory(handler)
+            .CreateAsync(OneDriveTestClient.Partition("b!some-drive"), CancellationToken.None);
+
+        adapter.Capabilities.Should().HaveFlag(AdapterCapabilities.ProviderQuickXor);
+        OneDriveTestClient.Decoded(handler.GraphRequests().Should().ContainSingle().Which.Uri)
+            .Should().EndWith("/drives/b!some-drive");
+    }
+
+    /// <summary>A drive that cannot be read fails the BUILD, not the first operation: a partition whose
+    /// credentials are refused must never reach placement pretending to know which hash it speaks.</summary>
+    [Fact]
+    public async Task CreateAsync_fails_when_the_probe_is_refused()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(OneDriveTestClient.IsDrive, _ => OneDriveTestClient.GraphError(HttpStatusCode.Unauthorized, "unauthenticated"));
+
+        var act = async () => await OneDriveTestClient.Factory(handler)
+            .CreateAsync(OneDriveTestClient.Partition(), CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageAuthException>();
+    }
+
+    // ---- StatAsync ----------------------------------------------------------
+
+    [Fact]
+    public async Task StatAsync_maps_every_field_it_asked_for()
+    {
+        var modified = new DateTimeOffset(2026, 3, 4, 5, 6, 7, TimeSpan.Zero);
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/a/b.txt"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(
+                ItemId, "b.txt", size: 4096, lastModified: modified.AddDays(-1), fileSystemModified: modified,
+                quickXor: "QUICKXOR==", eTag: "\"{GUID},3\"")));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var info = await adapter.StatAsync(ProviderPath.Parse("a/b.txt"), CancellationToken.None);
+
+        info.Should().NotBeNull();
+        info!.Path.Value.Should().Be("a/b.txt");
+        info.Ref.Should().Be(OneDriveRefs.ToRef(ItemId));
+        info.IsFolder.Should().BeFalse();
+        info.Size.Should().Be(4096);
+        info.Modified.Should().Be(modified, "fileSystemInfo.lastModifiedDateTime is the time ps-ps set");
+        info.ProviderHash.Should().Be("QUICKXOR==");
+        info.ProviderHashKind.Should().Be(ProviderHashKinds.QuickXor);
+        info.ETag.Should().Be("\"{GUID},3\"");
+        info.Md5.Should().BeNull("Graph reports no MD5");
+
+        var stat = handler.GraphRequests().Single(r => r.Method == HttpMethod.Get);
+        OneDriveTestClient.Decoded(stat.Uri).Should().Be("/v1.0/me/drive/root:/ps-ps/a/b.txt");
+        stat.QueryValue("$select").Should().Be("id,name,size,lastModifiedDateTime,fileSystemInfo,file,folder,eTag");
+    }
+
+    /// <summary>DS §5: an adapter without <c>CaseSensitive</c> reports the PROVIDER's spelling of the name,
+    /// not the caller's — that is the only thing <c>UploadPreparer</c>'s case-only-sibling guard has to
+    /// compare against.</summary>
+    [Fact]
+    public async Task StatAsync_reports_the_providers_own_spelling()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/a/README.TXT"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, "ReadMe.txt", size: 1)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var info = await adapter.StatAsync(ProviderPath.Parse("a/README.TXT"), CancellationToken.None);
+
+        info!.Path.Value.Should().Be("a/ReadMe.txt");
+    }
+
+    /// <summary>ADR-0015: a provider spelling becomes a <see cref="ProviderPath"/> only in NFC. macOS
+    /// clients hand Graph decomposed names, and an ordinal comparison against a composed one would call two
+    /// spellings of the same name different.</summary>
+    [Fact]
+    public async Task StatAsync_normalises_the_providers_spelling_to_nfc()
+    {
+        const string Decomposed = "cafe\u0301.txt";   // "cafe" + combining acute
+        const string Composed = "caf\u00e9.txt";
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraphContaining(HttpMethod.Get, "/root:/ps-ps/"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, Decomposed, size: 1)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var info = await adapter.StatAsync(ProviderPath.Parse(Composed), CancellationToken.None);
+
+        info!.Path.Value.Should().Be(Composed);
+    }
+
+    [Fact]
+    public async Task StatAsync_of_a_folder_reports_it_as_one()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/a"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson("fldr", "a", folder: true)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var info = await adapter.StatAsync(ProviderPath.Parse("a"), CancellationToken.None);
+
+        info!.IsFolder.Should().BeTrue();
+        info.Size.Should().Be(0);
+        info.ProviderHash.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task StatAsync_of_a_missing_object_is_null_rather_than_a_failure()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/gone.txt"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.NotFound, "itemNotFound"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        (await adapter.StatAsync(ProviderPath.Parse("gone.txt"), CancellationToken.None)).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task StatAsync_of_a_personal_drive_reports_the_sha256_as_the_provider_hash()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/a.bin"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, "a.bin", size: 2, sha1: "AAAA", sha256: "BBBB")));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler, driveType: "personal");
+
+        var info = await adapter.StatAsync(ProviderPath.Parse("a.bin"), CancellationToken.None);
+
+        info!.ProviderHash.Should().Be("BBBB");
+        info.ProviderHashKind.Should().Be(ProviderHashKinds.Sha256);
+        info.Sha256.Should().Be("BBBB");
+    }
+
+    // ---- PutAsync -----------------------------------------------------------
+
+    [Fact]
+    public async Task PutAsync_sends_one_simple_put_whose_body_is_the_content()
+    {
+        var payload = RandomNumberGenerator.GetBytes(1 << 20);
+        var quickXor = QuickXorOf(payload);
+        var source = new EofRecordingStream(payload);
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Put, "/root:/ps-ps/a/big.bin:/content"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, "big.bin", size: payload.Length, quickXor: quickXor, eTag: "\"e1\"")));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var result = await adapter.PutAsync(
+            ProviderPath.Parse("a/big.bin"), source, payload.Length, new PutOptions(ContentType: "application/x-thing"), CancellationToken.None);
+
+        result.Ref.Should().Be(OneDriveRefs.ToRef(ItemId));
+        result.Size.Should().Be(payload.Length);
+        result.ProviderHash.Should().Be(quickXor);
+        result.ProviderHashKind.Should().Be(ProviderHashKinds.QuickXor);
+        result.ETag.Should().Be("\"e1\"");
+        source.ReadToEof.Should().BeTrue("Core's hashing stream finalises the blob hash on the zero-length read");
+
+        var put = handler.GraphRequests().Should().ContainSingle().Which;
+        put.Method.Should().Be(HttpMethod.Put);
+        OneDriveTestClient.Decoded(put.Uri).Should().Be("/v1.0/me/drive/root:/ps-ps/a/big.bin:/content");
+        put.QueryValue("@microsoft.graph.conflictBehavior").Should().Be("replace");
+        put.ContentType.Should().StartWith("application/x-thing");
+        put.Body.Should().Equal(payload, "the media body is byte-for-byte the caller's content");
+    }
+
+    /// <summary>A personal drive speaks SHA-256, and the in-flight hash has to be of THAT kind for the
+    /// cross-check to mean anything (ADR-0016).</summary>
+    [Fact]
+    public async Task PutAsync_on_a_personal_drive_checks_the_sha256()
+    {
+        var payload = Encoding.UTF8.GetBytes("personal drives report sha256Hash");
+        var sha256 = Convert.ToHexString(SHA256.HashData(payload));
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Put, "/root:/ps-ps/p.bin:/content"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, "p.bin", size: payload.Length, sha256: sha256)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler, driveType: "personal");
+
+        var result = await adapter.PutAsync(
+            ProviderPath.Parse("p.bin"), new MemoryStream(payload), payload.Length, new PutOptions(), CancellationToken.None);
+
+        result.ProviderHash.Should().Be(sha256);
+        result.ProviderHashKind.Should().Be(ProviderHashKinds.Sha256);
+        result.Sha256.Should().Be(sha256);
+    }
+
+    /// <summary>A hash that does not match what went up means the stored object is not the blob ps-ps
+    /// thinks it is, and recording it would poison every later scrub.</summary>
+    [Fact]
+    public async Task PutAsync_refuses_a_hash_that_disagrees_with_the_content()
+    {
+        var payload = Encoding.UTF8.GetBytes("some content");
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Put, "/root:/ps-ps/x.bin:/content"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, "x.bin", size: payload.Length, quickXor: "bm90IHRoZSByaWdodCBoYXNo")));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.PutAsync(
+            ProviderPath.Parse("x.bin"), new MemoryStream(payload), payload.Length, new PutOptions(), CancellationToken.None);
+
+        (await act.Should().ThrowAsync<StorageException>()).Which.Message.Should().Contain("does not match");
+    }
+
+    /// <summary>A drive that reported no hash at all is not a failure: the object is there, and ADR-0016
+    /// says set the kind only when there is a value to go with it.</summary>
+    [Fact]
+    public async Task PutAsync_without_a_reported_hash_reports_no_kind_either()
+    {
+        var payload = Encoding.UTF8.GetBytes("still a good object");
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Put, "/root:/ps-ps/y.bin:/content"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, "y.bin", size: payload.Length)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var result = await adapter.PutAsync(
+            ProviderPath.Parse("y.bin"), new MemoryStream(payload), payload.Length, new PutOptions(), CancellationToken.None);
+
+        result.ProviderHash.Should().BeNull();
+        result.ProviderHashKind.Should().BeNull();
+    }
+
+    /// <summary>Graph's simple upload carries no metadata, so the one thing OneDrive owns and ps-ps promises
+    /// — <c>PreservesMtime</c> — is set by a following PATCH. Only when the caller named an mtime.</summary>
+    [Fact]
+    public async Task PutAsync_stamps_the_mtime_the_caller_named()
+    {
+        var payload = Encoding.UTF8.GetBytes("timed");
+        var mtime = new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Put, "/root:/ps-ps/t.bin:/content"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, "t.bin", size: payload.Length)));
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Patch, $"/items/{ItemId}"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, "t.bin", size: payload.Length, fileSystemModified: mtime, eTag: "\"e2\"")));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var result = await adapter.PutAsync(
+            ProviderPath.Parse("t.bin"), new MemoryStream(payload), payload.Length, new PutOptions(Mtime: mtime), CancellationToken.None);
+
+        result.ETag.Should().Be("\"e2\"", "the PATCH's own answer is the object's current state");
+
+        var patch = handler.GraphRequests().Single(r => r.Method == HttpMethod.Patch);
+        OneDriveTestClient.Json(patch.Body).GetProperty("fileSystemInfo").GetProperty("lastModifiedDateTime")
+            .GetString().Should().Be(OneDriveTestClient.Rfc3339(mtime));
+    }
+
+    [Fact]
+    public async Task PutAsync_without_an_mtime_sends_no_patch()
+    {
+        var payload = Encoding.UTF8.GetBytes("untimed");
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Put, "/root:/ps-ps/u.bin:/content"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, "u.bin", size: payload.Length)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        await adapter.PutAsync(ProviderPath.Parse("u.bin"), new MemoryStream(payload), payload.Length, new PutOptions(), CancellationToken.None);
+
+        handler.GraphRequests().Should().ContainSingle();
+    }
+
+    /// <summary>A content-stream fault is the CALLER's error — an upstream client that hung up — not a
+    /// provider failure, so it travels back unchanged rather than dressed as a
+    /// <see cref="StorageException"/>.</summary>
+    [Fact]
+    public async Task PutAsync_propagates_a_faulted_content_stream_unchanged()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Put, "/root:/ps-ps/f.bin:/content"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, "f.bin", size: 10)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.PutAsync(
+            ProviderPath.Parse("f.bin"), new ThrowingStream(), 10, new PutOptions(), CancellationToken.None);
+
+        await act.Should().ThrowAsync<ThrowingStreamException>();
+    }
+
+    /// <summary>Above the simple-upload limit Graph wants an upload session, which Task 5 brings. Until
+    /// then the refusal is explicit rather than a truncated 4 MiB object.</summary>
+    [Fact]
+    public async Task PutAsync_above_the_simple_limit_is_not_supported_yet()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.PutAsync(
+            ProviderPath.Parse("huge.bin"), new MemoryStream(), (4L << 20) + 1, new PutOptions(), CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageNotSupportedException>();
+        handler.GraphRequests().Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task The_resumable_surface_is_not_supported_yet()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var begin = async () => await adapter.BeginUploadAsync(ProviderPath.Parse("a.bin"), 1024, new PutOptions(), CancellationToken.None);
+        var resume = async () => await adapter.ResumeUploadAsync("{}", CancellationToken.None);
+
+        await begin.Should().ThrowAsync<StorageNotSupportedException>();
+        await resume.Should().ThrowAsync<StorageNotSupportedException>();
+    }
+
+    // ---- OpenReadAsync ------------------------------------------------------
+
+    /// <summary>Graph answers <c>GET …/content</c> with a <c>302</c> to a pre-authenticated URL that REFUSES
+    /// an <c>Authorization</c> header, so the redirect is followed by hand: same <c>Range</c>, no bearer
+    /// token.</summary>
+    [Fact]
+    public async Task OpenReadAsync_follows_the_redirect_with_the_range_and_without_the_token()
+    {
+        const string Download = "https://my.sharepoint.example/download/abc?token=pre-authenticated";
+        var payload = Encoding.UTF8.GetBytes("0123456789");
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Get, $"/items/{ItemId}/content"), _ => OneDriveTestClient.Redirect(Download));
+        handler.On(
+            request => request.RequestUri?.ToString() == Download,
+            _ => Scripted.Bytes(payload, HttpStatusCode.PartialContent));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        await using (var stream = await adapter.OpenReadAsync(OneDriveRefs.ToRef(ItemId), new ByteRange(10, 19), CancellationToken.None))
+        {
+            using var buffer = new MemoryStream();
+            await stream.CopyToAsync(buffer, CancellationToken.None);
+            buffer.ToArray().Should().Equal(payload);
+        }
+
+        var content = handler.Requests.Single(r => r.Path.EndsWith("/content", StringComparison.Ordinal));
+        content.Header("Range").Should().Be("bytes=10-19");
+        content.Header("Authorization").Should().StartWith("Bearer ");
+
+        var followed = handler.Requests.Single(r => r.Uri.ToString() == Download);
+        followed.Header("Range").Should().Be("bytes=10-19", "the redirect must carry the range the caller asked for");
+        followed.Header("Authorization").Should().BeNull("a pre-authenticated URL refuses a bearer token");
+    }
+
+    /// <summary>Both responses hold a connection, and a caller doing the obvious
+    /// <c>await using</c> must release both or the handler's pool stalls after a few reads.</summary>
+    [Fact]
+    public async Task OpenReadAsync_releases_both_responses_when_the_stream_is_disposed()
+    {
+        const string Download = "https://my.sharepoint.example/download/def";
+        var redirect = OneDriveTestClient.Redirect(Download);
+        var final = Scripted.Bytes(Encoding.UTF8.GetBytes("payload"));
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Get, $"/items/{ItemId}/content"), _ => redirect);
+        handler.On(request => request.RequestUri?.ToString() == Download, _ => final);
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var stream = await adapter.OpenReadAsync(OneDriveRefs.ToRef(ItemId), null, CancellationToken.None);
+        await stream.DisposeAsync();
+
+        var disposed = () => redirect.Content.ReadAsStringAsync(CancellationToken.None);
+        var disposedFinal = () => final.Content.ReadAsStringAsync(CancellationToken.None);
+        await disposed.Should().ThrowAsync<ObjectDisposedException>();
+        await disposedFinal.Should().ThrowAsync<ObjectDisposedException>();
+    }
+
+    [Fact]
+    public async Task OpenReadAsync_without_a_redirect_reads_the_body_directly()
+    {
+        var payload = Encoding.UTF8.GetBytes("straight through");
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Get, $"/items/{ItemId}/content"), _ => Scripted.Bytes(payload));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        await using var stream = await adapter.OpenReadAsync(OneDriveRefs.ToRef(ItemId), null, CancellationToken.None);
+        using var buffer = new MemoryStream();
+        await stream.CopyToAsync(buffer, CancellationToken.None);
+
+        buffer.ToArray().Should().Equal(payload);
+    }
+
+    [Fact]
+    public async Task OpenReadAsync_of_a_missing_object_is_a_not_found()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, $"/items/{ItemId}/content"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.NotFound, "itemNotFound"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.OpenReadAsync(OneDriveRefs.ToRef(ItemId), null, CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageNotFoundException>();
+    }
+
+    // ---- MoveAsync ----------------------------------------------------------
+
+    [Fact]
+    public async Task MoveAsync_patches_the_parent_and_the_name()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Patch, $"/items/{ItemId}"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson("moved-id", "to.txt", size: 7)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var result = await adapter.MoveAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/to.txt"), CancellationToken.None);
+
+        result.Ref.Should().Be(OneDriveRefs.ToRef("moved-id"));
+        result.ProviderHash.Should().BeNull("a move preserves the object, so the caller keeps the hash it had");
+        result.ProviderHashKind.Should().BeNull();
+
+        var patch = handler.GraphRequests().Should().ContainSingle().Which;
+        var body = OneDriveTestClient.Json(patch.Body);
+        body.GetProperty("name").GetString().Should().Be("to.txt");
+        body.GetProperty("parentReference").GetProperty("path").GetString().Should().Be("/drive/root:/ps-ps/dest");
+        body.GetProperty("@microsoft.graph.conflictBehavior").GetString().Should().Be("replace");
+    }
+
+    /// <summary>ADR-0021 authorises clearing the destination NAME. A file carrying it is what the caller
+    /// asked to replace, so it goes and the PATCH is tried once more.</summary>
+    [Fact]
+    public async Task MoveAsync_clears_a_file_occupying_the_destination_and_retries_once()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Patch, $"/items/{ItemId}"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Conflict, "nameAlreadyExists"));
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/to.txt"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson("occupant", "to.txt", size: 3)));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Delete, "/items/occupant"), _ => Scripted.Empty(HttpStatusCode.NoContent));
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Patch, $"/items/{ItemId}"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, "to.txt", size: 7)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var result = await adapter.MoveAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/to.txt"), CancellationToken.None);
+
+        result.Ref.Should().Be(OneDriveRefs.ToRef(ItemId));
+        handler.RequestsMatching(OneDriveTestClient.WasGraph(HttpMethod.Patch, $"/items/{ItemId}")).Should().HaveCount(2);
+        handler.RequestsMatching(OneDriveTestClient.WasGraph(HttpMethod.Delete, "/items/occupant")).Should().ContainSingle();
+    }
+
+    /// <summary>A FOLDER carrying the destination name is never cleared: deleting it would take its whole
+    /// subtree, which is far beyond the name collision ADR-0021 authorises. The move is refused and nothing
+    /// is deleted at all — and the refusal names neither the path nor a token, because it travels out to the
+    /// API surface.</summary>
+    [Fact]
+    public async Task MoveAsync_refuses_a_folder_occupying_the_destination_and_deletes_nothing()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Patch, $"/items/{ItemId}"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Conflict, "nameAlreadyExists"));
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/to.txt"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson("occupant", "to.txt", folder: true)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.MoveAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/to.txt"), CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageException>()).Which;
+        thrown.Message.Should().Contain("folder");
+        thrown.Message.Should().NotContain("dest/to.txt");
+        thrown.Message.Should().NotContain(OneDriveTestClient.AccessToken);
+        handler.RequestsMatching(request => request.Method == HttpMethod.Delete).Should().BeEmpty();
+        handler.RequestsMatching(OneDriveTestClient.WasGraph(HttpMethod.Patch, $"/items/{ItemId}")).Should()
+            .ContainSingle("the second PATCH is never attempted");
+    }
+
+    [Fact]
+    public async Task MoveAsync_onto_a_name_nothing_holds_surfaces_the_conflict()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Patch, $"/items/{ItemId}"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Conflict, "nameAlreadyExists"));
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/to.txt"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.NotFound, "itemNotFound"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.MoveAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/to.txt"), CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageConflictException>();
+    }
+
+    // ---- CopyAsync ----------------------------------------------------------
+
+    /// <summary>Graph's copy is asynchronous: <c>202</c> and a monitor URL, polled until it says
+    /// <c>completed</c> and names the new item.</summary>
+    [Fact]
+    public async Task CopyAsync_polls_the_monitor_until_it_completes()
+    {
+        const string Monitor = "https://monitor.example/copy/1";
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/copy.txt"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.NotFound, "itemNotFound"));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Post, $"/items/{ItemId}/copy"), _ => OneDriveTestClient.CopyAccepted(Monitor));
+        handler.On(request => request.RequestUri?.ToString() == Monitor, _ => Scripted.Json("{\"status\":\"inProgress\",\"percentageComplete\":40}"));
+        handler.On(request => request.RequestUri?.ToString() == Monitor, _ => Scripted.Json("{\"status\":\"completed\",\"resourceId\":\"new-id\"}"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var result = await adapter.CopyAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/copy.txt"), CancellationToken.None);
+
+        result.Ref.Should().Be(OneDriveRefs.ToRef("new-id"));
+        result.ProviderHash.Should().BeNull();
+
+        var post = handler.GraphRequests().Single(r => r.Method == HttpMethod.Post);
+        var body = OneDriveTestClient.Json(post.Body);
+        body.GetProperty("name").GetString().Should().Be("copy.txt");
+        body.GetProperty("parentReference").GetProperty("path").GetString().Should().Be("/drive/root:/ps-ps/dest");
+
+        var polls = handler.RequestsMatching(r => r.Uri.ToString() == Monitor);
+        polls.Should().HaveCount(2);
+        polls.Should().AllSatisfy(poll => poll.Header("Authorization").Should().BeNull("the monitor URL is pre-authenticated"));
+    }
+
+    [Fact]
+    public async Task CopyAsync_throws_when_the_monitor_reports_a_failure()
+    {
+        const string Monitor = "https://monitor.example/copy/2";
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/copy.txt"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.NotFound, "itemNotFound"));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Post, $"/items/{ItemId}/copy"), _ => OneDriveTestClient.CopyAccepted(Monitor));
+        handler.Always(request => request.RequestUri?.ToString() == Monitor, _ => Scripted.Json("{\"status\":\"failed\",\"errorCode\":\"nameAlreadyExists\"}"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.CopyAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/copy.txt"), CancellationToken.None);
+
+        (await act.Should().ThrowAsync<StorageException>()).Which.Message.Should().Contain("copy object");
+    }
+
+    /// <summary>A copy that never finishes is an outage, not a success: the caller has to be told rather
+    /// than handed a ref to an item that may not exist.</summary>
+    [Fact]
+    public async Task CopyAsync_gives_up_when_the_poll_budget_runs_out()
+    {
+        const string Monitor = "https://monitor.example/copy/3";
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/copy.txt"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.NotFound, "itemNotFound"));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Post, $"/items/{ItemId}/copy"), _ => OneDriveTestClient.CopyAccepted(Monitor));
+        handler.Always(request => request.RequestUri?.ToString() == Monitor, _ => Scripted.Json("{\"status\":\"inProgress\"}"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.CopyAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/copy.txt"), CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageUnavailableException>();
+        handler.Requests.Count(r => r.Uri.ToString() == Monitor).Should().Be(OneDriveTestClient.FastLimits.CopyPollAttempts);
+    }
+
+    [Fact]
+    public async Task CopyAsync_clears_a_file_occupying_the_destination_before_it_copies()
+    {
+        const string Monitor = "https://monitor.example/copy/4";
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/copy.txt"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson("occupant", "copy.txt", size: 3)));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Delete, "/items/occupant"), _ => Scripted.Empty(HttpStatusCode.NoContent));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Post, $"/items/{ItemId}/copy"), _ => OneDriveTestClient.CopyAccepted(Monitor));
+        handler.Always(request => request.RequestUri?.ToString() == Monitor, _ => Scripted.Json("{\"status\":\"completed\",\"resourceId\":\"new-id\"}"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var result = await adapter.CopyAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/copy.txt"), CancellationToken.None);
+
+        result.Ref.Should().Be(OneDriveRefs.ToRef("new-id"));
+        handler.RequestsMatching(OneDriveTestClient.WasGraph(HttpMethod.Delete, "/items/occupant")).Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task CopyAsync_refuses_a_folder_at_the_destination_and_deletes_nothing()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/copy.txt"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson("occupant", "copy.txt", folder: true)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.CopyAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/copy.txt"), CancellationToken.None);
+
+        (await act.Should().ThrowAsync<StorageException>()).Which.Message.Should().Contain("folder");
+        handler.RequestsMatching(request => request.Method == HttpMethod.Delete).Should().BeEmpty();
+        handler.GraphRequests().Where(request => request.Method == HttpMethod.Post).Should()
+            .BeEmpty("nothing is copied onto a folder");
+    }
+
+    // ---- DeleteAsync --------------------------------------------------------
+
+    [Fact]
+    public async Task DeleteAsync_removes_the_item()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Delete, $"/items/{ItemId}"), _ => Scripted.Empty(HttpStatusCode.NoContent));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        await adapter.DeleteAsync(OneDriveRefs.ToRef(ItemId), CancellationToken.None);
+
+        handler.GraphRequests().Should().ContainSingle().Which.Method.Should().Be(HttpMethod.Delete);
+    }
+
+    [Fact]
+    public async Task DeleteAsync_of_something_already_gone_is_a_success()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Delete, $"/items/{ItemId}"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.NotFound, "itemNotFound"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        await adapter.DeleteAsync(OneDriveRefs.ToRef(ItemId), CancellationToken.None);
+    }
+
+    // ---- folders ------------------------------------------------------------
+
+    [Fact]
+    public async Task EnsureFolderAsync_creates_every_missing_level()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraphContaining(HttpMethod.Post, "/children"),
+            request => Scripted.Json(OneDriveTestClient.ItemJson("fldr", NameOf(request), folder: true)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        await adapter.EnsureFolderAsync(ProviderPath.Parse("a/b"), CancellationToken.None);
+
+        var creates = handler.GraphRequests().Select(r => OneDriveTestClient.Decoded(r.Uri)).ToList();
+        creates.Should().Equal(
+            "/v1.0/me/drive/root/children",
+            "/v1.0/me/drive/root:/ps-ps:/children",
+            "/v1.0/me/drive/root:/ps-ps/a:/children");
+
+        var first = OneDriveTestClient.Json(handler.GraphRequests()[0].Body);
+        first.GetProperty("name").GetString().Should().Be("ps-ps");
+        first.GetProperty("folder").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Object);
+        first.GetProperty("@microsoft.graph.conflictBehavior").GetString().Should().Be("fail");
+    }
+
+    /// <summary>Graph itself serialises the race, so a folder somebody else created between the check and
+    /// the create is a SUCCESS, not a conflict — that is what <c>mkdir -p</c> means.</summary>
+    [Fact]
+    public async Task EnsureFolderAsync_treats_an_existing_name_as_success()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraphContaining(HttpMethod.Post, "/children"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Conflict, "nameAlreadyExists"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        await adapter.EnsureFolderAsync(ProviderPath.Parse("a/b"), CancellationToken.None);
+    }
+
+    /// <summary>Sixteen uploads racing into the same new folder must not each issue a create per level: the
+    /// adapter remembers what it has made and serialises the first arrival per path.</summary>
+    [Fact]
+    public async Task Sixteen_concurrent_ensures_create_each_level_once()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraphContaining(HttpMethod.Post, "/children"),
+            request => Scripted.Json(OneDriveTestClient.ItemJson("fldr", NameOf(request), folder: true)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        await Task.WhenAll(Enumerable.Range(0, 16)
+            .Select(_ => adapter.EnsureFolderAsync(ProviderPath.Parse("a/b"), CancellationToken.None)));
+
+        handler.GraphRequests().Should().HaveCount(3, "one create per level, however many callers raced");
+    }
+
+    /// <summary>A partition root may itself be nested — Graph addresses by path, so <c>team/ps-ps</c> costs
+    /// nothing extra — and <c>team</c> then has to be created before <c>ps-ps</c> can be.</summary>
+    [Fact]
+    public async Task EnsureFolderAsync_creates_every_level_of_a_nested_partition_root()
+    {
+        var handler = new ScriptedHandler().WithToken().WithDrive("business");
+        handler.Always(
+            OneDriveTestClient.IsGraphContaining(HttpMethod.Post, "/children"),
+            request => Scripted.Json(OneDriveTestClient.ItemJson("fldr", NameOf(request), folder: true)));
+
+        await using var adapter = await OneDriveTestClient.Factory(handler)
+            .CreateAsync(OneDriveTestClient.Partition(root: "team/ps-ps"), CancellationToken.None);
+
+        await adapter.EnsureFolderAsync(ProviderPath.Parse("a"), CancellationToken.None);
+
+        handler.GraphRequests().Where(r => r.Method == HttpMethod.Post)
+            .Select(r => OneDriveTestClient.Decoded(r.Uri)).Should().Equal(
+                "/v1.0/me/drive/root/children",
+                "/v1.0/me/drive/root:/team:/children",
+                "/v1.0/me/drive/root:/team/ps-ps:/children");
+    }
+
+    /// <summary>The folder memo only ever saves requests, so it has to forget a folder the adapter itself
+    /// removed — remembering one that is no longer there would cost an upload, not a request.</summary>
+    [Fact]
+    public async Task A_folder_the_adapter_deleted_is_created_again_next_time()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraphContaining(HttpMethod.Post, "/children"),
+            request => Scripted.Json(OneDriveTestClient.ItemJson("fldr", NameOf(request), folder: true)));
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/a:/children"),
+            _ => Scripted.Json(OneDriveTestClient.ChildrenJson([])));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Delete, "/root:/ps-ps/a"), _ => Scripted.Empty(HttpStatusCode.NoContent));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        await adapter.EnsureFolderAsync(ProviderPath.Parse("a/b"), CancellationToken.None);
+        await adapter.DeleteFolderIfEmptyAsync(ProviderPath.Parse("a"), CancellationToken.None);
+        await adapter.EnsureFolderAsync(ProviderPath.Parse("a/b"), CancellationToken.None);
+
+        handler.RequestsMatching(OneDriveTestClient.WasGraphContaining(HttpMethod.Post, "/root:/ps-ps:/children"))
+            .Should().HaveCount(2, "the deleted level is created again");
+        handler.RequestsMatching(OneDriveTestClient.WasGraphContaining(HttpMethod.Post, "/root:/ps-ps/a:/children"))
+            .Should().HaveCount(2, "and so is everything that was under it");
+    }
+
+    /// <summary>A driveItem with no usable name would fail <c>ProviderPath.Combine</c> with an
+    /// <see cref="ArgumentException"/>, which is not a failure an adapter may let out (DS §5.4).</summary>
+    [Fact]
+    public async Task A_nameless_item_is_a_storage_failure_rather_than_an_argument_exception()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/odd.bin"),
+            _ => Scripted.Json("{\"id\":\"x\",\"name\":\"\",\"size\":1}"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.StatAsync(ProviderPath.Parse("odd.bin"), CancellationToken.None);
+
+        (await act.Should().ThrowAsync<StorageException>()).Which.Message.Should().Contain("no name");
+    }
+
+    [Fact]
+    public async Task DeleteFolderIfEmptyAsync_deletes_only_an_empty_folder()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/a:/children"),
+            _ => Scripted.Json(OneDriveTestClient.ChildrenJson([])));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Delete, "/root:/ps-ps/a"), _ => Scripted.Empty(HttpStatusCode.NoContent));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        await adapter.DeleteFolderIfEmptyAsync(ProviderPath.Parse("a"), CancellationToken.None);
+
+        handler.GraphRequests()[0].QueryValue("$top").Should().Be("1");
+        handler.RequestsMatching(OneDriveTestClient.WasGraph(HttpMethod.Delete, "/root:/ps-ps/a")).Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task DeleteFolderIfEmptyAsync_leaves_an_occupied_folder_alone()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/a:/children"),
+            _ => Scripted.Json(OneDriveTestClient.ChildrenJson([OneDriveTestClient.ItemJson("c", "child.txt", size: 1)])));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        await adapter.DeleteFolderIfEmptyAsync(ProviderPath.Parse("a"), CancellationToken.None);
+
+        handler.RequestsMatching(request => request.Method == HttpMethod.Delete).Should().BeEmpty();
+    }
+
+    /// <summary>Best effort, per the contract (DS §5.2): an empty-folder cleanup never fails a caller's
+    /// operation, whatever the provider says.</summary>
+    [Fact]
+    public async Task DeleteFolderIfEmptyAsync_never_throws()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/a:/children"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.ServiceUnavailable, "serviceNotAvailable"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        await adapter.DeleteFolderIfEmptyAsync(ProviderPath.Parse("a"), CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task DeleteFolderIfEmptyAsync_leaves_the_partition_root_alone()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        await adapter.DeleteFolderIfEmptyAsync(ProviderPath.Root, CancellationToken.None);
+
+        handler.GraphRequests().Should().BeEmpty("the partition root outlives the objects in it");
+    }
+
+    // ---- quota and health ---------------------------------------------------
+
+    [Fact]
+    public async Task GetQuotaAsync_reads_the_drives_quota()
+    {
+        var handler = new ScriptedHandler().WithToken().WithDrive(total: 5_000, used: 1_250);
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        (await adapter.GetQuotaAsync(CancellationToken.None)).Should().Be(new QuotaInfo(5_000, 1_250));
+    }
+
+    [Fact]
+    public async Task GetQuotaAsync_of_an_unlimited_drive_reports_unknown()
+    {
+        var handler = new ScriptedHandler().WithToken().WithDrive(total: null, used: null);
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        (await adapter.GetQuotaAsync(CancellationToken.None)).Should().Be(new QuotaInfo(null, null));
+    }
+
+    /// <summary>A health check is a cadence-driven sample, not a request a user is waiting on: against a
+    /// dead account a retry ladder's backoff would dominate the check while telling us nothing the next
+    /// sample would not (DS §7.3's rule, which §7.4 follows).</summary>
+    [Fact]
+    public async Task CheckHealthAsync_runs_without_retry()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(OneDriveTestClient.IsDrive, _ => OneDriveTestClient.GraphError(HttpStatusCode.ServiceUnavailable, "serviceNotAvailable"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler, resilience: OneDriveResilienceOptions.Default with { MaxAttempts = 6, BaseDelay = TimeSpan.Zero, MaxDelay = TimeSpan.Zero });
+
+        var health = await adapter.CheckHealthAsync(CancellationToken.None);
+
+        health.Ok.Should().BeFalse();
+        health.Error.Should().NotBeNullOrEmpty();
+        handler.GraphRequests().Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task GetQuotaAsync_runs_without_retry_too()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(OneDriveTestClient.IsDrive, _ => OneDriveTestClient.GraphError(HttpStatusCode.ServiceUnavailable, "serviceNotAvailable"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler, resilience: OneDriveResilienceOptions.Default with { BaseDelay = TimeSpan.Zero, MaxDelay = TimeSpan.Zero });
+
+        var act = async () => await adapter.GetQuotaAsync(CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageUnavailableException>();
+        handler.GraphRequests().Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task CheckHealthAsync_reports_the_quota_it_read()
+    {
+        var handler = new ScriptedHandler().WithToken().WithDrive(total: 9, used: 3);
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var health = await adapter.CheckHealthAsync(CancellationToken.None);
+
+        health.Ok.Should().BeTrue();
+        health.Quota.Should().Be(new QuotaInfo(9, 3));
+    }
+
+    /// <summary>A revoked grant is the one failure no later sample can fix, so it is THROWN rather than
+    /// flattened into a report: <c>HealthService</c> records a thrown auth failure as
+    /// <c>authFailure: true</c> and flips the partition to <c>unreachable</c> on the first failed sweep
+    /// (FS §4.3).</summary>
+    [Fact]
+    public async Task CheckHealthAsync_lets_an_auth_failure_propagate()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(OneDriveTestClient.IsDrive, _ => OneDriveTestClient.GraphError(HttpStatusCode.Unauthorized, "unauthenticated"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.CheckHealthAsync(CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageAuthException>();
+    }
+
+    private static string NameOf(HttpRequestMessage request)
+    {
+        var body = request.Content?.ReadAsStringAsync(CancellationToken.None).GetAwaiter().GetResult() ?? "{}";
+        return System.Text.Json.JsonDocument.Parse(body).RootElement.GetProperty("name").GetString() ?? "";
+    }
+
+    private static string QuickXorOf(byte[] payload)
+    {
+        var hash = new QuickXorHash();
+        hash.Append(payload);
+        return hash.FinishBase64();
+    }
+}

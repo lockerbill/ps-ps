@@ -179,19 +179,3 @@ public sealed class GoogleDriveListingTests
             && request.QueryValue("q") is { } query
             && query.EndsWith("in parents and trashed = false", StringComparison.Ordinal));
 }
-
-internal static class AsyncEnumerableExtensions
-{
-    public static async Task<List<T>> ToListAsync<T>(this IAsyncEnumerable<T> source)
-    {
-        ArgumentNullException.ThrowIfNull(source);
-
-        var items = new List<T>();
-        await foreach (var item in source.ConfigureAwait(false))
-        {
-            items.Add(item);
-        }
-
-        return items;
-    }
-}

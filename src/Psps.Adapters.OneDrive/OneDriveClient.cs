@@ -1,0 +1,183 @@
+using System.Net;
+using System.Net.Http.Headers;
+using Psps.Core.Auth;
+using Psps.Core.Time;
+
+namespace Psps.Adapters.OneDrive;
+
+/// <summary>One OneDrive account's authenticated Graph client (DS §7.4): an <see cref="HttpClient"/> and a
+/// <see cref="RefreshTokenSource"/>, and the URL builders for Graph's two ways of naming an item.
+///
+/// <para>No <c>Microsoft.Graph</c> SDK. The adapter speaks about a dozen endpoints, its upload bodies are
+/// forward-only streams whose retry policy it must own itself (DS §5.3), and the generated client would add
+/// a second retry loop against a quota the pipeline is already rationing — the same reason the Drive
+/// adapter switches the Google library's retries off and the S3 adapter switches the AWS SDK's off.</para>
+///
+/// <para><b>Graph names an item two ways.</b> By id (<see cref="ItemById"/>, <c>/items/{id}</c>) — which is
+/// what a <see cref="Psps.Core.Abstractions.Storage.ProviderRef"/> holds, because an id survives a move —
+/// and by path (<see cref="ItemByPath"/>, <c>/root:/a/b.txt</c>), which is how an object is first addressed
+/// before anything knows its id. A sub-resource of a path-addressed item needs the closing colon
+/// (<c>/root:/a/b.txt:/content</c>), which <see cref="PathResource"/> gets right so no caller has
+/// to.</para>
+///
+/// <para><b>The 401 replay.</b> Graph can refuse a token this process still considers valid — a revoked
+/// session, a rotated key, a clock skew. <see cref="SendAsync"/> answers that once: it invalidates the
+/// cached access token and replays the request with a fresh one. Only for a request WITHOUT a body; a
+/// request carrying the caller's forward-only stream has already spent it, and a replay would send a
+/// truncated body.</para></summary>
+internal sealed class OneDriveClient : IDisposable
+{
+    /// <summary>The Graph v1.0 service root. Absolute, because the same <see cref="HttpClient"/> also talks
+    /// to the Entra token endpoint, to a pre-authenticated download host and to an upload session URL — none
+    /// of which live under it.</summary>
+    public const string BaseUri = "https://graph.microsoft.com/v1.0";
+
+    private readonly OneDriveConfig _config;
+    private readonly HttpClient _http;
+    private readonly RefreshTokenSource _tokens;
+    private bool _disposed;
+
+    public OneDriveClient(OneDriveConfig config, HttpClient http, IClock clock)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(clock);
+
+        _config = config;
+        _http = http;
+        _tokens = new RefreshTokenSource(
+            http,
+            config.TokenEndpoint,
+            config.ClientId,
+            config.ClientSecret,
+            config.RefreshToken,
+            // Entra's v2 endpoint wants the scopes named on a refresh as well as on the original grant.
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["scope"] = Scopes },
+            OneDriveErrors.Map,
+            clock);
+    }
+
+    /// <summary>What the OAuth flow asks for and what a refresh re-states. <c>Files.ReadWrite.All</c> rather
+    /// than <c>Files.ReadWrite</c>: a rescan has to see content the user put in the folder by other means
+    /// (FS §8.2), and on a business drive the narrower scope cannot.</summary>
+    public const string Scopes = "Files.ReadWrite.All offline_access User.Read";
+
+    /// <summary>The drive every call is rooted at: the signed-in user's own unless the partition named a
+    /// specific one, which is how a SharePoint document library is addressed.</summary>
+    public string DriveRoot => _config.DriveId is { Length: > 0 } driveId
+        ? $"/drives/{EscapeId(driveId)}"
+        : "/me/drive";
+
+    /// <summary>The raw client, for the two requests that must NOT carry a bearer token: the
+    /// pre-authenticated download URL a <c>302</c> points at, and an asynchronous copy's monitor URL. Both
+    /// refuse an <c>Authorization</c> header outright.</summary>
+    public HttpClient Raw => _http;
+
+    /// <summary>The drive document itself.</summary>
+    public string DriveUri(string query) => $"{BaseUri}{DriveRoot}{query}";
+
+    /// <summary>Graph's id addressing: <c>/me/drive/items/{id}</c>.</summary>
+    public string ItemById(string itemId)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(itemId);
+        return $"{BaseUri}{DriveRoot}/items/{EscapeId(itemId)}";
+    }
+
+    /// <summary>Graph's path addressing: <c>/me/drive/root:/a/b.txt</c>, or the drive root itself when
+    /// <paramref name="path"/> is empty — Graph spells THAT <c>/root</c>, with no colon.</summary>
+    public string ItemByPath(string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        return path.Length == 0 ? $"{BaseUri}{DriveRoot}/root" : $"{BaseUri}{DriveRoot}/root:/{Escape(path)}";
+    }
+
+    /// <summary>A sub-resource of a path-addressed item — <c>/root:/a/b.txt:/content</c>. The closing colon
+    /// is what tells Graph the path has ended and a resource name follows; without it the resource name is
+    /// read as another path segment.</summary>
+    public string PathResource(string path, string resource, string query = "")
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        ArgumentException.ThrowIfNullOrEmpty(resource);
+
+        return path.Length == 0
+            ? $"{BaseUri}{DriveRoot}/root/{resource}{query}"
+            : $"{BaseUri}{DriveRoot}/root:/{Escape(path)}:/{resource}{query}";
+    }
+
+    /// <summary>The <c>parentReference</c> that names a folder by path in a move or a copy body. Graph's
+    /// reference paths are rooted at the drive (<c>/drive/root:/…</c>), not at the request URL, and the
+    /// drive id goes beside them in its own field.</summary>
+    public string ParentReferencePath(string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        return path.Length == 0 ? "/drive/root:" : $"/drive/root:/{Escape(path)}";
+    }
+
+    public string? DriveId => _config.DriveId;
+
+    /// <summary>Sends an authenticated Graph request. <paramref name="build"/> is a factory rather than a
+    /// message because a <see cref="HttpRequestMessage"/> cannot be sent twice and this may send two: a
+    /// <c>401</c> on a <paramref name="replayable"/> request invalidates the cached access token and tries
+    /// once more with a fresh one.
+    ///
+    /// <para>The caller owns the returned response and must dispose it.</para></summary>
+    public async Task<HttpResponseMessage> SendAsync(
+        Func<HttpRequestMessage> build,
+        bool replayable,
+        HttpCompletionOption completion,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(build);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        var response = await SendOnceAsync(build, completion, ct).ConfigureAwait(false);
+        if (response.StatusCode != HttpStatusCode.Unauthorized || !replayable)
+        {
+            return response;
+        }
+
+        // The token this process held is not the token Graph wants. Mint a new one and try exactly once
+        // more: a second 401 is a real credential problem, and a loop would spend the refresh token on it.
+        response.Dispose();
+        _tokens.Invalidate();
+        return await SendOnceAsync(build, completion, ct).ConfigureAwait(false);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _tokens.Dispose();
+        _http.Dispose();
+    }
+
+    /// <summary>Percent-escapes every segment of a provider path. Graph path addressing is part of the URL,
+    /// so a name carrying <c>?</c>, <c>#</c>, <c>%</c> or a space would otherwise change which item — or
+    /// which resource — the request names.</summary>
+    private static string Escape(string path) =>
+        string.Join('/', path.Split('/').Select(Uri.EscapeDataString));
+
+    /// <summary>Escapes a Graph id for a URL path segment, leaving <c>!</c> alone. Drive ids
+    /// (<c>b!AbC…</c>) and item ids (<c>01ABC…!123</c>) both carry one, Graph's own documentation and SDKs
+    /// put it in the path unescaped, and <c>!</c> is a sub-delimiter whose percent-encoded form a scheme is
+    /// NOT obliged to treat as equivalent (RFC 3986 §2.2). Everything else is escaped, so an id that ever
+    /// carried a <c>/</c> or a <c>?</c> could not rewrite the URL.</summary>
+    private static string EscapeId(string id) =>
+        Uri.EscapeDataString(id).Replace("%21", "!", StringComparison.Ordinal);
+
+    private async Task<HttpResponseMessage> SendOnceAsync(
+        Func<HttpRequestMessage> build,
+        HttpCompletionOption completion,
+        CancellationToken ct)
+    {
+        var token = await _tokens.GetAccessTokenAsync(ct).ConfigureAwait(false);
+
+        using var request = build();
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return await _http.SendAsync(request, completion, ct).ConfigureAwait(false);
+    }
+}

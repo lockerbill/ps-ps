@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Psps.Adapters.GoogleDrive;
 using Psps.Adapters.LocalFs;
+using Psps.Adapters.OneDrive;
 using Psps.Adapters.S3;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Security;
@@ -226,6 +227,17 @@ public static class PspsServer
         // (DS §7.3): n partitions on one client must spend one allowance between them, not n.
         builder.Services.AddSingleton<GoogleDriveRateLimiters>();
         builder.Services.AddSingleton<IStorageAdapterFactory, GoogleDriveAdapterFactory>();
+
+        // The OneDrive adapter speaks Graph over a plain HttpClient, so it needs a factory whose handler
+        // pool outlives any one adapter (the registry rebuilds an adapter whenever a partition's updated_at
+        // moves). Its named client turns automatic redirects OFF on purpose: Graph answers GET …/content
+        // with a 302 to a pre-authenticated URL that REFUSES an Authorization header, so the adapter has to
+        // see the redirect and follow it itself (DS §7.4).
+        builder.Services.AddHttpClient();
+        builder.Services
+            .AddHttpClient(OneDriveAdapterFactory.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+        builder.Services.AddSingleton<IStorageAdapterFactory, OneDriveAdapterFactory>();
         builder.Services.AddSingleton<IAdapterRegistry, AdapterRegistry>();
         builder.Services.AddSingleton<ReadinessState>();
         builder.Services.AddSingleton<IPspsSettings, MonitorPspsSettings>();
