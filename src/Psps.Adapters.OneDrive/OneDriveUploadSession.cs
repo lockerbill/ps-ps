@@ -213,14 +213,17 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
             throw new StorageException(Provider, "invalid upload session state.", inner: ex);
         }
 
-        // Three things this session can never have written, refused where the state is read rather than
+        // Two things this session can never have written, refused where the state is read rather than
         // wherever they would first hurt. A tail is the remainder that could NOT be sent, so it is shorter
-        // than one alignment unit. What the provider holds is a whole number of fragments, because Graph
-        // accepts nothing else. And the two together cannot exceed the total the upload declared — a state
-        // that says otherwise would have the completing PUT quote a range past the end of the object.
-        if (tail.Length >= limits.FragmentAlignment ||
-            state.Sent % limits.FragmentAlignment != 0 ||
-            state.Sent + tail.Length > state.Total)
+        // than one alignment unit; and the two together cannot exceed the total the upload declared — a
+        // state that says otherwise would have the completing PUT quote a range past the end of the object.
+        //
+        // What is deliberately NOT asserted is that `sent` lands on the 320 KiB grid. It usually does, but
+        // Graph does not promise it: an interrupted fragment can leave `nextExpectedRanges` at any offset,
+        // and RewindAsync writes exactly that value into `_sent`. Refusing it here would reject a state the
+        // PROVIDER produced and throw away a resumable multi-gigabyte upload — a real failure traded for
+        // protection that RewindAsync's boundary narrowing and CompleteAsync's total check already give.
+        if (tail.Length >= limits.FragmentAlignment || state.Sent + tail.Length > state.Total)
         {
             throw new StorageException(Provider, "invalid upload session state.");
         }

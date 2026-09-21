@@ -151,19 +151,25 @@ public sealed class OneDriveSessionStateTests
         await RefusesAsync(tampered);
     }
 
-    /// <summary>What the provider holds is always a whole number of fragments — Graph accepts nothing off
-    /// the 320 KiB grid — so a committed count that is not a multiple of it describes a session this code
-    /// could never have written, and would put every later fragment at the wrong offset.</summary>
+    /// <summary>A committed count off the 320 KiB grid is NOT refused, and that is deliberate. Graph does
+    /// not promise that <c>nextExpectedRanges</c> lands on a fragment boundary — an interrupted fragment can
+    /// leave it anywhere — and <see cref="IUploadSession.RewindAsync"/> writes exactly that value into the
+    /// state. Refusing it would reject a state the provider itself produced and throw away a resumable
+    /// multi-gigabyte upload.</summary>
     [Fact]
-    public async Task Resume_refuses_a_committed_count_off_the_fragment_grid()
+    public async Task Resume_accepts_a_committed_count_off_the_fragment_grid()
     {
-        var tampered = await TamperedStateAsync(node =>
-        {
-            node["sent"] = Aligned + 1;
-            node["total"] = 20 * 1024 * 1024;
-        });
+        var handler = Script().AcceptFragments(0, Aligned, PartSize);
+        await using var adapter = Adapter(handler);
 
-        await RefusesAsync(tampered);
+        var (state, _) = await WriteOnePartAsync(adapter);
+        var node = JsonNode.Parse(state)!;
+        node["sent"] = Aligned + 1;
+        node["total"] = 20 * 1024 * 1024;
+
+        await using var resumed = await adapter.ResumeUploadAsync(node.ToJsonString(), Ct);
+
+        resumed.BytesAccepted.Should().Be(Aligned + 1 + Tail);
     }
 
     [Fact]
