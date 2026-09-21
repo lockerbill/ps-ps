@@ -3,7 +3,9 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
 using Psps.Core.Domain;
+using Psps.Core.Time;
 using Psps.Server.Api.Json;
 using Psps.Server.Tests.Support;
 
@@ -18,9 +20,18 @@ public sealed class ShareEndpointsTests : IAsyncLifetime
     private PspsFactory _factory = null!;
     private string _rwToken = null!;
 
+    // Starts at the real clock, so every OTHER test in this class — which compares a server timestamp
+    // against its own DateTimeOffset.UtcNow — sees no difference; only the revoke-idempotency test below
+    // advances it.
+    private readonly FakeClock _clock = new();
+
     public async ValueTask InitializeAsync()
     {
-        _factory = await PspsFactory.CreateAsync(o => o.ExtraConfig["Server:PublicUrl"] = PublicUrl);
+        _factory = await PspsFactory.CreateAsync(o =>
+        {
+            o.ExtraConfig["Server:PublicUrl"] = PublicUrl;
+            o.ConfigureServices = services => services.AddSingleton<IClock>(_clock);
+        });
         _rwToken = await _factory.CreateKeyAsync(ApiScope.Rw);
     }
 
@@ -232,8 +243,8 @@ public sealed class ShareEndpointsTests : IAsyncLifetime
         firstJson.GetProperty("state").GetString().Should().Be("revoked");
         var revokedAt = firstJson.GetProperty("revokedAt").GetDateTimeOffset();
 
-        // Long enough that a re-stamped revoked_at would be unmistakable.
-        await Task.Delay(50, ct);
+        // Long enough that a re-stamped revoked_at would be unmistakable — the fake clock, not a real sleep.
+        _clock.Advance(TimeSpan.FromMilliseconds(50));
 
         using var second = await client.DeleteAsync($"/v1/shares/{created.Id}", ct);
         second.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -307,6 +318,10 @@ public sealed class ShareEndpointsTests : IAsyncLifetime
         response.StatusCode.Should().Be(HttpStatusCode.Created);
         var url = (await response.JsonAsync(ct)).GetProperty("url").GetString()!;
         url.Should().StartWith("http://localhost/s/");
+
+        // The Warning itself, not just the URL it produced — a fact "never asserted" per the M9 final
+        // review, now cheap to close with each factory's own CapturingLogSink.
+        factory.Logs.TextSince(0).Should().Contain("server.publicUrl is not set");
     }
 
     private HttpClient RwClient() => _factory.CreateClient(_rwToken);

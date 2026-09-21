@@ -424,6 +424,29 @@ public sealed class ShareServiceTests
         page.Items.Should().OnlyContain(i => i.Node != null);
     }
 
+    /// <summary>Was an N+1: one <c>GetByIdAsync</c> per row, sequentially awaited. A page's nodes come back in
+    /// one batched <c>GetByIdsAsync</c> call instead.</summary>
+    [Fact]
+    public async Task ListAsync_looks_up_every_share_s_node_in_one_batched_call()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var harness = await NewHarnessAsync();
+        await CreateShareAsync(harness);
+        await CreateShareAsync(harness);
+        await CreateShareAsync(harness);
+
+        var countingNodes = new CountingNodeRepository(harness.Index);
+        var service = new ShareService(
+            harness.Index, countingNodes, harness.Index, harness.Index, harness.PasswordHasher, harness.Lockout,
+            harness.Clock, NullLogger<ShareService>.Instance);
+
+        var page = await service.ListAsync(null, 10, ct);
+
+        page.Items.Should().HaveCount(3);
+        countingNodes.SingleLookups.Should().Be(0, "ListAsync must not fetch one share's node at a time");
+        countingNodes.BatchLookups.Should().Be(1, "one repository call for the whole page, not one per share");
+    }
+
     [Fact]
     public async Task ListAsync_reports_every_state_a_share_can_be_in()
     {
@@ -592,5 +615,77 @@ public sealed class ShareServiceTests
 
         public Task<bool> TryConsumeDownloadAsync(string id, DateTimeOffset now, CancellationToken ct) =>
             inner.TryConsumeDownloadAsync(id, now, ct);
+    }
+
+    /// <summary>Counts single-row vs. batched node lookups, so <c>ListAsync</c>'s N+1 fix stays fixed.
+    /// Everything but the two lookup members is a plain pass-through.</summary>
+    private sealed class CountingNodeRepository(INodeRepository inner) : INodeRepository
+    {
+        public int SingleLookups { get; private set; }
+
+        public int BatchLookups { get; private set; }
+
+        public Task<Node?> GetByIdAsync(string id, CancellationToken ct)
+        {
+            SingleLookups++;
+            return inner.GetByIdAsync(id, ct);
+        }
+
+        public Task<IReadOnlyList<Node>> GetByIdsAsync(IReadOnlyCollection<string> ids, CancellationToken ct)
+        {
+            BatchLookups++;
+            return inner.GetByIdsAsync(ids, ct);
+        }
+
+        public Task<Node?> GetLiveByPathAsync(VirtualPath path, CancellationToken ct) => inner.GetLiveByPathAsync(path, ct);
+
+        public Task<IReadOnlyList<Node>> GetLiveByPathsAsync(IReadOnlyCollection<VirtualPath> paths, CancellationToken ct) =>
+            inner.GetLiveByPathsAsync(paths, ct);
+
+        public Task<Page<Node>> ListChildrenAsync(string? parentId, string? cursor, int limit, CancellationToken ct) =>
+            inner.ListChildrenAsync(parentId, cursor, limit, ct);
+
+        public Task<Page<Node>> ListSubtreeAsync(VirtualPath root, string? cursor, int limit, CancellationToken ct) =>
+            inner.ListSubtreeAsync(root, cursor, limit, ct);
+
+        public Task<IReadOnlyList<Node>> ListLiveByPathRangeAsync(
+            NodeKind kind, string fromInclusive, string? toExclusive, int limit, CancellationToken ct) =>
+            inner.ListLiveByPathRangeAsync(kind, fromInclusive, toExclusive, limit, ct);
+
+        public Task<int> CountLiveFilesUnderAsync(VirtualPath root, CancellationToken ct) =>
+            inner.CountLiveFilesUnderAsync(root, ct);
+
+        public Task<long> SumLiveFileBytesUnderAsync(VirtualPath root, CancellationToken ct) =>
+            inner.SumLiveFileBytesUnderAsync(root, ct);
+
+        public Task<IReadOnlyList<string>> ListPartitionIdsUnderAsync(VirtualPath root, CancellationToken ct) =>
+            inner.ListPartitionIdsUnderAsync(root, ct);
+
+        public Task<bool> HasLiveChildrenAsync(string nodeId, CancellationToken ct) => inner.HasLiveChildrenAsync(nodeId, ct);
+
+        public Task<IReadOnlyList<Node>> ListLiveByBlobAsync(string blobId, CancellationToken ct) =>
+            inner.ListLiveByBlobAsync(blobId, ct);
+
+        public Task<IReadOnlyList<Node>> ListByBlobAsync(string blobId, CancellationToken ct) => inner.ListByBlobAsync(blobId, ct);
+
+        public Task<Page<Node>> ListTrashedAsync(string? cursor, int limit, string? pathPrefix, CancellationToken ct) =>
+            inner.ListTrashedAsync(cursor, limit, pathPrefix, ct);
+
+        public Task<IReadOnlyList<Node>> ListTrashedOlderThanAsync(DateTimeOffset cutoff, int limit, CancellationToken ct) =>
+            inner.ListTrashedOlderThanAsync(cutoff, limit, ct);
+
+        public Task<Node?> GetTrashedByIdAsync(string id, CancellationToken ct) => inner.GetTrashedByIdAsync(id, ct);
+
+        public Task AddAsync(Node node, CancellationToken ct) => inner.AddAsync(node, ct);
+
+        public Task UpdateAsync(Node node, CancellationToken ct) => inner.UpdateAsync(node, ct);
+
+        public Task DeleteAsync(string id, CancellationToken ct) => inner.DeleteAsync(id, ct);
+
+        public Task RewriteSubtreePathsAsync(VirtualPath oldRoot, VirtualPath newRoot, CancellationToken ct) =>
+            inner.RewriteSubtreePathsAsync(oldRoot, newRoot, ct);
+
+        public IAsyncEnumerable<Node> StreamLiveFilesUnderAsync(VirtualPath root, string? afterPath, CancellationToken ct) =>
+            inner.StreamLiveFilesUnderAsync(root, afterPath, ct);
     }
 }

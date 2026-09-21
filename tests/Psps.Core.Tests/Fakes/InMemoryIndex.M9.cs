@@ -68,28 +68,24 @@ public sealed partial class InMemoryIndex : IShareRepository
         lock (_sharesGate)
         {
             var ordered = _shares.Values.OrderByDescending(s => s.Id, StringComparer.Ordinal).ToList();
-
-            var startIndex = 0;
-            if (!string.IsNullOrEmpty(cursor))
-            {
-                var lastId = DecodeCursor(cursor);
-                var lastIndex = ordered.FindIndex(s => string.Equals(s.Id, lastId, StringComparison.Ordinal));
-                startIndex = lastIndex < 0 ? ordered.Count : lastIndex + 1;
-            }
-
-            var page = ordered.Skip(startIndex).Take(limit).Select(CopyOf).ToList();
-            var nextCursor = startIndex + page.Count < ordered.Count ? EncodeCursor(page[^1].Id) : null;
-            return Task.FromResult(new Page<Share>(page, nextCursor));
+            var page = Paginate(ordered, s => s.Id, cursor, limit, descending: true);
+            return Task.FromResult(new Page<Share>([.. page.Items.Select(CopyOf)], page.NextCursor));
         }
     }
 
+    /// <summary>Matches the real repository's targeted write (DS §8.5): only <c>RevokedAt</c> moves, so a
+    /// stale <c>AsNoTracking</c>-style snapshot passed in here cannot clobber a download counted
+    /// concurrently.</summary>
     Task IShareRepository.UpdateAsync(Share share, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(share);
 
         lock (_sharesGate)
         {
-            _shares[share.Id] = CopyOf(share);
+            if (_shares.TryGetValue(share.Id, out var stored))
+            {
+                stored.RevokedAt = share.RevokedAt;
+            }
         }
 
         return Task.CompletedTask;

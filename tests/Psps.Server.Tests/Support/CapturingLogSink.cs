@@ -5,29 +5,28 @@ using Serilog.Events;
 
 namespace Psps.Server.Tests.Support;
 
-/// <summary>Collects what the server logs, so a test can assert on it. Every <see cref="PspsFactory"/> host
-/// registers <see cref="Shared"/> as an <see cref="ILogEventSink"/>, which <c>PspsServer.BuildApp</c>
-/// attaches to that host's logger alongside the console.
+/// <summary>Collects what one <see cref="PspsFactory"/> host logs, so a test can assert on it. Each factory
+/// owns its own instance (<see cref="PspsFactory.Logs"/>), created before the host and registered as an
+/// <see cref="ILogEventSink"/> through the same configure hook that installs <c>UseTestServer()</c>.
 ///
-/// <para><b>Why one shared instance and not one per host.</b> Serilog's request-logging middleware leaves
-/// <c>RequestLoggingOptions.Logger</c> unset, so it emits through the process-global <c>Log.Logger</c> —
-/// which is whichever host was built most recently, since <c>UseSerilog</c> assigns it. A sink attached to
-/// only one host would therefore catch another class's access log and miss its own, at random. With every
-/// host feeding the same sink it does not matter which one owns the static logger: the line is captured
-/// either way, and a fact about what may never appear in a log becomes a fact about the whole process, which
-/// is the honest scope for it anyway.</para>
+/// <para>Two things in <c>PspsServer</c> make this actually isolated per host: <c>BuildApp</c> calls
+/// <c>UseSerilog</c> with <c>preserveStaticLogger: true</c>, so every injected <c>ILogger&lt;T&gt;</c> binds
+/// to THIS host's own pipeline rather than the mutable process-global <c>Serilog.Log.Logger</c>; and
+/// <c>ConfigurePipeline</c> points <c>UseSerilogRequestLogging</c> — which, uniquely, does not use injected
+/// loggers at all — at that same per-host <c>Serilog.ILogger</c> explicitly. Without both, one factory's
+/// lines could land in another factory's capture, or go missing from its own because some other test built a
+/// second host in the meantime. Two hosts in one process each see only their own line: see
+/// <c>TrustedProxyWarningTests.Two_hosts_each_see_only_their_own_log_lines</c>.</para>
 ///
-/// <para>Bounded, because it is on for the entire test run: the oldest events are dropped past
-/// <see cref="Capacity"/>. Use <see cref="Mark"/> before the code under test and
-/// <see cref="TextSince"/> after it, so an assertion reads only what that test provoked.</para></summary>
-internal sealed class CapturingLogSink : ILogEventSink
+/// <para>Bounded, because it is on for the whole life of its factory: the oldest events are dropped past
+/// <see cref="Capacity"/>. Use <see cref="Mark"/> before the code under test and <see cref="TextSince"/>
+/// after it, so an assertion reads only what that test provoked.</para></summary>
+public sealed class CapturingLogSink : ILogEventSink
 {
     private const int Capacity = 8192;
 
     private readonly ConcurrentQueue<(long Sequence, LogEvent Event)> _events = new();
     private long _sequence;
-
-    public static CapturingLogSink Shared { get; } = new();
 
     public void Emit(LogEvent logEvent)
     {

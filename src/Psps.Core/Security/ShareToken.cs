@@ -1,11 +1,10 @@
 using System.Security.Cryptography;
-using System.Text;
 
 namespace Psps.Core.Security;
 
 /// <summary>Share link tokens: 32 random bytes as 43 base64url characters, stored only as their SHA-256
-/// (DS §8.5, §9.1). The same secret encoding as <see cref="ApiKeyFormat"/>, without the key's lookup prefix —
-/// a share is found by the hash of the whole token.</summary>
+/// (DS §8.5, §9.1). The same <see cref="SecretEncoding"/> as <see cref="ApiKeyFormat"/>, without the key's
+/// lookup prefix — a share is found by the hash of the whole token.</summary>
 public static class ShareToken
 {
     private const int SecretBytesLength = 32;
@@ -13,15 +12,11 @@ public static class ShareToken
 
     public static (string Token, string Hash) Create()
     {
-        var token = Base64UrlEncode(RandomNumberGenerator.GetBytes(SecretBytesLength));
+        var token = SecretEncoding.Base64UrlEncode(RandomNumberGenerator.GetBytes(SecretBytesLength));
         return (token, HashOf(token));
     }
 
-    public static string HashOf(string token)
-    {
-        ArgumentNullException.ThrowIfNull(token);
-        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
-    }
+    public static string HashOf(string token) => SecretEncoding.HashOf(token);
 
     /// <summary>Shape only, so a garbage path never costs a query. A token of the right shape still has to
     /// be looked up before it means anything.</summary>
@@ -42,7 +37,4 @@ public static class ShareToken
 
         return true;
     }
-
-    private static string Base64UrlEncode(byte[] bytes) =>
-        Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 }

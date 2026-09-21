@@ -100,17 +100,11 @@ public static class FilesEndpoints
         var etag = blob.ETag;
         var lastModified = info.Node.Mtime;
 
-        if (ContentStreaming.IsNotModified(http.Request, etag, lastModified))
+        var shortCircuit = ContentStreaming.TryShortCircuit(
+            http.Response, http.Request, etag, lastModified, size, out var start, out var end, out var isPartial);
+        if (shortCircuit is not null)
         {
-            http.Response.Headers.ETag = etag;
-            http.Response.Headers.LastModified = ContentStreaming.FormatHttpDate(lastModified);
-            return Results.StatusCode(StatusCodes.Status304NotModified);
-        }
-
-        if (!ContentStreaming.TryResolveRange(http.Request, size, out var start, out var end, out var isPartial))
-        {
-            http.Response.Headers.ContentRange = $"bytes */{size}";
-            return Results.StatusCode(StatusCodes.Status416RangeNotSatisfiable);
+            return shortCircuit;
         }
 
         var length = end - start + 1;

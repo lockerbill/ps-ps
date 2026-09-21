@@ -54,27 +54,38 @@ public static class PspsServer
             kestrel.Limits.MinRequestBodyDataRate = new MinDataRate(240, TimeSpan.FromSeconds(30));
         });
 
-        builder.Host.UseSerilog((context, services, loggerConfig) =>
-        {
-            loggerConfig
-                .MinimumLevel.Information()
-                .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
-                // EF Core logs every executed command (with its full SQL) at Information; that is one line per
-                // query on every request, which drowns the server's own log and any test output.
-                .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
-                .Enrich.FromLogContext()
-                .Enrich.With<LogRedactionEnricher>()
-                .Enrich.With<RequestPathRedactionEnricher>()
-                .WriteTo.Console(new CompactJsonFormatter());
-
-            // Nothing registers an ILogEventSink in production, so this loop does nothing there. It is the
-            // one seam Psps.Server.Tests has for asserting on what is — and is not — logged: a secrets rule
-            // that no test checks is one refactor away from being untrue again (DS §9.4).
-            foreach (var sink in services.GetServices<ILogEventSink>())
+        builder.Host.UseSerilog(
+            (context, services, loggerConfig) =>
             {
-                loggerConfig.WriteTo.Sink(sink);
-            }
-        });
+                loggerConfig
+                    .MinimumLevel.Information()
+                    .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
+                    // EF Core logs every executed command (with its full SQL) at Information; that is one line per
+                    // query on every request, which drowns the server's own log and any test output.
+                    .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
+                    .Enrich.FromLogContext()
+                    .Enrich.With<LogRedactionEnricher>()
+                    .Enrich.With<RequestPathRedactionEnricher>()
+                    .WriteTo.Console(new CompactJsonFormatter());
+
+                // Nothing registers an ILogEventSink in production, so this loop does nothing there. It is the
+                // one seam Psps.Server.Tests has for asserting on what is — and is not — logged: a secrets rule
+                // that no test checks is one refactor away from being untrue again (DS §9.4).
+                foreach (var sink in services.GetServices<ILogEventSink>())
+                {
+                    loggerConfig.WriteTo.Sink(sink);
+                }
+            },
+            // preserveStaticLogger: without this, EVERY injected ILogger<T> — not only
+            // UseSerilogRequestLogging — resolves through Serilog's process-global Log.Logger dynamically at
+            // each call, not through this host's own configured pipeline; ConfigurePipeline's
+            // options.Logger fix below covers only the one caller that takes an explicit Logger option.
+            // Left at the default (false), a second host built later in the same process reassigns
+            // Log.Logger, and every "Served share"/"Created share"/warning line this host logs afterward
+            // goes to the wrong sink (or to a host that no longer exists) instead of its own — exactly the
+            // failure Psps.Server.Tests.Api.SharePublicEndpointTests.The_access_log_records_neither_the_token_nor_the_password
+            // exposed when the whole suite ran and more than one PspsFactory was alive.
+            preserveStaticLogger: true);
 
         var trustedProxies = ConfigureServices(builder, dataDir, settingsSource);
 
@@ -107,9 +118,10 @@ public static class PspsServer
         }
         catch (Exception ex)
         {
-            // Serilog may already be wired (UseSerilog sets Log.Logger globally as soon as the host builds),
-            // in which case this reaches the same JSON console sink as every other log line; if BuildApp
-            // itself failed before that point, the console write below still guarantees the failure is seen.
+            // UseSerilog is called with preserveStaticLogger: true (see BuildApp), so Log.Logger here is
+            // Serilog's silent default, not this process's configured pipeline — Log.Fatal is best-effort at
+            // most. The Console.Error write is the one guarantee that a failure, wherever BuildApp got to
+            // before it threw, is actually seen.
             Log.Fatal(ex, "ps-ps server failed to start");
             await Console.Error.WriteLineAsync($"ps-ps server failed to start: {ex.Message}").ConfigureAwait(false);
             return 1;
@@ -411,6 +423,13 @@ public static class PspsServer
         // that override does not touch.
         app.UseSerilogRequestLogging(options =>
         {
+            // Left unset, this middleware logs through Serilog's process-global Log.Logger — which, with
+            // UseSerilog's preserveStaticLogger: true above, is never assigned to any host's pipeline at all,
+            // so every request-completion line would silently go nowhere. Pointing it at THIS host's own
+            // logger instead means this host's completion line always reaches this host's own sinks —
+            // load-bearing for Psps.Server.Tests, where more than one PspsFactory can be alive at once.
+            options.Logger = app.Services.GetRequiredService<Serilog.ILogger>();
+
             options.EnrichDiagnosticContext = (diagnosticContext, httpContext) =>
             {
                 diagnosticContext.Set("RequestId", httpContext.TraceIdentifier);

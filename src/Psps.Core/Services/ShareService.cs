@@ -88,11 +88,19 @@ public sealed class ShareService(
         var page = await shares.ListAsync(cursor, limit, ct).ConfigureAwait(false);
         var now = clock.UtcNow;
 
-        var items = new List<ShareInfo>(page.Items.Count);
-        foreach (var share in page.Items)
-        {
-            items.Add(await ToInfoAsync(share, now, ct).ConfigureAwait(false));
-        }
+        // One batch lookup for the whole page's nodes, not one GetByIdAsync per share (an N+1 that scaled
+        // with the page size).
+        var nodeIds = page.Items.Select(s => s.NodeId).Distinct(StringComparer.Ordinal).ToList();
+        var found = await nodes.GetByIdsAsync(nodeIds, ct).ConfigureAwait(false);
+        var byId = found.ToDictionary(n => n.Id, StringComparer.Ordinal);
+
+        var items = page.Items
+            .Select(share =>
+            {
+                var node = byId.GetValueOrDefault(share.NodeId);
+                return new ShareInfo(share, node, StateOf(share, node, now));
+            })
+            .ToList();
 
         return new Page<ShareInfo>(items, page.NextCursor);
     }

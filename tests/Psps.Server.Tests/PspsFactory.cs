@@ -43,6 +43,11 @@ public sealed class PspsFactory : IAsyncDisposable
     private readonly Dictionary<string, string> _partitionDirs = new(StringComparer.Ordinal);
     private WebApplication? _app;
 
+    /// <summary>This factory's own log capture (see <see cref="Support.CapturingLogSink"/> for why it is not
+    /// shared with any other factory). Created before the host exists, so nothing logged during startup is
+    /// missed.</summary>
+    public Support.CapturingLogSink Logs { get; } = new();
+
     private PspsFactory(PspsFactoryOptions options, string dataDir, string adminToken)
     {
         _options = options;
@@ -307,10 +312,9 @@ public sealed class PspsFactory : IAsyncDisposable
                     builder.WebHost.UseTestServer();
                 }
 
-                // Every host writes to the one shared sink, so a test can assert on what was (and was not)
-                // logged regardless of which host owns Serilog's static logger at the time — see
-                // CapturingLogSink for why that matters.
-                builder.Services.AddSingleton<Serilog.Core.ILogEventSink>(Support.CapturingLogSink.Shared);
+                // This factory's own sink, not a shared one — see CapturingLogSink for why that is what
+                // keeps two hosts' captures from bleeding into each other.
+                builder.Services.AddSingleton<Serilog.Core.ILogEventSink>(Logs);
 
                 if (_options.RegisterFaultyLocalFs)
                 {

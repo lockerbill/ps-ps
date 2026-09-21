@@ -25,6 +25,12 @@ public sealed class ShareLockout(IClock clock)
     /// that was found.</summary>
     private readonly ConcurrentDictionary<string, Entry> _entries = new(StringComparer.Ordinal);
 
+    /// <summary>Failures recorded since the last time <see cref="_entries"/>'s size was actually checked.
+    /// <see cref="ConcurrentDictionary{TKey,TValue}.Count"/> briefly takes every internal bucket lock, so
+    /// evaluating it on every single failure would cost more than the sweep it decides whether to run; this
+    /// gates that check to once every <see cref="SweepThreshold"/> calls instead.</summary>
+    private long _callsSinceSizeCheck;
+
     public bool IsLocked(string shareId, out TimeSpan remaining)
     {
         remaining = TimeSpan.Zero;
@@ -58,9 +64,14 @@ public sealed class ShareLockout(IClock clock)
             static (_, existing, state) => Next(existing, state),
             now);
 
-        if (_entries.Count > SweepThreshold)
+        if (Interlocked.Increment(ref _callsSinceSizeCheck) >= SweepThreshold)
         {
-            Sweep(now);
+            Interlocked.Exchange(ref _callsSinceSizeCheck, 0);
+
+            if (_entries.Count > SweepThreshold)
+            {
+                Sweep(now);
+            }
         }
     }
 

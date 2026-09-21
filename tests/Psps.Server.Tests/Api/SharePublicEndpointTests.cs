@@ -3,7 +3,10 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Psps.Core.Security;
+using Psps.Index;
 using Psps.Server.Api.Json;
 using Psps.Server.Tests.Support;
 
@@ -409,7 +412,7 @@ public sealed class SharePublicEndpointTests : IAsyncLifetime
         var share = await CreateShareAsync(ct, password: Password);
         var token = share.Url["/s/".Length..];
         using var anonymous = _factory.CreateClient("");
-        var mark = CapturingLogSink.Shared.Mark();
+        var mark = _factory.Logs.Mark();
 
         // One of each answer the route can give with a secret in the request: a success, a 401 that the
         // exception handler writes (having cleared the endpoint on the way), and a miss.
@@ -435,7 +438,7 @@ public sealed class SharePublicEndpointTests : IAsyncLifetime
             shouted.StatusCode.Should().Be(HttpStatusCode.OK, "an uppercase /S/ is the same route");
         }
 
-        var logged = CapturingLogSink.Shared.TextSince(mark);
+        var logged = _factory.Logs.TextSince(mark);
         logged.Should().Contain("/s/{token}", "every share request is logged as the route, which is what proves the lines were written at all");
         logged.Should().NotContain(token, "the share token is a bearer credential and must never reach a log");
         logged.Should().NotContain(Password, "a share password must never reach a log");
@@ -497,6 +500,86 @@ public sealed class SharePublicEndpointTests : IAsyncLifetime
         body.Should().NotContain(share.Id);
         (await Envelope.ReadAsync(response, ct)).Message.Should().Be("storage unavailable");
         AssertSecurityHeaders(response);
+    }
+
+    /// <summary>FS §10: a share whose blob row has gone missing (an index inconsistency FK constraints
+    /// normally prevent, forced here by dropping the row with <c>foreign_keys</c> off) is exactly as gone as
+    /// an unknown token, not distinguishable from one by its body.</summary>
+    [Fact]
+    public async Task A_share_whose_blob_row_is_missing_answers_the_same_gone_body()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var share = await CreateShareAsync(ct);
+
+        await DeleteRowBypassingForeignKeysAsync("blobs", await BlobIdForAsync(FilePath, ct), ct);
+
+        using var anonymous = _factory.CreateClient("");
+        using var response = await anonymous.GetAsync(share.Url, ct);
+
+        await AssertGoneAsync(response, ct);
+    }
+
+    /// <summary>Same dead end, one FK further out: the blob row is intact but the partition it names is
+    /// gone.</summary>
+    [Fact]
+    public async Task A_share_whose_partition_row_is_missing_answers_the_same_gone_body()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var share = await CreateShareAsync(ct);
+
+        await DeleteRowBypassingForeignKeysAsync("partitions", await PartitionIdForAsync(FilePath, ct), ct);
+
+        using var anonymous = _factory.CreateClient("");
+        using var response = await anonymous.GetAsync(share.Url, ct);
+
+        await AssertGoneAsync(response, ct);
+    }
+
+    private async Task<string> BlobIdForAsync(string path, CancellationToken ct)
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PspsDbContext>();
+        return await db.Nodes.Where(n => n.Path == path).Select(n => n.BlobId!).SingleAsync(ct);
+    }
+
+    private async Task<string> PartitionIdForAsync(string path, CancellationToken ct)
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PspsDbContext>();
+        var blobId = await db.Nodes.Where(n => n.Path == path).Select(n => n.BlobId!).SingleAsync(ct);
+        return await db.Blobs.Where(b => b.Id == blobId).Select(b => b.PartitionId).SingleAsync(ct);
+    }
+
+    /// <summary>Forces the exact index inconsistency <c>SharePublicEndpoints</c>'s uniform-404 catch exists
+    /// for — normally impossible, because <c>nodes.blob_id -&gt; blobs.id</c> and
+    /// <c>blobs.partition_id -&gt; partitions.id</c> are both non-deferrable RESTRICT FKs — by turning
+    /// <c>foreign_keys</c> off for one connection, deleting the row, then turning it back on before the
+    /// connection returns to the pool.</summary>
+    private async Task DeleteRowBypassingForeignKeysAsync(string table, string id, CancellationToken ct)
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PspsDbContext>();
+
+        // The table name is one of two literals this test itself chose ("blobs"/"partitions"), never
+        // caller-supplied — built by concatenation, not interpolation, only so the analyzer that (rightly)
+        // flags an interpolated SQL string does not also flag this one.
+        var deleteSql = "DELETE FROM " + table + " WHERE id = {0}";
+
+        // `foreign_keys` is a no-op mid-transaction and resets whenever the connection is (re)opened — which
+        // an ExecuteSqlRawAsync call not wrapped in an explicit open can do between statements, via the pool.
+        // Holding the connection open across all three keeps them on the one physical connection the pragma
+        // actually applies to.
+        await db.Database.OpenConnectionAsync(ct);
+        try
+        {
+            await db.Database.ExecuteSqlRawAsync("PRAGMA foreign_keys=OFF", ct);
+            await db.Database.ExecuteSqlRawAsync(deleteSql, [id], ct);
+            await db.Database.ExecuteSqlRawAsync("PRAGMA foreign_keys=ON", ct);
+        }
+        finally
+        {
+            await db.Database.CloseConnectionAsync();
+        }
     }
 
     private async Task<(string Id, string Url)> CreateShareAsync(

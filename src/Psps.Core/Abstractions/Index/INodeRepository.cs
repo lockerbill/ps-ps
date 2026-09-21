@@ -8,6 +8,12 @@ public interface INodeRepository
 {
     Task<Node?> GetByIdAsync(string id, CancellationToken ct);
 
+    /// <summary>Every node matching one of <paramref name="ids"/>, whatever its state, in one query — the
+    /// batch a caller with a page of foreign keys (e.g. <c>ShareService.ListAsync</c>'s <c>node_id</c>s) uses
+    /// instead of one <see cref="GetByIdAsync"/> per row. An id with no matching node is simply absent from
+    /// the result, not an error.</summary>
+    Task<IReadOnlyList<Node>> GetByIdsAsync(IReadOnlyCollection<string> ids, CancellationToken ct);
+
     Task<Node?> GetLiveByPathAsync(VirtualPath path, CancellationToken ct);
 
     Task<IReadOnlyList<Node>> GetLiveByPathsAsync(IReadOnlyCollection<VirtualPath> paths, CancellationToken ct);

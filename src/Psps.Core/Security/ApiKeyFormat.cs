@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using System.Text;
 
 namespace Psps.Core.Security;
 
@@ -19,7 +18,7 @@ public static class ApiKeyFormat
     public static (string Token, string Prefix, string Hash) Create()
     {
         var prefix = GeneratePrefix();
-        var secret = Base64UrlEncode(RandomNumberGenerator.GetBytes(SecretBytesLength));
+        var secret = SecretEncoding.Base64UrlEncode(RandomNumberGenerator.GetBytes(SecretBytesLength));
         var token = $"{TokenPrefix}{prefix}_{secret}";
         return (token, prefix, HashOf(token));
     }
@@ -65,11 +64,7 @@ public static class ApiKeyFormat
         return true;
     }
 
-    public static string HashOf(string token)
-    {
-        ArgumentNullException.ThrowIfNull(token);
-        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
-    }
+    public static string HashOf(string token) => SecretEncoding.HashOf(token);
 
     private static string GeneratePrefix()
     {
@@ -81,7 +76,4 @@ public static class ApiKeyFormat
 
         return new string(chars);
     }
-
-    private static string Base64UrlEncode(byte[] bytes) =>
-        Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 }

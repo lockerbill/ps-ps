@@ -91,6 +91,14 @@ public sealed partial class InMemoryIndex :
     Task<Node?> INodeRepository.GetByIdAsync(string id, CancellationToken ct) =>
         Task.FromResult(_nodes.GetValueOrDefault(id));
 
+    Task<IReadOnlyList<Node>> INodeRepository.GetByIdsAsync(IReadOnlyCollection<string> ids, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+        var wanted = ids.ToHashSet(StringComparer.Ordinal);
+        IReadOnlyList<Node> result = [.. _nodes.Values.Where(n => wanted.Contains(n.Id))];
+        return Task.FromResult(result);
+    }
+
     Task<Node?> INodeRepository.GetLiveByPathAsync(VirtualPath path, CancellationToken ct) =>
         Task.FromResult(LiveNodeAt(path.Value));
 
@@ -657,13 +665,20 @@ public sealed partial class InMemoryIndex :
         return _nodes.Values.Where(n => n.State == NodeState.Live && n.Path.StartsWith(prefix, StringComparison.Ordinal));
     }
 
-    private static Page<T> Paginate<T>(List<T> ordered, Func<T, string> keySelector, string? cursor, int limit)
+    /// <summary><paramref name="ordered"/> already sorted by <paramref name="keySelector"/> — ascending by
+    /// default (children by name, blobs by id); <paramref name="descending"/> true for a table listed newest
+    /// first by id (shares). Either way the cursor names the last key the previous page returned, and this
+    /// resumes strictly beyond it in that same order — the one pagination walk every fake repository's
+    /// <c>ListAsync</c> shares, so a table that lists in reverse does not need its own copy of the loop.</summary>
+    private static Page<T> Paginate<T>(List<T> ordered, Func<T, string> keySelector, string? cursor, int limit, bool descending = false)
     {
         var startIndex = 0;
         if (!string.IsNullOrEmpty(cursor))
         {
             var after = DecodeCursor(cursor);
-            startIndex = ordered.FindIndex(item => string.CompareOrdinal(keySelector(item), after) > 0);
+            startIndex = descending
+                ? ordered.FindIndex(item => string.CompareOrdinal(keySelector(item), after) < 0)
+                : ordered.FindIndex(item => string.CompareOrdinal(keySelector(item), after) > 0);
             if (startIndex < 0)
             {
                 return new Page<T>([], null);

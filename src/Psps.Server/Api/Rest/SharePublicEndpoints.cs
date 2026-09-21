@@ -54,17 +54,33 @@ public static class SharePublicEndpoints
         {
             return await StreamAsync(http, token, shares, download, log, ct).ConfigureAwait(false);
         }
-        catch (PartitionUnavailableException ex)
+        catch (PspsException ex) when (IsDeadEnd(ex))
         {
-            // FS §10: an operator disabling a partition, or a provider being unreachable, is a backend
-            // outage and is answered honestly as one rather than disguised as a dead share — a real outage
-            // has to stay debuggable. What the anonymous caller is NOT told is which partition: the reason
-            // goes to the log against the request id it was given. (Only the message and details reach the
-            // envelope, so re-throwing with the partition name attached leaks nothing.)
-            log.LogWarning(ex, "A share could not be served for request {RequestId}", http.TraceIdentifier);
-            throw new PartitionUnavailableException(ex.PartitionName, "storage unavailable");
+            if (ex is PartitionUnavailableException partitionUnavailable)
+            {
+                // FS §10: an operator disabling a partition, or a provider being unreachable, is a backend
+                // outage and is answered honestly as one rather than disguised as a dead share — a real
+                // outage has to stay debuggable. What the anonymous caller is NOT told is which partition:
+                // the reason goes to the log against the request id it was given. (Only the message and
+                // details reach the envelope, so re-throwing with the partition name attached leaks nothing.)
+                log.LogWarning(ex, "A share could not be served for request {RequestId}", http.TraceIdentifier);
+                throw new PartitionUnavailableException(partitionUnavailable.PartitionName, "storage unavailable");
+            }
+
+            // BlobNotFoundException (the node's blob row is gone) and NotFoundException (its partition row
+            // is gone) are index inconsistencies a live share should never hit outside a race — but when one
+            // does, its message names the blob or partition id, which is the same distinguisher-to-an-
+            // anonymous-caller problem every other dead end in this route was built to avoid. Answered the
+            // same uniform way, not re-thrown as-is.
+            throw new NotFoundException(GoneMessage);
         }
     }
+
+    /// <summary>The dead ends this catch turns into the route's one answer — a 503 stripped of the partition
+    /// name, or the uniform 404 — as opposed to <see cref="RateLimitedException"/> or anything else a caller
+    /// further up still needs to see as itself.</summary>
+    private static bool IsDeadEnd(PspsException ex) =>
+        ex is PartitionUnavailableException or BlobNotFoundException or NotFoundException;
 
     /// <summary>The order here is the contract (FS §10): resolve (which settles the token, the state and the
     /// password) → conditional → range → headers → HEAD → open → count the download → stream. The count is
@@ -84,17 +100,11 @@ public static class SharePublicEndpoints
         var blob = info.Blob!;
         var size = blob.Size;
 
-        if (ContentStreaming.IsNotModified(http.Request, blob.ETag, info.Node.Mtime))
+        var shortCircuit = ContentStreaming.TryShortCircuit(
+            http.Response, http.Request, blob.ETag, info.Node.Mtime, size, out var start, out var end, out var isPartial);
+        if (shortCircuit is not null)
         {
-            http.Response.Headers.ETag = blob.ETag;
-            http.Response.Headers.LastModified = ContentStreaming.FormatHttpDate(info.Node.Mtime);
-            return Results.StatusCode(StatusCodes.Status304NotModified);
-        }
-
-        if (!ContentStreaming.TryResolveRange(http.Request, size, out var start, out var end, out var isPartial))
-        {
-            http.Response.Headers.ContentRange = $"bytes */{size}";
-            return Results.StatusCode(StatusCodes.Status416RangeNotSatisfiable);
+            return shortCircuit;
         }
 
         var length = end - start + 1;

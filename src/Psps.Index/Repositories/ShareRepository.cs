@@ -38,10 +38,19 @@ internal sealed class ShareRepository(PspsDbContext db) : IShareRepository
         return new Page<Share>(items, nextCursor);
     }
 
+    /// <summary>Writes <c>revoked_at</c> alone, via one targeted UPDATE outside the change tracker — the
+    /// same reason <see cref="TryConsumeDownloadAsync"/> is one. <paramref name="share"/> usually comes from
+    /// an <c>AsNoTracking</c> read (<see cref="GetByIdAsync"/>), which can already be behind a concurrent
+    /// download's <c>downloads</c>/<c>last_access_at</c>; a whole-row <c>Update</c> would write that stale
+    /// snapshot back and silently lose the increment.</summary>
     public async Task UpdateAsync(Share share, CancellationToken ct)
     {
-        db.Shares.Update(share);
-        await db.SaveChangesMappingUniqueViolationAsync(ct).ConfigureAwait(false);
+        ArgumentNullException.ThrowIfNull(share);
+
+        await db.Shares
+            .Where(s => s.Id == share.Id)
+            .ExecuteUpdateAsync(set => set.SetProperty(s => s.RevokedAt, share.RevokedAt), ct)
+            .ConfigureAwait(false);
     }
 
     /// <summary>One conditional UPDATE, deliberately outside the change tracker: the permit and the count

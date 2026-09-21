@@ -13,6 +13,18 @@ internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
     public async Task<Node?> GetByIdAsync(string id, CancellationToken ct) =>
         await db.Nodes.AsNoTracking().FirstOrDefaultAsync(n => n.Id == id, ct).ConfigureAwait(false);
 
+    public async Task<IReadOnlyList<Node>> GetByIdsAsync(IReadOnlyCollection<string> ids, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+
+        if (ids.Count == 0)
+        {
+            return [];
+        }
+
+        return await db.Nodes.AsNoTracking().Where(n => ids.Contains(n.Id)).ToListAsync(ct).ConfigureAwait(false);
+    }
+
     public async Task<Node?> GetLiveByPathAsync(VirtualPath path, CancellationToken ct) =>
         await db.Nodes.AsNoTracking()
             .FirstOrDefaultAsync(n => n.State == NodeState.Live && n.Path == path.Value, ct)

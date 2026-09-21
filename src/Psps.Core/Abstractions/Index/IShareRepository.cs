@@ -15,8 +15,9 @@ public interface IShareRepository
     /// base64url(id) of the last item on the previous page.</summary>
     Task<Page<Share>> ListAsync(string? cursor, int limit, CancellationToken ct);
 
-    /// <summary>Whole-row write. Only revocation uses it, which touches <c>revoked_at</c> alone — the
-    /// download counter is never written this way (see <see cref="TryConsumeDownloadAsync"/>).</summary>
+    /// <summary>Touches <c>revoked_at</c> alone — a targeted write, not a whole-row one, so it cannot clobber
+    /// a download counted concurrently. The download counter is never written this way (see
+    /// <see cref="TryConsumeDownloadAsync"/>).</summary>
     Task UpdateAsync(Share share, CancellationToken ct);
 
     /// <summary>Counts one download, in ONE conditional statement:

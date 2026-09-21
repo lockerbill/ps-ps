@@ -55,6 +55,27 @@ public sealed class JobsApiTests : IAsyncLifetime
         throw new TimeoutException($"Job '{id}' never reached '{status}'.");
     }
 
+    /// <summary>Polls until the row itself carries a progress checkpoint, rather than asserting on it the
+    /// instant a status poll happens to observe <c>running</c> — the status flip and the checkpoint write are
+    /// two separate writes, so a poll that catches the first is not guaranteed to see the second yet.</summary>
+    private static async Task<JsonElement> WaitForProgressAsync(HttpClient client, string id, CancellationToken ct)
+    {
+        var deadline = DateTime.UtcNow + Timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            using var response = await client.GetAsync($"/v1/jobs/{id}", ct);
+            var json = await response.Content.ReadFromJsonAsync<JsonElement>(ct);
+            if (json.TryGetProperty("progress", out var progress) && progress.ValueKind != JsonValueKind.Null)
+            {
+                return json;
+            }
+
+            await Task.Delay(25, ct);
+        }
+
+        throw new TimeoutException($"Job '{id}' never reported progress.");
+    }
+
     [Fact]
     public async Task List_is_empty_on_a_fresh_server()
     {
@@ -89,7 +110,10 @@ public sealed class JobsApiTests : IAsyncLifetime
         running.GetProperty("startedAt").ValueKind.Should().NotBe(JsonValueKind.Null);
         running.GetProperty("cancelRequested").GetBoolean().Should().BeFalse();
 
-        var progress = running.GetProperty("progress");
+        // The status flip to "running" and the checkpoint's progress write are two separate writes; wait for
+        // the row to actually carry progress rather than asserting on whichever poll first saw "running".
+        var withProgress = await WaitForProgressAsync(client, job.Id, ct);
+        var progress = withProgress.GetProperty("progress");
         progress.GetProperty("done").GetInt64().Should().Be(1);
         progress.GetProperty("total").GetInt64().Should().Be(2);
         progress.GetProperty("bytesDone").GetInt64().Should().Be(10);

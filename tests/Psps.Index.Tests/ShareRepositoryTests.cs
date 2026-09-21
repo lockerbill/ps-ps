@@ -148,6 +148,33 @@ public sealed class ShareRepositoryTests(SqliteFixture fixture) : IClassFixture<
         stored!.RevokedAt.Should().Be(revokedAt);
     }
 
+    /// <summary>Revocation is a targeted write, not a whole-row one: a caller's copy of the share is read
+    /// <c>AsNoTracking</c> before the revoke decision is made, and a concurrent download can commit in
+    /// between. A whole-row <c>Update</c> from that now-stale copy would write back <c>Downloads</c> as it
+    /// was at the read, silently erasing the download the race let through.</summary>
+    [Fact]
+    public async Task UpdateAsync_does_not_clobber_a_downloads_counter_that_moved_concurrently()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IShareRepository>();
+        var node = await SeedFileNodeAsync(scope.ServiceProvider, "share-revoke-race");
+
+        var share = NewShare(node.Id, HashOf("revoke-race"), Now().AddDays(1));
+        await repo.AddAsync(share, CancellationToken.None);
+
+        // The caller's snapshot, read before the concurrent download below ever happened.
+        var staleRead = await repo.GetByIdAsync(share.Id, CancellationToken.None);
+
+        (await repo.TryConsumeDownloadAsync(share.Id, Now(), CancellationToken.None)).Should().BeTrue();
+
+        staleRead!.RevokedAt = Now();
+        await repo.UpdateAsync(staleRead, CancellationToken.None);
+
+        var stored = await repo.GetByIdAsync(share.Id, CancellationToken.None);
+        stored!.RevokedAt.Should().Be(staleRead.RevokedAt, "the revoke itself must still land");
+        stored.Downloads.Should().Be(1, "a whole-row write from the stale snapshot would have reverted this to 0");
+    }
+
     [Fact]
     public async Task ListAsync_returns_newest_first_and_pages_with_a_cursor()
     {

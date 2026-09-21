@@ -100,7 +100,15 @@ internal static class ShareRateLimiting
 
     /// <summary>Read per request so a limit changed in <c>appsettings.json</c> applies to partitions created
     /// after the change. A partition already in flight keeps the options it was made with until it falls
-    /// idle and is reclaimed — a fixed window cannot be resized underneath the requests counting against it.</summary>
+    /// idle and is reclaimed — a fixed window cannot be resized underneath the requests counting against it.
+    ///
+    /// <para><c>Math.Max(1, …)</c> is not for the value <c>SettingsCatalog</c> lets through
+    /// <c>PATCH /v1/config</c> with — that path already rejects anything outside 1–10,000
+    /// (<c>share.rateLimitPerMinute</c>/<c>share.tokenRateLimitPerMinute</c>). It guards the OTHER way these
+    /// options reach the process: <c>appsettings.json</c>/env/command-line binding straight onto
+    /// <see cref="PspsOptions"/>, which the catalog never sees. <see cref="FixedWindowRateLimiterOptions.PermitLimit"/>
+    /// must be positive or the limiter throws on first use, so a misconfigured <c>0</c> there degrades to one
+    /// request per minute — silently, but running — rather than taking the whole share route down.</para></summary>
     private static int PermitsFor(HttpContext http, Func<ShareOptions, int> select)
     {
         var settings = http.RequestServices.GetRequiredService<IPspsSettings>();

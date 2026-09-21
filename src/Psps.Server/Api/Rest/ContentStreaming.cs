@@ -56,6 +56,47 @@ internal static class ContentStreaming
         return false;
     }
 
+    /// <summary>The 304/416 short-circuit shared by <c>GET /v1/files/content</c> and <c>GET /s/{token}</c>:
+    /// conditional first (RFC 7232), then range (RFC 7233) — the only two pieces of the download flow the
+    /// rest of this type did not already unify, so the authenticated and public routes could drift apart
+    /// exactly there.
+    ///
+    /// <para>Returns the terminal <see cref="IResult"/> when the request is answered here (304 or 416, with
+    /// their headers already set); <see langword="null"/> means keep going, with
+    /// <paramref name="start"/>/<paramref name="end"/>/<paramref name="isPartial"/> holding the byte window to
+    /// serve.</para></summary>
+    public static IResult? TryShortCircuit(
+        HttpResponse response,
+        HttpRequest request,
+        string etag,
+        DateTimeOffset lastModified,
+        long size,
+        out long start,
+        out long end,
+        out bool isPartial)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+        ArgumentNullException.ThrowIfNull(request);
+
+        if (IsNotModified(request, etag, lastModified))
+        {
+            response.Headers.ETag = etag;
+            response.Headers.LastModified = FormatHttpDate(lastModified);
+            start = 0;
+            end = size - 1;
+            isPartial = false;
+            return Results.StatusCode(StatusCodes.Status304NotModified);
+        }
+
+        if (!TryResolveRange(request, size, out start, out end, out isPartial))
+        {
+            response.Headers.ContentRange = $"bytes */{size}";
+            return Results.StatusCode(StatusCodes.Status416RangeNotSatisfiable);
+        }
+
+        return null;
+    }
+
     /// <summary>Turns the request's <c>Range</c> header into the byte window to serve. A missing or malformed
     /// header is ignored per RFC 7233's leniency: <see langword="true"/> with <paramref name="isPartial"/>
     /// false, i.e. the whole entity. <see langword="false"/> is the one case the caller must answer itself —
