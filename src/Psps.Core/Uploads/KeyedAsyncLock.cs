@@ -1,6 +1,6 @@
 using System.Collections.Concurrent;
 
-namespace Psps.Core.Upload;
+namespace Psps.Core.Uploads;
 
 /// <summary>A mutex per string key, created on demand and dropped when the last waiter leaves (DS §5.2).
 /// <see cref="FolderIdCache"/> uses one keyed by provider path so that sixteen uploads racing into the same

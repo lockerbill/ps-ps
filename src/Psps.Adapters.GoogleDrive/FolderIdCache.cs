@@ -2,7 +2,7 @@ using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Paths;
-using Psps.Core.Upload;
+using Psps.Core.Uploads;
 using DriveFile = Google.Apis.Drive.v3.Data.File;
 
 namespace Psps.Adapters.GoogleDrive;

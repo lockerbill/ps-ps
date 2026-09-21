@@ -65,4 +65,41 @@ public sealed class LocalFsContractTests(AdapterFixture fixture) : StorageAdapte
         var osPath = Path.Combine(fixture.RootPath, "ps-ps", path.Value.Replace('/', Path.DirectorySeparatorChar));
         return Task.FromResult(File.Exists(osPath) ? File.ReadAllBytes(osPath) : null);
     }
+
+    /// <summary>M10.3 review fix: <c>StatAsync(root)</c> must never look OUTSIDE the configured root — the
+    /// parent directory <c>PathContainment</c> exists to keep this adapter out of. Before the fix,
+    /// resolving the case-insensitive stored spelling for the root's OWN entry (there is none to resolve —
+    /// the root has no sibling to collide with) enumerated the root's parent directory; if that parent could
+    /// not be listed, a previously-trivial <c>StatAsync(root)</c> failed. POSIX-only (permission bits), so it
+    /// is skipped on Windows, where directory listing is gated by ACLs instead.</summary>
+    [Fact]
+    public async Task StatAsync_of_root_succeeds_even_when_its_parent_directory_cannot_be_listed()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Windows gates directory listing via ACLs, not POSIX permission bits; this fact is POSIX-only.");
+            return; // unreachable (Assert.Skip throws) — satisfies the CA1416 platform-guard flow analysis
+        }
+
+        var parent = Path.Combine(Path.GetTempPath(), "psps-tests", $"unlistable-parent-{Guid.NewGuid():N}");
+        var factory = new LocalFsAdapterFactory();
+        var config = new PartitionConfig("p_test", "test", "", new JsonObject { ["path"] = parent });
+
+        await using var adapter = await factory.CreateAsync(config, CancellationToken.None); // creates <parent>/ps-ps
+
+        File.SetUnixFileMode(parent, UnixFileMode.None);
+        try
+        {
+            var stat = await adapter.StatAsync(ProviderPath.Root, CancellationToken.None);
+
+            stat.Should().NotBeNull("a root that plainly exists must still stat successfully");
+            stat!.IsFolder.Should().BeTrue();
+            stat.Path.Should().Be(ProviderPath.Root);
+        }
+        finally
+        {
+            File.SetUnixFileMode(parent, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Directory.Delete(parent, recursive: true);
+        }
+    }
 }

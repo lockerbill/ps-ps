@@ -1,4 +1,4 @@
-namespace Psps.Core.Upload;
+namespace Psps.Core.Uploads;
 
 /// <summary>Re-cuts one part of a resumable upload onto Drive's 256 KiB grid (DS §6.2, §7.3). Drive accepts
 /// a resumable chunk only when its size is a multiple of <c>ChunkAlignment</c> — except the last one, which

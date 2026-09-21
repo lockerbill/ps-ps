@@ -12,13 +12,6 @@ using Psps.Core.Services;
 using Psps.Core.Tests.Fakes;
 using Psps.Core.Tests.Services;
 
-// A local name for the domain record: the sibling Psps.Core.Upload namespace (ChunkAligner,
-// KeyedAsyncLock) is a member of the enclosing Psps.Core namespace, so an unqualified "Upload"
-// here would resolve to THAT namespace, not this type — enclosing-scope namespace members are
-// checked before using directives. The alias changes nothing about the type itself (still
-// Psps.Core.Domain.Upload everywhere else); it just gives this file a name that does not collide.
-using UploadRow = Psps.Core.Domain.Upload;
-
 namespace Psps.Core.Tests.Jobs;
 
 /// <summary>The <c>upload-cleanup</c> handler: what the M3 <c>UploadCleanupService</c> stand-in did (expired
@@ -170,7 +163,7 @@ public sealed class UploadCleanupJobTests
     /// expiry — the reason the sweep must leave that object alone.</summary>
     private static async Task SeedUploadRowAsync(ServiceTestHarness harness, Partition partition, string tempPath, CancellationToken ct) =>
         await ((IUploadRepository)harness.Index).AddAsync(
-            new UploadRow
+            new Upload
             {
                 Id = Id.New(Id.Upload),
                 Kind = "rest",

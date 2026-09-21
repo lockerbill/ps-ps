@@ -5,13 +5,6 @@ using Psps.Core.Errors;
 using Psps.Core.Hashing;
 using Psps.Core.Streams;
 
-// A local name for the domain record: the sibling Psps.Core.Upload namespace (ChunkAligner, KeyedAsyncLock)
-// is a member of the enclosing Psps.Core namespace, so an unqualified "Upload" here would resolve to THAT
-// namespace rather than this type, even with a `using Upload = ...;` alias of the same name — enclosing-scope
-// namespace members are checked before using directives. The alias changes nothing about the type itself
-// (still Psps.Core.Domain.Upload everywhere else); it just gives this file a name that does not collide.
-using UploadRow = Psps.Core.Domain.Upload;
-
 namespace Psps.Core.Services;
 
 /// <summary>The part-by-part half of <see cref="UploadSessionService"/> (DS §6.2): the forward / buffer /
@@ -63,7 +56,7 @@ public sealed partial class UploadSessionService
         return await ResendOutcomeAsync(row, stored, content, ct).ConfigureAwait(false);
     }
 
-    private async Task<UploadPart?> FindPartAsync(UploadRow row, int partNumber, CancellationToken ct)
+    private async Task<UploadPart?> FindPartAsync(Upload row, int partNumber, CancellationToken ct)
     {
         var parts = await uploads.GetPartsAsync(row.Id, ct).ConfigureAwait(false);
         return parts.FirstOrDefault(p => p.PartNumber == partNumber);
@@ -73,7 +66,7 @@ public sealed partial class UploadSessionService
     /// the gap — has already been received. An identical resend (same size and MD5) is idempotent — clients
     /// retry after a dropped response — but different bytes are a client bug we cannot honour, because a
     /// forwarded part is already hashed and a buffered one is already accounted for.</summary>
-    private async Task<PartOutcome> ResendOutcomeAsync(UploadRow row, UploadPart stored, Stream content, CancellationToken ct)
+    private async Task<PartOutcome> ResendOutcomeAsync(Upload row, UploadPart stored, Stream content, CancellationToken ct)
     {
         var partNumber = stored.PartNumber;
         var (size, md5) = await DrainAndHashAsync(content, ct).ConfigureAwait(false);
@@ -98,7 +91,7 @@ public sealed partial class UploadSessionService
     /// and the re-serialised provider session. No adapter call happens inside that transaction. Returns the
     /// part's MD5 as lower-case hex — the value recorded in <c>upload_parts.md5</c>, which is the S3 part
     /// ETag.</summary>
-    private async Task<string> ForwardAsync(UploadRow row, int partNumber, Stream content, long length, CancellationToken ct)
+    private async Task<string> ForwardAsync(Upload row, int partNumber, Stream content, long length, CancellationToken ct)
     {
         var partition = await LoadPartitionAsync(row, ct).ConfigureAwait(false);
         var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
@@ -164,7 +157,7 @@ public sealed partial class UploadSessionService
 
     /// <summary>DS §6.2 "drain buffer": after a part is forwarded, forward every consecutive buffered part
     /// sitting behind it, in order, deleting each buffer file as it goes.</summary>
-    private async Task DrainBufferedAsync(UploadRow row, CancellationToken ct)
+    private async Task DrainBufferedAsync(Upload row, CancellationToken ct)
     {
         while (true)
         {
@@ -189,7 +182,7 @@ public sealed partial class UploadSessionService
     /// <summary>DS §6.3: a part that arrived ahead of <c>next_part</c> goes to the bounded disk buffer, or is
     /// refused with the part number the client should send instead when the budget cannot take it (which
     /// includes <c>upload.partBufferBytes = 0</c>, i.e. strict ordering).</summary>
-    private async Task<PartOutcome> BufferAsync(UploadRow row, int partNumber, Stream content, long length, CancellationToken ct)
+    private async Task<PartOutcome> BufferAsync(Upload row, int partNumber, Stream content, long length, CancellationToken ct)
     {
         if (!await partBuffer.TryReserveAsync(length, ct).ConfigureAwait(false))
         {
@@ -262,7 +255,7 @@ public sealed partial class UploadSessionService
     /// part number and its exact length are known; with an unknown size a short part simply ends the object,
     /// so nothing may follow it. An S3 session has no fixed part size at all and follows S3's own rules
     /// instead (<see cref="ValidateS3PartRequest"/>).</summary>
-    private static void ValidatePartRequest(UploadRow row, int partNumber, long length)
+    private static void ValidatePartRequest(Upload row, int partNumber, long length)
     {
         if (partNumber < 1)
         {

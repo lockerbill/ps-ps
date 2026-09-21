@@ -5,13 +5,6 @@ using Psps.Core.Ids;
 using Psps.Core.Jobs;
 using Psps.Core.Services;
 
-// A local name for the domain record: the sibling Psps.Core.Upload namespace (ChunkAligner,
-// KeyedAsyncLock) is a member of the enclosing Psps.Core namespace, so an unqualified "Upload"
-// here would resolve to THAT namespace, not this type — enclosing-scope namespace members are
-// checked before using directives. The alias changes nothing about the type itself (still
-// Psps.Core.Domain.Upload everywhere else); it just gives this file a name that does not collide.
-using UploadRow = Psps.Core.Domain.Upload;
-
 namespace Psps.Core.Tests.Services;
 
 public sealed class ReservationServiceTests
@@ -141,7 +134,7 @@ public sealed class ReservationServiceTests
         var partition = harness.AddPartition("p1", capacityBytes: 10_000);
         var ct = TestContext.Current.CancellationToken;
 
-        var upload = new UploadRow
+        var upload = new Upload
         {
             Id = Id.New(Id.Upload),
             Kind = "rest",

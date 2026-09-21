@@ -97,8 +97,12 @@ internal sealed class LocalFsAdapter : IStorageAdapter
     /// I/O — on a case-sensitive filesystem, where the two can never differ.</summary>
     private ProviderPath ResolveStoredSpelling(ProviderPath requested, string osPath)
     {
-        if (_caseSensitive)
+        if (_caseSensitive || requested.IsRoot)
         {
+            // The root has no parent to enumerate WITHIN the partition — Path.GetDirectoryName(osPath) for
+            // the root itself yields the directory ABOVE _root, which PathContainment exists to keep this
+            // adapter out of. There is also no sibling to collide with at the root, so there is nothing to
+            // resolve: the requested spelling is already the only one that can exist.
             return requested;
         }
 

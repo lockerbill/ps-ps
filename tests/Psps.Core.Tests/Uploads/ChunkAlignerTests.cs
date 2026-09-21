@@ -1,7 +1,7 @@
 using FluentAssertions;
-using Psps.Core.Upload;
+using Psps.Core.Uploads;
 
-namespace Psps.Core.Tests.Upload;
+namespace Psps.Core.Tests.Uploads;
 
 /// <summary>The tail-buffer pump behind Drive's resumable upload (DS §6.2, §7.3). Drive accepts a resumable
 /// chunk only when its size is a multiple of 256 KiB — except the very last one — so every part the session

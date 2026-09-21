@@ -31,6 +31,7 @@ public static class FaultyAdapterControl
         settings.Latency = TimeSpan.Zero;
         settings.TruncateReadsAt = null;
         settings.AdditionalCapabilities = AdapterCapabilities.None;
+        settings.SuppressedCapabilities = AdapterCapabilities.None;
     }
 }
 

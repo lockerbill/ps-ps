@@ -2,6 +2,8 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json;
 using FluentAssertions;
+using Psps.Adapters.Contract.Fakes;
+using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Server.Tests.Support;
 
@@ -251,26 +253,6 @@ public sealed class UploadsApiTests : IAsyncLifetime
         (await Envelope.ReadAsync(response, ct)).Code.Should().Be("AlreadyExists");
     }
 
-    /// <summary>DS §7.5 / M10.3: the local partition backing this factory is case-insensitive on this
-    /// (Windows) machine, so a name that differs from an existing sibling only by case is refused — a client
-    /// error distinct from <c>AlreadyExists</c> above, because a silent write to whatever candidate placement
-    /// picked would hide the collision rather than report it.</summary>
-    [Fact]
-    public async Task A_name_that_differs_only_by_case_from_an_existing_sibling_is_409_Conflict()
-    {
-        var ct = TestContext.Current.CancellationToken;
-        using var client = _factory.CreateClient();
-
-        using (await client.PutContentAsync("/vol/report.txt", TestData.RandomBytes(16, seed: 25), ct: ct)) { }
-
-        using var response = await client.PutContentAsync("/vol/Report.txt", TestData.RandomBytes(16, seed: 26), ct: ct);
-        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
-        (await Envelope.ReadAsync(response, ct)).Code.Should().Be("Conflict");
-
-        // The exact original spelling is untouched: the guard rejected before ever touching the provider.
-        (await client.GetBytesAsync("/vol/report.txt", ct)).Should().HaveCount(16);
-    }
-
     [Fact]
     public async Task A_session_belongs_to_the_key_that_began_it()
     {
@@ -455,5 +437,57 @@ public sealed class UploadsExpiryTests : IAsyncLifetime
         using var status = await client.GetAsync(UploadsHttp.UploadUri(session.UploadId), ct);
         status.StatusCode.Should().Be(HttpStatusCode.Gone);
         (await Envelope.ReadAsync(status, ct)).Code.Should().Be("UploadExpired");
+    }
+}
+
+/// <summary>DS §7.5 / M10.3's case-insensitive sibling guard, over HTTP. Whether the real LocalFs partition on
+/// this machine happens to be case-insensitive depends on the host filesystem (ext4 on the repo's ubuntu CI is
+/// NOT), so this does not lean on <c>local-1</c> the way the rest of the file does: the partition here is a
+/// <c>localfs-faulty</c> one with <see cref="AdapterCapabilities.CaseSensitive"/> explicitly suppressed
+/// (<see cref="FaultyAdapterSettings.SuppressedCapabilities"/>), so the guard fires deterministically on every
+/// platform CI runs on.</summary>
+public sealed class UploadsCaseGuardTests : IAsyncLifetime
+{
+    private const string Partition = "faulty-case-insensitive";
+
+    private PspsFactory _factory = null!;
+
+    public async ValueTask InitializeAsync()
+    {
+        FaultyAdapterControl.Reset(Partition);
+        FaultyAdapterControl.For(Partition).SuppressedCapabilities = AdapterCapabilities.CaseSensitive;
+
+        _factory = await PspsFactory.CreateAsync(options =>
+        {
+            options.RegisterFaultyLocalFs = true;
+            options.CreateDefaultPartition = false;
+        });
+
+        await _factory.AddPartitionAsync(Partition, "localfs-faulty");
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        FaultyAdapterControl.Reset(Partition);
+        await _factory.DisposeAsync();
+    }
+
+    /// <summary>A client error distinct from <c>AlreadyExists</c> (<see cref="UploadsApiTests.Begin_with_overwrite_false_on_an_existing_file_is_409"/>),
+    /// because a silent write to whatever candidate placement picked would hide the collision rather than
+    /// report it.</summary>
+    [Fact]
+    public async Task A_name_that_differs_only_by_case_from_an_existing_sibling_is_409_Conflict()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var client = _factory.CreateClient();
+
+        using (await client.PutContentAsync("/vol/report.txt", TestData.RandomBytes(16, seed: 25), ct: ct)) { }
+
+        using var response = await client.PutContentAsync("/vol/Report.txt", TestData.RandomBytes(16, seed: 26), ct: ct);
+        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await Envelope.ReadAsync(response, ct)).Code.Should().Be("Conflict");
+
+        // The exact original spelling is untouched: the guard rejected before ever touching the provider.
+        (await client.GetBytesAsync("/vol/report.txt", ct)).Should().HaveCount(16);
     }
 }

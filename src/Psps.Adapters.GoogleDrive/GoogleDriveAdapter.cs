@@ -161,7 +161,10 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
         }
 
         var file = await _folders.FindChildAsync(parentId, path.Name, ct).ConfigureAwait(false);
-        return file is null ? null : ToObjectInfo(path, file);
+        // DS §5: report the provider's own spelling of the name (file.Name), not necessarily the one asked
+        // for — Drive's name lookup may itself be case-insensitive, and the listing path below already builds
+        // ObjectInfo.Path this way for exactly that reason.
+        return file is null ? null : ToObjectInfo(path.Parent.Combine(file.Name), file);
     }
 
     /// <summary>A plain <c>GET files/{id}?alt=media</c> over the service's authenticated client: the

@@ -2,13 +2,6 @@ using System.Security.Cryptography;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 
-// A local name for the domain record: the sibling Psps.Core.Upload namespace (ChunkAligner, KeyedAsyncLock)
-// is a member of the enclosing Psps.Core namespace, so an unqualified "Upload" here would resolve to THAT
-// namespace rather than this type, even with a `using Upload = ...;` alias of the same name — enclosing-scope
-// namespace members are checked before using directives. The alias changes nothing about the type itself
-// (still Psps.Core.Domain.Upload everywhere else); it just gives this file a name that does not collide.
-using UploadRow = Psps.Core.Domain.Upload;
-
 namespace Psps.Core.Services;
 
 /// <summary>The S3-multipart half of <see cref="UploadSessionService"/> (contracts "Multipart on the S3
@@ -21,7 +14,7 @@ public sealed partial class UploadSessionService
     public const string KindRest = "rest";
 
     /// <summary>An S3 multipart upload. Such a session is invisible to the REST upload endpoints and vice
-    /// versa; only its <see cref="UploadRow.S3UploadId"/> is ever shown to an S3 client.</summary>
+    /// versa; only its <see cref="Upload.S3UploadId"/> is ever shown to an S3 client.</summary>
     public const string KindS3 = "s3";
 
     /// <summary>S3's part-number ceiling.</summary>
@@ -68,7 +61,7 @@ public sealed partial class UploadSessionService
             .Select(p => new UploadPartInfo(p.PartNumber, p.Size, p.Md5, !IsForwarded(p)))];
     }
 
-    private static bool IsS3(UploadRow row) => string.Equals(row.Kind, KindS3, StringComparison.Ordinal);
+    private static bool IsS3(Upload row) => string.Equals(row.Kind, KindS3, StringComparison.Ordinal);
 
     /// <summary>Part rules for an S3 session. There is no fixed part size: only the part-number range and the
     /// 5 GiB ceiling can be decided from the request alone, so both are checked from
