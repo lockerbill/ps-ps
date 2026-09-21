@@ -8,14 +8,15 @@ using Psps.Server.Tests.Support;
 namespace Psps.Server.Tests.Api;
 
 /// <summary>What a provider that has DROPPED a resumable session looks like over HTTP (DS §6.2). Drive's
-/// session URIs expire — a week, or the moment the upload is cancelled — and the adapter reports that as
-/// <see cref="StorageSessionLostException"/>; this is the end of the wire that says what a client sees.
+/// session URIs and OneDrive's upload URLs both expire — a week, or the moment the upload is cancelled — and
+/// both adapters report that as <see cref="StorageSessionLostException"/>, on the part write and on the
+/// rewind probe alike; this is the end of the wire that says what a client sees.
 ///
 /// <para>It is deliberately not corruption (<c>409 UploadCorrupted</c>) and not a provider outage
 /// (<c>503</c>): nobody can ever resume the session, so the only honest answer is 410 <c>UploadExpired</c>
 /// and a torn-down row, which is what tells a client to start again rather than retry. The fault is injected
 /// on a LocalFs partition through <see cref="FaultyAdapterControl"/>, so the mapping is exercised without a
-/// Drive account.</para></summary>
+/// Drive or OneDrive account.</para></summary>
 public sealed class UploadsSessionLostTests : IAsyncLifetime
 {
     private const string Partition = "faulty-session-lost";

@@ -395,33 +395,6 @@ public sealed class OneDriveOperationsTests
         await act.Should().ThrowAsync<ThrowingStreamException>();
     }
 
-    /// <summary>Above the simple-upload limit Graph wants an upload session, which Task 5 brings. Until
-    /// then the refusal is explicit rather than a truncated 4 MiB object.</summary>
-    [Fact]
-    public async Task PutAsync_above_the_simple_limit_is_not_supported_yet()
-    {
-        var handler = new ScriptedHandler().WithToken();
-        await using var adapter = OneDriveTestClient.Adapter(handler);
-
-        var act = async () => await adapter.PutAsync(
-            ProviderPath.Parse("huge.bin"), new MemoryStream(), (4L << 20) + 1, new PutOptions(), CancellationToken.None);
-
-        await act.Should().ThrowAsync<StorageNotSupportedException>();
-        handler.GraphRequests().Should().BeEmpty();
-    }
-
-    [Fact]
-    public async Task The_resumable_surface_is_not_supported_yet()
-    {
-        var handler = new ScriptedHandler().WithToken();
-        await using var adapter = OneDriveTestClient.Adapter(handler);
-
-        var begin = async () => await adapter.BeginUploadAsync(ProviderPath.Parse("a.bin"), 1024, new PutOptions(), CancellationToken.None);
-        var resume = async () => await adapter.ResumeUploadAsync("{}", CancellationToken.None);
-
-        await begin.Should().ThrowAsync<StorageNotSupportedException>();
-        await resume.Should().ThrowAsync<StorageNotSupportedException>();
-    }
 
     // ---- the 401 replay -----------------------------------------------------
 

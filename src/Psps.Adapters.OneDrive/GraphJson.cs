@@ -79,6 +79,48 @@ internal static class GraphJson
             String(root, "resourceId"),
             String(root, "errorCode") ?? String(root, "error")));
 
+    /// <summary>The <c>uploadUrl</c> a <c>createUploadSession</c> answers with: the pre-authenticated URL
+    /// every fragment, probe, completion and cancel of that upload then goes to. It is the only thing that
+    /// identifies the session, which is why it is the first thing the serialised state carries.</summary>
+    public static string ReadUploadUrl(string? body, string operation) =>
+        Read(body, operation, root => String(root, "uploadUrl")) is { Length: > 0 } url
+            ? url
+            : throw new StorageException(OneDriveErrors.Provider, $"{operation} failed: the provider returned no upload URL.");
+
+    /// <summary>The first byte Graph still wants, out of the <c>nextExpectedRanges</c> an upload session
+    /// reports — <c>nextExpectedRanges: ["12345-"]</c>, or with an end when Graph names one. Null when the
+    /// document carries no range at all, which on a fragment's answer means only "nothing to check" and on
+    /// the resume probe is a failure the caller raises.</summary>
+    public static long? ReadNextExpectedStart(string? body, string operation) =>
+        Read(body, operation, NextExpectedStart);
+
+    private static long? NextExpectedStart(JsonElement root)
+    {
+        if (!root.TryGetProperty("nextExpectedRanges", out var ranges) || ranges.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        foreach (var entry in ranges.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.String || entry.GetString() is not { Length: > 0 } text)
+            {
+                continue;
+            }
+
+            var span = text.AsSpan().Trim();
+            var dash = span.IndexOf('-');
+            var start = dash < 0 ? span : span[..dash];
+
+            if (long.TryParse(start, NumberStyles.None, CultureInfo.InvariantCulture, out var value))
+            {
+                return value;
+            }
+        }
+
+        return null;
+    }
+
     private static T Read<T>(string? body, string operation, Func<JsonElement, T> read)
     {
         if (string.IsNullOrWhiteSpace(body))

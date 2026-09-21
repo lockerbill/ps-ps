@@ -238,9 +238,8 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
     /// <summary>A single <c>PUT {ItemByPath}:/content</c> carrying the caller's stream, hashed as it goes
     /// past with the drive's own algorithm and checked against what Graph reports back (DS §7.4).
     ///
-    /// <para>Above <see cref="OneDriveLimits.SimpleMax"/> Graph wants an upload session, which
-    /// <c>OneDriveAdapter.Upload.cs</c> brings in M10.5; until then the refusal is explicit rather than a
-    /// truncated object.</para>
+    /// <para>Above <see cref="OneDriveLimits.SimpleMax"/> Graph wants an upload session, and the put is
+    /// driven through one by <see cref="PutResumableAsync"/> (<c>OneDriveAdapter.Upload.cs</c>).</para>
     ///
     /// <para>Graph's simple upload carries no metadata at all, so <see cref="PutOptions.Mtime"/> — the one
     /// thing <see cref="AdapterCapabilities.PreservesMtime"/> promises — is stamped by a following
@@ -259,10 +258,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
 
         if (length > _limits.SimpleMax)
         {
-            // Removed in M10.5, when OneDriveAdapter.Upload.cs drives an upload session here.
-            throw new StorageNotSupportedException(
-                Provider,
-                "put object failed: objects larger than the simple-upload limit need a resumable upload session, which this build does not have yet.");
+            return await PutResumableAsync(path, content, length, options, ct).ConfigureAwait(false);
         }
 
         var hasher = OneDriveHasher.For(_hashKind);
@@ -293,7 +289,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
         await body.DrainAsync("content", ct).ConfigureAwait(false);
 
         var item = GraphJson.ReadItem(responseBody, "put object");
-        var providerHash = ProviderHashOf(item);
+        var providerHash = ProviderHashOf(item, _hashKind);
 
         if (providerHash is not null && hasher is not null && !hasher.Matches(providerHash, hasher.Finish()))
         {
@@ -467,16 +463,6 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
             _logger.LogDebug(ex, "Leaving the OneDrive folder {ProviderPath} in place.", folder.Value);
         }
     }
-
-    /// <summary>Resumable uploads arrive in M10.5 (<c>OneDriveAdapter.Upload.cs</c>). Until then the refusal
-    /// is explicit: Core takes a documented fallback for a <see cref="StorageNotSupportedException"/>, and
-    /// would corrupt an object for anything else.</summary>
-    public Task<IUploadSession> BeginUploadAsync(ProviderPath path, long? totalLength, PutOptions options, CancellationToken ct) =>
-        throw new StorageNotSupportedException(Provider, "resumable uploads are not implemented for OneDrive yet.");
-
-    /// <inheritdoc cref="BeginUploadAsync"/>
-    public Task<IUploadSession> ResumeUploadAsync(string serializedState, CancellationToken ct) =>
-        throw new StorageNotSupportedException(Provider, "resumable uploads are not implemented for OneDrive yet.");
 
     /// <summary>Gives back everything this adapter built: the Graph client (and with it the access token it
     /// was holding) and the Polly pipeline, whose concurrency limiter is this partition's alone.</summary>
@@ -809,7 +795,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
     {
         ArgumentNullException.ThrowIfNull(item);
 
-        var providerHash = ProviderHashOf(item);
+        var providerHash = ProviderHashOf(item, _hashKind);
 
         return new ObjectInfo(
             path,
@@ -826,8 +812,9 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
 
     /// <summary>The object's checksum OF THE KIND THIS PARTITION SPEAKS, and no other: recording a hash
     /// whose kind the partition does not advertise would make every later scrub compare the wrong
-    /// thing (ADR-0016).</summary>
-    private string? ProviderHashOf(GraphItem item) => _hashKind switch
+    /// thing (ADR-0016). Static because <see cref="OneDriveUploadSession"/> builds its own
+    /// <see cref="PutResult"/> and has to apply the same rule.</summary>
+    internal static string? ProviderHashOf(GraphItem item, string? hashKind) => hashKind switch
     {
         ProviderHashKinds.QuickXor => item.QuickXorHash is { Length: > 0 } quickXor ? quickXor : null,
         ProviderHashKinds.Sha256 => item.Sha256Hash is { Length: > 0 } sha256 ? sha256 : null,
