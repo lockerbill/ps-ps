@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using FluentAssertions;
+using Psps.Adapters.Contract.Http;
 using Psps.Adapters.GoogleDrive;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Paths;

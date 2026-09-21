@@ -30,10 +30,12 @@ public sealed partial class PartitionService
         ct.ThrowIfCancellationRequested();
 
         var flow = RequireOAuthFlow(providerKind);
-        var client = Clients.Resolve(providerKind, partialConfig);
+        var client = Clients.Resolve(providerKind, partialConfig, flow.RequiresClientSecret);
         var pending = oauthStates.Create(providerKind, redirectUri, partitionId: null, partialConfig);
 
-        return Task.FromResult(flow.Start(client, redirectUri, pending.State));
+        var start = flow.Start(client, redirectUri, pending.State);
+        oauthStates.AttachFlowState(pending.State, start.FlowState);
+        return Task.FromResult(start with { FlowState = null });
     }
 
     /// <summary><c>POST /v1/partitions</c> with an <c>oauth</c> block: consume the state, exchange the code
@@ -52,8 +54,8 @@ public sealed partial class PartitionService
         }
 
         var flow = RequireOAuthFlow(create.Provider);
-        var client = Clients.Resolve(create.Provider, pending.PartialConfig);
-        var result = await ExchangeAsync(flow, client, pending.RedirectUri, code, create.Provider, ct).ConfigureAwait(false);
+        var client = Clients.Resolve(create.Provider, pending.PartialConfig, flow.RequiresClientSecret);
+        var result = await ExchangeAsync(flow, client, pending.RedirectUri, code, pending.FlowState, create.Provider, ct).ConfigureAwait(false);
 
         var factory = adapters.Factories[create.Provider];
         var config = MergeOAuthConfig(create.Config, pending.PartialConfig, result, factory.ConfigSchema);
@@ -69,10 +71,12 @@ public sealed partial class PartitionService
 
         var partition = await GetAsync(partitionId, ct).ConfigureAwait(false);
         var flow = RequireOAuthFlow(partition.Provider);
-        var client = Clients.Resolve(partition.Provider, ParseConfig(partition));
+        var client = Clients.Resolve(partition.Provider, ParseConfig(partition), flow.RequiresClientSecret);
         var pending = oauthStates.Create(partition.Provider, redirectUri, partition.Id, partialConfig: null);
 
-        return flow.Start(client, redirectUri, pending.State);
+        var start = flow.Start(client, redirectUri, pending.State);
+        oauthStates.AttachFlowState(pending.State, start.FlowState);
+        return start with { FlowState = null };
     }
 
     /// <summary><c>POST /v1/partitions/{id}/reauth/complete</c>: exchange the code, replace
@@ -93,8 +97,8 @@ public sealed partial class PartitionService
         var flow = RequireOAuthFlow(partition.Provider);
         var factory = adapters.Factories[partition.Provider];
         var stored = ParseConfig(partition);
-        var client = Clients.Resolve(partition.Provider, stored);
-        var result = await ExchangeAsync(flow, client, pending.RedirectUri, code, partition.Provider, ct).ConfigureAwait(false);
+        var client = Clients.Resolve(partition.Provider, stored, flow.RequiresClientSecret);
+        var result = await ExchangeAsync(flow, client, pending.RedirectUri, code, pending.FlowState, partition.Provider, ct).ConfigureAwait(false);
 
         // Only the fields the grant produced are rewritten: every other value in the stored config — the
         // client secret among them — keeps the ciphertext it already has rather than being decrypted and
@@ -135,12 +139,13 @@ public sealed partial class PartitionService
         OAuthClientCredentials client,
         string redirectUri,
         string code,
+        string? flowState,
         string providerKind,
         CancellationToken ct)
     {
         try
         {
-            return await flow.ExchangeCodeAsync(client, redirectUri, code, ct).ConfigureAwait(false);
+            return await flow.ExchangeCodeAsync(client, redirectUri, code, flowState, ct).ConfigureAwait(false);
         }
         catch (StorageAuthException ex)
         {

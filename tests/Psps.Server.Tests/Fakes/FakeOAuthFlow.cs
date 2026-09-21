@@ -1,4 +1,5 @@
 using Psps.Core.Abstractions.Storage;
+using Psps.Core.Auth;
 
 namespace Psps.Server.Tests.Fakes;
 
@@ -6,8 +7,13 @@ namespace Psps.Server.Tests.Fakes;
 /// CLI's loopback listener can be driven end to end without a browser or a Google project.
 /// <see cref="Start"/> builds a URL that echoes the state and the redirect back — which is exactly what the
 /// CLI tests need in order to play the browser themselves — and <see cref="ExchangeCodeAsync"/> accepts one
-/// code and refuses everything else the way a real token endpoint does.</summary>
-public sealed class FakeOAuthFlow(string providerKind) : IOAuthFlow
+/// code and refuses everything else the way a real token endpoint does.
+///
+/// <para><paramref name="publicClient"/> stands in for OneDrive/Dropbox (ADR-0022): <see cref="RequiresClientSecret"/>
+/// answers false, and <see cref="Start"/> adds a PKCE challenge to the URL and returns the verifier it minted
+/// as <see cref="OAuthStart.FlowState"/> — recorded here as <see cref="LastVerifier"/> so a test can assert
+/// that value never reaches the wire.</para></summary>
+public sealed class FakeOAuthFlow(string providerKind, bool publicClient = false) : IOAuthFlow
 {
     /// <summary>The authorisation code <see cref="ExchangeCodeAsync"/> accepts.</summary>
     public const string GoodCode = "ok";
@@ -17,16 +23,29 @@ public sealed class FakeOAuthFlow(string providerKind) : IOAuthFlow
 
     public string ProviderKind { get; } = providerKind;
 
+    public bool RequiresClientSecret => !publicClient;
+
+    /// <summary>The PKCE verifier the last <see cref="Start"/> call minted, for a <paramref name="publicClient"/>
+    /// flow. Null until then, and always null for a confidential one.</summary>
+    public string? LastVerifier { get; private set; }
+
     public OAuthStart Start(OAuthClientCredentials client, string redirectUri, string state)
     {
         ArgumentNullException.ThrowIfNull(client);
 
-        return new OAuthStart(
-            $"https://fake.example/authorize?state={Uri.EscapeDataString(state)}&redirect={Uri.EscapeDataString(redirectUri)}",
-            state);
+        var url = $"https://fake.example/authorize?state={Uri.EscapeDataString(state)}&redirect={Uri.EscapeDataString(redirectUri)}";
+
+        if (!publicClient)
+        {
+            return new OAuthStart(url, state);
+        }
+
+        var (verifier, challenge) = PkceChallenge.Create();
+        LastVerifier = verifier;
+        return new OAuthStart($"{url}&code_challenge={Uri.EscapeDataString(challenge)}&code_challenge_method=S256", state, verifier);
     }
 
-    public Task<OAuthResult> ExchangeCodeAsync(OAuthClientCredentials client, string redirectUri, string code, CancellationToken ct)
+    public Task<OAuthResult> ExchangeCodeAsync(OAuthClientCredentials client, string redirectUri, string code, string? flowState, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(client);
 

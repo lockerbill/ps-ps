@@ -2,20 +2,26 @@ using System.Buffers.Text;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using Psps.Core.Abstractions.Storage;
 using Psps.Core.Time;
 
 namespace Psps.Core.Services;
 
 /// <summary>One OAuth flow waiting for its callback (DS §7.3). <see cref="PartialConfig"/> carries the
 /// client credentials an <c>add</c> supplied on the command line so the exchange can resolve the same client
-/// the consent URL was built for; a reauth leaves it null and re-reads the partition instead.</summary>
+/// the consent URL was built for; a reauth leaves it null and re-reads the partition instead.
+/// <see cref="FlowState"/> is the value <see cref="IOAuthFlow.Start"/> returned as
+/// <see cref="OAuthStart.FlowState"/> — the PKCE code verifier for a public client (ADR-0022), null otherwise
+/// — attached after the flow starts and handed back to <see cref="IOAuthFlow.ExchangeCodeAsync"/> unchanged.
+/// It never leaves this store.</summary>
 public sealed record PendingOAuth(
     string State,
     string ProviderKind,
     string RedirectUri,
     string? PartitionId,
     JsonObject? PartialConfig,
-    DateTimeOffset ExpiresAt);
+    DateTimeOffset ExpiresAt,
+    string? FlowState = null);
 
 /// <summary>The pending OAuth flows, keyed by <c>state</c>. In memory and process-local on purpose: ps-ps is
 /// one process (ADR-0004), a flow lives for minutes, and a restart mid-flow is a flow the user simply runs
@@ -56,6 +62,20 @@ public sealed class OAuthStateStore(IClock clock)
         }
 
         return pending.ExpiresAt <= clock.UtcNow ? null : pending;
+    }
+
+    /// <summary>Attaches the value <see cref="IOAuthFlow.Start"/> returned as <see cref="OAuthStart.FlowState"/>
+    /// to the pending flow it belongs to, once the flow has started (the state has to exist first, since it is
+    /// what <see cref="IOAuthFlow.Start"/> is called with). A no-op when <paramref name="state"/> is no longer
+    /// pending — the flow it was for has already been abandoned or raced away by a callback.</summary>
+    public void AttachFlowState(string state, string? flowState)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(state);
+
+        if (_pending.TryGetValue(state, out var pending))
+        {
+            _pending.TryUpdate(state, pending with { FlowState = flowState }, pending);
+        }
     }
 
     private static string NewState() => Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));

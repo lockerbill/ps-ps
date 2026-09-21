@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -21,14 +22,22 @@ namespace Psps.Server.Tests.Api;
 public sealed class PartitionOAuthTests : IAsyncLifetime
 {
     private const string Provider = "fake";
+    private const string PublicProvider = "fake-public";
     private const string RedirectUri = "http://127.0.0.1:1234/callback/";
 
     private PspsFactory _factory = null!;
+    private FakeOAuthAdapterFactory _publicFactory = null!;
 
-    public async ValueTask InitializeAsync() =>
+    public async ValueTask InitializeAsync()
+    {
+        _publicFactory = new FakeOAuthAdapterFactory(PublicProvider, publicClient: true);
         _factory = await PspsFactory.CreateAsync(options =>
             options.ConfigureServices = services =>
-                services.ReplaceAdapterFactory(new FakeOAuthAdapterFactory()));
+            {
+                services.ReplaceAdapterFactory(new FakeOAuthAdapterFactory());
+                services.ReplaceAdapterFactory(_publicFactory);
+            });
+    }
 
     public async ValueTask DisposeAsync() => await _factory.DisposeAsync();
 
@@ -56,6 +65,33 @@ public sealed class PartitionOAuthTests : IAsyncLifetime
         using var response = await client.PostAsJsonAsync("/v1/partitions/oauth/start", StartBody(), ct);
 
         response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    /// <summary>ADR-0022: a public-client provider's PKCE verifier is generated on the server and never put
+    /// on the wire. The JSON body is asserted on raw, not through a typed DTO, so a field added to
+    /// <c>OAuthStartJson</c> later would fail this test rather than silently pass it.</summary>
+    [Fact]
+    public async Task Oauth_start_for_a_public_client_provider_leaks_no_verifier_and_asks_for_pkce()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var client = _factory.CreateClient();
+
+        using var response = await client.PostAsJsonAsync(
+            "/v1/partitions/oauth/start",
+            new { provider = PublicProvider, redirectUri = RedirectUri, clientId = "test-client" },
+            ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync(ct));
+        var raw = await response.Content.ReadAsStringAsync(ct);
+
+        using var document = JsonDocument.Parse(raw);
+        document.RootElement.EnumerateObject().Select(p => p.Name).Should().BeEquivalentTo(["state", "authorizationUrl"]);
+
+        var verifier = _publicFactory.Flow.LastVerifier;
+        verifier.Should().NotBeNullOrEmpty("the flow did mint one — it just must never reach the wire");
+        raw.Should().NotContain(verifier!);
+
+        document.RootElement.GetProperty("authorizationUrl").GetString().Should().Contain("code_challenge_method=S256");
     }
 
     [Fact]

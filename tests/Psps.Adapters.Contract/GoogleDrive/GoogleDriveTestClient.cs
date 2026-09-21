@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
+using Psps.Adapters.Contract.Http;
 using Psps.Adapters.GoogleDrive;
 
 namespace Psps.Adapters.Contract.GoogleDrive;

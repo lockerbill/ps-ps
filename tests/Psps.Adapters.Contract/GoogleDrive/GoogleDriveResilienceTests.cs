@@ -4,6 +4,7 @@ using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using Polly.CircuitBreaker;
+using Psps.Adapters.Contract.Http;
 using Psps.Adapters.GoogleDrive;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Options;

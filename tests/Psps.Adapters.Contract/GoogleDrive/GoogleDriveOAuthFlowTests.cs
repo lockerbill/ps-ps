@@ -1,5 +1,6 @@
 using System.Net;
 using FluentAssertions;
+using Psps.Adapters.Contract.Http;
 using Psps.Adapters.GoogleDrive;
 using Psps.Core.Abstractions.Storage;
 
@@ -73,7 +74,7 @@ public sealed class GoogleDriveOAuthFlowTests
             _ => Scripted.Json(GoogleDriveTestClient.AboutJson(null, null, "someone@example.com")));
 
         var result = await new GoogleDriveOAuthFlow(new ScriptedHttpClientFactory(handler))
-            .ExchangeCodeAsync(Client, RedirectUri, Code, CancellationToken.None);
+            .ExchangeCodeAsync(Client, RedirectUri, Code, null, CancellationToken.None);
 
         result.RefreshToken.Should().Be(GoogleDriveTestClient.RefreshToken);
         result.AccountEmail.Should().Be("someone@example.com");
@@ -102,7 +103,7 @@ public sealed class GoogleDriveOAuthFlowTests
         handler.Always(GoogleDriveTestClient.IsAbout, _ => Scripted.Error(HttpStatusCode.Forbidden, "insufficientPermissions"));
 
         var result = await new GoogleDriveOAuthFlow(new ScriptedHttpClientFactory(handler))
-            .ExchangeCodeAsync(Client, RedirectUri, Code, CancellationToken.None);
+            .ExchangeCodeAsync(Client, RedirectUri, Code, null, CancellationToken.None);
 
         result.RefreshToken.Should().Be(GoogleDriveTestClient.RefreshToken);
         result.AccountEmail.Should().BeNull();
@@ -119,7 +120,7 @@ public sealed class GoogleDriveOAuthFlowTests
                 HttpStatusCode.BadRequest));
 
         var act = async () => await new GoogleDriveOAuthFlow(new ScriptedHttpClientFactory(handler))
-            .ExchangeCodeAsync(Client, RedirectUri, Code, CancellationToken.None);
+            .ExchangeCodeAsync(Client, RedirectUri, Code, null, CancellationToken.None);
 
         var thrown = (await act.Should().ThrowAsync<StorageAuthException>()).Which;
         thrown.Provider.Should().Be("gdrive");
@@ -139,7 +140,7 @@ public sealed class GoogleDriveOAuthFlowTests
             _ => Scripted.Json("{\"access_token\":\"t\",\"token_type\":\"Bearer\",\"expires_in\":3600}"));
 
         var act = async () => await new GoogleDriveOAuthFlow(new ScriptedHttpClientFactory(handler))
-            .ExchangeCodeAsync(Client, RedirectUri, Code, CancellationToken.None);
+            .ExchangeCodeAsync(Client, RedirectUri, Code, null, CancellationToken.None);
 
         var thrown = (await act.Should().ThrowAsync<StorageAuthException>()).Which;
         thrown.Message.Should().Contain("refresh token");
@@ -153,7 +154,7 @@ public sealed class GoogleDriveOAuthFlowTests
         handler.Throw(GoogleDriveTestClient.IsToken, () => new HttpRequestException("no route to host"), times: int.MaxValue);
 
         var act = async () => await new GoogleDriveOAuthFlow(new ScriptedHttpClientFactory(handler))
-            .ExchangeCodeAsync(Client, RedirectUri, Code, CancellationToken.None);
+            .ExchangeCodeAsync(Client, RedirectUri, Code, null, CancellationToken.None);
 
         await act.Should().ThrowAsync<StorageAuthException>();
     }

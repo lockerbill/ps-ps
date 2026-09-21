@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using FluentAssertions;
+using Psps.Adapters.Contract.Http;
 using Psps.Adapters.GoogleDrive;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Paths;

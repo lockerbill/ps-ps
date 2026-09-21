@@ -505,7 +505,8 @@ Sources in precedence order: runtime overrides stored in the index `settings` ta
 | `jobs.maxBytesPerSecond` | 0 (unlimited) | |
 | `share.rateLimitPerMinute` | 60 | `/s/{token}` requests per client IP per minute. |
 | `share.tokenRateLimitPerMinute` | 10 | `/s/{token}` requests per token per minute, on top of the per-IP budget. |
-| `providers.gdrive.clientId/clientSecret` | required to add Drive partitions | Your own Google Cloud OAuth client. Likewise `providers.onedrive.*`, `providers.dropbox.*`. |
+| `providers.gdrive.clientId/clientSecret` | required to add Drive partitions | Your own Google Cloud OAuth client — a confidential client, so both are required. |
+| `providers.onedrive.clientId` / `providers.dropbox.appKey` | required to add an OneDrive/Dropbox partition | Neither provider issues a client secret to a desktop application: the public identifier alone is enough, and the exchange authenticates with PKCE instead (ADR-0022). No `clientSecret`/`appSecret` setting is needed or read for these two. |
 
 ---
 

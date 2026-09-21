@@ -18,7 +18,10 @@ namespace Psps.Core.Services;
 /// <see cref="OAuthClientCredentials"/> for the length of one flow and is never logged.</para></summary>
 internal sealed class OAuthClientResolver(IPspsSettings settings, ISecretProtector protector)
 {
-    public OAuthClientCredentials Resolve(string providerKind, JsonObject? config)
+    /// <summary><paramref name="secretRequired"/> is the owning <see cref="IOAuthFlow.RequiresClientSecret"/>
+    /// — false for OneDrive and Dropbox (ADR-0022), whose desktop application registers no secret at all, so a
+    /// missing one there is not a setup mistake to flag.</summary>
+    public OAuthClientCredentials Resolve(string providerKind, JsonObject? config, bool secretRequired)
     {
         ArgumentException.ThrowIfNullOrEmpty(providerKind);
 
@@ -33,7 +36,7 @@ internal sealed class OAuthClientResolver(IPspsSettings settings, ISecretProtect
                 $"no OAuth client id for '{providerKind}': set providers.{providerKind}.clientId or pass 'clientId' in the partition config.");
         }
 
-        if (string.IsNullOrEmpty(clientSecret))
+        if (secretRequired && string.IsNullOrEmpty(clientSecret))
         {
             throw new ValidationException(
                 $"no OAuth client secret for '{providerKind}': set providers.{providerKind}.clientSecret or pass 'clientSecret' in the partition config.");

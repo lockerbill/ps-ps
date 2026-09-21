@@ -36,8 +36,10 @@ internal sealed class GoogleDriveOAuthFlow(GoogleHttp.IHttpClientFactory? httpCl
         ArgumentNullException.ThrowIfNull(client);
         ArgumentException.ThrowIfNullOrEmpty(redirectUri);
         ArgumentException.ThrowIfNullOrEmpty(state);
+        var clientSecret = client.ClientSecret;
+        ArgumentException.ThrowIfNullOrEmpty(clientSecret);
 
-        using var flow = GoogleDriveClient.CreateFlow(client.ClientId, client.ClientSecret, httpClientFactory);
+        using var flow = GoogleDriveClient.CreateFlow(client.ClientId, clientSecret, httpClientFactory);
 
         // GoogleAuthorizationCodeFlow always builds a Google request URL; the cast is what makes the
         // Google-only parameters below reachable, and a library that ever stopped doing so has to fail
@@ -50,13 +52,17 @@ internal sealed class GoogleDriveOAuthFlow(GoogleHttp.IHttpClientFactory? httpCl
         return new OAuthStart(request.Build().ToString(), state);
     }
 
-    public async Task<OAuthResult> ExchangeCodeAsync(OAuthClientCredentials client, string redirectUri, string code, CancellationToken ct)
+    /// <summary><paramref name="flowState"/> is ignored: Drive's OAuth client is confidential, so
+    /// <see cref="Start"/> never produces a PKCE verifier for it to carry.</summary>
+    public async Task<OAuthResult> ExchangeCodeAsync(OAuthClientCredentials client, string redirectUri, string code, string? flowState, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentException.ThrowIfNullOrEmpty(redirectUri);
         ArgumentException.ThrowIfNullOrEmpty(code);
+        var clientSecret = client.ClientSecret;
+        ArgumentException.ThrowIfNullOrEmpty(clientSecret);
 
-        using var flow = GoogleDriveClient.CreateFlow(client.ClientId, client.ClientSecret, httpClientFactory);
+        using var flow = GoogleDriveClient.CreateFlow(client.ClientId, clientSecret, httpClientFactory);
 
         TokenResponse token;
         try

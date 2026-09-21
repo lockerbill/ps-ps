@@ -4,15 +4,15 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
-using Google.Apis.Http;
 
-namespace Psps.Adapters.Contract.GoogleDrive;
+namespace Psps.Adapters.Contract.Http;
 
-/// <summary>What the Drive adapter's tests talk to instead of Google: a handler holding an ordered script of
+/// <summary>What an adapter's tests talk to instead of the provider: a handler holding an ordered script of
 /// (match, respond) rules. Every request is recorded — method, URI, headers, <c>Content-Range</c>, body
 /// length and body hash — so a test can assert on the exact wire traffic, which is the only way to pin
 /// things like "the folder cache issued three <c>files.list</c> calls the first time and none the second" or
-/// "the media part of the multipart POST is byte-for-byte the caller's content".
+/// "the media part of the multipart POST is byte-for-byte the caller's content". Provider-neutral: every one
+/// of Drive, OneDrive and Dropbox's contract suites builds their client on top of this one handler.
 ///
 /// <para>An unmatched request throws, naming the request line: a silent default response would let a test
 /// pass while the adapter talked to an endpoint nobody meant it to.</para></summary>
@@ -265,44 +265,7 @@ internal sealed record MultipartPart(string Headers, byte[] Body)
     public string BodyMd5 => Convert.ToHexStringLower(MD5.HashData(Body));
 }
 
-/// <summary>Hands the Google client library — both the <c>DriveService</c> and the OAuth flow behind it —
-/// a client built on the test's <see cref="ScriptedHandler"/>, while keeping every initializer the library
-/// installs (the credential's <c>Authorization</c> interceptor above all). The library's own retry loop is
-/// switched off here as it is in production, so one logical call is one recorded request.</summary>
-/// <para>The library's <see cref="HttpClientFactory"/> seals the client it builds — <c>CreateHttpClient</c>
-/// is not virtual — so the interface is implemented directly and a private subclass supplies only the
-/// handler, which IS an override point. That also makes the one thing this wrapper adds explicit: the
-/// library's own retry loop is switched off (<c>NumTries = 1</c>) as it is in production, so one logical call
-/// is one recorded request.</para>
-internal sealed class ScriptedHttpClientFactory(ScriptedHandler handler) : Google.Apis.Http.IHttpClientFactory
-{
-    private readonly ScriptedFactory _factory = new(handler);
-
-    public ConfigurableHttpClient CreateHttpClient(CreateHttpClientArgs args)
-    {
-        var client = _factory.CreateHttpClient(args);
-        client.MessageHandler.NumTries = 1;
-        return client;
-    }
-
-    private sealed class ScriptedFactory(ScriptedHandler handler) : HttpClientFactory
-    {
-        /// <summary>The scripted handler is shared by every client the library builds, so it is wrapped
-        /// rather than handed over: disposing one <c>HttpClient</c> must not tear down the script the next
-        /// one needs.</summary>
-        protected override HttpMessageHandler CreateHandler(CreateHttpClientArgs args) => new SharedHandler(handler);
-    }
-
-    private sealed class SharedHandler(ScriptedHandler inner) : DelegatingHandler(inner)
-    {
-        protected override void Dispose(bool disposing)
-        {
-            // Deliberately not disposing InnerHandler: the script outlives this client.
-        }
-    }
-}
-
-/// <summary>Canned responses, so a test says what Drive answered rather than how to build an
+/// <summary>Canned responses, so a test says what the provider answered rather than how to build an
 /// <see cref="HttpResponseMessage"/>.</summary>
 internal static class Scripted
 {

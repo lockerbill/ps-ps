@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using FluentAssertions;
+using Psps.Adapters.Contract.Http;
 using Psps.Adapters.GoogleDrive;
 using Psps.Core.Abstractions.Storage;
 

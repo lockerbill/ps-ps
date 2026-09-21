@@ -10,14 +10,24 @@ public interface IOAuthFlow
     /// <see cref="IStorageAdapterFactory.ProviderKind"/>.</summary>
     string ProviderKind { get; }
 
+    /// <summary>Whether this flow's OAuth client has a secret at all. True for Drive, whose OAuth client is
+    /// confidential; false for OneDrive and Dropbox (ADR-0022), whose desktop application registers only a
+    /// public identifier and authenticates with PKCE instead. <see cref="Psps.Core.Services.OAuthClientResolver"/>
+    /// only demands a configured secret when this is true.</summary>
+    bool RequiresClientSecret => true;
+
     /// <summary>Builds the provider consent URL. <paramref name="client"/> comes from the partition config
     /// when present, else the server-wide <c>providers.&lt;kind&gt;.*</c> settings;
     /// <paramref name="redirectUri"/> is the CLI's loopback callback; <paramref name="state"/> is the
-    /// single-use value the callback must echo back.</summary>
+    /// single-use value the callback must echo back. The returned <see cref="OAuthStart.FlowState"/> — the
+    /// PKCE verifier for a public client, null otherwise — travels back into <see cref="ExchangeCodeAsync"/>
+    /// unchanged; Core never reads or interprets it.</summary>
     OAuthStart Start(OAuthClientCredentials client, string redirectUri, string state);
 
-    /// <summary>Exchanges the authorisation code at the provider's token endpoint. Throws
-    /// <see cref="StorageAuthException"/> on any OAuth error; neither the message nor any log line ever
-    /// contains the code, the client secret or a token.</summary>
-    Task<OAuthResult> ExchangeCodeAsync(OAuthClientCredentials client, string redirectUri, string code, CancellationToken ct);
+    /// <summary>Exchanges the authorisation code at the provider's token endpoint. <paramref name="flowState"/>
+    /// is whatever the matching <see cref="Start"/> call returned as <see cref="OAuthStart.FlowState"/> — the
+    /// PKCE code verifier for a public client, null otherwise. Throws <see cref="StorageAuthException"/> on
+    /// any OAuth error; neither the message nor any log line ever contains the code, the client secret or a
+    /// token.</summary>
+    Task<OAuthResult> ExchangeCodeAsync(OAuthClientCredentials client, string redirectUri, string code, string? flowState, CancellationToken ct);
 }

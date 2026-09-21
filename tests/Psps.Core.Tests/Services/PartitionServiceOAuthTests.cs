@@ -113,6 +113,78 @@ public sealed class PartitionServiceOAuthTests
         flow.Clients.Should().ContainSingle().Which.ClientId.Should().Be("server-cid");
     }
 
+    /// <summary>The decision (ADR-0022): <see cref="OAuthStart.FlowState"/> is the PKCE verifier, and it is
+    /// stripped from what <c>BeginOAuthAsync</c> hands back — the pending flow keeps it, the caller never
+    /// sees it.</summary>
+    [Fact]
+    public async Task BeginOAuthAsync_never_returns_the_flow_state_to_the_caller()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var flow = new FakeOAuthFlow("onedrive", publicClient: true);
+        var factory = new FakeAdapterFactory("onedrive") { ConfigSchema = OAuthSchema, OAuth = flow };
+        using var harness = new ServiceTestHarness(factory);
+
+        var start = await harness.Partitions.BeginOAuthAsync("onedrive", Redirect, new JsonObject { ["clientId"] = "cid" }, ct);
+
+        start.FlowState.Should().BeNull();
+        flow.FlowState.Should().NotBeNullOrEmpty("the flow itself did mint one — it just never leaves the server");
+    }
+
+    /// <summary>A flow whose <see cref="IOAuthFlow.Start"/> mints a PKCE verifier gets that exact value back
+    /// in <see cref="IOAuthFlow.ExchangeCodeAsync"/> — proving the value travels through
+    /// <see cref="Psps.Core.Services.OAuthStateStore"/> unchanged even though it never reaches the caller.</summary>
+    [Fact]
+    public async Task AddWithOAuthAsync_passes_the_flow_state_from_start_into_the_exchange()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var flow = new FakeOAuthFlow("fake", publicClient: true);
+        var factory = new FakeAdapterFactory("fake") { ConfigSchema = OAuthSchema, OAuth = flow };
+        using var harness = new ServiceTestHarness(factory);
+
+        var start = await harness.Partitions.BeginOAuthAsync("fake", Redirect, ClientConfig(), ct);
+        start.FlowState.Should().BeNull("it must not reach the caller even for a public-client flow");
+        var mintedVerifier = flow.FlowState;
+        mintedVerifier.Should().NotBeNullOrEmpty();
+
+        await harness.Partitions.AddWithOAuthAsync(Create("acct"), start.State, FakeOAuthFlow.GoodCode, ct);
+
+        flow.ExchangeFlowStates.Should().ContainSingle().Which.Should().Be(mintedVerifier);
+    }
+
+    /// <summary>A public-client provider (OneDrive, Dropbox: ADR-0022) starts a flow with only a client id
+    /// configured — no secret anywhere — because <see cref="IOAuthFlow.RequiresClientSecret"/> says it needs
+    /// none.</summary>
+    [Fact]
+    public async Task BeginOAuthAsync_with_no_secret_required_starts_with_only_a_client_id()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var flow = new FakeOAuthFlow("onedrive", publicClient: true);
+        var factory = new FakeAdapterFactory("onedrive") { ConfigSchema = OAuthSchema, OAuth = flow };
+        using var harness = new ServiceTestHarness(factory);
+        harness.Settings.Current.Providers.Onedrive.ClientId = "server-cid";
+
+        var start = await harness.Partitions.BeginOAuthAsync("onedrive", Redirect, null, ct);
+
+        start.AuthorizationUrl.Should().Contain("code_challenge_method=S256");
+        flow.Clients.Should().ContainSingle().Which.ClientSecret.Should().BeNull();
+    }
+
+    /// <summary>A confidential-client provider (Drive) with a client id configured but no secret anywhere
+    /// still throws, naming the setting key — <see cref="IOAuthFlow.RequiresClientSecret"/> defaults to true,
+    /// so a missing secret there IS the setup mistake <see cref="OAuthClientResolver"/> exists to catch.</summary>
+    [Fact]
+    public async Task BeginOAuthAsync_when_a_secret_is_required_and_missing_names_the_setting_key()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = NewHarness(out _, "gdrive");
+        harness.Settings.Current.Providers.Gdrive.ClientId = "server-cid";
+
+        var act = () => harness.Partitions.BeginOAuthAsync("gdrive", Redirect, null, ct);
+
+        (await act.Should().ThrowAsync<ValidationException>())
+            .Which.Message.Should().Contain("providers.gdrive.clientSecret");
+    }
+
     [Fact]
     public async Task AddWithOAuthAsync_stores_the_exchanged_refresh_token_encrypted()
     {

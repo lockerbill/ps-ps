@@ -21,11 +21,15 @@ namespace Psps.Server.Tests.Fakes;
 /// omitted one becomes a temp directory named after the partition ID — deterministic, because the registry
 /// rebuilds the adapter whenever <c>updated_at</c> moves and a fresh directory each time would lose the
 /// partition's content.</para></summary>
-public sealed class FakeOAuthAdapterFactory(string providerKind = "fake") : IStorageAdapterFactory
+public sealed class FakeOAuthAdapterFactory(string providerKind = "fake", bool publicClient = false) : IStorageAdapterFactory
 {
     private readonly LocalFsAdapterFactory _inner = new();
 
     public string ProviderKind { get; } = providerKind;
+
+    /// <summary>The flow this factory hands out, kept typed (rather than through <see cref="OAuth"/>) so a
+    /// test can read <see cref="FakeOAuthFlow.LastVerifier"/> after driving <c>oauth/start</c>.</summary>
+    public FakeOAuthFlow Flow { get; } = new(providerKind, publicClient);
 
     public ConfigSchema ConfigSchema { get; } = new(
     [
@@ -37,7 +41,7 @@ public sealed class FakeOAuthAdapterFactory(string providerKind = "fake") : ISto
         new ConfigField("capacityBytes", "integer", Required: false, Secret: false),
     ]);
 
-    public IOAuthFlow? OAuth { get; } = new FakeOAuthFlow(providerKind);
+    public IOAuthFlow? OAuth => Flow;
 
     public async Task<IStorageAdapter> CreateAsync(PartitionConfig config, CancellationToken ct)
     {
