@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Psps.Adapters.Dropbox;
 using Psps.Adapters.GoogleDrive;
 using Psps.Adapters.OneDrive;
 using Psps.Core.Abstractions.Storage;
@@ -42,6 +43,7 @@ internal static class AdapterFactoryOverrides
     {
         "gdrive" => [typeof(GoogleDriveAdapterFactory)],
         "onedrive" => [typeof(OneDriveAdapterFactory)],
+        "dropbox" => [typeof(DropboxAdapterFactory)],
         _ => [],
     };
 }

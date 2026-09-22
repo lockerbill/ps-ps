@@ -54,18 +54,24 @@ public sealed class PartitionsApiTests(MinioFixture minio) : IAsyncLifetime
         jsonById.GetProperty("name").GetString().Should().Be("local-1");
     }
 
-    [Fact]
-    public async Task Post_partition_with_unsupported_provider_returns_400_validation()
+    /// <summary>An M10 provider given an empty config is refused as a validation failure of THAT provider's
+    /// schema. A kind with no factory would answer 400 too, but as "Unknown provider" — so asserting the
+    /// message is not that is what proves <c>PspsServer</c> registers both factories.</summary>
+    [Theory]
+    [InlineData("onedrive", "od-partition")]
+    [InlineData("dropbox", "dbx-partition")]
+    public async Task Post_partition_with_unsupported_provider_returns_400_validation(string provider, string name)
     {
         var ct = TestContext.Current.CancellationToken;
         using var client = _factory.CreateClient();
 
         using var response = await client
-            .PostAsJsonAsync("/v1/partitions", new { name = "od-partition", provider = "onedrive", config = new { } }, ct);
+            .PostAsJsonAsync("/v1/partitions", new { name, provider, config = new { } }, ct);
 
         response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
         var envelope = await Envelope.ReadAsync(response, ct);
         envelope.Code.Should().Be("Validation");
+        envelope.Message.Should().NotContain("Unknown provider").And.Contain("refreshToken");
     }
 
     [Theory]

@@ -10,6 +10,8 @@
     <ProjectReference Include="../../src/Psps.Adapters.S3/Psps.Adapters.S3.csproj" />
     <ProjectReference Include="../../src/Psps.Adapters.GoogleDrive/Psps.Adapters.GoogleDrive.csproj" />
     <ProjectReference Include="../../src/Psps.Adapters.OneDrive/Psps.Adapters.OneDrive.csproj" />
+    <ProjectReference Include="../../src/Psps.Adapters.Dropbox/Psps.Adapters.Dropbox.csproj" />
+    <ProjectReference Include="../../src/Psps.Adapters.Dropbox/Psps.Adapters.Dropbox.csproj" />
     <PackageReference Include="Testcontainers" />
     <PackageReference Include="Testcontainers.Minio" />
   </ItemGroup>

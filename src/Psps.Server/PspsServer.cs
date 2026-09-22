@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Psps.Adapters.Dropbox;
 using Psps.Adapters.GoogleDrive;
 using Psps.Adapters.LocalFs;
 using Psps.Adapters.OneDrive;
@@ -238,6 +239,14 @@ public static class PspsServer
             .AddHttpClient(OneDriveAdapterFactory.HttpClientName)
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
         builder.Services.AddSingleton<IStorageAdapterFactory, OneDriveAdapterFactory>();
+
+        // Dropbox speaks plain HttpClient too (DS §7.5). It never redirects — every body is served by the
+        // content host itself — so its named client has automatic redirects off purely so that one arriving
+        // anyway is an error rather than a hop the bearer token rides along on.
+        builder.Services
+            .AddHttpClient(DropboxAdapterFactory.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+        builder.Services.AddSingleton<IStorageAdapterFactory, DropboxAdapterFactory>();
         builder.Services.AddSingleton<IAdapterRegistry, AdapterRegistry>();
         builder.Services.AddSingleton<ReadinessState>();
         builder.Services.AddSingleton<IPspsSettings, MonitorPspsSettings>();
