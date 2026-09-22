@@ -207,9 +207,10 @@ internal static partial class DropboxErrors
     internal static string? Scrub(string? message) =>
         CarriesCredential(message) ? WithheldMessage : message;
 
-    /// <summary>Dropbox's short-lived access tokens are <c>sl.</c> followed by a long base64url run, and
-    /// they can appear bare — with no <c>Bearer</c> in front — in a proxy's echo of a request.</summary>
-    [GeneratedRegex(@"\bsl\.[A-Za-z0-9_-]{10,}", RegexOptions.CultureInvariant)]
+    /// <summary>Dropbox's short-lived access tokens are <c>sl.</c> followed by a long base64url run — which may
+    /// itself be dotted (<c>sl.u.AAAA…</c>, <c>sl.t.AAAA…</c>) — and they can appear bare, with no
+    /// <c>Bearer</c> in front, in a proxy's echo of a request.</summary>
+    [GeneratedRegex(@"\bsl\.[A-Za-z0-9._-]{10,}", RegexOptions.CultureInvariant)]
     private static partial Regex ShortLivedToken();
 
     /// <summary><c>access_token</c> as a FIELD — <c>access_token=…</c>, <c>"access_token":"…"</c>,

@@ -396,6 +396,23 @@ public sealed class DropboxOperationsTests
         (await act.Should().ThrowAsync<StorageException>()).Which.Message.Should().Contain("content hash");
     }
 
+    /// <summary>Dropbox always reports a file's <c>content_hash</c>; an answer without one cannot be checked,
+    /// and an unchecked upload is not recorded as a good blob.</summary>
+    [Fact]
+    public async Task PutAsync_refuses_a_response_without_a_content_hash()
+    {
+        var payload = Encoding.UTF8.GetBytes("unverifiable");
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(DropboxTestClient.IsContent("files/upload"), _ => Scripted.Json(DropboxTestClient.FileJson(FileId, "a.txt", payload.Length)));
+
+        await using var adapter = DropboxTestClient.Adapter(handler);
+
+        var act = async () => await adapter.PutAsync(
+            ProviderPath.Parse("a.txt"), new MemoryStream(payload), payload.Length, new PutOptions(), CancellationToken.None);
+
+        (await act.Should().ThrowAsync<StorageException>()).Which.Message.Should().Contain("no content hash");
+    }
+
     [Fact]
     public async Task PutAsync_refuses_a_size_that_disagrees_with_the_content()
     {
@@ -692,6 +709,49 @@ public sealed class DropboxOperationsTests
         result.Ref.Should().Be(DropboxRefs.ToRef(FileId));
         result.ProviderHash.Should().Be("hhh");
         handler.RequestsMatching(DropboxTestClient.WasRpc("files/delete_v2")).Should().BeEmpty("the occupant IS the moved object");
+    }
+
+    /// <summary>The same trap on the SECOND attempt: the occupant is cleared, the retried move succeeds but
+    /// its answer is lost, the pipeline retries it, and Dropbox finds the moved object at the destination.
+    /// That is success, and the occupant is never cleared twice.</summary>
+    [Fact]
+    public async Task MoveAsync_whose_retry_after_clearing_lost_its_answer_is_still_a_success()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(DropboxTestClient.IsRpc("files/move_v2"), _ => DropboxTestClient.Conflict("to/conflict/file"));
+        handler.On(DropboxTestClient.IsRpc("files/get_metadata"), _ => Scripted.Json(DropboxTestClient.FileJson("id:OCCUPANT", "b.txt", 9)));
+        handler.On(DropboxTestClient.IsRpc("files/delete_v2"), _ => Scripted.Json(DropboxTestClient.Wrapped(DropboxTestClient.FileJson("id:OCCUPANT", "b.txt", 9))));
+        handler.Throw(DropboxTestClient.IsRpc("files/move_v2"), () => new HttpRequestException("connection reset"));
+        handler.On(DropboxTestClient.IsRpc("files/move_v2"), _ => DropboxTestClient.Conflict("to/conflict/file"));
+        handler.On(DropboxTestClient.IsRpc("files/get_metadata"), _ => Scripted.Json(DropboxTestClient.FileJson(FileId, "b.txt", 3, contentHash: "hhh")));
+
+        await using var adapter = DropboxTestClient.Adapter(handler, resilience: Ladder, timeProvider: new RecordingTimeProvider());
+
+        var result = await adapter.MoveAsync(DropboxRefs.ToRef(FileId), ProviderPath.Parse("b.txt"), CancellationToken.None);
+
+        result.Ref.Should().Be(DropboxRefs.ToRef(FileId));
+        result.ProviderHash.Should().Be("hhh");
+        handler.RequestsMatching(DropboxTestClient.WasRpc("files/delete_v2")).Should().ContainSingle("an occupant is cleared at most once");
+    }
+
+    /// <summary>A second conflict after clearing, with somebody ELSE's file now at the name, surfaces: there
+    /// is never a second clearing.</summary>
+    [Fact]
+    public async Task MoveAsync_never_clears_the_destination_twice()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(DropboxTestClient.IsRpc("files/move_v2"), _ => DropboxTestClient.Conflict("to/conflict/file"));
+        handler.On(DropboxTestClient.IsRpc("files/get_metadata"), _ => Scripted.Json(DropboxTestClient.FileJson("id:OCCUPANT", "b.txt", 9)));
+        handler.On(DropboxTestClient.IsRpc("files/delete_v2"), _ => Scripted.Json(DropboxTestClient.Wrapped(DropboxTestClient.FileJson("id:OCCUPANT", "b.txt", 9))));
+        handler.On(DropboxTestClient.IsRpc("files/move_v2"), _ => DropboxTestClient.Conflict("to/conflict/file"));
+        handler.On(DropboxTestClient.IsRpc("files/get_metadata"), _ => Scripted.Json(DropboxTestClient.FileJson("id:SOMEONE_ELSE", "b.txt", 1)));
+
+        await using var adapter = DropboxTestClient.Adapter(handler);
+
+        var act = async () => await adapter.MoveAsync(DropboxRefs.ToRef(FileId), ProviderPath.Parse("b.txt"), CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageConflictException>();
+        handler.RequestsMatching(DropboxTestClient.WasRpc("files/delete_v2")).Should().ContainSingle();
     }
 
     [Fact]

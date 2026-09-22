@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Runtime.ExceptionServices;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Storage;
@@ -482,46 +483,74 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
             ["autorename"] = false,
         };
 
-        DropboxEntry entry;
-        try
+        // At most two attempts: the first, and one more after a file occupant has been cleared. BOTH run
+        // through the occupant-id guard, because both are pipeline-retried and either can lose its answer.
+        for (var cleared = false; ; cleared = true)
         {
-            // Retried — safe only because of the occupant-id check below (see the summary).
-            entry = await RpcAsync(endpoint, argument, retry: true, operation, DropboxJson.ReadWrapped, ct).ConfigureAwait(false);
-        }
-        catch (StorageConflictException ex) when (DropboxErrors.HasSummary(ex, "to/conflict/folder"))
-        {
-            throw FolderRefusal(operation);
-        }
-        catch (StorageConflictException ex) when (DropboxErrors.HasSummary(ex, "to/conflict/file"))
-        {
-            var occupant = await StatEntryAsync(to, operation, ct).ConfigureAwait(false);
-            if (occupant is null)
+            StorageConflictException conflict;
+            try
             {
-                throw; // nothing holds the name any more; the conflict is the provider's to explain.
+                // Retried — safe only because of the occupant-id guard below (see the summary).
+                var entry = await RpcAsync(endpoint, argument, retry: true, operation, DropboxJson.ReadWrapped, ct).ConfigureAwait(false);
+                ForgetFolder(to);
+                return Transferred(entry);
             }
-
-            if (occupant.IsFolder)
+            catch (StorageConflictException ex) when (DropboxErrors.HasSummary(ex, "to/conflict/folder"))
             {
                 throw FolderRefusal(operation);
             }
-
-            if (string.Equals(occupant.Id, sourceId, StringComparison.Ordinal))
+            catch (StorageConflictException ex) when (DropboxErrors.HasSummary(ex, "to/conflict/file"))
             {
-                if (isMove)
-                {
-                    ForgetFolder(to);
-                    return Transferred(occupant);
-                }
-
-                throw new StorageException(Provider, $"{operation} failed: the destination is the source itself.");
+                conflict = ex;
             }
 
-            await DeleteByIdAsync(occupant.Id!, operation, ct).ConfigureAwait(false);
-            entry = await RpcAsync(endpoint, argument, retry: true, operation, DropboxJson.ReadWrapped, ct).ConfigureAwait(false);
+            if (await ResolveFileConflictAsync(sourceId, to, isMove, cleared, conflict, operation, ct).ConfigureAwait(false) is { } done)
+            {
+                ForgetFolder(to);
+                return Transferred(done);
+            }
+        }
+    }
+
+    /// <summary>What to do about a <c>to/conflict/file</c>. Returns the occupant when it IS the moved object
+    /// (the move already happened — a lost answer, retried); returns null once a foreign file occupant has
+    /// been cleared and the transfer should be tried again; throws in every other case — nothing at the
+    /// name any more (the provider's conflict surfaces), a folder (ADR-0021), a copy onto its own source,
+    /// or a second foreign occupant after one has already been cleared (the name is never cleared twice).</summary>
+    private async Task<DropboxEntry?> ResolveFileConflictAsync(
+        string sourceId,
+        ProviderPath to,
+        bool isMove,
+        bool alreadyCleared,
+        StorageConflictException conflict,
+        string operation,
+        CancellationToken ct)
+    {
+        var occupant = await StatEntryAsync(to, operation, ct).ConfigureAwait(false);
+        if (occupant is null)
+        {
+            ExceptionDispatchInfo.Capture(conflict).Throw(); // nothing holds the name; the conflict is the provider's.
         }
 
-        ForgetFolder(to);
-        return Transferred(entry);
+        if (occupant.IsFolder)
+        {
+            throw FolderRefusal(operation);
+        }
+
+        if (string.Equals(occupant.Id, sourceId, StringComparison.Ordinal))
+        {
+            return isMove
+                ? occupant
+                : throw new StorageException(Provider, $"{operation} failed: the destination is the source itself.");
+        }
+
+        if (alreadyCleared)
+        {
+            ExceptionDispatchInfo.Capture(conflict).Throw();
+        }
+
+        await DeleteByIdAsync(occupant.Id!, operation, ct).ConfigureAwait(false);
+        return null;
     }
 
     private async Task CreateFolderAsync(string apiPath, CancellationToken ct)
@@ -632,7 +661,14 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
                 $"{operation} failed: the object's size ({Format(entry.Size)}) does not match the uploaded content ({Format(length)}).");
         }
 
-        if (entry.ContentHash is { } reported && !string.Equals(reported, computedHash, StringComparison.OrdinalIgnoreCase))
+        // Dropbox reports a content_hash for every file. An answer without one cannot be checked, and an
+        // unchecked upload must not be recorded as a good blob.
+        if (entry.ContentHash is not { } reported)
+        {
+            throw new StorageException(Provider, $"{operation} failed: the provider reported no content hash, so the upload cannot be verified.");
+        }
+
+        if (!string.Equals(reported, computedHash, StringComparison.OrdinalIgnoreCase))
         {
             throw new StorageException(Provider, $"{operation} failed: the object's content hash does not match the uploaded content.");
         }
@@ -642,9 +678,9 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
             length,
             Md5: null,
             Sha256: null,
-            entry.ContentHash,
+            reported,
             entry.Rev,
-            entry.ContentHash is null ? null : ProviderHashKinds.Dropbox);
+            ProviderHashKinds.Dropbox);
     }
 
     internal static ObjectInfo ToObjectInfo(ProviderPath path, DropboxEntry entry)

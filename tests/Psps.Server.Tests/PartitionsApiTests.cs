@@ -60,7 +60,7 @@ public sealed class PartitionsApiTests(MinioFixture minio) : IAsyncLifetime
     [Theory]
     [InlineData("onedrive", "od-partition")]
     [InlineData("dropbox", "dbx-partition")]
-    public async Task Post_partition_with_unsupported_provider_returns_400_validation(string provider, string name)
+    public async Task Post_partition_of_a_known_provider_with_an_empty_config_returns_400_validation(string provider, string name)
     {
         var ct = TestContext.Current.CancellationToken;
         using var client = _factory.CreateClient();

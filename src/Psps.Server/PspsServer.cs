@@ -234,9 +234,16 @@ public static class PspsServer
         // moves). Its named client turns automatic redirects OFF on purpose: Graph answers GET …/content
         // with a 302 to a pre-authenticated URL that REFUSES an Authorization header, so the adapter has to
         // see the redirect and follow it itself (DS §7.4).
+        //
+        // Both provider clients also lift HttpClient's 100 s whole-request timeout. It covers SENDING the
+        // body, so a 150 MiB Dropbox upload on a 10 Mbit/s uplink (~126 s) would be cut off — and a
+        // body-carrying request is never retried. Cancellation is governed by the caller's token instead.
+        // Neither adapter's pipeline has a per-attempt timeout of its own, so a request the provider never
+        // answers waits until that token is cancelled.
         builder.Services.AddHttpClient();
         builder.Services
             .AddHttpClient(OneDriveAdapterFactory.HttpClientName)
+            .ConfigureHttpClient(client => client.Timeout = Timeout.InfiniteTimeSpan)
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
         builder.Services.AddSingleton<IStorageAdapterFactory, OneDriveAdapterFactory>();
 
@@ -245,6 +252,7 @@ public static class PspsServer
         // anyway is an error rather than a hop the bearer token rides along on.
         builder.Services
             .AddHttpClient(DropboxAdapterFactory.HttpClientName)
+            .ConfigureHttpClient(client => client.Timeout = Timeout.InfiniteTimeSpan)
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
         builder.Services.AddSingleton<IStorageAdapterFactory, DropboxAdapterFactory>();
         builder.Services.AddSingleton<IAdapterRegistry, AdapterRegistry>();

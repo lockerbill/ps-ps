@@ -22,9 +22,11 @@ namespace Psps.Adapters.Dropbox;
 /// under <c>Docs</c>, not beside it. Everything is NFC (ADR-0015).</para>
 ///
 /// <para><b>Memory.</b> The whole listing is collected before anything is yielded, which is what "sorted"
-/// costs. It is metadata only — never content — so it is bounded by how many entries the listing names, not
-/// by how large they are; a recursive listing of a very large tree is correspondingly large (Dropbox's own
-/// recursion gives no per-folder boundary to sort at).</para>
+/// costs. It is metadata only — never content — roughly 1 KB per entry, and only one list of it is alive
+/// while the caller enumerates (the raw entries are drained as they are converted). A recursive listing of a
+/// very large tree is correspondingly large, because Dropbox's own recursion gives no per-folder boundary to
+/// sort at; a per-folder walk (as OneDrive's) is the fallback if partitions of more than ~250 000 entries
+/// come into scope (DS §7.5).</para>
 ///
 /// <para>A folder that is not there yields nothing rather than throwing. A failure on a CONTINUATION page is
 /// never read that way: a listing that stopped half-way would make a rescan believe the rest had been
@@ -33,17 +35,28 @@ internal sealed partial class DropboxAdapter
 {
     public async IAsyncEnumerable<ObjectInfo> ListAsync(ProviderPath prefix, bool recursive, [EnumeratorCancellation] CancellationToken ct)
     {
-        var api = Api(prefix);
-        var entries = await ReadListingAsync(api, recursive, ct).ConfigureAwait(false);
-
-        var infos = recursive ? ReRoot(prefix, api, entries) : Children(prefix, entries);
-        infos.Sort(static (a, b) => ComparePaths(a.Path, b.Path));
+        // Collected in a helper rather than here: a local of an async iterator is hoisted into its state
+        // machine and would keep the raw entries alive for as long as the caller is still enumerating.
+        var infos = await CollectAsync(prefix, recursive, ct).ConfigureAwait(false);
 
         foreach (var info in infos)
         {
             ct.ThrowIfCancellationRequested();
             yield return info;
         }
+    }
+
+    /// <summary>The listing as sorted <see cref="ObjectInfo"/>s. The raw entries are drained as they are
+    /// converted and dropped when this returns, so only ONE list of the listing is alive while the caller
+    /// enumerates it.</summary>
+    private async Task<List<ObjectInfo>> CollectAsync(ProviderPath prefix, bool recursive, CancellationToken ct)
+    {
+        var api = Api(prefix);
+        var entries = await ReadListingAsync(api, recursive, ct).ConfigureAwait(false);
+
+        var infos = recursive ? ReRoot(prefix, api, entries) : Children(prefix, entries);
+        infos.Sort(static (a, b) => ComparePaths(a.Path, b.Path));
+        return infos;
     }
 
     /// <summary>Every page of one listing. Only the FIRST page's not-found means "no such folder".</summary>
@@ -98,8 +111,16 @@ internal sealed partial class DropboxAdapter
     }
 
     /// <summary>A plain listing: every entry is a direct child, named by its own <c>name</c>.</summary>
-    private static List<ObjectInfo> Children(ProviderPath folder, List<DropboxEntry> entries) =>
-        [.. entries.Select(e => ToObjectInfo(folder.Combine(DropboxPaths.Nfc(e.Name)), e))];
+    private static List<ObjectInfo> Children(ProviderPath folder, List<DropboxEntry> entries)
+    {
+        var infos = new List<ObjectInfo>(entries.Count);
+        while (Take(entries) is { } entry)
+        {
+            infos.Add(ToObjectInfo(folder.Combine(DropboxPaths.Nfc(entry.Name)), entry));
+        }
+
+        return infos;
+    }
 
     /// <summary>A recursive listing, re-rooted onto <paramref name="prefix"/>. Depth is counted in segments
     /// of <c>path_lower</c> against the listed folder's own, so neither the partition root's casing nor
@@ -108,18 +129,19 @@ internal sealed partial class DropboxAdapter
     {
         var baseDepth = api.Split('/', StringSplitOptions.RemoveEmptyEntries).Length;
 
-        // The folders' own entries, by their lower-cased path: where an ancestor's stored spelling comes from.
-        var folders = new Dictionary<string, DropboxEntry>(StringComparer.Ordinal);
+        // Each folder's own name, by its lower-cased path: where an ancestor's stored spelling comes from.
+        // Names only, so the map keeps nothing of the entries alive.
+        var folderNames = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var entry in entries)
         {
             if (entry.IsFolder && entry.LowerPath is { } lower)
             {
-                folders[Key(Segments(lower))] = entry;
+                folderNames[Key(Segments(lower))] = entry.Name;
             }
         }
 
         var infos = new List<ObjectInfo>(entries.Count);
-        foreach (var entry in entries)
+        while (Take(entries) is { } entry)
         {
             if (entry.LowerPath is not { } lowerPath)
             {
@@ -137,8 +159,8 @@ internal sealed partial class DropboxAdapter
 
             for (var depth = baseDepth; depth < lower.Length - 1; depth++)
             {
-                var name = folders.TryGetValue(Key(lower[..(depth + 1)]), out var ancestor)
-                    ? ancestor.Name
+                var name = folderNames.TryGetValue(Key(lower[..(depth + 1)]), out var ancestor)
+                    ? ancestor
                     : display.Length == lower.Length ? display[depth] : lower[depth];
 
                 path = path.Combine(DropboxPaths.Nfc(name));
@@ -148,6 +170,21 @@ internal sealed partial class DropboxAdapter
         }
 
         return infos;
+    }
+
+    /// <summary>Removes and returns the LAST entry (O(1)), so each raw entry becomes collectable as soon as it
+    /// has been converted; null once the list is empty. The order does not matter — the result is sorted.</summary>
+    private static DropboxEntry? Take(List<DropboxEntry> entries)
+    {
+        if (entries.Count == 0)
+        {
+            entries.TrimExcess();
+            return null;
+        }
+
+        var last = entries[^1];
+        entries.RemoveAt(entries.Count - 1);
+        return last;
     }
 
     private static string[] Segments(string path) => path.Split('/', StringSplitOptions.RemoveEmptyEntries);

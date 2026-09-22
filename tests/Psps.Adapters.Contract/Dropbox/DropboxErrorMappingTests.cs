@@ -191,6 +191,8 @@ public sealed class DropboxErrorMappingTests
     [Theory]
     [InlineData("Bearer " + DropboxTestClient.AccessToken + " was rejected")]
     [InlineData("token " + DropboxTestClient.AccessToken + " is expired")]
+    [InlineData("token sl.u.AFdEAbCdEfGhIjKlMnOpQrStUvWxYz0123 is expired")]
+    [InlineData("token sl.t.AbCdEfGhIjKlMnOpQrStUvWxYz0123 is expired")]
     [InlineData("the Authorization header is malformed")]
     [InlineData("refresh_token=" + DropboxTestClient.RefreshToken)]
     [InlineData("client_secret mismatch")]
