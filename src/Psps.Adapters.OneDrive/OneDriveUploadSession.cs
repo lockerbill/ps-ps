@@ -423,7 +423,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
         return await _pipeline.ExecuteAsync(
             async token =>
             {
-                using var message = await Send(request, token).ConfigureAwait(false);
+                using var message = await Send(request, token, carriesCallerBody: true).ConfigureAwait(false);
 
                 if (message.StatusCode == HttpStatusCode.Accepted)
                 {
@@ -452,9 +452,13 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
     }
 
     /// <summary>One request to the upload URL, over the RAW client. The URL is pre-authenticated and IS the
-    /// credential: Graph refuses a request to it that also carries a bearer token.</summary>
-    private Task<HttpResponseMessage> Send(HttpRequestMessage request, CancellationToken ct) =>
-        _client.Raw.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct);
+    /// credential: Graph refuses a request to it that also carries a bearer token.
+    ///
+    /// <para>Under the attempt timeout unless <paramref name="carriesCallerBody"/>: a fragment's body is the
+    /// caller's stream and may take as long as the line needs, while the probe, the completing PUT (a tail
+    /// under 320 KiB, already in memory) and the abort are bounded like any other bodiless call.</para></summary>
+    private Task<HttpResponseMessage> Send(HttpRequestMessage request, CancellationToken ct, bool carriesCallerBody = false) =>
+        _client.SendRawAsync(request, HttpCompletionOption.ResponseContentRead, bounded: !carriesCallerBody, ct);
 
     /// <summary>The byte Graph says it wants next, checked against the one this fragment just filled. A
     /// different answer means the session and the provider disagree about where the object ends, which is

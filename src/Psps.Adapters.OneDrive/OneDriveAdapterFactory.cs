@@ -93,7 +93,11 @@ public sealed partial class OneDriveAdapterFactory(IPspsSettings settings, ILogg
         var driveConfig = OneDriveConfig.Parse(config.Config, settings.Current.Providers.Onedrive);
         var root = RootOf(config.Root);
 
-        var client = new OneDriveClient(driveConfig, http.CreateClient(HttpClientName), new SystemClock());
+        var client = new OneDriveClient(
+            driveConfig,
+            http.CreateClient(HttpClientName),
+            new SystemClock(),
+            OneDriveResilienceOptions.Default.EffectiveAttemptTimeout);
 
         try
         {

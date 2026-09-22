@@ -538,8 +538,8 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
                 // The pre-authenticated download URL refuses an Authorization header, so this one goes over
                 // the raw client — same Range, no bearer token.
                 using var follow = GraphRequests.Ranged(new HttpRequestMessage(HttpMethod.Get, location), range);
-                var second = await _client.Raw
-                    .SendAsync(follow, HttpCompletionOption.ResponseHeadersRead, ct)
+                var second = await _client
+                    .SendRawAsync(follow, HttpCompletionOption.ResponseHeadersRead, bounded: true, ct)
                     .ConfigureAwait(false);
                 responses.Add(second);
             }
@@ -659,8 +659,8 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
                     async token =>
                     {
                         using var request = new HttpRequestMessage(HttpMethod.Get, monitor);
-                        using var response = await _client.Raw
-                            .SendAsync(request, HttpCompletionOption.ResponseContentRead, token)
+                        using var response = await _client
+                            .SendRawAsync(request, HttpCompletionOption.ResponseContentRead, bounded: true, token)
                             .ConfigureAwait(false);
 
                         if (!response.IsSuccessStatusCode)

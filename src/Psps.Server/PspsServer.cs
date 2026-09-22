@@ -237,9 +237,11 @@ public static class PspsServer
         //
         // Both provider clients also lift HttpClient's 100 s whole-request timeout. It covers SENDING the
         // body, so a 150 MiB Dropbox upload on a 10 Mbit/s uplink (~126 s) would be cut off — and a
-        // body-carrying request is never retried. Cancellation is governed by the caller's token instead.
-        // Neither adapter's pipeline has a per-attempt timeout of its own, so a request the provider never
-        // answers waits until that token is cancelled.
+        // body-carrying request is never retried. What bounds a request instead is each client's own ATTEMPT
+        // timeout (ResilienceOptions.AttemptTimeout, 100 s): it covers the token fetch and, for a request
+        // with no caller body, the send up to the response headers — so a half-open connection fails the
+        // attempt (a retryable StorageUnavailableException) and gives its limiter permit back, while an
+        // upload's body and a download's stream run for as long as the line needs.
         builder.Services.AddHttpClient();
         builder.Services
             .AddHttpClient(OneDriveAdapterFactory.HttpClientName)

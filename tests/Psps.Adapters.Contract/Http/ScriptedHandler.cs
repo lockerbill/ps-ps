@@ -42,7 +42,7 @@ internal sealed class ScriptedHandler : HttpMessageHandler
 
         lock (_gate)
         {
-            _rules.Add(new Rule(match, request => Task.FromResult(respond(request)), times));
+            _rules.Add(new Rule(match, (request, _) => Task.FromResult(respond(request)), times));
         }
 
         return this;
@@ -62,7 +62,29 @@ internal sealed class ScriptedHandler : HttpMessageHandler
 
         lock (_gate)
         {
-            _rules.Add(new Rule(match, _ => Task.FromException<HttpResponseMessage>(fault()), times));
+            _rules.Add(new Rule(match, (_, _) => Task.FromException<HttpResponseMessage>(fault()), times));
+        }
+
+        return this;
+    }
+
+    /// <summary>Adds a rule that never answers: the request waits until its cancellation token fires — the
+    /// half-open connection an attempt timeout exists for. Cancellation surfaces as the
+    /// <see cref="TaskCanceledException"/> the real transport would raise.</summary>
+    public ScriptedHandler Hang(Func<HttpRequestMessage, bool> match, int times = 1)
+    {
+        ArgumentNullException.ThrowIfNull(match);
+
+        lock (_gate)
+        {
+            _rules.Add(new Rule(
+                match,
+                async (_, token) =>
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token).ConfigureAwait(false);
+                    throw new InvalidOperationException("unreachable");
+                },
+                times));
         }
 
         return this;
@@ -117,7 +139,7 @@ internal sealed class ScriptedHandler : HttpMessageHandler
             throw new InvalidOperationException($"No scripted response for {recorded.Method} {recorded.Uri}");
         }
 
-        return await rule.Respond(request).ConfigureAwait(false);
+        return await rule.Respond(request, cancellationToken).ConfigureAwait(false);
     }
 
     private static IReadOnlyDictionary<string, string> Snapshot(HttpRequestHeaders headers) =>
@@ -130,11 +152,11 @@ internal sealed class ScriptedHandler : HttpMessageHandler
     private static string? Raw(HttpHeaders? headers, string name) =>
         headers is not null && headers.TryGetValues(name, out var values) ? string.Join(", ", values) : null;
 
-    private sealed class Rule(Func<HttpRequestMessage, bool> match, Func<HttpRequestMessage, Task<HttpResponseMessage>> respond, int times)
+    private sealed class Rule(Func<HttpRequestMessage, bool> match, Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond, int times)
     {
         public Func<HttpRequestMessage, bool> Match { get; } = match;
 
-        public Func<HttpRequestMessage, Task<HttpResponseMessage>> Respond { get; } = respond;
+        public Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> Respond { get; } = respond;
 
         public int Remaining { get; set; } = times;
     }

@@ -65,7 +65,11 @@ public sealed class DropboxAdapterFactory(IPspsSettings settings, ILoggerFactory
         var dropboxConfig = DropboxConfig.Parse(config.Config, settings.Current.Providers.Dropbox);
         var root = RootOf(config.Root);
 
-        var client = new DropboxClient(dropboxConfig, http.CreateClient(HttpClientName), new SystemClock());
+        var client = new DropboxClient(
+            dropboxConfig,
+            http.CreateClient(HttpClientName),
+            new SystemClock(),
+            DropboxResilienceOptions.Default.EffectiveAttemptTimeout);
 
         return Task.FromResult<IStorageAdapter>(new DropboxAdapter(
             client,

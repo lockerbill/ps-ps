@@ -5,7 +5,8 @@ namespace Psps.Adapters.Dropbox;
 /// <paramref name="BaseDelay"/> to <paramref name="MaxDelay"/> — unless Dropbox named a <c>Retry-After</c>,
 /// which wins — at most <paramref name="ConcurrencyLimit"/> requests in flight per partition with
 /// <paramref name="QueueLimit"/> allowed to wait for a permit, and a circuit that opens for
-/// <paramref name="BreakDuration"/> after <paramref name="BreakerFailures"/> consecutive failures.</summary>
+/// <paramref name="BreakDuration"/> after <paramref name="BreakerFailures"/> consecutive failures, and each
+/// attempt bounded by <paramref name="AttemptTimeout"/> (see <see cref="DefaultAttemptTimeout"/>).</summary>
 internal sealed record DropboxResilienceOptions(
     int ConcurrencyLimit,
     int QueueLimit,
@@ -13,8 +14,19 @@ internal sealed record DropboxResilienceOptions(
     TimeSpan BaseDelay,
     TimeSpan MaxDelay,
     int BreakerFailures,
-    TimeSpan BreakDuration)
+    TimeSpan BreakDuration,
+    TimeSpan? AttemptTimeout = null)
 {
+    /// <summary>What bounds ONE attempt when <see cref="AttemptTimeout"/> is not set: the token fetch, and —
+    /// for a request that carries no caller body — the send up to the response headers. The same 100 s
+    /// <c>HttpClient.Timeout</c> used to give, but without covering an upload's body or a download's
+    /// stream, which may take as long as the line needs.</summary>
+    public static readonly TimeSpan DefaultAttemptTimeout = TimeSpan.FromSeconds(100);
+
+    /// <summary>The attempt timeout actually applied.</summary>
+    public TimeSpan EffectiveAttemptTimeout => AttemptTimeout ?? DefaultAttemptTimeout;
+
+
     /// <summary>The same numbers Drive and OneDrive use (DS §5.3). There is no shared bucket as there is for
     /// Drive: Dropbox rate-limits per app and per user and SAYS so in the response (<c>Retry-After</c>, and
     /// <c>error.retry_after</c> in the body), so what rations a throttled account is Dropbox's own number,
@@ -26,5 +38,6 @@ internal sealed record DropboxResilienceOptions(
         BaseDelay: TimeSpan.FromMilliseconds(500),
         MaxDelay: TimeSpan.FromSeconds(60),
         BreakerFailures: 5,
-        BreakDuration: TimeSpan.FromSeconds(60));
+        BreakDuration: TimeSpan.FromSeconds(60),
+        AttemptTimeout: DefaultAttemptTimeout);
 }

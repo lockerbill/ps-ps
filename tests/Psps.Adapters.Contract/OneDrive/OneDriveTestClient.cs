@@ -61,10 +61,10 @@ internal static class OneDriveTestClient
     public static OneDriveConfig Config(string? driveId = null, string? driveType = null) =>
         new(ClientId, ClientSecret, RefreshToken, driveId, driveType, "someone@example.com", "common");
 
-    public static OneDriveClient Client(ScriptedHandler handler, string? driveId = null, string? driveType = null)
+    public static OneDriveClient Client(ScriptedHandler handler, string? driveId = null, string? driveType = null, TimeSpan? attemptTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        return new OneDriveClient(Config(driveId, driveType), new HttpClient(handler, disposeHandler: false), new SystemClock());
+        return new OneDriveClient(Config(driveId, driveType), new HttpClient(handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan }, new SystemClock(), attemptTimeout);
     }
 
     /// <summary>The adapter, already told which drive type it is on — the probe
@@ -78,7 +78,7 @@ internal static class OneDriveTestClient
         string? driveId = null,
         TimeProvider? timeProvider = null) =>
         new(
-            Client(handler, driveId, driveType),
+            Client(handler, driveId, driveType, (resilience ?? NoResilience).EffectiveAttemptTimeout),
             RootName,
             driveType,
             limits ?? FastLimits,

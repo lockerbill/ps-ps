@@ -35,9 +35,12 @@ internal sealed class OneDriveClient : IDisposable
     private readonly OneDriveConfig _config;
     private readonly HttpClient _http;
     private readonly RefreshTokenSource _tokens;
+    private readonly TimeSpan _attemptTimeout;
     private bool _disposed;
 
-    public OneDriveClient(OneDriveConfig config, HttpClient http, IClock clock)
+    /// <param name="attemptTimeout">What bounds one attempt (see <see cref="SendAsync"/>); defaults to
+    /// <see cref="OneDriveResilienceOptions.DefaultAttemptTimeout"/>.</param>
+    public OneDriveClient(OneDriveConfig config, HttpClient http, IClock clock, TimeSpan? attemptTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(http);
@@ -45,6 +48,7 @@ internal sealed class OneDriveClient : IDisposable
 
         _config = config;
         _http = http;
+        _attemptTimeout = attemptTimeout ?? OneDriveResilienceOptions.DefaultAttemptTimeout;
         _tokens = new RefreshTokenSource(
             http,
             config.TokenEndpoint,
@@ -68,10 +72,6 @@ internal sealed class OneDriveClient : IDisposable
         ? $"/drives/{EscapeId(driveId)}"
         : "/me/drive";
 
-    /// <summary>The raw client, for the two requests that must NOT carry a bearer token: the
-    /// pre-authenticated download URL a <c>302</c> points at, and an asynchronous copy's monitor URL. Both
-    /// refuse an <c>Authorization</c> header outright.</summary>
-    public HttpClient Raw => _http;
 
     /// <summary>The drive document itself.</summary>
     public string DriveUri(string query) => $"{BaseUri}{DriveRoot}{query}";
@@ -120,6 +120,15 @@ internal sealed class OneDriveClient : IDisposable
     /// <c>401</c> on a <paramref name="replayable"/> request invalidates the cached access token and tries
     /// once more with a fresh one.
     ///
+    /// <para><b>The attempt timeout.</b> The named client has no <c>HttpClient.Timeout</c> (it would cut off a
+    /// slow upload's body), so each attempt is bounded here instead: the token fetch always, and — for a
+    /// <paramref name="replayable"/> request, which carries no caller body — the send up to the response
+    /// (its headers, for <see cref="HttpCompletionOption.ResponseHeadersRead"/>; the whole buffered body
+    /// otherwise). The timer is gone once the response is handed back, so a download's stream is never tied
+    /// to it; a simple put's body send is bounded only by the caller's token. When the timer fires first the
+    /// <see cref="OperationCanceledException"/> reaches the pipeline with the caller's token NOT cancelled,
+    /// which maps to a retryable <c>StorageUnavailableException</c> that the breaker counts.</para>
+    ///
     /// <para>The caller owns the returned response and must dispose it.</para></summary>
     public async Task<HttpResponseMessage> SendAsync(
         Func<HttpRequestMessage> build,
@@ -130,7 +139,7 @@ internal sealed class OneDriveClient : IDisposable
         ArgumentNullException.ThrowIfNull(build);
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        var response = await SendOnceAsync(build, completion, ct).ConfigureAwait(false);
+        var response = await SendOnceAsync(build, bounded: replayable, completion, ct).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.Unauthorized || !replayable)
         {
             return response;
@@ -140,7 +149,29 @@ internal sealed class OneDriveClient : IDisposable
         // more: a second 401 is a real credential problem, and a loop would spend the refresh token on it.
         response.Dispose();
         _tokens.Invalidate();
-        return await SendOnceAsync(build, completion, ct).ConfigureAwait(false);
+        return await SendOnceAsync(build, bounded: replayable, completion, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>A request over the raw client — no bearer token — for the pre-authenticated URLs Graph hands
+    /// out (a download redirect, a copy monitor, an upload session). <paramref name="bounded"/> puts the send
+    /// under the same attempt timeout as <see cref="SendAsync"/>; it is false only for an upload fragment,
+    /// whose body is the caller's stream and may take as long as the line needs.</summary>
+    public async Task<HttpResponseMessage> SendRawAsync(
+        HttpRequestMessage request,
+        HttpCompletionOption completion,
+        bool bounded,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (!bounded)
+        {
+            return await _http.SendAsync(request, completion, ct).ConfigureAwait(false);
+        }
+
+        using var attempt = Attempt(ct);
+        return await _http.SendAsync(request, completion, attempt.Token).ConfigureAwait(false);
     }
 
     public void Dispose()
@@ -180,13 +211,24 @@ internal sealed class OneDriveClient : IDisposable
 
     private async Task<HttpResponseMessage> SendOnceAsync(
         Func<HttpRequestMessage> build,
+        bool bounded,
         HttpCompletionOption completion,
         CancellationToken ct)
     {
-        var token = await _tokens.GetAccessTokenAsync(ct).ConfigureAwait(false);
+        // Disposed when this returns: the timer stops, and nothing handed back is tied to it.
+        using var attempt = Attempt(ct);
+
+        var token = await _tokens.GetAccessTokenAsync(attempt.Token).ConfigureAwait(false);
 
         using var request = build();
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        return await _http.SendAsync(request, completion, ct).ConfigureAwait(false);
+        return await _http.SendAsync(request, completion, bounded ? attempt.Token : ct).ConfigureAwait(false);
+    }
+
+    private CancellationTokenSource Attempt(CancellationToken ct)
+    {
+        var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        attempt.CancelAfter(_attemptTimeout);
+        return attempt;
     }
 }

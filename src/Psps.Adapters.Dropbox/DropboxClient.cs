@@ -43,15 +43,19 @@ internal sealed class DropboxClient : IDisposable
 
     private readonly HttpClient _http;
     private readonly RefreshTokenSource _tokens;
+    private readonly TimeSpan _attemptTimeout;
     private bool _disposed;
 
-    public DropboxClient(DropboxConfig config, HttpClient http, IClock clock)
+    /// <param name="attemptTimeout">What bounds one attempt (see <see cref="SendAsync"/>); defaults to
+    /// <see cref="DropboxResilienceOptions.DefaultAttemptTimeout"/>.</param>
+    public DropboxClient(DropboxConfig config, HttpClient http, IClock clock, TimeSpan? attemptTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(clock);
 
         _http = http;
+        _attemptTimeout = attemptTimeout ?? DropboxResilienceOptions.DefaultAttemptTimeout;
         _tokens = new RefreshTokenSource(
             http,
             DropboxConfig.TokenEndpoint,
@@ -136,6 +140,15 @@ internal sealed class DropboxClient : IDisposable
     /// because a <see cref="HttpRequestMessage"/> cannot be sent twice and this may send two: a <c>401</c>
     /// on a <paramref name="replayable"/> request invalidates the cached access token and tries once more.
     ///
+    /// <para><b>The attempt timeout.</b> The named client has no <c>HttpClient.Timeout</c> (it would cut off a
+    /// slow upload's body), so each attempt is bounded here instead: the token fetch always, and — for a
+    /// <paramref name="replayable"/> request, which carries no caller body — the send up to the response
+    /// (its headers, for <see cref="HttpCompletionOption.ResponseHeadersRead"/>; the whole buffered body
+    /// otherwise). The timer is gone once the response is handed back, so a download's stream is never tied
+    /// to it; an upload's body send is bounded only by the caller's token. When the timer fires first the
+    /// <see cref="OperationCanceledException"/> reaches the pipeline with the caller's token NOT cancelled,
+    /// which maps to a retryable <c>StorageUnavailableException</c> that the breaker counts.</para>
+    ///
     /// <para>The caller owns the returned response and must dispose it.</para></summary>
     public async Task<HttpResponseMessage> SendAsync(
         Func<HttpRequestMessage> build,
@@ -146,7 +159,7 @@ internal sealed class DropboxClient : IDisposable
         ArgumentNullException.ThrowIfNull(build);
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        var response = await SendOnceAsync(build, completion, ct).ConfigureAwait(false);
+        var response = await SendOnceAsync(build, bounded: replayable, completion, ct).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.Unauthorized || !replayable)
         {
             return response;
@@ -155,7 +168,7 @@ internal sealed class DropboxClient : IDisposable
         // A second 401 is a real credential problem, and a loop would spend the refresh token on it.
         response.Dispose();
         _tokens.Invalidate();
-        return await SendOnceAsync(build, completion, ct).ConfigureAwait(false);
+        return await SendOnceAsync(build, bounded: replayable, completion, ct).ConfigureAwait(false);
     }
 
     public void Dispose()
@@ -172,13 +185,18 @@ internal sealed class DropboxClient : IDisposable
 
     private async Task<HttpResponseMessage> SendOnceAsync(
         Func<HttpRequestMessage> build,
+        bool bounded,
         HttpCompletionOption completion,
         CancellationToken ct)
     {
-        var token = await _tokens.GetAccessTokenAsync(ct).ConfigureAwait(false);
+        // Disposed when this returns: the timer stops, and nothing handed back is tied to it.
+        using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        attempt.CancelAfter(_attemptTimeout);
+
+        var token = await _tokens.GetAccessTokenAsync(attempt.Token).ConfigureAwait(false);
 
         using var request = build();
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        return await _http.SendAsync(request, completion, ct).ConfigureAwait(false);
+        return await _http.SendAsync(request, completion, bounded ? attempt.Token : ct).ConfigureAwait(false);
     }
 }
