@@ -21,6 +21,8 @@ public sealed class OneDriveOAuthFlowTests
 
     private static readonly OAuthClientCredentials PublicClient = new(OneDriveTestClient.ClientId, null);
     private static readonly OAuthClientCredentials ConfidentialClient = new(OneDriveTestClient.ClientId, OneDriveTestClient.ClientSecret);
+    private static readonly OAuthClientCredentials TenantedClient = new(OneDriveTestClient.ClientId, null, "contoso.onmicrosoft.com");
+    private static readonly OAuthClientCredentials BadTenantClient = new(OneDriveTestClient.ClientId, null, "bad tenant!/../");
 
     [Fact]
     public void The_provider_kind_matches_the_factory()
@@ -36,8 +38,9 @@ public sealed class OneDriveOAuthFlowTests
         new OneDriveOAuthFlow().RequiresClientSecret.Should().BeFalse();
     }
 
+    /// <summary>No <see cref="OAuthClientCredentials.Tenant"/> configured — the "common" default case.</summary>
     [Fact]
-    public void Start_builds_a_consent_url_carrying_the_tenant_scopes_pkce_and_state()
+    public void Start_with_no_tenant_configured_builds_the_common_authority_url()
     {
         var start = new OneDriveOAuthFlow().Start(PublicClient, RedirectUri, State);
 
@@ -56,6 +59,29 @@ public sealed class OneDriveOAuthFlowTests
         query["scope"].Should().Be("Files.ReadWrite.All offline_access User.Read");
         query["code_challenge_method"].Should().Be("S256");
         query["code_challenge"].Should().Be(PkceChallenge.Challenge(start.FlowState!));
+    }
+
+    /// <summary>A single-tenant (or personal-only <c>consumers</c>) registration needs its OWN authority in
+    /// the URL, not <c>common</c> — Entra refuses <c>common</c> for one with <c>AADSTS50194</c>.</summary>
+    [Fact]
+    public void Start_with_a_configured_tenant_builds_the_tenant_specific_authorize_url()
+    {
+        var start = new OneDriveOAuthFlow().Start(TenantedClient, RedirectUri, State);
+
+        var url = new Uri(start.AuthorizationUrl);
+        url.Host.Should().Be("login.microsoftonline.com");
+        url.AbsolutePath.Should().Be("/contoso.onmicrosoft.com/oauth2/v2.0/authorize");
+    }
+
+    /// <summary>The tenant is untrusted input that becomes a URL path segment — refused before any request,
+    /// never echoed into the failure.</summary>
+    [Fact]
+    public void Start_refuses_an_invalid_tenant()
+    {
+        var act = () => new OneDriveOAuthFlow().Start(BadTenantClient, RedirectUri, State);
+
+        var thrown = act.Should().Throw<StorageException>().Which;
+        thrown.Message.Should().NotContain(BadTenantClient.Tenant!);
     }
 
     [Fact]
@@ -103,6 +129,37 @@ public sealed class OneDriveOAuthFlowTests
         token.BodyText.Should().Contain("client_secret=" + Uri.EscapeDataString(OneDriveTestClient.ClientSecret));
     }
 
+    /// <summary>The exchange has to post to the SAME tenant <see cref="Start"/> built the consent URL for —
+    /// a code minted on one tenant's authorize endpoint is not honoured at another's token endpoint.</summary>
+    [Fact]
+    public async Task ExchangeCodeAsync_posts_to_the_configured_tenants_token_endpoint()
+    {
+        var handler = new ScriptedHandler();
+        var start = new OneDriveOAuthFlow().Start(TenantedClient, RedirectUri, State);
+        handler.Always(IsToken, _ => Scripted.Json(TokenJson(OneDriveTestClient.RefreshToken)));
+        handler.Always(IsMe, _ => Scripted.Json("{\"mail\":\"someone@example.com\"}"));
+
+        await new OneDriveOAuthFlow(handler)
+            .ExchangeCodeAsync(TenantedClient, RedirectUri, Code, start.FlowState, CancellationToken.None);
+
+        var token = handler.RequestsMatching(r => r.Uri.Host == "login.microsoftonline.com").Should().ContainSingle().Which;
+        token.Uri.AbsolutePath.Should().Be("/contoso.onmicrosoft.com/oauth2/v2.0/token");
+    }
+
+    /// <summary>Refused before any request, same as <see cref="Start_refuses_an_invalid_tenant"/>.</summary>
+    [Fact]
+    public async Task ExchangeCodeAsync_refuses_an_invalid_tenant()
+    {
+        var handler = new ScriptedHandler();
+
+        var act = async () => await new OneDriveOAuthFlow(handler)
+            .ExchangeCodeAsync(BadTenantClient, RedirectUri, Code, "verifier", CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageException>()).Which;
+        thrown.Message.Should().NotContain(BadTenantClient.Tenant!);
+        handler.Requests.Should().BeEmpty();
+    }
+
     /// <summary>The account email is a nicety — it is only shown in partition listings. A OneDrive that will
     /// not say who it belongs to must not cost the user the grant they just gave.</summary>
     [Fact]
@@ -118,6 +175,41 @@ public sealed class OneDriveOAuthFlowTests
 
         result.RefreshToken.Should().Be(OneDriveTestClient.RefreshToken);
         result.AccountEmail.Should().BeNull();
+    }
+
+    /// <summary><see cref="HttpClient"/> reports its OWN request timeout as a
+    /// <see cref="TaskCanceledException"/> — an <see cref="OperationCanceledException"/> subtype — which is
+    /// NOT the caller's own <c>ct</c> firing (that one is <see cref="CancellationToken.None"/> here and never
+    /// requests cancellation). A <c>/me</c> timeout must still answer null rather than let that exception
+    /// escape and fail the whole exchange over a nicety.</summary>
+    [Fact]
+    public async Task ExchangeCodeAsync_still_succeeds_when_a_me_request_times_out()
+    {
+        var handler = new ScriptedHandler();
+        var start = new OneDriveOAuthFlow().Start(PublicClient, RedirectUri, State);
+        handler.Always(IsToken, _ => Scripted.Json(TokenJson(OneDriveTestClient.RefreshToken)));
+        handler.Throw(IsMe, () => new TaskCanceledException("the request timed out"), times: 1);
+
+        var result = await new OneDriveOAuthFlow(handler)
+            .ExchangeCodeAsync(PublicClient, RedirectUri, Code, start.FlowState, CancellationToken.None);
+
+        result.RefreshToken.Should().Be(OneDriveTestClient.RefreshToken);
+        result.AccountEmail.Should().BeNull();
+    }
+
+    /// <summary>The same timeout on the TOKEN endpoint is not a nicety — it has to map to an auth failure
+    /// like every other transport failure the exchange can hit, not escape raw.</summary>
+    [Fact]
+    public async Task ExchangeCodeAsync_maps_a_token_endpoint_timeout_to_an_auth_failure()
+    {
+        var handler = new ScriptedHandler();
+        var start = new OneDriveOAuthFlow().Start(PublicClient, RedirectUri, State);
+        handler.Throw(IsToken, () => new TaskCanceledException("the request timed out"), times: 1);
+
+        var act = async () => await new OneDriveOAuthFlow(handler)
+            .ExchangeCodeAsync(PublicClient, RedirectUri, Code, start.FlowState, CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageAuthException>();
     }
 
     /// <summary><c>userPrincipalName</c> is the fallback for an account with no <c>mail</c> — a personal

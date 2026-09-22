@@ -535,7 +535,7 @@ public static class PartitionCommands
             // The listener is opened first: its URL is the redirect the consent URL is built around.
             using var listener = new LoopbackListener();
             var start = await client
-                .BeginPartitionOAuthAsync(Gdrive, listener.RedirectUri, parseResult.GetValue(clientIdOpt), clientSecret, ct)
+                .BeginPartitionOAuthAsync(Gdrive, listener.RedirectUri, parseResult.GetValue(clientIdOpt), clientSecret, tenant: null, ct)
                 .ConfigureAwait(false);
 
             var code = await AuthoriseAsync(ctx, listener, start, parseResult.GetValue(noBrowserOpt), ct).ConfigureAwait(false);
@@ -602,12 +602,15 @@ public static class PartitionCommands
                 clientSecret = fromEnv;
             }
 
+            var tenant = parseResult.GetValue(tenantOpt) is { Length: > 0 } t ? t : null;
             var client = ctx.CreateClient(parseResult);
 
-            // The listener is opened first: its URL is the redirect the consent URL is built around.
+            // The listener is opened first: its URL is the redirect the consent URL is built around. The
+            // tenant travels here too, not only in the create config below: Start() has to build the
+            // tenant-specific consent URL before a partition exists to carry it.
             using var listener = new LoopbackListener();
             var start = await client
-                .BeginPartitionOAuthAsync(Onedrive, listener.RedirectUri, parseResult.GetValue(clientIdOpt), clientSecret, ct)
+                .BeginPartitionOAuthAsync(Onedrive, listener.RedirectUri, parseResult.GetValue(clientIdOpt), clientSecret, tenant, ct)
                 .ConfigureAwait(false);
 
             var code = await AuthoriseAsync(ctx, listener, start, parseResult.GetValue(noBrowserOpt), ct).ConfigureAwait(false);
@@ -618,7 +621,7 @@ public static class PartitionCommands
                 config["driveId"] = driveId;
             }
 
-            if (parseResult.GetValue(tenantOpt) is { Length: > 0 } tenant)
+            if (tenant is not null)
             {
                 config["tenant"] = tenant;
             }

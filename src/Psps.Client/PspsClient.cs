@@ -356,18 +356,21 @@ public sealed class PspsClient(HttpClient http)
     /// <summary><c>POST /v1/partitions/oauth/start</c> (FS §13, DS §7.3): the consent URL to open and the
     /// state its callback must echo. <paramref name="clientId"/>/<paramref name="clientSecret"/> are
     /// optional — omit them and the server uses its own <c>providers.&lt;kind&gt;.*</c> settings. The secret
-    /// never comes back out: the SERVER exchanges the code (ADR-0020).</summary>
+    /// never comes back out: the SERVER exchanges the code (ADR-0020). <paramref name="tenant"/> is
+    /// OneDrive-only — the Entra ID authority a single-tenant or personal-only registration needs — and has
+    /// to be named here, before a partition exists, because the consent URL is built from it.</summary>
     public Task<OAuthStartModel> BeginPartitionOAuthAsync(
         string provider,
         string redirectUri,
         string? clientId,
         string? clientSecret,
+        string? tenant,
         CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrEmpty(provider);
         ArgumentException.ThrowIfNullOrEmpty(redirectUri);
 
-        var body = new OAuthStartBody(provider, redirectUri, clientId, clientSecret);
+        var body = new OAuthStartBody(provider, redirectUri, clientId, clientSecret, tenant);
         return SendJsonAsync<OAuthStartModel>(HttpMethod.Post, "v1/partitions/oauth/start", body, ct);
     }
 
@@ -423,7 +426,7 @@ public sealed class PspsClient(HttpClient http)
 
     // The OAuth request bodies are private: they exist only to put the right JSON on the wire, and every one
     // of their shapes is already public as a method parameter.
-    private sealed record OAuthStartBody(string Provider, string RedirectUri, string? ClientId, string? ClientSecret);
+    private sealed record OAuthStartBody(string Provider, string RedirectUri, string? ClientId, string? ClientSecret, string? Tenant = null);
 
     private sealed record ReauthStartBody(string RedirectUri);
 

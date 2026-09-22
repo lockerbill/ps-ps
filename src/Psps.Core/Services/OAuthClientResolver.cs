@@ -30,6 +30,11 @@ internal sealed class OAuthClientResolver(IPspsSettings settings, ISecretProtect
         var clientId = ReadString(config, "clientId") ?? settingId;
         var clientSecret = ReadString(config, "clientSecret") ?? settingSecret;
 
+        // Not a secret, so no server-wide fallback and no protector involvement beyond what ReadString does
+        // for every field (a no-op here, since a tenant is never stored encrypted): OneDrive is the only
+        // provider that reads it, and it is null for everything else.
+        var tenant = ReadString(config, "tenant");
+
         if (string.IsNullOrEmpty(clientId))
         {
             throw new ValidationException(
@@ -42,7 +47,7 @@ internal sealed class OAuthClientResolver(IPspsSettings settings, ISecretProtect
                 $"no OAuth client secret for '{providerKind}': set providers.{providerKind}.clientSecret or pass 'clientSecret' in the partition config.");
         }
 
-        return new OAuthClientCredentials(clientId, clientSecret);
+        return new OAuthClientCredentials(clientId, clientSecret, tenant);
     }
 
     private (string? ClientId, string? ClientSecret) FromSettings(string providerKind)

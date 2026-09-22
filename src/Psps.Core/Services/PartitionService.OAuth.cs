@@ -16,8 +16,12 @@ namespace Psps.Core.Services;
 /// <c>state</c> from <see cref="OAuthStateStore"/> and refuse a callback that does not present it.</para></summary>
 public sealed partial class PartitionService
 {
-    /// <summary>The config fields that carry the OAuth client itself, as opposed to what a grant produces.</summary>
-    private static readonly string[] ClientFields = ["clientId", "clientSecret"];
+    /// <summary>The config fields that carry the OAuth client itself, as opposed to what a grant produces.
+    /// <c>tenant</c> rides along with <c>clientId</c>/<c>clientSecret</c> here for the same reason: it is
+    /// part of which OAuth client/authority a partition authorises against (OneDrive only), not something the
+    /// grant itself produces, so a caller that named it only on <c>oauth/start</c> still sees it land in the
+    /// finished partition's config.</summary>
+    private static readonly string[] ClientFields = ["clientId", "clientSecret", "tenant"];
 
     /// <summary><c>POST /v1/partitions/oauth/start</c>: the consent URL to open and the state its callback
     /// must echo. <paramref name="partialConfig"/> carries the <c>clientId</c>/<c>clientSecret</c> the caller

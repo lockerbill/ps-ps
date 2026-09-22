@@ -103,6 +103,50 @@ public sealed class OneDriveConfigTests
         config.AccountEmail.Should().Be("someone@contoso.com");
     }
 
+    /// <summary>The tenant becomes a URL path segment (<c>OneDriveConfig.TokenEndpoint</c> and the OAuth
+    /// flow's consent/token URLs), so a bad one is refused at parse time rather than escaped — and the
+    /// message names the field, not the value, since it is untrusted input from wherever the config
+    /// came.</summary>
+    [Theory]
+    [InlineData("bad tenant with spaces")]
+    [InlineData("../escape")]
+    [InlineData("tenant/with/slash")]
+    public void Parse_rejects_a_malformed_tenant(string tenant)
+    {
+        var act = () => OneDriveConfig.Parse(
+            new JsonObject
+            {
+                ["clientId"] = "cid",
+                ["refreshToken"] = OneDriveTestClient.RefreshToken,
+                ["tenant"] = tenant,
+            },
+            new OnedriveOptions());
+
+        var thrown = act.Should().Throw<StorageException>().Which;
+        thrown.Message.Should().Contain("tenant");
+        thrown.Message.Should().NotContain(tenant);
+    }
+
+    [Theory]
+    [InlineData("common")]
+    [InlineData("organizations")]
+    [InlineData("consumers")]
+    [InlineData("contoso.onmicrosoft.com")]
+    [InlineData("11111111-2222-3333-4444-555555555555")]
+    public void Parse_accepts_every_valid_tenant_shape(string tenant)
+    {
+        var config = OneDriveConfig.Parse(
+            new JsonObject
+            {
+                ["clientId"] = "cid",
+                ["refreshToken"] = OneDriveTestClient.RefreshToken,
+                ["tenant"] = tenant,
+            },
+            new OnedriveOptions());
+
+        config.Tenant.Should().Be(tenant);
+    }
+
     [Fact]
     public void The_schema_marks_exactly_the_client_secret_and_the_refresh_token_as_secret()
     {

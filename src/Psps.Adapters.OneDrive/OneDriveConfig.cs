@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Options;
 
@@ -23,7 +24,7 @@ namespace Psps.Adapters.OneDrive;
 /// <para>Nothing here ever reaches a log or an exception message: <see cref="ClientSecret"/> and
 /// <see cref="RefreshToken"/> are the partition's secret fields, so parse failures name the field, never its
 /// value.</para></summary>
-internal sealed record OneDriveConfig(
+internal sealed partial record OneDriveConfig(
     string ClientId,
     string? ClientSecret,
     string RefreshToken,
@@ -49,6 +50,14 @@ internal sealed record OneDriveConfig(
             ?? throw Missing("clientId", "set it on the partition or as providers.onedrive.clientId");
         var refreshToken = OptionalString(config, "refreshToken")
             ?? throw Missing("refreshToken", "re-run the OAuth flow for this partition");
+        var tenant = OptionalString(config, "tenant") ?? DefaultTenant;
+
+        if (!IsValidTenant(tenant))
+        {
+            throw new StorageException(
+                OneDriveErrors.Provider,
+                "config 'tenant' is not a valid Entra ID authority (letters, digits, '.' or '-' only).");
+        }
 
         return new OneDriveConfig(
             clientId,
@@ -57,8 +66,22 @@ internal sealed record OneDriveConfig(
             OptionalString(config, "driveId"),
             OptionalString(config, "driveType"),
             OptionalString(config, "accountEmail"),
-            OptionalString(config, "tenant") ?? DefaultTenant);
+            tenant);
     }
+
+    /// <summary>Whether <paramref name="tenant"/> is safe to splice into a Graph URL path segment
+    /// (<c>https://login.microsoftonline.com/{tenant}/oauth2/v2.0/…</c>) — an Entra tenant id (a GUID), a
+    /// verified domain (<c>contoso.onmicrosoft.com</c>) or one of the fixed authorities
+    /// (<c>common</c>/<c>organizations</c>/<c>consumers</c>) all match; anything else is refused rather than
+    /// escaped, because this value is never a name a display owes correctness to — it is routing
+    /// information, and the failure mode of getting it wrong is a request to a host or path nobody
+    /// configured. Shared with <see cref="Psps.Adapters.OneDrive.OneDriveOAuthFlow"/>, which checks the same
+    /// thing before a partition — and therefore this validation — exists at all.</summary>
+    internal static bool IsValidTenant(string tenant) =>
+        !string.IsNullOrEmpty(tenant) && tenant.Length <= 100 && TenantPattern().IsMatch(tenant);
+
+    [GeneratedRegex("^[A-Za-z0-9.-]+$")]
+    private static partial Regex TenantPattern();
 
     /// <summary>Names the field and what to do about it, and never quotes the value: two of these fields are
     /// secrets, and a wrong-typed one is still a value somebody typed.</summary>

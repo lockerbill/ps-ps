@@ -12,7 +12,13 @@ namespace Psps.Server.Tests.Fakes;
 /// <para><paramref name="publicClient"/> stands in for OneDrive/Dropbox (ADR-0022): <see cref="RequiresClientSecret"/>
 /// answers false, and <see cref="Start"/> adds a PKCE challenge to the URL and returns the verifier it minted
 /// as <see cref="OAuthStart.FlowState"/> — recorded here as <see cref="LastVerifier"/> so a test can assert
-/// that value never reaches the wire.</para></summary>
+/// that value never reaches the wire.</para>
+///
+/// <para><see cref="OAuthClientCredentials.Tenant"/>, when the caller supplied one, is echoed into the URL as
+/// <c>&amp;tenant=…</c> — not because this fake authorises against anything, but so a CLI test can assert that
+/// <c>--tenant</c> really reached <see cref="Start"/> and not merely the create request (the real
+/// <c>OneDriveOAuthFlow</c> puts it in the URL path instead; a query parameter is simpler here and just as
+/// provable).</para></summary>
 public sealed class FakeOAuthFlow(string providerKind, bool publicClient = false) : IOAuthFlow
 {
     /// <summary>The authorisation code <see cref="ExchangeCodeAsync"/> accepts.</summary>
@@ -34,6 +40,11 @@ public sealed class FakeOAuthFlow(string providerKind, bool publicClient = false
         ArgumentNullException.ThrowIfNull(client);
 
         var url = $"https://fake.example/authorize?state={Uri.EscapeDataString(state)}&redirect={Uri.EscapeDataString(redirectUri)}";
+
+        if (client.Tenant is { Length: > 0 } tenant)
+        {
+            url += $"&tenant={Uri.EscapeDataString(tenant)}";
+        }
 
         if (!publicClient)
         {

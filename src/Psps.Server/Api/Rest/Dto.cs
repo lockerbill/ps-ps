@@ -74,8 +74,11 @@ public sealed record PartitionCreateRequest(
     OAuthCompleteRequest? OAuth = null);
 
 /// <summary>Request body for <c>POST /v1/partitions/oauth/start</c> (FS §13). <c>clientId</c>/<c>clientSecret</c>
-/// are optional: without them the server-wide <c>providers.&lt;kind&gt;.*</c> settings are used.</summary>
-public sealed record OAuthStartRequest(string? Provider, string? RedirectUri, string? ClientId, string? ClientSecret);
+/// are optional: without them the server-wide <c>providers.&lt;kind&gt;.*</c> settings are used.
+/// <c>tenant</c> is OneDrive-only (the Entra ID authority a single-tenant or personal-only registration needs;
+/// every other provider ignores it) and, like the client id, has to be named here rather than only on the
+/// later <c>POST /v1/partitions</c> because the consent URL is built from it before a partition exists.</summary>
+public sealed record OAuthStartRequest(string? Provider, string? RedirectUri, string? ClientId, string? ClientSecret, string? Tenant = null);
 
 /// <summary>Request body for <c>POST /v1/partitions/{id}/reauth</c>.</summary>
 public sealed record ReauthStartRequest(string? RedirectUri);

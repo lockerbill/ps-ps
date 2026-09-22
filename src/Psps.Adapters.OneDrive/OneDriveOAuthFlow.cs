@@ -20,11 +20,20 @@ namespace Psps.Adapters.OneDrive;
 /// verifier; Entra ID accepts either on a public app's registration and this flow never has to know which the
 /// caller chose.</para>
 ///
-/// <para>Always authorises against the <c>common</c> tenant (<see cref="OneDriveConfig.DefaultTenant"/>): the
+/// <para>Authorises against <see cref="OAuthClientCredentials.Tenant"/> when the caller named one — a
+/// single-tenant registration (which refuses <c>common</c> with <c>AADSTS50194</c>) or a personal-account-only
+/// one (which needs <c>consumers</c>) both need their own authority in the URL, not the default one — and
+/// falls back to the <c>common</c> tenant (<see cref="OneDriveConfig.DefaultTenant"/>) otherwise: the
 /// application is registered for "Accounts in any organizational directory and personal Microsoft accounts",
-/// and a refresh token minted through <c>common</c> is honoured at any tenant's own token endpoint. A
-/// partition's own <c>tenant</c> config — what <see cref="RefreshTokenSource"/> uses when refreshing — is a
-/// property of the account the grant belongs to, not of how the grant was obtained.</para>
+/// and a refresh token minted through <c>common</c> is honoured at any tenant's own token endpoint. Both halves
+/// of one flow — <see cref="Start"/> and the matching <see cref="ExchangeCodeAsync"/> — resolve the tenant the
+/// same way, from the same <see cref="OAuthClientCredentials"/> the caller resolved once (DS §7.3): on
+/// <c>partition add</c>, from the pending flow's partial config (the caller's <c>--tenant</c>, carried through
+/// <c>POST /v1/partitions/oauth/start</c> before a partition exists to hold it); on <c>reauth</c>, from the
+/// partition's own stored config, which is also what <see cref="RefreshTokenSource"/> reads later. The value
+/// is untrusted input that becomes a URL path segment, so it is validated the same way
+/// <see cref="OneDriveConfig.IsValidTenant"/> validates it for a partition already built, and refused —
+/// without being echoed back — rather than escaped.</para>
 ///
 /// <para>Nothing here ever logs or returns the authorisation code, the client secret, the PKCE verifier or a
 /// token. A failure says which OAuth error Entra ID reported and nothing more.</para></summary>
@@ -47,9 +56,10 @@ internal sealed class OneDriveOAuthFlow(HttpMessageHandler? handler = null) : IO
         ArgumentException.ThrowIfNullOrEmpty(redirectUri);
         ArgumentException.ThrowIfNullOrEmpty(state);
 
+        var tenant = ResolveTenant(client.Tenant);
         var (verifier, challenge) = PkceChallenge.Create();
 
-        var url = string.Format(CultureInfo.InvariantCulture, AuthorizeEndpoint, OneDriveConfig.DefaultTenant)
+        var url = string.Format(CultureInfo.InvariantCulture, AuthorizeEndpoint, tenant)
             + "?client_id=" + Uri.EscapeDataString(client.ClientId)
             + "&response_type=code"
             + "&redirect_uri=" + Uri.EscapeDataString(redirectUri)
@@ -72,6 +82,8 @@ internal sealed class OneDriveOAuthFlow(HttpMessageHandler? handler = null) : IO
         ArgumentException.ThrowIfNullOrEmpty(code);
         ArgumentException.ThrowIfNullOrEmpty(flowState);
 
+        var tenant = ResolveTenant(client.Tenant);
+
         var fields = new Dictionary<string, string>
         {
             ["grant_type"] = "authorization_code",
@@ -93,7 +105,7 @@ internal sealed class OneDriveOAuthFlow(HttpMessageHandler? handler = null) : IO
         {
             using var request = new HttpRequestMessage(
                 HttpMethod.Post,
-                string.Format(CultureInfo.InvariantCulture, TokenEndpointFormat, OneDriveConfig.DefaultTenant))
+                string.Format(CultureInfo.InvariantCulture, TokenEndpointFormat, tenant))
             {
                 Content = new FormUrlEncodedContent(fields),
             };
@@ -109,7 +121,11 @@ internal sealed class OneDriveOAuthFlow(HttpMessageHandler? handler = null) : IO
             token = JsonSerializer.Deserialize<TokenResponse>(body)
                 ?? throw new FormatException("the token endpoint returned an empty body.");
         }
-        catch (Exception ex) when (ex is not OperationCanceledException and not StorageAuthException)
+        // Not "is not OperationCanceledException": HttpClient reports its OWN timeout as a
+        // TaskCanceledException, which IS an OperationCanceledException, and that must still be mapped and
+        // thrown as a failure. Only a cancellation the CALLER actually asked for (ct.IsCancellationRequested)
+        // is left to propagate unmapped.
+        catch (Exception ex) when (!IsCallerCancellation(ex, ct) && ex is not StorageAuthException)
         {
             throw AuthFailure(ex);
         }
@@ -156,11 +172,18 @@ internal sealed class OneDriveOAuthFlow(HttpMessageHandler? handler = null) : IO
 
             return StringProperty(document.RootElement, "userPrincipalName");
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!IsCallerCancellation(ex, ct))
         {
             return null;
         }
     }
+
+    /// <summary>Whether <paramref name="ex"/> is the CALLER's own cancellation rather than a transport
+    /// timeout: <see cref="System.Threading.Tasks.TaskCanceledException"/> (what <see cref="HttpClient"/>
+    /// throws for both) is always an <see cref="OperationCanceledException"/>, so the only way to tell them
+    /// apart is whether the token this flow was given is the one that fired.</summary>
+    private static bool IsCallerCancellation(Exception ex, CancellationToken ct) =>
+        ex is OperationCanceledException && ct.IsCancellationRequested;
 
     private static string? StringProperty(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 } text
@@ -169,6 +192,29 @@ internal sealed class OneDriveOAuthFlow(HttpMessageHandler? handler = null) : IO
 
     private HttpClient CreateHttpClient() =>
         handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
+
+    /// <summary>The tenant this call authorises against: the caller's, when it named one and it is shaped
+    /// like an authority Entra will actually route to, else <see cref="OneDriveConfig.DefaultTenant"/>. The
+    /// value becomes a URL path segment (<see cref="AuthorizeEndpoint"/>/<see cref="TokenEndpointFormat"/>),
+    /// so a bad one is refused here — before it reaches a request — rather than escaped and sent on; the
+    /// message never repeats it, since it arrived as unvalidated input from a partition config or a CLI
+    /// flag.</summary>
+    private static string ResolveTenant(string? tenant)
+    {
+        if (string.IsNullOrEmpty(tenant))
+        {
+            return OneDriveConfig.DefaultTenant;
+        }
+
+        if (!OneDriveConfig.IsValidTenant(tenant))
+        {
+            throw new StorageException(
+                OneDriveErrors.Provider,
+                "the configured OneDrive tenant is not a valid Entra ID authority (letters, digits, '.' or '-' only).");
+        }
+
+        return tenant;
+    }
 
     private static RefreshTokenRefusedException ParseRefusal(HttpStatusCode status, string body)
     {

@@ -94,6 +94,11 @@ public static class PartitionOAuthEndpoints
             config["clientSecret"] = body.ClientSecret;
         }
 
+        if (!string.IsNullOrEmpty(body.Tenant))
+        {
+            config["tenant"] = body.Tenant;
+        }
+
         return config.Count == 0 ? null : config;
     }
 }

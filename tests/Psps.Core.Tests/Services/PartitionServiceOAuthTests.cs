@@ -24,6 +24,7 @@ public sealed class PartitionServiceOAuthTests
         new ConfigField("accountEmail", "string", Required: false, Secret: false),
         new ConfigField("clientId", "string", Required: false, Secret: false),
         new ConfigField("clientSecret", "string", Required: false, Secret: true),
+        new ConfigField("tenant", "string", Required: false, Secret: false),
     ]);
 
     /// <summary>A harness whose only provider is an OAuth one. <paramref name="providerKind"/> picks between
@@ -167,6 +168,29 @@ public sealed class PartitionServiceOAuthTests
 
         start.AuthorizationUrl.Should().Contain("code_challenge_method=S256");
         flow.Clients.Should().ContainSingle().Which.ClientSecret.Should().BeNull();
+    }
+
+    /// <summary>OneDrive's tenant (ADR-0022 follow-up, M10.6 fix round 1): a caller-supplied <c>tenant</c>
+    /// has to reach <see cref="IOAuthFlow.Start"/> — a single-tenant registration builds its consent URL
+    /// from it, not the default <c>common</c> authority — and then land in the finished partition's stored
+    /// config, the same as <c>clientId</c> does, so a later reauth (below) and refresh use it too.</summary>
+    [Fact]
+    public async Task AddWithOAuthAsync_carries_the_tenant_from_the_partial_config_into_the_stored_config()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var flow = new FakeOAuthFlow("onedrive", publicClient: true);
+        var factory = new FakeAdapterFactory("onedrive") { ConfigSchema = OAuthSchema, OAuth = flow };
+        using var harness = new ServiceTestHarness(factory);
+
+        var partial = new JsonObject { ["clientId"] = "cid", ["tenant"] = "contoso.onmicrosoft.com" };
+        var start = await harness.Partitions.BeginOAuthAsync("onedrive", Redirect, partial, ct);
+
+        flow.Clients.Should().ContainSingle().Which.Tenant.Should().Be("contoso.onmicrosoft.com");
+
+        var partition = await harness.Partitions.AddWithOAuthAsync(Create("acct", "onedrive"), start.State, FakeOAuthFlow.GoodCode, ct);
+
+        var stored = JsonNode.Parse(partition.ConfigJson)!.AsObject();
+        stored["tenant"]!.GetValue<string>().Should().Be("contoso.onmicrosoft.com");
     }
 
     /// <summary>A confidential-client provider (Drive) with a client id configured but no secret anywhere
@@ -316,6 +340,28 @@ public sealed class PartitionServiceOAuthTests
 
         harness.PartitionLog.Entries.Should().ContainSingle(e => e.Level == LogLevel.Warning)
             .Which.Message.Should().Contain("fake");
+    }
+
+    /// <summary>A partition built on a specific <c>tenant</c> reauthorises against the SAME one —
+    /// <see cref="BeginReauthAsync"/> resolves the client from the partition's own stored config (unlike
+    /// <c>add</c>, which resolves it from the pending flow's partial config), and that config already
+    /// carries whatever <c>tenant</c> the add stored.</summary>
+    [Fact]
+    public async Task BeginReauthAsync_resolves_the_client_with_the_partitions_stored_tenant()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var flow = new FakeOAuthFlow("onedrive", publicClient: true);
+        var factory = new FakeAdapterFactory("onedrive") { ConfigSchema = OAuthSchema, OAuth = flow };
+        using var harness = new ServiceTestHarness(factory);
+
+        var partial = new JsonObject { ["clientId"] = "cid", ["tenant"] = "contoso.onmicrosoft.com" };
+        var start = await harness.Partitions.BeginOAuthAsync("onedrive", Redirect, partial, ct);
+        var added = await harness.Partitions.AddWithOAuthAsync(Create("acct", "onedrive"), start.State, FakeOAuthFlow.GoodCode, ct);
+        flow.Clients.Clear();
+
+        await harness.Partitions.BeginReauthAsync(added.Id, Redirect, ct);
+
+        flow.Clients.Should().ContainSingle().Which.Tenant.Should().Be("contoso.onmicrosoft.com");
     }
 
     [Fact]

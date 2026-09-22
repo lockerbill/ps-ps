@@ -19,17 +19,25 @@ and there is no way around this step.
 2. **Supported account types: "Accounts in any organizational directory and personal Microsoft accounts"**
    (the `common` authority). This is what lets one registration work for both a personal `outlook.com`/
    `live.com` account and a work-or-school (Microsoft 365) one — the ordinary case for a single-user proxy.
-3. **Redirect URI: Public client / native, `http://localhost`.** `psps partition add onedrive` completes the
-   flow on a loopback listener at `http://127.0.0.1:<ephemeral port>/callback/`, and only a **public
-   client** redirect type accepts a loopback URI on an arbitrary port. Do **not** register a "Web" redirect
-   URI — that platform type demands a client secret and a fixed, pre-registered port, neither of which a CLI
-   loopback listener can offer.
-4. **Authentication → Advanced settings → "Allow public client flows": Yes.** This is what makes the
-   registration a **public client** (ADR-0022): no client secret is minted or required, and the authorisation
-   code exchange authenticates with PKCE (RFC 7636) instead. Most OneDrive registrations need nothing else
-   here — a client secret exists only for a **confidential client**, which a tenant administrator may still
-   insist on for a work-or-school registration; ps-ps supports that too (below), but it is the exception,
-   not the rule.
+3. **Redirect URI: "Mobile and desktop applications" platform, `http://127.0.0.1/callback/`.** `psps
+   partition add onedrive` completes the flow on a loopback listener at
+   `http://127.0.0.1:<ephemeral port>/callback/`, and Entra ID ignores the port on a registered loopback
+   redirect for this platform — `http://127.0.0.1/callback/`, with no port, is what to register; it matches
+   whatever ephemeral port the listener actually opens. Register `127.0.0.1`, not `localhost`: Entra treats
+   them as different hosts, and the loopback listener never binds `localhost`. **This exact combination
+   (host, port-ignored, path, platform) has not been run against a real Entra tenant yet — verify it on the
+   first live run** and correct this section if Entra's behaviour differs (in particular, whether the
+   trailing slash on `/callback/` has to match exactly). Do **not** register a "Web" platform redirect URI
+   for this purpose — that platform demands a client secret and a fixed, pre-registered port, neither of
+   which a CLI loopback listener can offer.
+4. Nothing else to configure under **Authentication** for the ordinary case. Registering the redirect URI
+   under the "Mobile and desktop applications" platform is what makes this a **public client** (ADR-0022):
+   Entra accepts an authorisation-code-plus-PKCE (RFC 7636) exchange for that platform with no client secret
+   at all. (The "Allow public client flows" toggle under **Authentication → Advanced settings** is a
+   different thing — it governs the resource-owner-password and device-code grants, neither of which ps-ps
+   uses, and leaving it off does not affect the auth-code-plus-PKCE flow this adapter runs.) A client secret
+   exists only for a **confidential client**, which a tenant administrator may still insist on for a
+   work-or-school registration; ps-ps supports that too (below), but it is the exception, not the rule.
 5. **API permissions → Add a permission → Microsoft Graph → Delegated permissions:**
    - **`Files.ReadWrite.All`** — not the narrower `Files.ReadWrite`. `Files.ReadWrite` only ever grants
      access to files the app itself created or the user explicitly picked through a file picker; a rescan
@@ -46,11 +54,14 @@ and there is no way around this step.
 6. Note the **Application (client) ID** from the registration's Overview page. There is nothing else to note
    for a public client — no secret exists to copy.
 
-**A confidential client (optional).** If a tenant administrator requires a client secret on the
-registration (some conditional-access policies do), create one under **Certificates & secrets → New client
-secret** and pass it as `clientSecret` below. `OneDriveOAuthFlow` sends it alongside the PKCE verifier when
-one is configured, and Entra accepts either on a public app's registration — ps-ps never has to know which
-kind of registration it is talking to.
+**A confidential client (optional, untested).** If a tenant administrator requires a client secret, Entra's
+own rule is that a secret needs a **"Web" platform redirect URI** — a "Mobile and desktop applications"
+redirect (above) is registered as public and Entra refuses a `client_secret` presented against it
+(`AADSTS700025`). So a confidential registration needs a **second, Web-platform redirect URI** alongside (or
+instead of) the loopback one, and `clientSecret` set on the partition; `OneDriveOAuthFlow` sends the secret
+alongside the PKCE verifier whenever one is configured, and Entra is expected to accept it for a Web-platform
+redirect — but this path has not been exercised against a real tenant, so treat it as unverified until it
+is.
 
 ## Where the OAuth client lives
 
@@ -93,7 +104,7 @@ confidential-client case. With neither the partition's `clientId` nor the server
 | `driveId` | string | no | the signed-in user's own drive | no | Targets a specific drive — a SharePoint document library, or a drive other than the signed-in user's — instead of `/me/drive`. At least six characters of letters, digits, `!`, `.`, `_` or `-`. |
 | `driveType` | string | no | probed on first build | no | `personal` \| `business` \| `documentLibrary`. Naming this alongside `driveId` skips the probe (below); naming it alone without `driveId` is not useful, since the probe reads both from the drive document in one call anyway. |
 | `accountEmail` | string | no | filled by the flow | no | The account the grant belongs to; shown in partition listings. |
-| `tenant` | string | no | `common` | no | The Entra ID authority `RefreshTokenSource` refreshes against. The authorisation code exchange itself always runs against `common` regardless of this field — a refresh token minted through `common` is honoured at any tenant's own token endpoint, and which tenant to refresh against is a property of the account the grant belongs to, not of how the grant was obtained. Only a single-tenant registration needs this set to anything but the default. |
+| `tenant` | string | no | `common` | no | The Entra ID authority: `common` (any organisational directory or personal account), `organizations`, `consumers`, a verified domain (`contoso.onmicrosoft.com`) or a tenant GUID. A single-tenant registration refuses `common` outright (`AADSTS50194`) and a personal-account-only one needs `consumers` — either needs this set explicitly. The **same** tenant is used for the OAuth authorisation URL, the code exchange and every later token refresh: `--tenant` on `partition add onedrive` has to reach the consent URL before the partition exists (it travels through `POST /v1/partitions/oauth/start`, same as `--client-id`), and `reauth` reuses the value already stored on the partition. Validated as `^[A-Za-z0-9.-]{1,100}$` — a bad value is refused before it becomes part of a request URL, not echoed back. |
 
 Both secret fields are encrypted at rest with the master key, are never logged, and come back as `"***"` from
 `GET /v1/partitions/{id}` and `psps partition show` (FS §4.1).
