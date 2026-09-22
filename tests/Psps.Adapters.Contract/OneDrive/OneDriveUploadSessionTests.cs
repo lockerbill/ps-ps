@@ -129,6 +129,28 @@ public sealed class OneDriveUploadSessionTests
         State(session).GetProperty("sent").GetInt64().Should().Be(Aligned);
     }
 
+    /// <summary>A fragment's body is the caller's stream, so the attempt timeout must not cover it: a slow
+    /// line takes as long as it needs. This fails if the fragment send is ever put under the timeout
+    /// (<c>carriesCallerBody</c> dropped).</summary>
+    [Fact(Timeout = 20_000)]
+    public async Task A_slow_fragment_body_is_not_cut_off_by_the_attempt_timeout()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var payload = TestBytes(Alignment, seed: 91);
+        var total = 2L * Alignment;
+        var handler = Script().AcceptFragments(0, Alignment, total);
+
+        await using var adapter = OneDriveTestClient.Adapter(
+            handler,
+            resilience: OneDriveTestClient.NoResilience with { AttemptTimeout = TimeSpan.FromMilliseconds(300) },
+            limits: Limits);
+        await using var session = await adapter.BeginUploadAsync(TargetPath, total, new PutOptions(), ct);
+
+        await session.WritePartAsync(1, new SlowStream(payload, TimeSpan.FromMilliseconds(700), firstReadOnly: true), payload.Length, ct);
+
+        handler.UploadPuts().Should().ContainSingle().Which.Body.Should().Equal(payload);
+    }
+
     [Fact]
     public async Task WritePartAsync_refuses_a_part_out_of_order()
     {

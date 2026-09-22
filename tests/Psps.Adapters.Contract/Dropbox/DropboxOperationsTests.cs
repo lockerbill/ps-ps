@@ -492,34 +492,6 @@ public sealed class DropboxOperationsTests
         await act.Should().ThrowAsync<IOException>().WithMessage("the client hung up");
     }
 
-    /// <summary>Until M10.8 lands the session, a put above the single-request limit is refused before any
-    /// request rather than attempted.</summary>
-    [Fact]
-    public async Task PutAsync_above_the_single_request_limit_is_not_supported_yet()
-    {
-        var handler = new ScriptedHandler().WithToken();
-
-        await using var adapter = DropboxTestClient.Adapter(handler, limits: DropboxLimits.Default with { SingleShotMax = 4 });
-
-        var act = async () => await adapter.PutAsync(
-            ProviderPath.Parse("a"), new MemoryStream(new byte[5]), 5, new PutOptions(), CancellationToken.None);
-
-        await act.Should().ThrowAsync<StorageNotSupportedException>();
-        handler.ApiRequests().Should().BeEmpty();
-    }
-
-    [Fact]
-    public async Task The_resumable_surface_is_not_supported_yet()
-    {
-        await using var adapter = DropboxTestClient.Adapter(new ScriptedHandler());
-
-        var begin = async () => await adapter.BeginUploadAsync(ProviderPath.Parse("a"), null, new PutOptions(), CancellationToken.None);
-        var resume = async () => await adapter.ResumeUploadAsync("{}", CancellationToken.None);
-
-        await begin.Should().ThrowAsync<StorageNotSupportedException>();
-        await resume.Should().ThrowAsync<StorageNotSupportedException>();
-    }
-
     // ---- OpenReadAsync ------------------------------------------------------
 
     [Fact]

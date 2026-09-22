@@ -198,7 +198,8 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
     /// <see cref="PutOptions.UserMeta"/> and <see cref="PutOptions.ContentType"/> are not stored: the index
     /// holds both losslessly, and Dropbox derives a type from the name on download (the M10 ruling).</para>
     ///
-    /// <para>Above <see cref="DropboxLimits.SingleShotMax"/> Dropbox wants an upload session.</para></summary>
+    /// <para>Above <see cref="DropboxLimits.SingleShotMax"/> Dropbox wants an upload session, driven by
+    /// <see cref="PutResumableAsync"/> (<c>DropboxAdapter.Upload.cs</c>).</para></summary>
     public async Task<PutResult> PutAsync(ProviderPath path, Stream content, long length, PutOptions options, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(content);
@@ -356,22 +357,6 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
         _pipeline.Dispose();
         return ValueTask.CompletedTask;
     }
-
-    // ---- resumable upload -------------------------------------------------------------------------------
-    // M10.8 REPLACES THIS REGION: it deletes the three members below and adds DropboxAdapter.Upload.cs with
-    // the real BeginUploadAsync, ResumeUploadAsync and PutResumableAsync (the > 150 MiB put driven through
-    // one DropboxUploadSession). Until then every entry point refuses before any request is made.
-
-    public Task<IUploadSession> BeginUploadAsync(ProviderPath path, long? totalLength, PutOptions options, CancellationToken ct) =>
-        throw new StorageNotSupportedException(Provider, "resumable uploads are not available on this partition yet.");
-
-    public Task<IUploadSession> ResumeUploadAsync(string serializedState, CancellationToken ct) =>
-        throw new StorageNotSupportedException(Provider, "resumable uploads are not available on this partition yet.");
-
-    private static Task<PutResult> PutResumableAsync(ProviderPath path, Stream content, long length, PutOptions options, CancellationToken ct) =>
-        throw new StorageNotSupportedException(Provider, "an object larger than a single Dropbox upload is not supported on this partition yet.");
-
-    // ---- end of the M10.8 region ------------------------------------------------------------------------
 
     // ---- request plumbing ---------------------------------------------------
 
@@ -621,7 +606,7 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
         }
     }
 
-    /// <summary>The upload arguments shared by <c>files/upload</c> and (in M10.8) an upload session's
+    /// <summary>The upload arguments shared by <c>files/upload</c> and an upload session's
     /// <c>commit</c>.</summary>
     internal static JsonObject CommitInfo(string apiPath, DateTimeOffset? mtime)
     {
@@ -644,8 +629,12 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
 
     /// <summary>Checks what Dropbox says it stored against what went up, and builds the result. A size or
     /// hash disagreement means the object on the provider is not the caller's bytes, and it is refused
-    /// rather than recorded as a good blob (Core discards the temporary it was written to).</summary>
-    internal static PutResult Verified(DropboxEntry entry, long length, string computedHash, string operation)
+    /// rather than recorded as a good blob (Core discards the temporary it was written to).
+    ///
+    /// <para><paramref name="computedHash"/> is null for an upload session Core drives across requests: no
+    /// in-flight hash can survive a restart, so the size is checked, the content hash must still be present
+    /// (it is what scrub compares later), and Core verifies its own SHA-256 of the bytes.</para></summary>
+    internal static PutResult Verified(DropboxEntry entry, long length, string? computedHash, string operation)
     {
         ArgumentNullException.ThrowIfNull(entry);
 
@@ -668,7 +657,7 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
             throw new StorageException(Provider, $"{operation} failed: the provider reported no content hash, so the upload cannot be verified.");
         }
 
-        if (!string.Equals(reported, computedHash, StringComparison.OrdinalIgnoreCase))
+        if (computedHash is not null && !string.Equals(reported, computedHash, StringComparison.OrdinalIgnoreCase))
         {
             throw new StorageException(Provider, $"{operation} failed: the object's content hash does not match the uploaded content.");
         }

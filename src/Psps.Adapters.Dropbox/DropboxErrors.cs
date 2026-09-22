@@ -47,6 +47,12 @@ internal static partial class DropboxErrors
     /// (<c>to/conflict/file</c> — no trailing dots).</summary>
     internal const string SummaryKey = "psps.dropbox.errorSummary";
 
+    /// <summary>Where a mapped exception carries the <c>correct_offset</c> an upload session's
+    /// <c>incorrect_offset</c> refusal names — Dropbox's own word on how many bytes the session holds, which
+    /// is what <see cref="DropboxUploadSession.RewindAsync"/> reconciles ADR-0017's crash window from. Read
+    /// here, where the body is mapped, so a malformed one can never escape as a parse failure.</summary>
+    internal const string CorrectOffsetKey = "psps.dropbox.correctOffset";
+
     private const string WithheldMessage = "(provider message withheld: it contained a credential)";
 
     /// <summary>Tags that mean the thing named is not there. <c>not_folder</c> is here too: a lookup that
@@ -141,6 +147,11 @@ internal static partial class DropboxErrors
             mapped.Data[RetryAfterKey] = wait;
         }
 
+        if (parsed.CorrectOffset is { } correct)
+        {
+            mapped.Data[CorrectOffsetKey] = correct;
+        }
+
         if (tags.Length > 0)
         {
             mapped.Data[SummaryKey] = string.Join('/', tags);
@@ -190,6 +201,50 @@ internal static partial class DropboxErrors
     /// <summary>The normalised <c>error_summary</c> tags (<c>to/conflict/file</c>), or null for a failure
     /// that carried none.</summary>
     public static string? SummaryOf(Exception? ex) => ex?.Data[SummaryKey] as string;
+
+    /// <summary>The <c>correct_offset</c> an <c>incorrect_offset</c> refusal named, or null.</summary>
+    public static long? CorrectOffsetOf(Exception? ex) => ex?.Data[CorrectOffsetKey] as long?;
+
+    /// <summary>Whether a failure says the upload SESSION is gone — <c>not_found</c> (never existed, or
+    /// expired after Dropbox's 48 hours) or <c>closed</c> (already finished) — directly or wrapped as
+    /// <c>lookup_failed/…</c> the way <c>upload_session/finish</c> reports it. Nobody can resume such a
+    /// session, so it becomes <see cref="StorageSessionLostException"/> (DS §6.2).</summary>
+    public static bool IsSessionGone(Exception? ex) =>
+        SummaryOf(ex) is { } summary
+        && (summary is "not_found" or "closed"
+            || summary.StartsWith("not_found/", StringComparison.Ordinal)
+            || summary.StartsWith("closed/", StringComparison.Ordinal)
+            || summary.StartsWith("lookup_failed/not_found", StringComparison.Ordinal)
+            || summary.StartsWith("lookup_failed/closed", StringComparison.Ordinal));
+
+    /// <summary>A failure against an upload SESSION, re-classified: a session that is gone is
+    /// <see cref="StorageSessionLostException"/>; everything else is unchanged (an <c>incorrect_offset</c>
+    /// stays a plain <see cref="StorageException"/> carrying <see cref="CorrectOffsetKey"/>).</summary>
+    public static StorageException ForSession(StorageException mapped, string operation)
+    {
+        ArgumentNullException.ThrowIfNull(mapped);
+
+        if (!IsSessionGone(mapped))
+        {
+            return mapped;
+        }
+
+        var lost = new StorageSessionLostException(
+            Provider,
+            $"{operation} failed: the provider no longer knows this upload session.",
+            mapped.ProviderStatus,
+            mapped.ProviderMessage);
+
+        foreach (var key in new[] { SummaryKey, CorrectOffsetKey })
+        {
+            if (mapped.Data.Contains(key))
+            {
+                lost.Data[key] = mapped.Data[key];
+            }
+        }
+
+        return lost;
+    }
 
     /// <summary>Whether the failure's <c>error_summary</c> begins with the whole tags of
     /// <paramref name="prefix"/> — <c>to/conflict</c> matches <c>to/conflict/file</c>, <c>to/conf</c> does
@@ -350,7 +405,34 @@ internal static partial class DropboxErrors
     [GeneratedRegex("^[a-z0-9_]{1,64}$", RegexOptions.CultureInvariant)]
     private static partial Regex TagShape();
 
-    private readonly record struct ErrorBody(string? Summary, string? Text, TimeSpan? RetryAfter);
+    private readonly record struct ErrorBody(string? Summary, string? Text, TimeSpan? RetryAfter, long? CorrectOffset = null);
+
+    /// <summary><c>correct_offset</c> anywhere in the structured error, a few levels down: append_v2 says
+    /// <c>{".tag":"incorrect_offset","correct_offset":N}</c>, finish wraps the same thing in
+    /// <c>lookup_failed</c>.</summary>
+    private static long? FindCorrectOffset(JsonElement element, int depth)
+    {
+        if (element.ValueKind != JsonValueKind.Object || depth > 3)
+        {
+            return null;
+        }
+
+        if (element.TryGetProperty("correct_offset", out var value) && value.ValueKind == JsonValueKind.Number
+            && value.TryGetInt64(out var offset) && offset >= 0)
+        {
+            return offset;
+        }
+
+        foreach (var property in element.EnumerateObject())
+        {
+            if (FindCorrectOffset(property.Value, depth + 1) is { } nested)
+            {
+                return nested;
+            }
+        }
+
+        return null;
+    }
 
     private static ErrorBody ParseErrorBody(string? body)
     {
@@ -373,6 +455,7 @@ internal static partial class DropboxErrors
                 : null;
 
             TimeSpan? retryAfter = null;
+            long? correctOffset = root.TryGetProperty("error", out var structured) ? FindCorrectOffset(structured, 0) : null;
             if (root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
                 && error.TryGetProperty("retry_after", out var wait) && wait.ValueKind == JsonValueKind.Number
                 && wait.TryGetInt64(out var seconds) && seconds > 0 && seconds < int.MaxValue)
@@ -380,7 +463,7 @@ internal static partial class DropboxErrors
                 retryAfter = TimeSpan.FromSeconds(seconds);
             }
 
-            return new ErrorBody(summary, summary is null ? body : null, retryAfter);
+            return new ErrorBody(summary, summary is null ? body : null, retryAfter, correctOffset);
         }
         catch (JsonException)
         {

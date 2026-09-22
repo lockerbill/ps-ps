@@ -4,9 +4,10 @@ namespace Psps.Adapters.Contract.Http;
 /// is read with. It stands in for a body that takes longer than an attempt timeout to move — a large
 /// download or upload on a slow line — so a test can prove the timeout does NOT cover the body: if the read
 /// were tied to the timed token, the wait would be cancelled.</summary>
-internal sealed class SlowStream(byte[] data, TimeSpan delay) : Stream
+internal sealed class SlowStream(byte[] data, TimeSpan delay, bool firstReadOnly = false) : Stream
 {
     private int _position;
+    private bool _waited;
 
     public override bool CanRead => true;
 
@@ -26,7 +27,11 @@ internal sealed class SlowStream(byte[] data, TimeSpan delay) : Stream
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+        if (!firstReadOnly || !_waited)
+        {
+            _waited = true;
+            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+        }
 
         var count = Math.Min(buffer.Length, data.Length - _position);
         data.AsSpan(_position, count).CopyTo(buffer.Span);
