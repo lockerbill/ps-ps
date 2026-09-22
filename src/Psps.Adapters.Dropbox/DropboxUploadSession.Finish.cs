@@ -92,9 +92,11 @@ internal sealed partial class DropboxUploadSession
                 async token =>
                 {
                     attempts++;
-                    using var response = await _client.SendAsync(
+
+                    // Under the longer completion bound: Dropbox assembles the whole object before it answers,
+                    // and a finish cut off at the ordinary 100 s is retried into a session already closed.
+                    using var response = await _client.SendCompletionAsync(
                         () => DropboxClient.UploadRequest("files/upload_session/finish", argument, new MemoryStream([]), 0),
-                        replayable: true,
                         HttpCompletionOption.ResponseContentRead,
                         token).ConfigureAwait(false);
 
@@ -170,8 +172,31 @@ internal sealed partial class DropboxUploadSession
             ct).ConfigureAwait(false);
     }
 
-    /// <summary>The file a lost finish committed, if the commit path holds one of exactly the uploaded size.</summary>
+    /// <summary>The file a lost finish committed, if the commit path holds one of exactly the uploaded size —
+    /// looked up at most <see cref="DropboxLimits.FinishLookupAttempts"/> times with a doubling wait between,
+    /// because a file Dropbox has only just committed may not be visible to a metadata read yet.</summary>
     private async Task<DropboxEntry?> AdoptCommittedAsync(CancellationToken ct)
+    {
+        var delay = _limits.EffectiveFinishLookupDelay;
+
+        for (var attempt = 1; ; attempt++)
+        {
+            if (await LookupCommittedAsync(ct).ConfigureAwait(false) is { } found)
+            {
+                return found;
+            }
+
+            if (attempt >= _limits.FinishLookupAttempts)
+            {
+                return null;
+            }
+
+            await Task.Delay(delay, _time, ct).ConfigureAwait(false);
+            delay += delay;
+        }
+    }
+
+    private async Task<DropboxEntry?> LookupCommittedAsync(CancellationToken ct)
     {
         try
         {

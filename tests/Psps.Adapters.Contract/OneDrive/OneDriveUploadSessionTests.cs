@@ -600,6 +600,33 @@ public sealed class OneDriveUploadSessionTests
         result.ETag.Should().Be("\"etag-2\"");
     }
 
+    /// <summary>The completing PUT has its own, longer bound: Graph assembling the object past the ordinary
+    /// attempt timeout is waited for, not cut off (review I1 of M10.8).</summary>
+    [Fact(Timeout = 20_000)]
+    public async Task A_slow_completing_put_is_not_cut_off_at_the_ordinary_attempt_timeout()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var payload = TestBytes(PartSize, seed: 23);
+        var handler = Script().AcceptFragments(0, Aligned, PartSize);
+        handler.OnAfter(
+            IsUpload(HttpMethod.Put),
+            TimeSpan.FromMilliseconds(700),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson("01DONE", "big.bin", size: PartSize, quickXor: QuickXor)));
+
+        var bounded = OneDriveTestClient.NoResilience with
+        {
+            AttemptTimeout = TimeSpan.FromMilliseconds(300),
+            CompleteAttemptTimeout = TimeSpan.FromSeconds(10),
+        };
+        await using var adapter = OneDriveTestClient.Adapter(handler, resilience: bounded, limits: Limits);
+        await using var session = await adapter.BeginUploadAsync(TargetPath, PartSize, new PutOptions(), ct);
+        await session.WritePartAsync(1, new MemoryStream(payload), payload.Length, ct);
+
+        var result = await session.CompleteAsync(new CompleteOptions(), ct);
+
+        OneDriveRefs.FromRef(result.Ref).Should().Be("01DONE");
+    }
+
     /// <summary>A personal drive reports <c>sha256Hash</c> and no QuickXor, and that is the hash the session
     /// records — of the kind the partition promised (ADR-0016).</summary>
     [Fact]

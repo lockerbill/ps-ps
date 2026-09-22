@@ -90,8 +90,11 @@ internal sealed partial class OneDriveUploadSession
             : await _pipeline.ExecuteAsync(
                 async token =>
                 {
+                    // Under the longer completion bound: Graph assembles the object before it answers.
                     using var request = new HttpRequestMessage(HttpMethod.Put, _url) { Content = FinalContent() };
-                    using var message = await Send(request, token).ConfigureAwait(false);
+                    using var message = await _client
+                        .SendRawCompletionAsync(request, HttpCompletionOption.ResponseContentRead, token)
+                        .ConfigureAwait(false);
 
                     return message.IsSuccessStatusCode
                         ? await message.Content.ReadAsStringAsync(token).ConfigureAwait(false)

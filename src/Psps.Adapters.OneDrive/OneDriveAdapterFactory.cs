@@ -97,7 +97,8 @@ public sealed partial class OneDriveAdapterFactory(IPspsSettings settings, ILogg
             driveConfig,
             http.CreateClient(HttpClientName),
             new SystemClock(),
-            OneDriveResilienceOptions.Default.EffectiveAttemptTimeout);
+            OneDriveResilienceOptions.Default.EffectiveAttemptTimeout,
+            OneDriveResilienceOptions.Default.EffectiveCompleteAttemptTimeout);
 
         try
         {

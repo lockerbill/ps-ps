@@ -89,6 +89,17 @@ public sealed class DropboxPathsTests
         DropboxPaths.FromApiPath("ps-ps", decomposed).Value.Should().Be("Café.txt");
     }
 
+    [Theory]
+    [InlineData("/ps-ps/../other/a.txt")]
+    [InlineData("/ps-ps/./a.txt")]
+    [InlineData("/ps-ps/a/..")]
+    public void A_path_with_a_dot_segment_is_refused(string apiPath)
+    {
+        var act = () => DropboxPaths.FromApiPath("ps-ps", apiPath);
+
+        act.Should().Throw<StorageException>();
+    }
+
     [Fact]
     public void A_path_display_outside_the_partition_root_is_refused()
     {

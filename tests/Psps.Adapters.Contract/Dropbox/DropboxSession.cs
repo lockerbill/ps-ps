@@ -24,9 +24,11 @@ internal static class DropboxSession
 
     public static readonly DropboxLimits Limits = DropboxLimits.Default with { SingleShotMax = AppendMax, AppendMax = AppendMax };
 
-    public static readonly ProviderPath TargetPath = ProviderPath.Parse(".psps-upload-01J/big.bin");
+    /// <summary>Shaped like every Core session temporary: <c>.psps-upload-&lt;ulid&gt;-&lt;name&gt;</c> beside the
+    /// final object, which is what a resumed state's commit path is required to look like.</summary>
+    public static readonly ProviderPath TargetPath = ProviderPath.Parse("docs/.psps-upload-01J-big.bin");
 
-    public const string TargetApiPath = "/ps-ps/.psps-upload-01J/big.bin";
+    public const string TargetApiPath = "/ps-ps/docs/.psps-upload-01J-big.bin";
 
     public static readonly DropboxResilienceOptions Retrying = DropboxTestClient.NoResilience with { MaxAttempts = 3 };
 

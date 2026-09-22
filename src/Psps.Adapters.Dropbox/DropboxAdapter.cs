@@ -35,6 +35,7 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
     private readonly DropboxLimits _limits;
     private readonly DropboxPipeline _pipeline;
     private readonly ILogger _logger;
+    private readonly TimeProvider _time;
     private readonly string _root;
 
     /// <summary>Dropbox API paths of the folders this adapter has already created (or found), and a lock per
@@ -61,6 +62,7 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
         _root = rootName;
         _limits = limits;
         _logger = logger;
+        _time = timeProvider ?? TimeProvider.System;
         _pipeline = new DropboxPipeline(resilience, timeProvider);
     }
 

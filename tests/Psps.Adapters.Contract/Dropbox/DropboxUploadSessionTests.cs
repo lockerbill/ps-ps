@@ -527,6 +527,80 @@ public sealed class DropboxUploadSessionTests
         handler.RequestsMatching(WasSession("finish")).Should().HaveCount(2);
     }
 
+    /// <summary>The live shape of the trap (review I1): the first finish is still assembling a large object
+    /// when its attempt timeout fires, the retry meets a closed session, and the committed file is not visible
+    /// the first time it is looked up. The lookup is polled a bounded number of times, and the upload is
+    /// adopted rather than reported lost.</summary>
+    [Fact(Timeout = 20_000)]
+    public async Task A_finish_that_outlives_its_attempt_is_adopted_once_the_file_becomes_visible()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var payload = TestBytes(10 * Kib, seed: 15);
+        var handler = Script().AcceptAppends(1);
+        handler.Hang(IsSession("finish"));
+        handler.On(IsSession("finish"), _ => DropboxTestClient.Conflict("lookup_failed/closed"));
+        handler.On(DropboxTestClient.IsRpc("files/get_metadata", "path", TargetApiPath), _ => DropboxTestClient.Conflict("path/not_found"));
+        handler.On(
+            DropboxTestClient.IsRpc("files/get_metadata", "path", TargetApiPath),
+            _ => Scripted.Json(DropboxTestClient.FileJson("id:LATE", "big.bin", payload.Length, TargetApiPath, contentHash: HashOf(payload))));
+
+        var quick = Retrying with
+        {
+            AttemptTimeout = TimeSpan.FromMilliseconds(300),
+            CompleteAttemptTimeout = TimeSpan.FromMilliseconds(300),
+        };
+        await using var adapter = DropboxTestClient.Adapter(handler, resilience: quick, limits: Limits, timeProvider: new RecordingTimeProvider());
+        await using var session = await adapter.BeginUploadAsync(TargetPath, null, new PutOptions(), ct);
+        await session.WritePartAsync(1, new MemoryStream(payload), payload.Length, ct);
+
+        var result = await session.CompleteAsync(new CompleteOptions(), ct);
+
+        result.Ref.Should().Be(DropboxRefs.ToRef("id:LATE"));
+        handler.RequestsMatching(DropboxTestClient.WasRpc("files/get_metadata")).Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task A_lost_finish_whose_file_never_appears_is_lost_after_a_bounded_number_of_lookups()
+    {
+        var handler = Script();
+        handler.Throw(IsSession("finish"), () => new HttpRequestException("connection reset"));
+        handler.On(IsSession("finish"), _ => DropboxTestClient.Conflict("lookup_failed/closed"));
+        handler.Always(DropboxTestClient.IsRpc("files/get_metadata"), _ => DropboxTestClient.Conflict("path/not_found"));
+        await using var adapter = DropboxTestClient.Adapter(handler, resilience: Retrying, limits: Limits, timeProvider: new RecordingTimeProvider());
+        await using var session = await adapter.BeginUploadAsync(TargetPath, 0, new PutOptions(), Ct);
+
+        var act = async () => await session.CompleteAsync(new CompleteOptions(), Ct);
+
+        await act.Should().ThrowAsync<StorageSessionLostException>();
+        handler.RequestsMatching(DropboxTestClient.WasRpc("files/get_metadata")).Should().HaveCount(Limits.FinishLookupAttempts);
+    }
+
+    /// <summary>Finish has its own, longer bound: a Dropbox still assembling the object past the ordinary
+    /// attempt timeout is waited for, not cut off.</summary>
+    [Fact(Timeout = 20_000)]
+    public async Task A_slow_finish_is_not_cut_off_at_the_ordinary_attempt_timeout()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var handler = Script();
+        handler.OnAfter(
+            IsSession("finish"),
+            TimeSpan.FromMilliseconds(700),
+            _ => Scripted.Json(DropboxTestClient.FileJson("id:SLOW", "big.bin", 0, TargetApiPath, contentHash: HashOf([]))));
+
+        var bounded = DropboxTestClient.NoResilience with
+        {
+            AttemptTimeout = TimeSpan.FromMilliseconds(300),
+            CompleteAttemptTimeout = TimeSpan.FromSeconds(10),
+        };
+        await using var adapter = Adapter(handler, resilience: bounded);
+        await using var session = await adapter.BeginUploadAsync(TargetPath, 0, new PutOptions(), ct);
+
+        var result = await session.CompleteAsync(new CompleteOptions(), ct);
+
+        result.Ref.Should().Be(DropboxRefs.ToRef("id:SLOW"));
+        handler.RequestsMatching(WasSession("finish")).Should().ContainSingle();
+    }
+
     /// <summary>The same "closed" on the FIRST attempt is not a lost answer — nothing of ours was committed
     /// by this call — so it is not adopted.</summary>
     [Fact]

@@ -69,7 +69,8 @@ public sealed class DropboxAdapterFactory(IPspsSettings settings, ILoggerFactory
             dropboxConfig,
             http.CreateClient(HttpClientName),
             new SystemClock(),
-            DropboxResilienceOptions.Default.EffectiveAttemptTimeout);
+            DropboxResilienceOptions.Default.EffectiveAttemptTimeout,
+            DropboxResilienceOptions.Default.EffectiveCompleteAttemptTimeout);
 
         return Task.FromResult<IStorageAdapter>(new DropboxAdapter(
             client,

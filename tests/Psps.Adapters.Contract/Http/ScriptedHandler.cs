@@ -68,6 +68,32 @@ internal sealed class ScriptedHandler : HttpMessageHandler
         return this;
     }
 
+    /// <summary>Adds a rule that answers only after <paramref name="delay"/>, honouring the request's token —
+    /// a provider that is slow but alive, which a request's attempt timeout must or must not cut off.</summary>
+    public ScriptedHandler OnAfter(
+        Func<HttpRequestMessage, bool> match,
+        TimeSpan delay,
+        Func<HttpRequestMessage, HttpResponseMessage> respond,
+        int times = 1)
+    {
+        ArgumentNullException.ThrowIfNull(match);
+        ArgumentNullException.ThrowIfNull(respond);
+
+        lock (_gate)
+        {
+            _rules.Add(new Rule(
+                match,
+                async (request, token) =>
+                {
+                    await Task.Delay(delay, token).ConfigureAwait(false);
+                    return respond(request);
+                },
+                times));
+        }
+
+        return this;
+    }
+
     /// <summary>Adds a rule that never answers: the request waits until its cancellation token fires — the
     /// half-open connection an attempt timeout exists for. Cancellation surfaces as the
     /// <see cref="TaskCanceledException"/> the real transport would raise.</summary>

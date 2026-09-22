@@ -53,10 +53,15 @@ internal static class DropboxTestClient
 
     public static DropboxConfig Config() => new(AppKey, AppSecret, RefreshToken, "someone@example.com");
 
-    public static DropboxClient Client(ScriptedHandler handler, TimeSpan? attemptTimeout = null)
+    public static DropboxClient Client(ScriptedHandler handler, TimeSpan? attemptTimeout = null, TimeSpan? completeAttemptTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        return new DropboxClient(Config(), new HttpClient(handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan }, new SystemClock(), attemptTimeout);
+        return new DropboxClient(
+            Config(),
+            new HttpClient(handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan },
+            new SystemClock(),
+            attemptTimeout,
+            completeAttemptTimeout);
     }
 
     public static DropboxAdapter Adapter(
@@ -66,7 +71,7 @@ internal static class DropboxTestClient
         TimeProvider? timeProvider = null,
         string root = RootName) =>
         new(
-            Client(handler, (resilience ?? NoResilience).EffectiveAttemptTimeout),
+            Client(handler, (resilience ?? NoResilience).EffectiveAttemptTimeout, (resilience ?? NoResilience).EffectiveCompleteAttemptTimeout),
             root,
             limits ?? DropboxLimits.Default,
             resilience ?? NoResilience,

@@ -77,6 +77,13 @@ internal static class DropboxPaths
             }
         }
 
+        // A dot segment could walk a path out of the root it appears to be under; Dropbox never reports one,
+        // so any that arrives is somebody else's doing.
+        if (segments.Any(segment => segment is "." or ".."))
+        {
+            throw OutsideRoot();
+        }
+
         var relative = segments[rootSegments.Length..];
         return relative.Length == 0
             ? ProviderPath.Root

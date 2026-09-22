@@ -36,11 +36,20 @@ internal sealed class OneDriveClient : IDisposable
     private readonly HttpClient _http;
     private readonly RefreshTokenSource _tokens;
     private readonly TimeSpan _attemptTimeout;
+    private readonly TimeSpan _completeAttemptTimeout;
     private bool _disposed;
 
     /// <param name="attemptTimeout">What bounds one attempt (see <see cref="SendAsync"/>); defaults to
     /// <see cref="OneDriveResilienceOptions.DefaultAttemptTimeout"/>.</param>
-    public OneDriveClient(OneDriveConfig config, HttpClient http, IClock clock, TimeSpan? attemptTimeout = null)
+    /// <param name="completeAttemptTimeout">What bounds one attempt at the PUT that completes an upload
+    /// session (see <see cref="SendRawCompletionAsync"/>); defaults to
+    /// <see cref="OneDriveResilienceOptions.DefaultCompleteAttemptTimeout"/>.</param>
+    public OneDriveClient(
+        OneDriveConfig config,
+        HttpClient http,
+        IClock clock,
+        TimeSpan? attemptTimeout = null,
+        TimeSpan? completeAttemptTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(http);
@@ -49,6 +58,7 @@ internal sealed class OneDriveClient : IDisposable
         _config = config;
         _http = http;
         _attemptTimeout = attemptTimeout ?? OneDriveResilienceOptions.DefaultAttemptTimeout;
+        _completeAttemptTimeout = completeAttemptTimeout ?? OneDriveResilienceOptions.DefaultCompleteAttemptTimeout;
         _tokens = new RefreshTokenSource(
             http,
             config.TokenEndpoint,
@@ -170,7 +180,22 @@ internal sealed class OneDriveClient : IDisposable
             return await _http.SendAsync(request, completion, ct).ConfigureAwait(false);
         }
 
-        using var attempt = Attempt(ct);
+        using var attempt = Attempt(ct, _attemptTimeout);
+        return await _http.SendAsync(request, completion, attempt.Token).ConfigureAwait(false);
+    }
+
+    /// <summary>The PUT that COMPLETES an upload session, over the raw client and under the longer
+    /// <see cref="OneDriveResilienceOptions.CompleteAttemptTimeout"/>: Graph assembles the whole object before
+    /// it answers, which for a multi-gigabyte upload can take minutes.</summary>
+    public async Task<HttpResponseMessage> SendRawCompletionAsync(
+        HttpRequestMessage request,
+        HttpCompletionOption completion,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        using var attempt = Attempt(ct, _completeAttemptTimeout);
         return await _http.SendAsync(request, completion, attempt.Token).ConfigureAwait(false);
     }
 
@@ -216,7 +241,7 @@ internal sealed class OneDriveClient : IDisposable
         CancellationToken ct)
     {
         // Disposed when this returns: the timer stops, and nothing handed back is tied to it.
-        using var attempt = Attempt(ct);
+        using var attempt = Attempt(ct, _attemptTimeout);
 
         var token = await _tokens.GetAccessTokenAsync(attempt.Token).ConfigureAwait(false);
 
@@ -225,10 +250,10 @@ internal sealed class OneDriveClient : IDisposable
         return await _http.SendAsync(request, completion, bounded ? attempt.Token : ct).ConfigureAwait(false);
     }
 
-    private CancellationTokenSource Attempt(CancellationToken ct)
+    private static CancellationTokenSource Attempt(CancellationToken ct, TimeSpan timeout)
     {
         var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        attempt.CancelAfter(_attemptTimeout);
+        attempt.CancelAfter(timeout);
         return attempt;
     }
 }

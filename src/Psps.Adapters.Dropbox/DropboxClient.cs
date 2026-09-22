@@ -44,11 +44,20 @@ internal sealed class DropboxClient : IDisposable
     private readonly HttpClient _http;
     private readonly RefreshTokenSource _tokens;
     private readonly TimeSpan _attemptTimeout;
+    private readonly TimeSpan _completeAttemptTimeout;
     private bool _disposed;
 
     /// <param name="attemptTimeout">What bounds one attempt (see <see cref="SendAsync"/>); defaults to
     /// <see cref="DropboxResilienceOptions.DefaultAttemptTimeout"/>.</param>
-    public DropboxClient(DropboxConfig config, HttpClient http, IClock clock, TimeSpan? attemptTimeout = null)
+    /// <param name="completeAttemptTimeout">What bounds one attempt at an upload session's finish (see
+    /// <see cref="SendCompletionAsync"/>); defaults to
+    /// <see cref="DropboxResilienceOptions.DefaultCompleteAttemptTimeout"/>.</param>
+    public DropboxClient(
+        DropboxConfig config,
+        HttpClient http,
+        IClock clock,
+        TimeSpan? attemptTimeout = null,
+        TimeSpan? completeAttemptTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(http);
@@ -56,6 +65,7 @@ internal sealed class DropboxClient : IDisposable
 
         _http = http;
         _attemptTimeout = attemptTimeout ?? DropboxResilienceOptions.DefaultAttemptTimeout;
+        _completeAttemptTimeout = completeAttemptTimeout ?? DropboxResilienceOptions.DefaultCompleteAttemptTimeout;
         _tokens = new RefreshTokenSource(
             http,
             DropboxConfig.TokenEndpoint,
@@ -150,16 +160,34 @@ internal sealed class DropboxClient : IDisposable
     /// which maps to a retryable <c>StorageUnavailableException</c> that the breaker counts.</para>
     ///
     /// <para>The caller owns the returned response and must dispose it.</para></summary>
-    public async Task<HttpResponseMessage> SendAsync(
+    public Task<HttpResponseMessage> SendAsync(
         Func<HttpRequestMessage> build,
         bool replayable,
         HttpCompletionOption completion,
+        CancellationToken ct) =>
+        SendCoreAsync(build, replayable, completion, _attemptTimeout, ct);
+
+    /// <summary>The request that COMPLETES an upload session (<c>upload_session/finish</c>): replayable, but
+    /// under the longer <see cref="DropboxResilienceOptions.CompleteAttemptTimeout"/>, because Dropbox
+    /// assembles the whole object before it answers — minutes, for a multi-gigabyte session — and a finish
+    /// cut off early is retried into a session Dropbox has already closed.</summary>
+    public Task<HttpResponseMessage> SendCompletionAsync(
+        Func<HttpRequestMessage> build,
+        HttpCompletionOption completion,
+        CancellationToken ct) =>
+        SendCoreAsync(build, replayable: true, completion, _completeAttemptTimeout, ct);
+
+    private async Task<HttpResponseMessage> SendCoreAsync(
+        Func<HttpRequestMessage> build,
+        bool replayable,
+        HttpCompletionOption completion,
+        TimeSpan attemptTimeout,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(build);
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        var response = await SendOnceAsync(build, bounded: replayable, completion, ct).ConfigureAwait(false);
+        var response = await SendOnceAsync(build, bounded: replayable, completion, attemptTimeout, ct).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.Unauthorized || !replayable)
         {
             return response;
@@ -168,7 +196,7 @@ internal sealed class DropboxClient : IDisposable
         // A second 401 is a real credential problem, and a loop would spend the refresh token on it.
         response.Dispose();
         _tokens.Invalidate();
-        return await SendOnceAsync(build, bounded: replayable, completion, ct).ConfigureAwait(false);
+        return await SendOnceAsync(build, bounded: replayable, completion, attemptTimeout, ct).ConfigureAwait(false);
     }
 
     public void Dispose()
@@ -187,11 +215,12 @@ internal sealed class DropboxClient : IDisposable
         Func<HttpRequestMessage> build,
         bool bounded,
         HttpCompletionOption completion,
+        TimeSpan attemptTimeout,
         CancellationToken ct)
     {
         // Disposed when this returns: the timer stops, and nothing handed back is tied to it.
         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        attempt.CancelAfter(_attemptTimeout);
+        attempt.CancelAfter(attemptTimeout);
 
         var token = await _tokens.GetAccessTokenAsync(attempt.Token).ConfigureAwait(false);
 

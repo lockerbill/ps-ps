@@ -70,6 +70,9 @@ public sealed class DropboxSessionStateTests
         Valid(path: "/elsewhere/big.bin"),     // outside this partition's root
         Valid(path: "ps-ps/big.bin"),          // not a Dropbox API path
         Valid(path: "/ps-ps"),                 // the partition root itself
+        Valid(path: "/ps-ps/../other/.psps-upload-01J-x"),   // climbs out of the root
+        Valid(path: "/ps-ps/./.psps-upload-01J-x"),          // a dot segment
+        Valid(path: "/ps-ps/docs/big.bin"),    // not a Core session temporary
         Valid(offset: -1),
         Valid(skip: -1),
         Valid(offset: 10, skip: 11),           // cannot skip bytes Dropbox does not hold

@@ -15,8 +15,19 @@ internal sealed record OneDriveResilienceOptions(
     TimeSpan MaxDelay,
     int BreakerFailures,
     TimeSpan BreakDuration,
-    TimeSpan? AttemptTimeout = null)
+    TimeSpan? AttemptTimeout = null,
+    TimeSpan? CompleteAttemptTimeout = null)
 {
+    /// <summary>What bounds ONE attempt at the request that COMPLETES an upload session when
+    /// <see cref="CompleteAttemptTimeout"/> is not set. Longer than <see cref="DefaultAttemptTimeout"/> on
+    /// purpose: the provider assembles the whole object before it answers, which for a multi-gigabyte
+    /// session can take minutes, and a completion cut off at 100 s is retried into a session the provider has
+    /// already closed.</summary>
+    public static readonly TimeSpan DefaultCompleteAttemptTimeout = TimeSpan.FromMinutes(10);
+
+    /// <summary>The completion attempt timeout actually applied.</summary>
+    public TimeSpan EffectiveCompleteAttemptTimeout => CompleteAttemptTimeout ?? DefaultCompleteAttemptTimeout;
+
     /// <summary>What bounds ONE attempt when <see cref="AttemptTimeout"/> is not set: the token fetch, and —
     /// for a request that carries no caller body — the send up to the response headers. The same 100 s
     /// <c>HttpClient.Timeout</c> used to give, but without covering an upload's body or a download's
@@ -40,5 +51,6 @@ internal sealed record OneDriveResilienceOptions(
         MaxDelay: TimeSpan.FromSeconds(60),
         BreakerFailures: 5,
         BreakDuration: TimeSpan.FromSeconds(60),
-        AttemptTimeout: DefaultAttemptTimeout);
+        AttemptTimeout: DefaultAttemptTimeout,
+        CompleteAttemptTimeout: DefaultCompleteAttemptTimeout);
 }

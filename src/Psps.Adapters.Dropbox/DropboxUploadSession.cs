@@ -41,6 +41,7 @@ internal sealed partial class DropboxUploadSession : IUploadSession
     private readonly DropboxClient _client;
     private readonly DropboxPipeline _pipeline;
     private readonly DropboxLimits _limits;
+    private readonly TimeProvider _time;
     private readonly string _sessionId;
 
     /// <summary>The Dropbox API path the commit writes to — validated on resume to lie inside this partition's
@@ -63,12 +64,14 @@ internal sealed partial class DropboxUploadSession : IUploadSession
         DropboxClient client,
         DropboxPipeline pipeline,
         DropboxLimits limits,
+        TimeProvider time,
         SessionState state,
         DropboxContentHash? hasher)
     {
         _client = client;
         _pipeline = pipeline;
         _limits = limits;
+        _time = time;
         _sessionId = state.SessionId!;
         _path = state.Path!;
         _mtime = state.Mtime;
@@ -99,6 +102,7 @@ internal sealed partial class DropboxUploadSession : IUploadSession
         DropboxClient client,
         DropboxPipeline pipeline,
         DropboxLimits limits,
+        TimeProvider time,
         string apiPath,
         long? totalLength,
         PutOptions options,
@@ -144,7 +148,7 @@ internal sealed partial class DropboxUploadSession : IUploadSession
             NextPart: 1,
             Skip: 0);
 
-        return new DropboxUploadSession(client, pipeline, limits, state, hasher);
+        return new DropboxUploadSession(client, pipeline, limits, time, state, hasher);
     }
 
     /// <summary>Rehydrates a session from <c>uploads.provider_session_json</c>, validating it strictly and
@@ -154,13 +158,14 @@ internal sealed partial class DropboxUploadSession : IUploadSession
         DropboxClient client,
         DropboxPipeline pipeline,
         DropboxLimits limits,
+        TimeProvider time,
         string root,
         string serializedState)
     {
         ArgumentNullException.ThrowIfNull(root);
 
         var state = ParseState(serializedState, root);
-        return new DropboxUploadSession(client, pipeline, limits, state, hasher: null);
+        return new DropboxUploadSession(client, pipeline, limits, time, state, hasher: null);
     }
 
     /// <summary>Forwards one part as sequential appends of at most <see cref="DropboxLimits.AppendMax"/>, each
@@ -300,10 +305,15 @@ internal sealed partial class DropboxUploadSession : IUploadSession
         }
 
         // The commit path must name an object INSIDE this partition's root — never the root itself, never
-        // anywhere else in the account.
+        // anywhere else in the account, never through a dot segment — and it must be a Core session
+        // temporary. Every session Core opens is (UploadPreparer, BlobMigrator: `.psps-upload-<ulid>-<name>`);
+        // the one caller that is not, an index snapshot over the single-request limit, goes through
+        // DropboxAdapter.PutAsync's own session, which never serialises and never comes back through here.
+        // So the check belongs to RESUME only, and a fresh begin is not held to it.
         try
         {
-            if (DropboxPaths.FromApiPath(root, path).IsRoot)
+            var relative = DropboxPaths.FromApiPath(root, path);
+            if (relative.IsRoot || !relative.Name.StartsWith(TempNamePrefix, StringComparison.Ordinal))
             {
                 throw Invalid(null);
             }
@@ -317,6 +327,11 @@ internal sealed partial class DropboxUploadSession : IUploadSession
     }
 
     private const string InvalidMessage = "invalid upload session state.";
+
+    /// <summary>The leaf prefix of every Core upload temporary — Core's <c>TempObjectCleanup.NamePrefix</c>,
+    /// which is internal to Core and so repeated here. Changing one without the other would make every
+    /// resumed Dropbox session refuse its own state, which the resume facts would catch.</summary>
+    private const string TempNamePrefix = ".psps-upload-";
 
     private static StorageException Invalid(Exception? inner) => new(Provider, InvalidMessage, inner: inner);
 
