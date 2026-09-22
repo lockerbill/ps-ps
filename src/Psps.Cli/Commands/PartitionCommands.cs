@@ -15,6 +15,7 @@ namespace Psps.Cli.Commands;
 public static class PartitionCommands
 {
     private const string Gdrive = "gdrive";
+    private const string Onedrive = "onedrive";
 
     /// <summary>Short enough that a small drain or rescan feels synchronous, long enough not to hammer the
     /// server on a partition that takes hours — the same interval <c>psps migrate</c> uses.</summary>
@@ -30,6 +31,7 @@ public static class PartitionCommands
         add.Subcommands.Add(BuildAddLocalFs(ctx));
         add.Subcommands.Add(BuildAddS3(ctx));
         add.Subcommands.Add(BuildAddGdrive(ctx));
+        add.Subcommands.Add(BuildAddOnedrive(ctx));
         root.Subcommands.Add(add);
 
         root.Subcommands.Add(BuildList(ctx));
@@ -547,6 +549,86 @@ public static class PartitionCommands
                 Gdrive,
                 parseResult.GetValue(rootOpt),
                 [],
+                tags.Length == 0 ? null : tags,
+                parseResult.GetValue(priorityOpt));
+
+            var partition = await client.AddPartitionWithOAuthAsync(create, start.State, code, ct).ConfigureAwait(false);
+
+            return WriteResult(ctx, parseResult, partition, $"added partition '{partition.Name}' ({partition.Id}).");
+        });
+
+        return cmd;
+    }
+
+    /// <summary><c>psps partition add onedrive</c> (FS §17, §4.2; DS §7.3, ADR-0022). The same loopback
+    /// flow as <see cref="BuildAddGdrive"/>, but the OneDrive OAuth client is PUBLIC (no client secret at
+    /// all is the normal case): <c>--client-secret</c>/<c>PSPS_ONEDRIVE_CLIENT_SECRET</c> exist only for a
+    /// confidential registration a tenant admin insists on, and the server never demands one for this
+    /// provider.
+    ///
+    /// <para><c>--drive-id</c>/<c>--tenant</c> go straight into the partition's config, the same as any
+    /// other non-secret field — unlike the client credentials, which the server keeps with the pending OAuth
+    /// state and merges in itself, these are never resolved server-side.</para></summary>
+    private static Command BuildAddOnedrive(CliContext ctx)
+    {
+        var cmd = new Command(Onedrive, "Add a OneDrive partition (authorises in a browser).");
+        var nameOpt = new Option<string>("--name") { Description = "Partition name.", Required = true };
+        var rootOpt = new Option<string?>("--root") { Description = "Folder inside the account (default 'ps-ps')." };
+        var clientIdOpt = new Option<string?>("--client-id") { Description = "OAuth client id; defaults to the server's providers.onedrive.clientId." };
+        var clientSecretOpt = new Option<string?>("--client-secret") { Description = "OAuth client secret, for a confidential registration; defaults to PSPS_ONEDRIVE_CLIENT_SECRET. Most registrations need none (ADR-0022)." };
+        var driveIdOpt = new Option<string?>("--drive-id") { Description = "Drive to use (e.g. a SharePoint document library); default the signed-in user's own." };
+        var tenantOpt = new Option<string?>("--tenant") { Description = "Entra ID authority the partition refreshes against (default 'common')." };
+        var noBrowserOpt = NoBrowserOption();
+        var priorityOpt = new Option<int?>("--priority") { Description = "Placement tie-breaker; higher wins." };
+        var tagOpt = new Option<string[]>("--tag") { Description = "Placement tag (repeatable).", Arity = ArgumentArity.ZeroOrMore };
+
+        cmd.Options.Add(nameOpt);
+        cmd.Options.Add(rootOpt);
+        cmd.Options.Add(clientIdOpt);
+        cmd.Options.Add(clientSecretOpt);
+        cmd.Options.Add(driveIdOpt);
+        cmd.Options.Add(tenantOpt);
+        cmd.Options.Add(noBrowserOpt);
+        cmd.Options.Add(priorityOpt);
+        cmd.Options.Add(tagOpt);
+
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var clientSecret = parseResult.GetValue(clientSecretOpt);
+            if (string.IsNullOrEmpty(clientSecret)
+                && ctx.Env.EnvironmentVariables.TryGetValue("PSPS_ONEDRIVE_CLIENT_SECRET", out var fromEnv)
+                && !string.IsNullOrEmpty(fromEnv))
+            {
+                clientSecret = fromEnv;
+            }
+
+            var client = ctx.CreateClient(parseResult);
+
+            // The listener is opened first: its URL is the redirect the consent URL is built around.
+            using var listener = new LoopbackListener();
+            var start = await client
+                .BeginPartitionOAuthAsync(Onedrive, listener.RedirectUri, parseResult.GetValue(clientIdOpt), clientSecret, ct)
+                .ConfigureAwait(false);
+
+            var code = await AuthoriseAsync(ctx, listener, start, parseResult.GetValue(noBrowserOpt), ct).ConfigureAwait(false);
+
+            var config = new JsonObject();
+            if (parseResult.GetValue(driveIdOpt) is { Length: > 0 } driveId)
+            {
+                config["driveId"] = driveId;
+            }
+
+            if (parseResult.GetValue(tenantOpt) is { Length: > 0 } tenant)
+            {
+                config["tenant"] = tenant;
+            }
+
+            var tags = parseResult.GetValue(tagOpt) ?? [];
+            var create = new PartitionCreateModel(
+                parseResult.GetValue(nameOpt)!,
+                Onedrive,
+                parseResult.GetValue(rootOpt),
+                config,
                 tags.Length == 0 ? null : tags,
                 parseResult.GetValue(priorityOpt));
 

@@ -37,6 +37,8 @@ public sealed class FakeOAuthAdapterFactory(string providerKind = "fake", bool p
         new ConfigField("accountEmail", "string", Required: false, Secret: false, Description: "The account the grant belongs to."),
         new ConfigField("clientId", "string", Required: false, Secret: false, Description: "OAuth client id; falls back to the server-wide one."),
         new ConfigField("clientSecret", "string", Required: false, Secret: true, Description: "OAuth client secret; falls back to the server-wide one."),
+        new ConfigField("driveId", "string", Required: false, Secret: false, Description: "Test-only: stands in for a OneDrive/SharePoint driveId, unused by the backing adapter."),
+        new ConfigField("tenant", "string", Required: false, Secret: false, Description: "Test-only: stands in for a OneDrive tenant, unused by the backing adapter."),
         new ConfigField("path", "string", Required: false, Secret: false, Description: "Test-only: the directory standing in for the account."),
         new ConfigField("capacityBytes", "integer", Required: false, Secret: false),
     ]);

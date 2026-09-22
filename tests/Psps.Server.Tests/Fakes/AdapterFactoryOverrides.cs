@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Psps.Adapters.GoogleDrive;
+using Psps.Adapters.OneDrive;
 using Psps.Core.Abstractions.Storage;
 
 namespace Psps.Server.Tests.Fakes;
@@ -40,6 +41,7 @@ internal static class AdapterFactoryOverrides
     private static IReadOnlyCollection<Type> ProductionFactories(string providerKind) => providerKind switch
     {
         "gdrive" => [typeof(GoogleDriveAdapterFactory)],
+        "onedrive" => [typeof(OneDriveAdapterFactory)],
         _ => [],
     };
 }

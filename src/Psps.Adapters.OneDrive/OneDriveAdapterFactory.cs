@@ -53,9 +53,10 @@ public sealed partial class OneDriveAdapterFactory(IPspsSettings settings, ILogg
         new ConfigField("tenant", "string", Required: false, Secret: false, Description: "Entra ID authority; default 'common'."),
     ]);
 
-    /// <summary>The OneDrive OAuth flow arrives with the CLI in M10.6; until then a partition is added with
-    /// a refresh token obtained elsewhere, exactly as the schema describes.</summary>
-    public IOAuthFlow? OAuth => null;
+    /// <summary>A public client authenticating with PKCE (ADR-0022): <see cref="OneDriveOAuthFlow.RequiresClientSecret"/>
+    /// is false, so <c>partition add onedrive</c> works with only <c>providers.onedrive.clientId</c>
+    /// configured.</summary>
+    public IOAuthFlow? OAuth { get; } = new OneDriveOAuthFlow();
 
     /// <summary>The checks the schema cannot express. Run before an adapter is ever built, so a typo is a
     /// 400 naming the field rather than a 502 from a failed pre-flight.</summary>

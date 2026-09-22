@@ -227,6 +227,13 @@ Steps: implement DS §7.4 and §7.5 including OAuth flows, upload sessions with 
 
 Acceptance: live contract suite green on one account each; a mixed deployment (Drive + R2 + OneDrive + Dropbox + LocalFs) passes a manual run of FS §20 scenarios 1–3, 7 documented in `docs/providers/README.md` with the observed throughput numbers.
 
+**Progress.** The OneDrive adapter is complete: config/client/errors/pipeline/operations, the 320 KiB
+resumable session (`OneDriveUploadSession`), the PKCE OAuth flow (`OneDriveOAuthFlow`, ADR-0022),
+`psps partition add onedrive`, and `docs/providers/onedrive.md`. Its live contract suite
+(`tests/Psps.Adapters.Live/OneDrive/OneDriveLiveContractTests.cs`) is env-gated on
+`PSPS_LIVE_ONEDRIVE_CONFIG` and skips cleanly without it — no live OneDrive account is available yet, so it
+has not been run against a real drive. The Dropbox adapter has not been started.
+
 **Carried in from M9** (each reviewed on its own, not folded into another change):
 
 1. **The S3 presigned `X-Amz-Signature` reaches the access log.** A presigned S3 URL carries a live credential in its query string, and `RequestPathRedactionEnricher` redacts by value only under `/s/`, so a presigned request writes its signature into a file on disk. This is the same class of leak M9 closed for share tokens — the difference is only which surface it is on — and it is the one remaining place a live credential is written to the log.
