@@ -218,12 +218,22 @@ public sealed class MixedDeploymentTests : IAsyncLifetime
     /// null</c>) cannot go to <c>onedrive-fake</c>, which advertises
     /// <see cref="AdapterCapabilities.RequiresUploadLength"/>. With four other candidates still open, the
     /// upload is not failed — it is placed on one of THEM, exactly the way <c>UploadsUnknownSizeTests</c>
-    /// proves the 507 half of this when onedrive-fake is the ONLY candidate.</summary>
+    /// proves the 507 half of this when onedrive-fake is the ONLY candidate.
+    ///
+    /// <para><b>Why onedrive-fake is given the LARGEST capacity here (M10.10 review fix, I1):</b>
+    /// <see cref="Psps.Core.Placement.PlacementEngine"/>'s ordering is free-space descending, then priority
+    /// descending, then name ordinal ascending — with five EQUAL capacities the tie-break alone puts
+    /// <c>dropbox-fake</c> first and <c>onedrive-fake</c> last, so this fact would pass even with the
+    /// declared-size check at <c>UploadPreparer.PrepareOneAsync</c> deleted outright: onedrive-fake would
+    /// never be the first candidate walked either way. Giving it double everyone else's free space makes it
+    /// the FIRST candidate on free space alone, so skipping it is the only reason the completed upload can
+    /// land anywhere else — and with the four survivors tied at 4 MiB, the name tie-break makes the landing
+    /// partition deterministic (<c>dropbox-fake</c>, alphabetically first of the four).</para></summary>
     [Fact]
     public async Task An_upload_of_unknown_size_skips_the_partition_that_requires_a_declared_length()
     {
         using var client = _factory.CreateClient();
-        await AddFivePartitionsAsync(local: 4 * MiB, gdrive: 4 * MiB, onedrive: 4 * MiB, dropbox: 4 * MiB);
+        await AddFivePartitionsAsync(local: 4 * MiB, gdrive: 4 * MiB, onedrive: 8 * MiB, dropbox: 4 * MiB);
 
         using var begin = await client.BeginUploadAsync(new { path = "/misc/no-size.bin", size = (long?)null, overwrite = true }, Ct);
         begin.StatusCode.Should().Be(HttpStatusCode.Created, "four candidates besides onedrive-fake can still take an upload of unknown size");
@@ -241,21 +251,37 @@ public sealed class MixedDeploymentTests : IAsyncLifetime
         using var complete = await client.CompleteUploadAsync(uploadId, sha, Ct);
         complete.StatusCode.Should().Be(HttpStatusCode.Created);
         var landedPartition = complete.Headers.GetValues("X-Psps-Partition").Single();
-        landedPartition.Should().NotBe(OnedriveFake, "onedrive-fake requires a declared upload length, and this one never declared one");
-        landedPartition.Should().BeOneOf(LocalA, LocalB, GdriveFake, DropboxFake);
+
+        // onedrive-fake has the MOST free space of the five (8 MiB against everyone else's 4 MiB), so
+        // free-space-descending placement would pick it FIRST absent the RequiresUploadLength filter — this
+        // is what makes the assertion below actually exercise the filter rather than a name tie-break that
+        // would have skipped onedrive-fake anyway.
+        landedPartition.Should().Be(DropboxFake, "onedrive-fake requires a declared upload length and is filtered out despite having the most free space; the four survivors are tied at 4 MiB, and dropbox-fake wins the ordinal name tie-break");
 
         (await client.GetBytesAsync("/misc/no-size.bin", Ct)).Should().Equal(payload);
     }
 
     /// <summary>FS §20 scenario 7 across provider KINDS: draining <c>dropbox-fake</c> (uploaded to by
     /// explicit <c>X-Psps-Partition</c> override, so every file's starting partition is known) migrates every
-    /// blob onto one of the other four — LocalFs, gdrive-fake or onedrive-fake — with paths unchanged
+    /// blob onto the other four — LocalFs ×2, gdrive-fake and onedrive-fake — with paths unchanged
     /// (<c>Scenario7DrainTests</c> already proves the same mechanics across three same-kind LocalFs
-    /// partitions; this proves it survives a migration TARGET whose adapter kind differs from the source's,
+    /// partitions; this proves it survives migration TARGETS whose adapter kind differs from the source's,
     /// including a target that requires a declared upload length — <c>BlobMigrator</c> always knows the
-    /// blob's size, so <c>onedrive-fake</c> is as valid a landing spot as any other). A share created before
-    /// the drain is asserted to still serve the same bytes at the same URL afterwards — "shares unchanged" is
-    /// not merely the path staying put, it is the link itself surviving the migration untouched.</summary>
+    /// blob's size, so <c>onedrive-fake</c> is as valid a landing spot as any other).
+    ///
+    /// <para><b>Why the four surviving targets genuinely each take one blob (M10.10 review fix, M1):</b> four
+    /// files of EQUAL size against four targets of EQUAL, untouched capacity means free-space-descending
+    /// placement (<see cref="Psps.Core.Placement.PlacementEngine"/>) round-robins them — the first blob's
+    /// landing partition drops below the other three's free space, so the SECOND blob lands on one of the
+    /// remaining three (tied, so the name tie-break picks the alphabetically-first of THEM), and so on. With
+    /// four blobs and four targets this exhausts every target exactly once — a real spread across provider
+    /// kinds, not four blobs landing on whichever one target free-space ordering would always prefer while
+    /// untouched. The test asserts the spread directly rather than assuming the exact per-blob assignment, so
+    /// it stays meaningful if <c>BlobMigrator</c>'s per-blob re-evaluation ever changes shape.</para>
+    ///
+    /// <para>A share created before the drain is asserted to still serve the same bytes at the same URL
+    /// afterwards — "shares unchanged" is not merely the path staying put, it is the link itself surviving
+    /// the migration untouched.</para></summary>
     [Fact]
     public async Task Draining_a_partition_migrates_its_blobs_across_provider_kinds_with_paths_and_shares_unchanged()
     {
@@ -304,13 +330,23 @@ public sealed class MixedDeploymentTests : IAsyncLifetime
         drained.GetProperty("drained").GetBoolean().Should().BeTrue();
         drained.GetProperty("usedBytes").GetInt64().Should().Be(0);
 
+        var landedOn = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (path, content) in payloads)
         {
             var stat = await StatAsync(client, path);
-            var landedOn = stat.GetProperty("partition").GetProperty("name").GetString();
-            landedOn.Should().BeOneOf(LocalA, LocalB, GdriveFake, OnedriveFake, "the drain must move every blob off dropbox-fake, onto a DIFFERENT provider kind");
+            var partitionName = stat.GetProperty("partition").GetProperty("name").GetString()!;
+            partitionName.Should().BeOneOf(LocalA, LocalB, GdriveFake, OnedriveFake, "the drain must move every blob off dropbox-fake, onto a DIFFERENT provider kind");
+            landedOn.Add(partitionName);
             (await client.GetBytesAsync(path, Ct)).Should().Equal(content, "'{0}' must read its own bytes from wherever the drain put it", path);
         }
+
+        // Four equal-size blobs against four equal, untouched-capacity targets genuinely spread across all
+        // four (see the class doc comment above) — not merely "landed somewhere legal". In particular
+        // onedrive-fake, which requires a declared upload length, must be among them: BlobMigrator always
+        // knows the blob's size, so a target that filters unknown-size uploads is still a fully valid
+        // migration destination.
+        landedOn.Should().HaveCount(4, "four blobs against four equal-capacity targets must round-robin across all of them, not pile onto whichever one free-space ordering happens to prefer first");
+        landedOn.Should().Contain(OnedriveFake, "onedrive-fake requiring a declared upload length must not stop it from being a valid drain target");
 
         // The exact same URL and token, no re-creation: the share followed the node across the migration.
         using var anonymousAfter = _factory.CreateClient("");
