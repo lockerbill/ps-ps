@@ -313,7 +313,13 @@ matches what Entra ID and Dropbox actually redirect to.
 - **A Core-level case guard for move, copy and folder move**, answering a clean `409` before the provider is
   touched — today the adapters' refusal surfaces as a `502` provider error. It includes the folder variant:
   `EnsureFolderAsync` treats `nameAlreadyExists`/`path/conflict/folder` as success, silently merging `/Docs`
-  and `/docs`; and the upload guard compares the leaf only.
+  and `/docs`; and the upload guard compares the leaf only. Pair it with a deliberate
+  `StorageConflictException` → `409 Conflict` mapping in FS §15 (with facts for the existing conflict paths),
+  and state in FS §15 what a case-only collision answers.
+- Drive `CopyAsync` (`exceptFileId: null`) still deletes its own source when the destination is the source's
+  exact name; no Core caller reaches it (Core copies to a temporary, then moves), but it should refuse the way
+  OneDrive and Dropbox now do. The three adapters each keep a private `Nfc` helper; one Core helper (ADR-0015)
+  would stop them drifting.
 - **Clocks and `Retry-After`:** the attempt-timeout CTS and `OneDriveErrors.RetryAfterOf` use the real clock,
   not the pipeline's `TimeProvider`; `OneDriveAdapter.AwaitCopyAsync` ignores `Retry-After` while polling.
 - A retried OneDrive `POST …/copy` is not idempotent (a duplicate answers `nameAlreadyExists`; nothing lost).
@@ -328,7 +334,9 @@ matches what Entra ID and Dropbox actually redirect to.
   absolute-HTTPS check OneDrive's session got; `OAuthClientFields` keeps Dropbox's `appKey`/`appSecret` field
   names in Core, hand-mirrored in the test-only `FakeOAuthAdapterFactory.BuildSchema`.
 - **Watch:** `OneDriveListingTests.An_empty_folder_yields_nothing` flaked once with no cause found in the code
-  — loop-run it before acting.
+  — loop-run it before acting. Also watch a one-off `Scenario5TrashTests` teardown lock ("psps.db in use")
+  after the pool-clearing change: removing `ClearAllPools` stops masking a connection still checked out at
+  disposal; if it recurs, the fix is in `PspsFactory` (await the host's background work before the delete).
 - **Live-only open questions** (unchanged; every OneDrive/Dropbox/Drive live suite and the mixed-deployment
   runbook need real accounts): whether Graph answers `nameAlreadyExists` to a `conflictBehavior: fail` move and
   copy and accepts a case-only rename (and whether `move_v2` does), whether a `503` always carries
