@@ -1,4 +1,3 @@
-using System.Net;
 using System.Text;
 using System.Text.Json.Nodes;
 using FluentAssertions;
@@ -75,6 +74,9 @@ public sealed class DropboxLiveContractTests : StorageAdapterContractTests
             .CreateAsync(partition, CancellationToken.None);
     }
 
+    /// <summary>Dropbox answers a missing path on <c>files/download</c> with <c>409 path/not_found</c>, not a
+    /// <c>404</c> — the same "409 is an answer, not an outage" shape every Dropbox endpoint uses
+    /// (<see cref="DropboxErrors"/>) — so the miss is recognised by the MAPPED exception, not the raw status.</summary>
     protected override async Task<byte[]?> ReadRawAsync(ProviderPath path)
     {
         using var client = RawClient();
@@ -83,17 +85,18 @@ public sealed class DropboxLiveContractTests : StorageAdapterContractTests
             .SendAsync(() => DropboxClient.ContentRequest("files/download", new JsonObject { ["path"] = Api(path) }), replayable: true, HttpCompletionOption.ResponseContentRead, CancellationToken.None)
             .ConfigureAwait(false);
 
-        if (response.StatusCode == HttpStatusCode.NotFound)
+        if (response.IsSuccessStatusCode)
+        {
+            return await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+        }
+
+        var mapped = await DropboxErrors.FromResponseAsync(response, "read raw content", CancellationToken.None).ConfigureAwait(false);
+        if (mapped is StorageNotFoundException)
         {
             return null;
         }
 
-        if (!response.IsSuccessStatusCode)
-        {
-            throw await DropboxErrors.FromResponseAsync(response, "read raw content", CancellationToken.None).ConfigureAwait(false);
-        }
-
-        return await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+        throw mapped;
     }
 
     // ---- provider facts ----------------------------------------------------

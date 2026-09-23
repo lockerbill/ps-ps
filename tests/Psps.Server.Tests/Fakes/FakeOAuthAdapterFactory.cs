@@ -31,19 +31,39 @@ public sealed class FakeOAuthAdapterFactory(string providerKind = "fake", bool p
     /// test can read <see cref="FakeOAuthFlow.LastVerifier"/> after driving <c>oauth/start</c>.</summary>
     public FakeOAuthFlow Flow { get; } = new(providerKind, publicClient);
 
-    public ConfigSchema ConfigSchema { get; } = new(
-    [
-        new ConfigField("refreshToken", "string", Required: true, Secret: true, Description: "OAuth refresh token."),
-        new ConfigField("accountEmail", "string", Required: false, Secret: false, Description: "The account the grant belongs to."),
-        new ConfigField("clientId", "string", Required: false, Secret: false, Description: "OAuth client id; falls back to the server-wide one."),
-        new ConfigField("clientSecret", "string", Required: false, Secret: true, Description: "OAuth client secret; falls back to the server-wide one."),
-        new ConfigField("driveId", "string", Required: false, Secret: false, Description: "Test-only: stands in for a OneDrive/SharePoint driveId, unused by the backing adapter."),
-        new ConfigField("tenant", "string", Required: false, Secret: false, Description: "Test-only: stands in for a OneDrive tenant, unused by the backing adapter."),
-        new ConfigField("path", "string", Required: false, Secret: false, Description: "Test-only: the directory standing in for the account."),
-        new ConfigField("capacityBytes", "integer", Required: false, Secret: false),
-    ]);
+    /// <summary>Dropbox's own config field names are <c>appKey</c>/<c>appSecret</c>, not the generic
+    /// <c>clientId</c>/<c>clientSecret</c> every other provider uses (DS §7.5, <c>DropboxConfig</c>) — a
+    /// schema that declared <c>clientId</c>/<c>clientSecret</c> for a <c>dropbox</c>-kind fake would mask a
+    /// regression that wrote the wrong field name into the stored config, so the schema is genuinely
+    /// per-provider, not just a per-test-convenience field.</summary>
+    public ConfigSchema ConfigSchema { get; } = BuildSchema(providerKind);
 
     public IOAuthFlow? OAuth => Flow;
+
+    private static ConfigSchema BuildSchema(string providerKind)
+    {
+        var (idField, secretField) = providerKind == "dropbox" ? ("appKey", "appSecret") : ("clientId", "clientSecret");
+
+        var fields = new List<ConfigField>
+        {
+            new("refreshToken", "string", Required: true, Secret: true, Description: "OAuth refresh token."),
+            new("accountEmail", "string", Required: false, Secret: false, Description: "The account the grant belongs to."),
+            new(idField, "string", Required: false, Secret: false, Description: "OAuth client id; falls back to the server-wide one."),
+            new(secretField, "string", Required: false, Secret: true, Description: "OAuth client secret; falls back to the server-wide one."),
+            new("path", "string", Required: false, Secret: false, Description: "Test-only: the directory standing in for the account."),
+            new ConfigField("capacityBytes", "integer", Required: false, Secret: false),
+        };
+
+        // driveId/tenant are OneDrive-only concepts (Task 6); Dropbox has neither, and a schema that declared
+        // them anyway would let a stray write of either through undetected.
+        if (providerKind != "dropbox")
+        {
+            fields.Add(new ConfigField("driveId", "string", Required: false, Secret: false, Description: "Test-only: stands in for a OneDrive/SharePoint driveId, unused by the backing adapter."));
+            fields.Add(new ConfigField("tenant", "string", Required: false, Secret: false, Description: "Test-only: stands in for a OneDrive tenant, unused by the backing adapter."));
+        }
+
+        return new ConfigSchema(fields);
+    }
 
     public async Task<IStorageAdapter> CreateAsync(PartitionConfig config, CancellationToken ct)
     {

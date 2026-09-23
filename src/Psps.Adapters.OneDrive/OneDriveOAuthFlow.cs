@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -115,7 +114,7 @@ internal sealed class OneDriveOAuthFlow(HttpMessageHandler? handler = null) : IO
 
             if (!response.IsSuccessStatusCode)
             {
-                throw AuthFailure(ParseRefusal(response.StatusCode, body));
+                throw AuthFailure(OAuthExchangeErrors.ParseRefusal(response.StatusCode, body));
             }
 
             token = JsonSerializer.Deserialize<TokenResponse>(body)
@@ -125,7 +124,7 @@ internal sealed class OneDriveOAuthFlow(HttpMessageHandler? handler = null) : IO
         // TaskCanceledException, which IS an OperationCanceledException, and that must still be mapped and
         // thrown as a failure. Only a cancellation the CALLER actually asked for (ct.IsCancellationRequested)
         // is left to propagate unmapped.
-        catch (Exception ex) when (!IsCallerCancellation(ex, ct) && ex is not StorageAuthException)
+        catch (Exception ex) when (!OAuthExchangeErrors.IsCallerCancellation(ex, ct) && ex is not StorageAuthException)
         {
             throw AuthFailure(ex);
         }
@@ -172,18 +171,11 @@ internal sealed class OneDriveOAuthFlow(HttpMessageHandler? handler = null) : IO
 
             return StringProperty(document.RootElement, "userPrincipalName");
         }
-        catch (Exception ex) when (!IsCallerCancellation(ex, ct))
+        catch (Exception ex) when (!OAuthExchangeErrors.IsCallerCancellation(ex, ct))
         {
             return null;
         }
     }
-
-    /// <summary>Whether <paramref name="ex"/> is the CALLER's own cancellation rather than a transport
-    /// timeout: <see cref="System.Threading.Tasks.TaskCanceledException"/> (what <see cref="HttpClient"/>
-    /// throws for both) is always an <see cref="OperationCanceledException"/>, so the only way to tell them
-    /// apart is whether the token this flow was given is the one that fired.</summary>
-    private static bool IsCallerCancellation(Exception ex, CancellationToken ct) =>
-        ex is OperationCanceledException && ct.IsCancellationRequested;
 
     private static string? StringProperty(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 } text
@@ -216,49 +208,13 @@ internal sealed class OneDriveOAuthFlow(HttpMessageHandler? handler = null) : IO
         return tenant;
     }
 
-    private static RefreshTokenRefusedException ParseRefusal(HttpStatusCode status, string body)
-    {
-        try
-        {
-            var error = JsonSerializer.Deserialize<TokenErrorResponse>(body);
-            return new RefreshTokenRefusedException(error?.Error, error?.ErrorDescription, (int)status);
-        }
-        catch (JsonException)
-        {
-            return new RefreshTokenRefusedException(null, body, (int)status);
-        }
-    }
-
-    /// <summary>Every OAuth failure is an authentication failure to the caller, whatever shape it arrived in
-    /// — a refused code, a token endpoint that is down, a body that is not JSON. The mapping is
-    /// <see cref="OneDriveErrors"/>'s, so the scrubbing is the same one every other OneDrive call gets; a
-    /// mapping that comes back as something else is re-stated as an auth failure, because that is what
-    /// <see cref="IOAuthFlow.ExchangeCodeAsync"/> promises.</summary>
-    private static StorageAuthException AuthFailure(Exception ex)
-    {
-        var mapped = OneDriveErrors.Map(ex, "exchange the authorisation code");
-
-        if (mapped is StorageAuthException auth)
-        {
-            return auth;
-        }
-
-        var restated = new StorageAuthException(
-            mapped.Provider, mapped.Message, mapped.ProviderStatus, mapped.ProviderMessage, mapped.InnerException);
-
-        foreach (var key in mapped.Data.Keys)
-        {
-            restated.Data[key] = mapped.Data[key];
-        }
-
-        return restated;
-    }
+    /// <summary>Every OAuth failure is an authentication failure to the caller (<see cref="OAuthExchangeErrors.ToAuthFailure"/>),
+    /// mapped through <see cref="OneDriveErrors"/> so the scrubbing is the same one every other OneDrive call
+    /// gets.</summary>
+    private static StorageAuthException AuthFailure(Exception ex) =>
+        OAuthExchangeErrors.ToAuthFailure(OneDriveErrors.Map, ex, "exchange the authorisation code");
 
     private sealed record TokenResponse(
         [property: JsonPropertyName("access_token")] string? AccessToken,
         [property: JsonPropertyName("refresh_token")] string? RefreshToken);
-
-    private sealed record TokenErrorResponse(
-        [property: JsonPropertyName("error")] string? Error,
-        [property: JsonPropertyName("error_description")] string? ErrorDescription);
 }

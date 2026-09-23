@@ -6,6 +6,7 @@ using Google.Apis.Drive.v3;
 using Google.Apis.Http;
 using Google.Apis.Services;
 using Psps.Core.Abstractions.Storage;
+using Psps.Core.Auth;
 using GoogleHttp = Google.Apis.Http;
 
 namespace Psps.Adapters.GoogleDrive;
@@ -114,28 +115,9 @@ internal sealed class GoogleDriveOAuthFlow(GoogleHttp.IHttpClientFactory? httpCl
         }
     }
 
-    /// <summary>Every OAuth failure is an authentication failure to the caller, whatever shape it arrived in
-    /// — a refused code, a token endpoint that is down, a socket that never connected. The mapping is
-    /// <see cref="GoogleDriveErrors"/>' so the scrubbing is the same one every other Drive call gets; a
-    /// mapping that comes back as something else is re-stated as an auth failure, because that is what
-    /// <see cref="IOAuthFlow.ExchangeCodeAsync"/> promises.</summary>
-    private static StorageAuthException AuthFailure(Exception ex)
-    {
-        var mapped = GoogleDriveErrors.Map(ex, "exchange the authorisation code");
-
-        if (mapped is StorageAuthException auth)
-        {
-            return auth;
-        }
-
-        var restated = new StorageAuthException(
-            mapped.Provider, mapped.Message, mapped.ProviderStatus, mapped.ProviderMessage, mapped.InnerException);
-
-        foreach (var key in mapped.Data.Keys)
-        {
-            restated.Data[key] = mapped.Data[key];
-        }
-
-        return restated;
-    }
+    /// <summary>Every OAuth failure is an authentication failure to the caller (<see cref="OAuthExchangeErrors.ToAuthFailure"/>),
+    /// mapped through <see cref="GoogleDriveErrors"/> so the scrubbing is the same one every other Drive call
+    /// gets.</summary>
+    private static StorageAuthException AuthFailure(Exception ex) =>
+        OAuthExchangeErrors.ToAuthFailure(GoogleDriveErrors.Map, ex, "exchange the authorisation code");
 }

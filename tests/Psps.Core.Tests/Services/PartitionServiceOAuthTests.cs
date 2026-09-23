@@ -170,10 +170,10 @@ public sealed class PartitionServiceOAuthTests
         flow.Clients.Should().ContainSingle().Which.ClientSecret.Should().BeNull();
     }
 
-    /// <summary>OneDrive's tenant (ADR-0022 follow-up, M10.6 fix round 1): a caller-supplied <c>tenant</c>
-    /// has to reach <see cref="IOAuthFlow.Start"/> — a single-tenant registration builds its consent URL
-    /// from it, not the default <c>common</c> authority — and then land in the finished partition's stored
-    /// config, the same as <c>clientId</c> does, so a later reauth (below) and refresh use it too.</summary>
+    /// <summary>OneDrive's tenant (ADR-0022 follow-up): a caller-supplied <c>tenant</c> has to reach
+    /// <see cref="IOAuthFlow.Start"/> — a single-tenant registration builds its consent URL from it, not the
+    /// default <c>common</c> authority — and then land in the finished partition's stored config, the same as
+    /// <c>clientId</c> does, so a later reauth (below) and refresh use it too.</summary>
     [Fact]
     public async Task AddWithOAuthAsync_carries_the_tenant_from_the_partial_config_into_the_stored_config()
     {
@@ -193,11 +193,10 @@ public sealed class PartitionServiceOAuthTests
         stored["tenant"]!.GetValue<string>().Should().Be("contoso.onmicrosoft.com");
     }
 
-    /// <summary>The carried item from M10.6's review (M10.9 fix round 1): a real flow's <c>Start</c> can
-    /// refuse a malformed value before any provider request goes out (OneDrive's bad-tenant check) — and that
-    /// is the caller's request being wrong, not the provider being down, so it has to answer 400 like the
-    /// exchange's own refusal does, not the 502 an unmapped <see cref="StorageException"/> would become at the
-    /// HTTP edge.</summary>
+    /// <summary>A real flow's <c>Start</c> can refuse a malformed value before any provider request goes out
+    /// (OneDrive's bad-tenant check) — and that is the caller's request being wrong, not the provider being
+    /// down, so it has to answer 400 like the exchange's own refusal does, not the 502 an unmapped
+    /// <see cref="StorageException"/> would become at the HTTP edge.</summary>
     [Fact]
     public async Task BeginOAuthAsync_maps_a_non_auth_start_failure_to_a_validation_exception()
     {
@@ -235,10 +234,10 @@ public sealed class PartitionServiceOAuthTests
         await act.Should().ThrowAsync<StorageAuthException>();
     }
 
-    /// <summary>The REST caller's part of the same carried item: <c>tenant</c> only makes sense for OneDrive,
-    /// so a caller naming it for a provider whose schema declares no such field is refused up front, not only
-    /// after consent when it would have been merged via <see cref="ClientFields"/> into a config
-    /// <c>ConfigSchema.Validate</c> then rejects at <c>AddWithOAuthAsync</c>.</summary>
+    /// <summary><c>tenant</c> only makes sense for OneDrive, so a caller naming it for a provider whose
+    /// schema declares no such field is refused up front, not only after consent when it would have been
+    /// merged into the finished config and only then rejected by <c>ConfigSchema.Validate</c> inside
+    /// <c>AddWithOAuthAsync</c>.</summary>
     [Fact]
     public async Task BeginOAuthAsync_rejects_a_tenant_for_a_provider_that_does_not_take_one()
     {
@@ -430,6 +429,65 @@ public sealed class PartitionServiceOAuthTests
         await harness.Partitions.BeginReauthAsync(added.Id, Redirect, ct);
 
         flow.Clients.Should().ContainSingle().Which.Tenant.Should().Be("contoso.onmicrosoft.com");
+    }
+
+    /// <summary>Dropbox's own config field is <c>appKey</c>, not the generic <c>clientId</c> the OAuth wire
+    /// contract (<c>oauth/start</c>'s body, <c>BeginOAuthAsync</c>'s <c>partialConfig</c>) carries it under —
+    /// proving both ends of that mapping: the add stores it under <c>appKey</c>, not <c>clientId</c>, and a
+    /// later reauth resolves the client from that SAME stored <c>appKey</c> rather than silently falling back
+    /// to the server-wide setting or finding nothing.</summary>
+    [Fact]
+    public async Task AddWithOAuthAsync_and_BeginReauthAsync_use_dropboxs_own_appKey_field_not_the_generic_clientId()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dropboxSchema = new ConfigSchema(
+        [
+            new ConfigField("path", "string", Required: true, Secret: false),
+            new ConfigField("refreshToken", "string", Required: true, Secret: true),
+            new ConfigField("accountEmail", "string", Required: false, Secret: false),
+            new ConfigField("appKey", "string", Required: false, Secret: false),
+            new ConfigField("appSecret", "string", Required: false, Secret: true),
+        ]);
+        var flow = new FakeOAuthFlow("dropbox", publicClient: true);
+        var factory = new FakeAdapterFactory("dropbox") { ConfigSchema = dropboxSchema, OAuth = flow };
+        using var harness = new ServiceTestHarness(factory);
+
+        var partial = new JsonObject { ["clientId"] = "partition-app-key" };
+        var start = await harness.Partitions.BeginOAuthAsync("dropbox", Redirect, partial, ct);
+        var added = await harness.Partitions.AddWithOAuthAsync(Create("acct", "dropbox"), start.State, FakeOAuthFlow.GoodCode, ct);
+
+        var stored = JsonNode.Parse(added.ConfigJson)!.AsObject();
+        stored["appKey"]!.GetValue<string>().Should().Be("partition-app-key");
+        stored.ContainsKey("clientId").Should().BeFalse("the wire field name must not leak into the stored config");
+
+        flow.Clients.Clear();
+        await harness.Partitions.BeginReauthAsync(added.Id, Redirect, ct);
+
+        flow.Clients.Should().ContainSingle().Which.ClientId.Should().Be("partition-app-key");
+    }
+
+    /// <summary>The same <c>Start</c> mapping as <c>BeginOAuthAsync</c>'s, on the reauth half: a non-auth
+    /// <see cref="StorageException"/> from <c>Start</c> — reading a malformed value out of the partition's own
+    /// stored config this time, rather than a caller-supplied one — is a 400, not the 502 an unmapped
+    /// provider failure would become.</summary>
+    [Fact]
+    public async Task BeginReauthAsync_maps_a_non_auth_start_failure_to_a_validation_exception()
+    {
+        const string Marker = "CANARY-bad-tenant-value";
+
+        var ct = TestContext.Current.CancellationToken;
+        var flow = new FakeOAuthFlow("onedrive", publicClient: true);
+        var factory = new FakeAdapterFactory("onedrive") { ConfigSchema = OAuthSchema, OAuth = flow };
+        using var harness = new ServiceTestHarness(factory);
+
+        var start = await harness.Partitions.BeginOAuthAsync("onedrive", Redirect, new JsonObject { ["clientId"] = "cid" }, ct);
+        var added = await harness.Partitions.AddWithOAuthAsync(Create("acct", "onedrive"), start.State, FakeOAuthFlow.GoodCode, ct);
+
+        flow.StartThrows = () => new StorageException("onedrive", $"the configured tenant is not valid: {Marker}");
+
+        var act = () => harness.Partitions.BeginReauthAsync(added.Id, Redirect, ct);
+
+        (await act.Should().ThrowAsync<ValidationException>()).Which.Message.Should().Contain(Marker);
     }
 
     [Fact]

@@ -25,10 +25,17 @@ internal sealed class OAuthClientResolver(IPspsSettings settings, ISecretProtect
     {
         ArgumentException.ThrowIfNullOrEmpty(providerKind);
 
+        var (idField, secretField) = OAuthClientFields.For(providerKind);
         var (settingId, settingSecret) = FromSettings(providerKind);
 
-        var clientId = ReadString(config, "clientId") ?? settingId;
-        var clientSecret = ReadString(config, "clientSecret") ?? settingSecret;
+        // The provider's own stored field name first (what a reauth's ParseConfig(partition) carries, and
+        // what an add's config would carry if the caller set it directly rather than through the OAuth-start
+        // wire fields) — then the generic wire name every provider's oauth/start request uses
+        // (OAuthStartRequest.ClientId/ClientSecret), which is all a pending add's partialConfig ever has,
+        // since a partition does not exist yet to hold the provider-specific one. For every provider but
+        // Dropbox the two names are identical, so the second read is a harmless repeat of the first.
+        var clientId = ReadString(config, idField) ?? ReadString(config, "clientId") ?? settingId;
+        var clientSecret = ReadString(config, secretField) ?? ReadString(config, "clientSecret") ?? settingSecret;
 
         // Not a secret, so no server-wide fallback and no protector involvement beyond what ReadString does
         // for every field (a no-op here, since a tenant is never stored encrypted): OneDrive is the only
@@ -38,13 +45,13 @@ internal sealed class OAuthClientResolver(IPspsSettings settings, ISecretProtect
         if (string.IsNullOrEmpty(clientId))
         {
             throw new ValidationException(
-                $"no OAuth client id for '{providerKind}': set providers.{providerKind}.clientId or pass 'clientId' in the partition config.");
+                $"no OAuth client id for '{providerKind}': set providers.{providerKind}.{idField} or pass '{idField}' in the partition config.");
         }
 
         if (secretRequired && string.IsNullOrEmpty(clientSecret))
         {
             throw new ValidationException(
-                $"no OAuth client secret for '{providerKind}': set providers.{providerKind}.clientSecret or pass 'clientSecret' in the partition config.");
+                $"no OAuth client secret for '{providerKind}': set providers.{providerKind}.{secretField} or pass '{secretField}' in the partition config.");
         }
 
         return new OAuthClientCredentials(clientId, clientSecret, tenant);

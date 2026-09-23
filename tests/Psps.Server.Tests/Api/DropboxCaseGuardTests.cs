@@ -26,10 +26,12 @@ public sealed class DropboxCaseGuardTests : IAsyncLifetime
     private const string Partition = "dropbox-case";
 
     private PspsFactory _factory = null!;
+    private bool _isLive;
 
     public async ValueTask InitializeAsync()
     {
         var live = ReadLiveConfig();
+        _isLive = live is not null;
 
         if (live is null)
         {
@@ -79,6 +81,18 @@ public sealed class DropboxCaseGuardTests : IAsyncLifetime
     public async ValueTask DisposeAsync()
     {
         FaultyAdapterControl.Reset(Partition);
+
+        if (_isLive)
+        {
+            // A real Dropbox account must not accumulate this fact's file across runs: ps-ps' own trash
+            // would otherwise hold it forever (nothing else ever purges a test account), so this asks for a
+            // PERMANENT delete rather than the ordinary trash move every other cleanup in this suite relies
+            // on the temp data directory being thrown away for.
+            using var client = _factory.CreateClient();
+            using var response = await client.DeleteAsync(HttpExtensions.DeleteUri("/vol/Report.txt", permanent: true));
+            response.EnsureSuccessStatusCode();
+        }
+
         await _factory.DisposeAsync();
     }
 
@@ -89,15 +103,20 @@ public sealed class DropboxCaseGuardTests : IAsyncLifetime
     {
         var ct = TestContext.Current.CancellationToken;
         using var client = _factory.CreateClient();
+        var original = TestData.RandomBytes(16, seed: 27);
 
-        using (await client.PutContentAsync("/vol/Report.txt", TestData.RandomBytes(16, seed: 27), ct: ct)) { }
+        using (var first = await client.PutContentAsync("/vol/Report.txt", original, ct: ct))
+        {
+            first.StatusCode.Should().Be(HttpStatusCode.Created);
+        }
 
         using var response = await client.PutContentAsync("/vol/report.txt", TestData.RandomBytes(16, seed: 28), ct: ct);
         response.StatusCode.Should().Be(HttpStatusCode.Conflict);
         (await Envelope.ReadAsync(response, ct)).Code.Should().Be("Conflict");
 
-        // The exact original spelling is untouched: the guard rejected before ever touching the provider.
-        (await client.GetBytesAsync("/vol/Report.txt", ct)).Should().HaveCount(16);
+        // The exact original spelling is untouched, byte for byte: the guard rejected before ever touching
+        // the provider, so a same-length overwrite (seed 28 is also 16 bytes) cannot be mistaken for it.
+        (await client.GetBytesAsync("/vol/Report.txt", ct)).Should().Equal(original);
     }
 
     private static JsonObject? ReadLiveConfig()

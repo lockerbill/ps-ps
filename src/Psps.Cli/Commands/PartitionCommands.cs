@@ -9,9 +9,8 @@ using Psps.Core.Services;
 
 namespace Psps.Cli.Commands;
 
-/// <summary><c>psps partition add localfs|s3|gdrive|list|show|set-state|drain|rescan|tag|set|health|reauth|remove</c>
-/// (FS §17, §4). <c>add</c> has one subcommand per provider that ships; OneDrive and Dropbox arrive with the
-/// milestones that implement them.</summary>
+/// <summary><c>psps partition add localfs|s3|gdrive|onedrive|dropbox|list|show|set-state|drain|rescan|tag|set|health|reauth|remove</c>
+/// (FS §17, §4). <c>add</c> has one subcommand per provider that ships.</summary>
 public static class PartitionCommands
 {
     private const string Gdrive = "gdrive";

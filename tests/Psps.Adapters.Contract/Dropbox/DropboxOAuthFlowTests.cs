@@ -156,7 +156,10 @@ public sealed class DropboxOAuthFlowTests
     }
 
     /// <summary>A refused code is reported as an auth failure that names neither the code, the verifier nor
-    /// any token — the message says which Dropbox error it was and nothing more.</summary>
+    /// any token — the message says which Dropbox error it was and nothing more. <c>invalid_grant</c> is
+    /// Dropbox's own word for "this refresh token/code is revoked or expired" — only re-consent cures it, so
+    /// it is marked permanent the same way a revoked refresh token is (<see cref="DropboxErrors.PermanentAuthKey"/>),
+    /// which is what tells <c>partition reauth</c> apart from "try again later".</summary>
     [Fact]
     public async Task ExchangeCodeAsync_reports_a_refused_code_as_an_auth_failure_naming_neither_code_nor_token()
     {
@@ -172,6 +175,26 @@ public sealed class DropboxOAuthFlowTests
         var thrown = (await act.Should().ThrowAsync<StorageAuthException>()).Which;
         thrown.Provider.Should().Be("dropbox");
         thrown.Message.Should().Contain("invalid_grant");
+        thrown.Data[DropboxErrors.PermanentAuthKey].Should().Be(true);
+        AssertNoSecret(thrown, start.FlowState!);
+    }
+
+    /// <summary>The same refusal, but through a CONFIDENTIAL client: the app secret sent alongside the PKCE
+    /// verifier must never surface in the exception either — <see cref="AssertNoSecret"/> checks it alongside
+    /// the code, the verifier and the tokens.</summary>
+    [Fact]
+    public async Task ExchangeCodeAsync_never_puts_a_confidential_clients_secret_in_the_exception()
+    {
+        var handler = new ScriptedHandler();
+        var start = new DropboxOAuthFlow().Start(ConfidentialClient, RedirectUri, State);
+        handler.Always(
+            IsToken,
+            _ => Scripted.Json("{\"error\":\"invalid_grant\",\"error_description\":\"authorization code has expired.\"}", HttpStatusCode.BadRequest));
+
+        var act = async () => await new DropboxOAuthFlow(handler)
+            .ExchangeCodeAsync(ConfidentialClient, RedirectUri, Code, start.FlowState, CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageAuthException>()).Which;
         AssertNoSecret(thrown, start.FlowState!);
     }
 
@@ -228,5 +251,6 @@ public sealed class DropboxOAuthFlowTests
         text.Should().NotContain(verifier);
         text.Should().NotContain(DropboxTestClient.RefreshToken);
         text.Should().NotContain(DropboxTestClient.AccessToken);
+        text.Should().NotContain(DropboxTestClient.AppSecret);
     }
 }

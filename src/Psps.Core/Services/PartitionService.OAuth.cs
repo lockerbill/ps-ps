@@ -16,13 +16,6 @@ namespace Psps.Core.Services;
 /// <c>state</c> from <see cref="OAuthStateStore"/> and refuse a callback that does not present it.</para></summary>
 public sealed partial class PartitionService
 {
-    /// <summary>The config fields that carry the OAuth client itself, as opposed to what a grant produces.
-    /// <c>tenant</c> rides along with <c>clientId</c>/<c>clientSecret</c> here for the same reason: it is
-    /// part of which OAuth client/authority a partition authorises against (OneDrive only), not something the
-    /// grant itself produces, so a caller that named it only on <c>oauth/start</c> still sees it land in the
-    /// finished partition's config.</summary>
-    private static readonly string[] ClientFields = ["clientId", "clientSecret", "tenant"];
-
     /// <summary><c>POST /v1/partitions/oauth/start</c>: the consent URL to open and the state its callback
     /// must echo. <paramref name="partialConfig"/> carries the <c>clientId</c>/<c>clientSecret</c> the caller
     /// supplied, if any; it is kept with the pending flow (in memory only) so the exchange resolves the very
@@ -38,7 +31,7 @@ public sealed partial class PartitionService
         var client = Clients.Resolve(providerKind, partialConfig, flow.RequiresClientSecret);
         var pending = oauthStates.Create(providerKind, redirectUri, partitionId: null, partialConfig);
 
-        var start = StartFlow(flow, client, redirectUri, pending.State);
+        var start = StartFlowOrDiscard(flow, client, redirectUri, pending.State);
         oauthStates.AttachFlowState(pending.State, start.FlowState);
         return Task.FromResult(start with { FlowState = null });
     }
@@ -63,7 +56,7 @@ public sealed partial class PartitionService
         var result = await ExchangeAsync(flow, client, pending.RedirectUri, code, pending.FlowState, create.Provider, ct).ConfigureAwait(false);
 
         var factory = adapters.Factories[create.Provider];
-        var config = MergeOAuthConfig(create.Config, pending.PartialConfig, result, factory.ConfigSchema);
+        var config = MergeOAuthConfig(create.Config, pending.PartialConfig, result, factory.ConfigSchema, create.Provider);
 
         return await AddAsync(create with { Config = config }, ct).ConfigureAwait(false);
     }
@@ -79,7 +72,7 @@ public sealed partial class PartitionService
         var client = Clients.Resolve(partition.Provider, ParseConfig(partition), flow.RequiresClientSecret);
         var pending = oauthStates.Create(partition.Provider, redirectUri, partition.Id, partialConfig: null);
 
-        var start = StartFlow(flow, client, redirectUri, pending.State);
+        var start = StartFlowOrDiscard(flow, client, redirectUri, pending.State);
         oauthStates.AttachFlowState(pending.State, start.FlowState);
         return start with { FlowState = null };
     }
@@ -171,7 +164,7 @@ public sealed partial class PartitionService
 
     /// <summary>Refuses a caller-supplied <c>tenant</c> up front for a provider whose schema does not declare
     /// the field (every provider but OneDrive today). Without this, <c>tenant</c> would still ride through
-    /// <see cref="ClientFields"/> into the finished partition's config and only be rejected there, by
+    /// <see cref="MergeOAuthConfig"/> into the finished partition's config and only be rejected there, by
     /// <c>ConfigSchema.Validate</c>, AFTER the caller has already completed consent with the provider — a
     /// wasted round trip for a mistake this call can see immediately.</summary>
     private static void EnsureTenantSupported(string providerKind, JsonObject? partialConfig, ConfigSchema schema)
@@ -181,6 +174,22 @@ public sealed partial class PartitionService
             && !schema.Fields.Any(f => f.Name == "tenant"))
         {
             throw new ValidationException($"provider '{providerKind}' does not take a 'tenant'.");
+        }
+    }
+
+    /// <summary><see cref="StartFlow"/>, and removes the pending state <see cref="oauthStates"/> was just
+    /// handed if <c>Start</c> refuses — otherwise a refused <c>Start</c> (a malformed tenant) leaves a pending
+    /// flow nobody can ever complete sitting in the store until its ten-minute TTL expires on its own.</summary>
+    private OAuthStart StartFlowOrDiscard(IOAuthFlow flow, OAuthClientCredentials client, string redirectUri, string state)
+    {
+        try
+        {
+            return StartFlow(flow, client, redirectUri, state);
+        }
+        catch
+        {
+            oauthStates.Take(state);
+            throw;
         }
     }
 
@@ -220,20 +229,24 @@ public sealed partial class PartitionService
 
     /// <summary>The config the partition is created with: what the caller submitted, plus the client
     /// credentials the flow ran as (so a later refresh uses the same client), plus what the exchange
-    /// yielded. Submitted values win — the caller was explicit.</summary>
-    private static JsonObject MergeOAuthConfig(JsonObject submitted, JsonObject? partialConfig, OAuthResult result, ConfigSchema schema)
+    /// yielded. Submitted values win — the caller was explicit.
+    ///
+    /// <para><paramref name="partialConfig"/> carries the client id/secret under the generic WIRE names
+    /// (<c>clientId</c>/<c>clientSecret</c>, <see cref="OAuthClientFields"/>) every provider's
+    /// <c>oauth/start</c> request uses — but they land in the finished partition's own config under that
+    /// PROVIDER's field names (<c>appKey</c>/<c>appSecret</c> for Dropbox), which is what
+    /// <c>ConfigSchema.Validate</c> and a later <c>OAuthClientResolver.Resolve</c> on reauth actually
+    /// recognise.</para></summary>
+    private static JsonObject MergeOAuthConfig(JsonObject submitted, JsonObject? partialConfig, OAuthResult result, ConfigSchema schema, string providerKind)
     {
         var config = JsonNode.Parse(submitted.ToJsonString()) as JsonObject ?? [];
 
         if (partialConfig is not null)
         {
-            foreach (var name in ClientFields)
-            {
-                if (!config.ContainsKey(name) && partialConfig.TryGetPropertyValue(name, out var value) && value is not null)
-                {
-                    config[name] = value.DeepClone();
-                }
-            }
+            var (idField, secretField) = OAuthClientFields.For(providerKind);
+            CopyClientField(config, partialConfig, "clientId", idField);
+            CopyClientField(config, partialConfig, "clientSecret", secretField);
+            CopyClientField(config, partialConfig, "tenant", "tenant");
         }
 
         foreach (var (name, value) in OAuthFields(result, schema))
@@ -242,6 +255,18 @@ public sealed partial class PartitionService
         }
 
         return config;
+    }
+
+    /// <summary>Copies <paramref name="wireName"/> from <paramref name="partialConfig"/> into
+    /// <paramref name="config"/> under <paramref name="destName"/> — the same field for every wire name but
+    /// the client id/secret on a Dropbox partition (see <see cref="MergeOAuthConfig"/>). A no-op when the
+    /// destination is already set: the caller's own submitted value wins.</summary>
+    private static void CopyClientField(JsonObject config, JsonObject partialConfig, string wireName, string destName)
+    {
+        if (!config.ContainsKey(destName) && partialConfig.TryGetPropertyValue(wireName, out var value) && value is not null)
+        {
+            config[destName] = value.DeepClone();
+        }
     }
 
     private static JsonObject ParseConfig(Partition partition) =>

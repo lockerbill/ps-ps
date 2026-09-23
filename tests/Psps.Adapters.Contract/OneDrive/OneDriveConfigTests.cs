@@ -204,12 +204,9 @@ public sealed class OneDriveConfigTests
         problems.Should().ContainSingle().Which.Should().Contain("driveType");
     }
 
-    /// <summary>The check the schema cannot express: the client id may come from the server-wide settings
-    /// instead, so "required" is about the PAIR, not about the field.</summary>
-    /// <summary>The M10.9 fix round 1 carried item: <c>ValidateConfig</c> checks the same tenant shape
-    /// <see cref="OneDriveOAuthFlow.Start"/> and <see cref="OneDriveConfig.Parse"/> already enforce, so a bad
-    /// <c>--tenant</c> is a 400 naming the field at <c>partition add</c> rather than surfacing later as an
-    /// unmapped provider failure.</summary>
+    /// <summary><c>ValidateConfig</c> checks the same tenant shape <see cref="OneDriveOAuthFlow.Start"/> and
+    /// <see cref="OneDriveConfig.Parse"/> already enforce, so a bad <c>--tenant</c> is a 400 naming the field
+    /// at <c>partition add</c> rather than surfacing later as an unmapped provider failure.</summary>
     [Fact]
     public void ValidateConfig_rejects_a_malformed_tenant()
     {
@@ -234,6 +231,8 @@ public sealed class OneDriveConfigTests
         }).Should().BeEmpty();
     }
 
+    /// <summary>The check the schema cannot express: the client id may come from the server-wide settings
+    /// instead, so "required" is about the PAIR, not about the field.</summary>
     [Fact]
     public void ValidateConfig_demands_a_client_id_from_somewhere()
     {

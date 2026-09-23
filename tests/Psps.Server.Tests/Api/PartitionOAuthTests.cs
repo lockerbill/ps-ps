@@ -36,6 +36,12 @@ public sealed class PartitionOAuthTests : IAsyncLifetime
             {
                 services.ReplaceAdapterFactory(new FakeOAuthAdapterFactory());
                 services.ReplaceAdapterFactory(_publicFactory);
+
+                // Dropbox's own schema (FakeOAuthAdapterFactory.BuildSchema) is the only kind here that
+                // genuinely declares no tenant field, unlike the neutral "fake"/"fake-public" ones — which
+                // is what Oauth_start_with_a_tenant_for_a_provider_that_does_not_take_one_is_400_validation
+                // needs.
+                services.ReplaceAdapterFactory(new FakeOAuthAdapterFactory("dropbox", publicClient: true));
             });
     }
 
@@ -109,6 +115,26 @@ public sealed class PartitionOAuthTests : IAsyncLifetime
         var envelope = await Envelope.ReadAsync(response, ct);
         envelope.Code.Should().Be("Validation");
         envelope.Message.Should().Contain("no OAuth flow");
+    }
+
+    /// <summary>A caller naming <c>tenant</c> for a provider whose schema declares none is refused up front,
+    /// at <c>oauth/start</c> — before the caller ever completes consent — not only later when the merged
+    /// config fails <c>ConfigSchema.Validate</c> at create.</summary>
+    [Fact]
+    public async Task Oauth_start_with_a_tenant_for_a_provider_that_does_not_take_one_is_400_validation()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var client = _factory.CreateClient();
+
+        using var response = await client.PostAsJsonAsync(
+            "/v1/partitions/oauth/start",
+            new { provider = "dropbox", redirectUri = RedirectUri, clientId = "test-app-key", tenant = "contoso.onmicrosoft.com" },
+            ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var envelope = await Envelope.ReadAsync(response, ct);
+        envelope.Code.Should().Be("Validation");
+        envelope.Message.Should().Contain("tenant");
     }
 
     [Fact]
