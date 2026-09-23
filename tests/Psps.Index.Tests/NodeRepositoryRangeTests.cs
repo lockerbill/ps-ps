@@ -46,7 +46,12 @@ public sealed class NodeRepositoryRangeTests : IAsyncLifetime
             await _services.DisposeAsync().ConfigureAwait(false);
         }
 
-        SqliteConnection.ClearAllPools();
+        // ClearPool, never ClearAllPools — see SqliteFixture.DisposeAsync: clearing every pool in the process
+        // can deadlock the parallel test classes' own connections.
+        using (var connection = new SqliteConnection(IndexServiceCollectionExtensions.BuildConnectionString(_dataDir)))
+        {
+            SqliteConnection.ClearPool(connection);
+        }
 
         if (Directory.Exists(_dataDir))
         {

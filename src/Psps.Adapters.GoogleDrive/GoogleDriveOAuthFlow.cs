@@ -70,7 +70,10 @@ internal sealed class GoogleDriveOAuthFlow(GoogleHttp.IHttpClientFactory? httpCl
         {
             token = await flow.ExchangeCodeForTokenAsync("user", code, redirectUri, ct).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        // Not "is not OperationCanceledException": HttpClient reports its OWN timeout as a
+        // TaskCanceledException, which is an OperationCanceledException, and that is a failed exchange like
+        // any other. Only the caller's own cancellation passes through unmapped.
+        catch (Exception ex) when (!OAuthExchangeErrors.IsCallerCancellation(ex, ct))
         {
             throw AuthFailure(ex);
         }
@@ -109,7 +112,7 @@ internal sealed class GoogleDriveOAuthFlow(GoogleHttp.IHttpClientFactory? httpCl
 
             return about?.User?.EmailAddress is { Length: > 0 } email ? email : null;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!OAuthExchangeErrors.IsCallerCancellation(ex, ct))
         {
             return null;
         }

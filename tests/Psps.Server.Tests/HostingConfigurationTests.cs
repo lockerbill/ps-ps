@@ -47,7 +47,13 @@ public sealed class HostingConfigurationTests
         {
             // Pooled SQLite connections keep psps.db open on Windows after the host is disposed; the temp
             // directory is best-effort cleanup either way, never the point of the test.
-            SqliteConnection.ClearAllPools();
+            // ClearPool, never ClearAllPools — see PspsFactory: clearing every pool in the process closes
+            // other parallel test classes' live handles and can deadlock them.
+            using (var connection = new SqliteConnection(Psps.Index.IndexServiceCollectionExtensions.BuildConnectionString(dataDir)))
+            {
+                SqliteConnection.ClearPool(connection);
+            }
+
             try
             {
                 if (Directory.Exists(dataDir))

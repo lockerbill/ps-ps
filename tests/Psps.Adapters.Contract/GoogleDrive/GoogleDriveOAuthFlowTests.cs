@@ -159,6 +159,41 @@ public sealed class GoogleDriveOAuthFlowTests
         await act.Should().ThrowAsync<StorageAuthException>();
     }
 
+    /// <summary>HttpClient reports its OWN timeout as a <see cref="TaskCanceledException"/>, which is an
+    /// <see cref="OperationCanceledException"/> although the caller cancelled nothing. For the account-email
+    /// lookup that is just one more way a Drive can fail to say who it belongs to: the grant still stands.</summary>
+    [Fact]
+    public async Task ExchangeCodeAsync_still_succeeds_when_the_account_lookup_times_out()
+    {
+        var handler = new ScriptedHandler();
+        handler.Always(
+            GoogleDriveTestClient.IsToken,
+            _ => Scripted.Json(
+                $"{{\"access_token\":\"t\",\"token_type\":\"Bearer\",\"expires_in\":3600," +
+                $"\"refresh_token\":{Scripted.Quote(GoogleDriveTestClient.RefreshToken)}}}"));
+        handler.Throw(GoogleDriveTestClient.IsAbout, () => new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout."), times: int.MaxValue);
+
+        var result = await new GoogleDriveOAuthFlow(new ScriptedHttpClientFactory(handler))
+            .ExchangeCodeAsync(Client, RedirectUri, Code, null, CancellationToken.None);
+
+        result.RefreshToken.Should().Be(GoogleDriveTestClient.RefreshToken);
+        result.AccountEmail.Should().BeNull();
+    }
+
+    /// <summary>The same timeout on the token endpoint is an auth failure like any other failed exchange,
+    /// not a cancellation the caller never asked for.</summary>
+    [Fact]
+    public async Task ExchangeCodeAsync_reports_a_token_endpoint_timeout_as_an_auth_failure()
+    {
+        var handler = new ScriptedHandler();
+        handler.Throw(GoogleDriveTestClient.IsToken, () => new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout."), times: int.MaxValue);
+
+        var act = async () => await new GoogleDriveOAuthFlow(new ScriptedHttpClientFactory(handler))
+            .ExchangeCodeAsync(Client, RedirectUri, Code, null, CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageAuthException>();
+    }
+
     private static void AssertNoSecret(Exception thrown)
     {
         var text = thrown.ToString();

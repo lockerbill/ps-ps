@@ -1,4 +1,3 @@
-using System.Net;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Psps.Core.Abstractions.Storage;
@@ -128,7 +127,7 @@ public sealed class RefreshTokenSource(
 
             if (!response.IsSuccessStatusCode)
             {
-                throw map(ParseRefusal(response.StatusCode, body), "refresh the access token");
+                throw map(OAuthExchangeErrors.ParseRefusal(response.StatusCode, body), "refresh the access token");
             }
 
             TokenResponse? token;
@@ -149,8 +148,8 @@ public sealed class RefreshTokenSource(
             _accessToken = accessToken;
             _expiresAt = clock.UtcNow + TimeSpan.FromSeconds(Math.Max(0, token.ExpiresIn));
 
-            // In-memory only: rotating the stored config's encrypted refreshToken is out of scope for this
-            // task (see the M10.2 report's known-limitation note).
+            // In memory only: the encrypted copy in the partition's config is not rewritten, so a restart
+            // goes back to the stored token (docs/providers/onedrive.md says what that costs on OneDrive).
             if (token.RefreshToken is { Length: > 0 } rotated)
             {
                 _refreshToken = rotated;
@@ -160,27 +159,10 @@ public sealed class RefreshTokenSource(
         }
     }
 
-    private static RefreshTokenRefusedException ParseRefusal(HttpStatusCode status, string body)
-    {
-        try
-        {
-            var error = JsonSerializer.Deserialize<TokenErrorResponse>(body);
-            return new RefreshTokenRefusedException(error?.Error, error?.ErrorDescription, (int)status);
-        }
-        catch (JsonException)
-        {
-            return new RefreshTokenRefusedException(null, body, (int)status);
-        }
-    }
-
     private sealed record TokenResponse(
         [property: JsonPropertyName("access_token")] string? AccessToken,
         [property: JsonPropertyName("expires_in")] int ExpiresIn,
         [property: JsonPropertyName("refresh_token")] string? RefreshToken);
-
-    private sealed record TokenErrorResponse(
-        [property: JsonPropertyName("error")] string? Error,
-        [property: JsonPropertyName("error_description")] string? ErrorDescription);
 }
 
 /// <summary>What a token endpoint's error body carries (RFC 6749 §5.2), before an adapter's own mapper turns

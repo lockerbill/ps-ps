@@ -275,37 +275,69 @@ runbook give the exact commands. Both provider docs also flag the one thing that
 tenant/app to confirm: whether the registered loopback redirect URI (`http://127.0.0.1/callback/`, no port)
 matches what Entra ID and Dropbox actually redirect to.
 
-**Left open at this task's close, pending the M10 whole-branch final review** (which may close some of
-these; none blocks the milestone's own acceptance criteria):
+**Final whole-branch review (M10.11).** Fixed before the milestone closed:
 
-- *Carried forward from earlier M10 tasks, not yet acted on:* `GoogleDriveUploadSession.cs`'s session URI is
-  missing the same absolute-HTTPS check OneDrive's session got; the ancestor-directory list-then-delete race
-  in `DeleteFolderIfEmptyAsync` is identical on Drive and OneDrive and wants a shared fix (a `LeasedAdapter`
-  ancestor lease, with an ADR) rather than a per-adapter patch; an upload's "response after the body is fully
-  sent" timer and bounding an error-body read after headers are still open follow-ups on both new pipelines;
-  and the intermittent hang seen once in `Psps.Index.Tests` under a full concurrent `dotnet test` run (passes
-  alone in seconds) has not recurred since but has not been root-caused either.
-- *Minor, deferred throughout M10* (cosmetic or narrow enough that fixing them cost more than leaving a note):
-  a stale "Drive chunk" wording in `ChunkAligner`'s error messages; `BuildAddDropbox` is a third near-verbatim
-  copy of the CLI's `BuildAdd*` OAuth action body; `OAuthClientFields` keeps Dropbox's `appKey`/`appSecret`
-  field names in Core, hand-mirrored in the test-only `FakeOAuthAdapterFactory.BuildSchema`; the Dropbox
-  no-client-id error hints at the wrong field name (`appKey` in the message, `clientId` on the wire);
-  `GoogleDriveOAuthFlow`'s account-email lookup still lets an `HttpClient` timeout escape its catch, the same
-  gap Task 6 left open for OneDrive's own flow; a few narrow test-quality notes (an untested `StartFlowOrDiscard`
-  branch, a live cleanup that can mask its own failure, a case guard whose reach is leaf-only rather than
-  whole-path). None of these change behaviour a caller can observe under the documented contract.
-- *Open questions only a live run can answer*, already recorded as such in `docs/providers/onedrive.md` and
-  `docs/providers/dropbox.md`: whether Graph honours `conflictBehavior:replace` on a move and a copy, whether
-  a `503` always carries `Retry-After`, the `parentReference` shape on an explicit SharePoint `driveId`,
-  whether a `fileSystemInfo.lastModifiedDateTime` PATCH sticks on SharePoint, zero-byte OneDrive session
-  completion, the OneDrive `202` `nextExpectedRanges` start check, and the Dropbox 320 MiB resumable
-  round-trip.
+- *A provider delete outside FS §7 (critical).* A move, rename or copy onto a name differing only by case from
+  a DIFFERENT live sibling (`/x/notes.txt` → `/x/report.txt` beside `/x/Report.txt`) passed Core's ordinal
+  index check, and the Drive, OneDrive and Dropbox destination clearing then found `Report.txt` through the
+  provider's case-insensitive lookup and deleted it. Every adapter's clearing now compares the occupant's
+  provider-reported leaf name (NFC) with the destination's ordinally and refuses a case-only occupant with a
+  `StorageConflictException`, deleting nothing; OneDrive's move `PATCH` and copy now send
+  `conflictBehavior: fail` instead of `replace`, so no overwrite happens server-side where the adapter cannot
+  judge it, and its clearing gained the moved-item-is-the-occupant guard Dropbox already had. FS §7, DS §7.3–7.5
+  and ADR-0021 (amended in place) say so.
+- `NodeRepositoryRangeTests`, `CliTests` and `HostingConfigurationTests` cleared every SQLite pool in the
+  process (`ClearAllPools`), the pattern `SqliteFixture` documents as a process-wide deadlock under parallel
+  test classes — the likely cause of the `Psps.Index.Tests` hang seen once; all three now clear only their own
+  pool.
+- `docs/providers/README.md` claimed Drive authorises with PKCE and holds no client secret; Drive is a
+  confidential client.
+- `docs/providers/onedrive.md` now says that a server running longer than 90 days loses its OneDrive grants on
+  restart (rotated refresh tokens are held in memory only) and that Dropbox's do not rotate.
+- Minors: `RefreshTokenSource` uses the shared `OAuthExchangeErrors.ParseRefusal`; `ChunkAligner`'s doc and
+  messages are provider-neutral; ADR-0023 no longer cites a plan task; `GoogleDriveOAuthFlow` treats an
+  `HttpClient` timeout as a failure (an auth failure on the exchange, a null account email on the lookup)
+  rather than letting it escape as a cancellation.
 
-**Carries into M11:** `deploy/docker-compose.yml` and `deploy/Caddyfile` do not exist yet (M11 step 1) — this
-task's runbook therefore documents adding OneDrive/Dropbox partitions by hand against the dev Compose profile
-as a note for whoever writes that file, rather than editing a file that is not there yet. The `LeasedAdapter`
-ancestor-lease fix above, if it lands, is naturally an M11-or-later change since it touches Drive and OneDrive
-both. Box (DS §7.7) remains explicitly deferred to M11 per the design spec.
+**Carries into M11:**
+
+- **Persist rotated refresh tokens.** An `onRotated` callback from `RefreshTokenSource` that `PartitionService`
+  writes back encrypted. OneDrive-critical: Entra rotates on every refresh, so after 90 days' uptime the stored
+  token is dead and a restart needs `psps partition reauth` for every OneDrive partition.
+- **`DeleteFolderIfEmptyAsync` list-then-delete race** (Drive, OneDrive, Dropbox; callers
+  `BlobService.cs:397`, `NamespaceService.cs:630`; pre-existing since M7): a per-partition folder-scoped lease
+  in `LeasedAdapter` — shared for `EnsureFolder`/`Put`/`BeginUpload`/`Move`/`Copy` on any ancestor, exclusive
+  for `DeleteFolderIfEmptyAsync` — with an ADR.
+- **Upload response timer and bounded error bodies:** a response-wait timer once an upload body is fully sent,
+  and bounded error-body reads after headers, in both `OneDriveClient` and `DropboxClient`.
+- **A Core-level case guard for move, copy and folder move**, answering a clean `409` before the provider is
+  touched — today the adapters' refusal surfaces as a `502` provider error. It includes the folder variant:
+  `EnsureFolderAsync` treats `nameAlreadyExists`/`path/conflict/folder` as success, silently merging `/Docs`
+  and `/docs`; and the upload guard compares the leaf only.
+- **Clocks and `Retry-After`:** the attempt-timeout CTS and `OneDriveErrors.RetryAfterOf` use the real clock,
+  not the pipeline's `TimeProvider`; `OneDriveAdapter.AwaitCopyAsync` ignores `Retry-After` while polling.
+- A retried OneDrive `POST …/copy` is not idempotent (a duplicate answers `nameAlreadyExists`; nothing lost).
+- OneDrive `PutAsync` fails a put whose bytes landed when the follow-up mtime `PATCH` fails (the
+  upload-cleanup job sweeps the temporary) — a live question.
+- LocalFs `StatAsync` is O(entries) on case-insensitive hosts (one DS §7.1 sentence), and the case-spelling
+  contract fact skips on CI adapters (a note in DS §5).
+- Test and CLI quality: the third near-verbatim `BuildAdd*` CLI action body; `StartFlowOrDiscard` has no fact;
+  the Dropbox missing-client hint says `appKey` while REST `oauth/start` carries `clientId`; the live
+  `DropboxCaseGuardTests.DisposeAsync` should tolerate a 404; the 320 MiB live fact holds ~640 MiB in memory.
+- Carried from earlier M10 tasks and not re-triaged: `GoogleDriveUploadSession`'s session URI lacks the
+  absolute-HTTPS check OneDrive's session got; `OAuthClientFields` keeps Dropbox's `appKey`/`appSecret` field
+  names in Core, hand-mirrored in the test-only `FakeOAuthAdapterFactory.BuildSchema`.
+- **Watch:** `OneDriveListingTests.An_empty_folder_yields_nothing` flaked once with no cause found in the code
+  — loop-run it before acting.
+- **Live-only open questions** (unchanged; every OneDrive/Dropbox/Drive live suite and the mixed-deployment
+  runbook need real accounts): whether Graph answers `nameAlreadyExists` to a `conflictBehavior: fail` move and
+  copy and accepts a case-only rename (and whether `move_v2` does), whether a `503` always carries
+  `Retry-After`, the `parentReference` shape on an explicit SharePoint `driveId`, whether a
+  `fileSystemInfo.lastModifiedDateTime` PATCH sticks on SharePoint, zero-byte OneDrive session completion, the
+  OneDrive `202` `nextExpectedRanges` start check, and the Dropbox 320 MiB resumable round-trip.
+- `deploy/docker-compose.yml` and `deploy/Caddyfile` do not exist yet (M11 step 1) — this milestone's runbook
+  documents adding OneDrive/Dropbox partitions by hand against the dev Compose profile as a note for whoever
+  writes that file. Box (DS §7.7) remains explicitly deferred to M11 per the design spec.
 
 ## M11 — Deployment, hardening, release
 

@@ -32,8 +32,10 @@ is a guess. "—" means the provider declares no flag for that row.
 | What a delete does on the provider | `File.Delete` — permanent; ps-ps' own trash is the only recovery | `DeleteObject` — permanent; no bucket versioning is used or relied on | permanent (Drive's own trash is not used, DS §7.3) | goes to OneDrive's own recycle bin — documented, not relied on; ps-ps' own trash is the recovery path | goes to Dropbox's own deleted-files history — documented, not relied on; ps-ps' own trash is the recovery path |
 | Live-test env var | n/a (every contract fact runs against a real temp directory in CI) | `PSPS_LIVE_S3_CONFIG` | `PSPS_LIVE_GDRIVE_CONFIG` | `PSPS_LIVE_ONEDRIVE_CONFIG` | `PSPS_LIVE_DROPBOX_CONFIG` |
 
-Every OAuth provider (Drive, OneDrive, Dropbox) authorises with PKCE for a public client (ADR-0022): the
-server holds no client secret for the ordinary case, builds the consent URL, exchanges the code and is the
+OneDrive and Dropbox authorise with PKCE for a public client (ADR-0022), so the server holds no client secret
+for the ordinary case. Google Drive is a confidential client: it needs both `providers.gdrive.clientId` and
+`providers.gdrive.clientSecret` (or the partition's own `clientId`/`clientSecret`), and the Drive flow refuses
+to start without a secret. For all three, the server builds the consent URL, exchanges the code and is the
 only place a refresh token is ever stored (ADR-0020). `psps partition add gdrive|onedrive|dropbox` and `psps
 partition reauth` drive the whole flow from the CLI; see each provider's own doc for the app/registration
 steps, which cannot be automated.

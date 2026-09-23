@@ -133,6 +133,15 @@ open it on any machine, the redirect goes to `127.0.0.1` on the machine running 
 `updated_at` so the adapter is rebuilt, and runs a health check — which is what clears an
 `unreachable (authFailure)` partition (FS §4.3).
 
+**A long-running server needs a `reauth` after a restart.** Entra ID hands back a new refresh token with
+every refresh and retires the old one, and a refresh token that goes unused for its inactivity lifetime
+(90 days) expires. ps-ps keeps the rotated token in memory only: the copy stored in the partition's config is
+the one the OAuth flow (or the last `reauth`) produced, and it is read only when the process starts. So a
+server that has run for longer than 90 days since the last `add`/`reauth` meets `invalid_grant` on its next
+restart, and every OneDrive partition then shows `unreachable (authFailure)` until `psps partition reauth` is
+run for it. Dropbox is unaffected: its refresh tokens do not rotate and do not expire from disuse. Writing the
+rotated token back to the stored config is planned for M11.
+
 ## Health check
 
 One `GET {DriveRoot}?$select=id,driveType,quota,owner`: it proves the refresh token, the application

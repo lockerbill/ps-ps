@@ -47,7 +47,7 @@ with the same effect on the client.
 
 ## Consequences
 
-- `RequiresUploadLength` is set on the OneDrive adapter (Task 6) and nowhere else; Dropbox's
+- `RequiresUploadLength` is set on the OneDrive adapter and nowhere else; Dropbox's
   `upload_session/start|append_v2|finish` and every existing provider need no total declared up front.
 - A caller sees no difference between "the engine's free-space filter removed this partition" and "this
   partition needed a length it didn't get": both show up as an entry in `details.rejected` with a plain-English

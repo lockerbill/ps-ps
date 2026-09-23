@@ -420,7 +420,12 @@ public sealed class CliTests : IAsyncLifetime
     private static async Task DeleteDataDirWithRetriesAsync(string dataDir)
     {
         const int maxAttempts = 10;
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        // ClearPool, never ClearAllPools — see PspsFactory: clearing every pool in the process closes other
+        // parallel test classes' live handles and can deadlock them.
+        using (var connection = new Microsoft.Data.Sqlite.SqliteConnection(Psps.Index.IndexServiceCollectionExtensions.BuildConnectionString(dataDir)))
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearPool(connection);
+        }
 
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {

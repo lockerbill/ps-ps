@@ -19,9 +19,8 @@ namespace Psps.Adapters.Live.Dropbox;
 /// quota <c>users/get_space_usage</c> reports.
 ///
 /// <para>Dropbox's case-insensitivity fact lives in <c>Psps.Server.Tests.Api.DropboxCaseGuardTests</c>
-/// instead of here (M10.9): it has to run "through the Server harness" per the task brief — a real
-/// <c>WebApplicationFactory</c>-hosted server, so the fact is proven at the HTTP layer Core's sibling guard
-/// actually sits in front of — either against a real Dropbox partition when <c>PSPS_LIVE_DROPBOX_CONFIG</c> is
+/// instead of here: it runs through the Server harness — a real <c>WebApplicationFactory</c>-hosted server, so
+/// the fact is proven at the HTTP layer Core's sibling guard actually sits in front of — either against a real Dropbox partition when <c>PSPS_LIVE_DROPBOX_CONFIG</c> is
 /// set, or against a scripted stand-in otherwise; this project has no server to host.</para>
 ///
 /// <para>Runs only when <c>PSPS_LIVE_DROPBOX_CONFIG</c> holds the adapter config as JSON — the same object

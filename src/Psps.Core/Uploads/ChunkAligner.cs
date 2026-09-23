@@ -1,13 +1,14 @@
 namespace Psps.Core.Uploads;
 
-/// <summary>Re-cuts one part of a resumable upload onto Drive's 256 KiB grid (DS §6.2, §7.3). Drive accepts
-/// a resumable chunk only when its size is a multiple of <c>ChunkAlignment</c> — except the last one, which
-/// <see cref="GoogleDriveUploadSession.CompleteAsync"/> sends — and Core's part size is whatever the client
-/// chose, so the two rarely line up.
+/// <summary>Re-cuts one part of a resumable upload onto a provider's chunk grid (DS §6.2): Drive's 256 KiB
+/// (§7.3), OneDrive's 320 KiB (§7.4), or none at all for Dropbox (§7.5, an alignment of 1 that only caps the
+/// chunk size). A provider with a grid accepts a resumable chunk only when its size is a multiple of the
+/// alignment — except the last one, which the session's own completion sends — and Core's part size is
+/// whatever the client chose, so the two rarely line up.
 ///
 /// <para>The logical stream is the tail carried over from the previous part followed by this part's content.
 /// Of it, <see cref="Skip"/> leading bytes are dropped (bytes the provider already holds — see
-/// <see cref="GoogleDriveUploadSession.RewindAsync"/>), the next <see cref="Sendable"/> bytes go out as
+/// the upload session's rewind), the next <see cref="Sendable"/> bytes go out as
 /// chunks of at most <c>ChunkSize</c>, and the last <see cref="TailLength"/> bytes (always under one
 /// alignment unit) are read into the new tail.</para>
 ///
@@ -39,11 +40,11 @@ public sealed class ChunkAligner
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(alignment);
         ArgumentOutOfRangeException.ThrowIfLessThan(chunkSize, alignment);
 
-        // A chunk size off the grid would make every chunk but the first illegal on Drive, and the failure
-        // would only show up as a 400 half way through a large upload.
+        // A chunk size off the grid would make every chunk but the first illegal at the provider, and the
+        // failure would only show up as a 400 half way through a large upload.
         if (chunkSize % alignment != 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(chunkSize), chunkSize, "The Drive chunk size must be a multiple of the chunk alignment.");
+            throw new ArgumentOutOfRangeException(nameof(chunkSize), chunkSize, "The chunk size must be a multiple of the chunk alignment.");
         }
 
         ArgumentOutOfRangeException.ThrowIfGreaterThan(skip, carried.Length + contentLength, nameof(skip));
@@ -100,7 +101,7 @@ public sealed class ChunkAligner
     {
         if (_openChunk is { Remaining: > 0, SawEof: false })
         {
-            throw new InvalidOperationException("The previous Drive chunk has not been read to its end.");
+            throw new InvalidOperationException("The previous chunk has not been read to its end.");
         }
 
         if (_sendableRemaining == 0)
