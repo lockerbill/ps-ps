@@ -77,6 +77,11 @@ public sealed partial class OneDriveAdapterFactory(IPspsSettings settings, ILogg
             problems.Add("'driveType' must be one of personal, business, documentLibrary.");
         }
 
+        if (TryGetString(config, "tenant", out var tenant) && !OneDriveConfig.IsValidTenant(tenant))
+        {
+            problems.Add("'tenant' is not a valid Entra ID authority (letters, digits, '.' or '-' only).");
+        }
+
         if (!TryGetString(config, "clientId", out _) && string.IsNullOrEmpty(settings.Current.Providers.Onedrive.ClientId))
         {
             problems.Add("'clientId' is required: set it on the partition or as providers.onedrive.clientId.");

@@ -193,6 +193,74 @@ public sealed class PartitionServiceOAuthTests
         stored["tenant"]!.GetValue<string>().Should().Be("contoso.onmicrosoft.com");
     }
 
+    /// <summary>The carried item from M10.6's review (M10.9 fix round 1): a real flow's <c>Start</c> can
+    /// refuse a malformed value before any provider request goes out (OneDrive's bad-tenant check) — and that
+    /// is the caller's request being wrong, not the provider being down, so it has to answer 400 like the
+    /// exchange's own refusal does, not the 502 an unmapped <see cref="StorageException"/> would become at the
+    /// HTTP edge.</summary>
+    [Fact]
+    public async Task BeginOAuthAsync_maps_a_non_auth_start_failure_to_a_validation_exception()
+    {
+        const string Marker = "CANARY-bad-tenant-value";
+
+        var ct = TestContext.Current.CancellationToken;
+        var flow = new FakeOAuthFlow("onedrive", publicClient: true)
+        {
+            StartThrows = () => new StorageException("onedrive", $"the configured tenant is not valid: {Marker}"),
+        };
+        var factory = new FakeAdapterFactory("onedrive") { ConfigSchema = OAuthSchema, OAuth = flow };
+        using var harness = new ServiceTestHarness(factory);
+
+        var act = () => harness.Partitions.BeginOAuthAsync("onedrive", Redirect, new JsonObject { ["clientId"] = "cid" }, ct);
+
+        (await act.Should().ThrowAsync<ValidationException>()).Which.Message.Should().Contain(Marker);
+    }
+
+    /// <summary>A <see cref="StorageAuthException"/> from <c>Start</c> is left alone: <c>Start</c> makes no
+    /// provider call, so one from it means the flow itself is misconfigured, which is reported as the
+    /// provider failure it is rather than converted to a 400.</summary>
+    [Fact]
+    public async Task BeginOAuthAsync_leaves_an_auth_failure_from_start_unconverted()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var flow = new FakeOAuthFlow("onedrive", publicClient: true)
+        {
+            StartThrows = () => new StorageAuthException("onedrive", "the flow is misconfigured"),
+        };
+        var factory = new FakeAdapterFactory("onedrive") { ConfigSchema = OAuthSchema, OAuth = flow };
+        using var harness = new ServiceTestHarness(factory);
+
+        var act = () => harness.Partitions.BeginOAuthAsync("onedrive", Redirect, new JsonObject { ["clientId"] = "cid" }, ct);
+
+        await act.Should().ThrowAsync<StorageAuthException>();
+    }
+
+    /// <summary>The REST caller's part of the same carried item: <c>tenant</c> only makes sense for OneDrive,
+    /// so a caller naming it for a provider whose schema declares no such field is refused up front, not only
+    /// after consent when it would have been merged via <see cref="ClientFields"/> into a config
+    /// <c>ConfigSchema.Validate</c> then rejects at <c>AddWithOAuthAsync</c>.</summary>
+    [Fact]
+    public async Task BeginOAuthAsync_rejects_a_tenant_for_a_provider_that_does_not_take_one()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var noTenantSchema = new ConfigSchema(
+        [
+            new ConfigField("path", "string", Required: true, Secret: false),
+            new ConfigField("refreshToken", "string", Required: true, Secret: true),
+            new ConfigField("accountEmail", "string", Required: false, Secret: false),
+            new ConfigField("clientId", "string", Required: false, Secret: false),
+            new ConfigField("clientSecret", "string", Required: false, Secret: true),
+        ]);
+        var flow = new FakeOAuthFlow("gdrive");
+        var factory = new FakeAdapterFactory("gdrive") { ConfigSchema = noTenantSchema, OAuth = flow };
+        using var harness = new ServiceTestHarness(factory);
+
+        var act = () => harness.Partitions.BeginOAuthAsync(
+            "gdrive", Redirect, new JsonObject { ["clientId"] = "cid", ["tenant"] = "contoso.onmicrosoft.com" }, ct);
+
+        (await act.Should().ThrowAsync<ValidationException>()).Which.Message.Should().Contain("tenant");
+    }
+
     /// <summary>A confidential-client provider (Drive) with a client id configured but no secret anywhere
     /// still throws, naming the setting key — <see cref="IOAuthFlow.RequiresClientSecret"/> defaults to true,
     /// so a missing secret there IS the setup mistake <see cref="OAuthClientResolver"/> exists to catch.</summary>

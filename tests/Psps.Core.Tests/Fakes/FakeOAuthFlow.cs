@@ -31,10 +31,21 @@ internal sealed class FakeOAuthFlow(string providerKind = "fake", bool publicCli
 
     public int ExchangeCalls { get; private set; }
 
+    /// <summary>When set, <see cref="Start"/> throws this instead of building a URL — the carried item from
+    /// M10.6's review (M10.9 fix round 1): a real flow's <c>Start</c> can refuse a malformed value (OneDrive's
+    /// tenant) before any request goes out, and <c>PartitionService.BeginOAuthAsync</c>/<c>BeginReauthAsync</c>
+    /// have to map a non-auth <see cref="StorageException"/> from it to a 400, not a bare 502.</summary>
+    public Func<Exception>? StartThrows { get; set; }
+
     public OAuthStart Start(OAuthClientCredentials client, string redirectUri, string state)
     {
         ArgumentNullException.ThrowIfNull(client);
         Clients.Add(client);
+
+        if (StartThrows is { } factory)
+        {
+            throw factory();
+        }
 
         var url = $"https://fake.example/authorize?state={Uri.EscapeDataString(state)}&redirect={Uri.EscapeDataString(redirectUri)}";
 

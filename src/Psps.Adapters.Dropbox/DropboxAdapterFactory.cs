@@ -39,9 +39,10 @@ public sealed class DropboxAdapterFactory(IPspsSettings settings, ILoggerFactory
         new ConfigField("accountEmail", "string", Required: false, Secret: false, Description: "Account the refresh token belongs to; shown in partition listings."),
     ]);
 
-    /// <summary>Null until M10.9 adds <c>DropboxOAuthFlow</c>; until then a dropbox partition can be created
-    /// only from a config that already carries a refresh token.</summary>
-    public IOAuthFlow? OAuth => null;
+    /// <summary>A public client authenticating with PKCE (ADR-0022): <see cref="DropboxOAuthFlow.RequiresClientSecret"/>
+    /// is false, so <c>partition add dropbox</c> works with only <c>providers.dropbox.appKey</c>
+    /// configured.</summary>
+    public IOAuthFlow? OAuth { get; } = new DropboxOAuthFlow();
 
     public IReadOnlyList<string> ValidateConfig(JsonObject config)
     {

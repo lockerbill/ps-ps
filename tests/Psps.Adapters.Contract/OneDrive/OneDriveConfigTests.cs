@@ -206,6 +206,34 @@ public sealed class OneDriveConfigTests
 
     /// <summary>The check the schema cannot express: the client id may come from the server-wide settings
     /// instead, so "required" is about the PAIR, not about the field.</summary>
+    /// <summary>The M10.9 fix round 1 carried item: <c>ValidateConfig</c> checks the same tenant shape
+    /// <see cref="OneDriveOAuthFlow.Start"/> and <see cref="OneDriveConfig.Parse"/> already enforce, so a bad
+    /// <c>--tenant</c> is a 400 naming the field at <c>partition add</c> rather than surfacing later as an
+    /// unmapped provider failure.</summary>
+    [Fact]
+    public void ValidateConfig_rejects_a_malformed_tenant()
+    {
+        var problems = Factory().ValidateConfig(new JsonObject
+        {
+            ["clientId"] = "cid",
+            ["refreshToken"] = OneDriveTestClient.RefreshToken,
+            ["tenant"] = "bad tenant!/../",
+        });
+
+        problems.Should().ContainSingle().Which.Should().Contain("tenant");
+    }
+
+    [Fact]
+    public void ValidateConfig_accepts_a_well_formed_tenant()
+    {
+        Factory().ValidateConfig(new JsonObject
+        {
+            ["clientId"] = "cid",
+            ["refreshToken"] = OneDriveTestClient.RefreshToken,
+            ["tenant"] = "contoso.onmicrosoft.com",
+        }).Should().BeEmpty();
+    }
+
     [Fact]
     public void ValidateConfig_demands_a_client_id_from_somewhere()
     {

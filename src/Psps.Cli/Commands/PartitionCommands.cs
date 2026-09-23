@@ -16,6 +16,7 @@ public static class PartitionCommands
 {
     private const string Gdrive = "gdrive";
     private const string Onedrive = "onedrive";
+    private const string Dropbox = "dropbox";
 
     /// <summary>Short enough that a small drain or rescan feels synchronous, long enough not to hammer the
     /// server on a partition that takes hours — the same interval <c>psps migrate</c> uses.</summary>
@@ -32,6 +33,7 @@ public static class PartitionCommands
         add.Subcommands.Add(BuildAddS3(ctx));
         add.Subcommands.Add(BuildAddGdrive(ctx));
         add.Subcommands.Add(BuildAddOnedrive(ctx));
+        add.Subcommands.Add(BuildAddDropbox(ctx));
         root.Subcommands.Add(add);
 
         root.Subcommands.Add(BuildList(ctx));
@@ -632,6 +634,70 @@ public static class PartitionCommands
                 Onedrive,
                 parseResult.GetValue(rootOpt),
                 config,
+                tags.Length == 0 ? null : tags,
+                parseResult.GetValue(priorityOpt));
+
+            var partition = await client.AddPartitionWithOAuthAsync(create, start.State, code, ct).ConfigureAwait(false);
+
+            return WriteResult(ctx, parseResult, partition, $"added partition '{partition.Name}' ({partition.Id}).");
+        });
+
+        return cmd;
+    }
+
+    /// <summary><c>psps partition add dropbox</c> (FS §17, §4.2; DS §7.5, ADR-0022). The same loopback flow
+    /// as <see cref="BuildAddOnedrive"/>: the Dropbox app is a PUBLIC client (no app secret at all is the
+    /// normal case), so <c>--app-secret</c>/<c>PSPS_DROPBOX_APP_SECRET</c> exist only for an app set up as a
+    /// confidential client, and the server never demands one for this provider. Unlike OneDrive there is no
+    /// <c>--tenant</c> or <c>--drive-id</c>: Dropbox has no notion of either.</summary>
+    private static Command BuildAddDropbox(CliContext ctx)
+    {
+        var cmd = new Command(Dropbox, "Add a Dropbox partition (authorises in a browser).");
+        var nameOpt = new Option<string>("--name") { Description = "Partition name.", Required = true };
+        var rootOpt = new Option<string?>("--root") { Description = "Folder inside the account (default 'ps-ps')." };
+        var appKeyOpt = new Option<string?>("--app-key") { Description = "App key; defaults to the server's providers.dropbox.appKey." };
+        var appSecretOpt = new Option<string?>("--app-secret") { Description = "App secret, for a confidential app; defaults to PSPS_DROPBOX_APP_SECRET. Most apps need none (ADR-0022)." };
+        var noBrowserOpt = NoBrowserOption();
+        var priorityOpt = new Option<int?>("--priority") { Description = "Placement tie-breaker; higher wins." };
+        var tagOpt = new Option<string[]>("--tag") { Description = "Placement tag (repeatable).", Arity = ArgumentArity.ZeroOrMore };
+
+        cmd.Options.Add(nameOpt);
+        cmd.Options.Add(rootOpt);
+        cmd.Options.Add(appKeyOpt);
+        cmd.Options.Add(appSecretOpt);
+        cmd.Options.Add(noBrowserOpt);
+        cmd.Options.Add(priorityOpt);
+        cmd.Options.Add(tagOpt);
+
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var appSecret = parseResult.GetValue(appSecretOpt);
+            if (string.IsNullOrEmpty(appSecret)
+                && ctx.Env.EnvironmentVariables.TryGetValue("PSPS_DROPBOX_APP_SECRET", out var fromEnv)
+                && !string.IsNullOrEmpty(fromEnv))
+            {
+                appSecret = fromEnv;
+            }
+
+            var client = ctx.CreateClient(parseResult);
+
+            // The listener is opened first: its URL is the redirect the consent URL is built around.
+            using var listener = new LoopbackListener();
+            var start = await client
+                .BeginPartitionOAuthAsync(Dropbox, listener.RedirectUri, parseResult.GetValue(appKeyOpt), appSecret, tenant: null, ct)
+                .ConfigureAwait(false);
+
+            var code = await AuthoriseAsync(ctx, listener, start, parseResult.GetValue(noBrowserOpt), ct).ConfigureAwait(false);
+
+            // No config: the client credentials this flow ran as are already held with the pending state on
+            // the server, which merges them into the partition itself. Sending them again would put the
+            // secret on the wire twice for nothing.
+            var tags = parseResult.GetValue(tagOpt) ?? [];
+            var create = new PartitionCreateModel(
+                parseResult.GetValue(nameOpt)!,
+                Dropbox,
+                parseResult.GetValue(rootOpt),
+                [],
                 tags.Length == 0 ? null : tags,
                 parseResult.GetValue(priorityOpt));
 

@@ -34,10 +34,11 @@ public sealed partial class PartitionService
         ct.ThrowIfCancellationRequested();
 
         var flow = RequireOAuthFlow(providerKind);
+        EnsureTenantSupported(providerKind, partialConfig, adapters.Factories[providerKind].ConfigSchema);
         var client = Clients.Resolve(providerKind, partialConfig, flow.RequiresClientSecret);
         var pending = oauthStates.Create(providerKind, redirectUri, partitionId: null, partialConfig);
 
-        var start = flow.Start(client, redirectUri, pending.State);
+        var start = StartFlow(flow, client, redirectUri, pending.State);
         oauthStates.AttachFlowState(pending.State, start.FlowState);
         return Task.FromResult(start with { FlowState = null });
     }
@@ -78,7 +79,7 @@ public sealed partial class PartitionService
         var client = Clients.Resolve(partition.Provider, ParseConfig(partition), flow.RequiresClientSecret);
         var pending = oauthStates.Create(partition.Provider, redirectUri, partition.Id, partialConfig: null);
 
-        var start = flow.Start(client, redirectUri, pending.State);
+        var start = StartFlow(flow, client, redirectUri, pending.State);
         oauthStates.AttachFlowState(pending.State, start.FlowState);
         return start with { FlowState = null };
     }
@@ -165,6 +166,40 @@ public sealed partial class PartitionService
             uri.Scheme is not ("http" or "https"))
         {
             throw new ValidationException("'redirectUri' must be an absolute http or https URI.");
+        }
+    }
+
+    /// <summary>Refuses a caller-supplied <c>tenant</c> up front for a provider whose schema does not declare
+    /// the field (every provider but OneDrive today). Without this, <c>tenant</c> would still ride through
+    /// <see cref="ClientFields"/> into the finished partition's config and only be rejected there, by
+    /// <c>ConfigSchema.Validate</c>, AFTER the caller has already completed consent with the provider — a
+    /// wasted round trip for a mistake this call can see immediately.</summary>
+    private static void EnsureTenantSupported(string providerKind, JsonObject? partialConfig, ConfigSchema schema)
+    {
+        if (partialConfig is not null
+            && partialConfig.TryGetPropertyValue("tenant", out var value) && value is not null
+            && !schema.Fields.Any(f => f.Name == "tenant"))
+        {
+            throw new ValidationException($"provider '{providerKind}' does not take a 'tenant'.");
+        }
+    }
+
+    /// <summary>Builds the consent URL, converting a non-auth <see cref="StorageException"/> <c>Start</c>
+    /// throws — a malformed <c>tenant</c>, today the only such case (OneDrive's <see cref="OAuthClientCredentials.Tenant"/>
+    /// shape check) — into a <see cref="ValidationException"/> so the HTTP edge answers 400, the caller's
+    /// request being wrong, rather than the 502 an unmapped <see cref="StorageException"/> would otherwise
+    /// become. A <see cref="StorageAuthException"/> is left alone: <c>Start</c> makes no provider call, so one
+    /// from it would mean the flow itself is misconfigured, not the caller's request, and that is reported as
+    /// the provider failure it is.</summary>
+    private static OAuthStart StartFlow(IOAuthFlow flow, OAuthClientCredentials client, string redirectUri, string state)
+    {
+        try
+        {
+            return flow.Start(client, redirectUri, state);
+        }
+        catch (StorageException ex) when (ex is not StorageAuthException)
+        {
+            throw new ValidationException(ex.Message);
         }
     }
 
