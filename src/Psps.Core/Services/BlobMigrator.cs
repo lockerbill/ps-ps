@@ -129,7 +129,7 @@ public sealed class BlobMigrator(
         // this migration started from by the time it is written.
         var holderAtStart = new HolderSnapshot(holder.Id, holder.State == NodeState.Trashed, holder.TrashProviderRef);
         var destination = BlobService.LocationOf(holder);
-        var temp = destination.Parent.Combine($"{TempObjectCleanup.NamePrefix}{Ulid.NewString()}-{destination.Name}");
+        var temp = destination.Parent.Combine(Uploads.UploadNames.NewTempName(destination.Name));
 
         var hashes = HashState.New();
         PutResult put;

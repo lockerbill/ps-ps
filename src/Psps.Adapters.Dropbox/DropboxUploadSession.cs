@@ -313,7 +313,7 @@ internal sealed partial class DropboxUploadSession : IUploadSession
         try
         {
             var relative = DropboxPaths.FromApiPath(root, path);
-            if (relative.IsRoot || !relative.Name.StartsWith(TempNamePrefix, StringComparison.Ordinal))
+            if (relative.IsRoot || !relative.Name.StartsWith(UploadNames.TempPrefix, StringComparison.Ordinal))
             {
                 throw Invalid(null);
             }
@@ -327,11 +327,6 @@ internal sealed partial class DropboxUploadSession : IUploadSession
     }
 
     private const string InvalidMessage = "invalid upload session state.";
-
-    /// <summary>The leaf prefix of every Core upload temporary — Core's <c>TempObjectCleanup.NamePrefix</c>,
-    /// which is internal to Core and so repeated here. Changing one without the other would make every
-    /// resumed Dropbox session refuse its own state, which the resume facts would catch.</summary>
-    private const string TempNamePrefix = ".psps-upload-";
 
     private static StorageException Invalid(Exception? inner) => new(Provider, InvalidMessage, inner: inner);
 

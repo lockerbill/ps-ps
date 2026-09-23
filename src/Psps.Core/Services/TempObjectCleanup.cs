@@ -11,7 +11,7 @@ internal static class TempObjectCleanup
     /// <summary>The reserved name prefix every upload temporary carries. <see cref="VirtualPath"/> refuses it,
     /// so no user file can ever be mistaken for one — which is what lets the <c>upload-cleanup</c> job sweep
     /// by name. The names themselves are built by <c>UploadPreparer</c> and <c>NamespaceService</c>.</summary>
-    public const string NamePrefix = ".psps-upload-";
+    public const string NamePrefix = Uploads.UploadNames.TempPrefix;
 
     /// <summary>Deletes <paramref name="tempPath"/> if it is there. Returns true when an object was actually
     /// deleted, so a caller sweeping many of them can report an honest count; false when there was nothing to

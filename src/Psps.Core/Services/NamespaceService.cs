@@ -289,7 +289,7 @@ public sealed partial class NamespaceService(
 
         var adapter = await adapters.GetAsync(sourcePartition, ct).ConfigureAwait(false);
         var toProviderPath = to.ToProviderPath();
-        var tempPath = to.Parent.ToProviderPath().Combine($".psps-upload-{Ulid.NewString()}-{to.Name}");
+        var tempPath = to.Parent.ToProviderPath().Combine(Uploads.UploadNames.NewTempName(to.Name));
 
         // Write the copy to a temp object FIRST — before touching the destination at all — so a failed copy
         // never disturbs whatever currently occupies `to`.

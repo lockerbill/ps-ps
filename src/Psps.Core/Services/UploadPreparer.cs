@@ -193,7 +193,7 @@ public sealed class UploadPreparer(
         var parentProviderPath = request.Path.Parent.ToProviderPath();
         await adapter.EnsureFolderAsync(parentProviderPath, ct).ConfigureAwait(false);
 
-        var tempPath = parentProviderPath.Combine($".psps-upload-{Ulid.NewString()}-{request.Path.Name}");
+        var tempPath = parentProviderPath.Combine(Uploads.UploadNames.NewTempName(request.Path.Name));
         var prepared = new Prepared(candidate, adapter, tempPath, reservation);
 
         if (request.Preflight is null)
