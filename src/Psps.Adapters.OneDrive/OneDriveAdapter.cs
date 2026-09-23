@@ -310,33 +310,42 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
             providerHash is null ? null : _hashKind);
     }
 
-    /// <summary>Graph's <c>PATCH</c> moves and renames in one request, and
-    /// <c>@microsoft.graph.conflictBehavior: replace</c> asks it to overwrite what is there — which is the
-    /// atomic overwrite <see cref="IStorageAdapter.MoveAsync"/> promises.
-    ///
-    /// <para>Graph does not always honour it: a destination it considers occupied comes back
-    /// <c>nameAlreadyExists</c>. That is ADR-0021's case, so the name is cleared — a FILE at the destination
-    /// is content the caller already asked to replace — and the <c>PATCH</c> is tried once more. A FOLDER is
-    /// never cleared: deleting it would take its whole subtree, which is far beyond the name collision
-    /// ADR-0021 authorises, so the move is refused and nothing is deleted at all.</para></summary>
+    /// <summary>Graph's <c>PATCH</c> moves and renames in one request. It is sent with
+    /// <c>@microsoft.graph.conflictBehavior: fail</c>, never <c>replace</c>: Graph matches names
+    /// case-insensitively, so a server-side replace of <c>report.txt</c> could overwrite a different file
+    /// called <c>Report.txt</c> without the adapter ever seeing it. An occupied destination therefore comes
+    /// back <c>nameAlreadyExists</c>, and <see cref="ClearDestinationAsync"/> judges the occupant: a FILE
+    /// carrying exactly the destination name is content the caller asked to replace (ADR-0021), so it is
+    /// deleted and the <c>PATCH</c> tried once more. An occupant named differently only by case, or a
+    /// FOLDER, is refused and nothing is deleted. An occupant that is the moved item itself, under exactly
+    /// the destination name, means a pipeline-retried <c>PATCH</c> met its own earlier success: the move is
+    /// done. Both attempts — the first, and the one after a clearing — run through that judgement, and the
+    /// name is never cleared twice.</summary>
     public async Task<TransferResult> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
     {
         var itemId = OneDriveRefs.FromRef(@ref);
         var url = _client.ItemById(itemId);
 
         string responseBody;
-        try
+        for (var cleared = false; ; cleared = true)
         {
-            responseBody = await PatchAsync(url, MoveBody(to), "move object", ct).ConfigureAwait(false);
-        }
-        catch (StorageConflictException)
-        {
-            if (!await ClearDestinationAsync(to, "move object", ct).ConfigureAwait(false))
+            try
             {
-                throw; // nothing of ours occupies the name; the conflict is the provider's to explain.
+                responseBody = await PatchAsync(url, MoveBody(to), "move object", ct).ConfigureAwait(false);
+                break;
             }
-
-            responseBody = await PatchAsync(url, MoveBody(to), "move object", ct).ConfigureAwait(false);
+            catch (StorageConflictException)
+            {
+                switch (await ClearDestinationAsync(to, itemId, "move object", mayDelete: !cleared, ct).ConfigureAwait(false))
+                {
+                    case Clearance.Vacant:
+                    case Clearance.Occupied:
+                        throw; // nothing occupies the name, or it was cleared once already: the provider's conflict.
+                    case Clearance.HeldBySource:
+                        ForgetFolder(to);
+                        return new TransferResult(OneDriveRefs.ToRef(itemId));
+                }
+            }
         }
 
         var item = GraphJson.ReadItem(responseBody, "move object");
@@ -353,13 +362,18 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
     /// <summary>Graph's copy is ASYNCHRONOUS: <c>POST {ItemById}/copy</c> answers <c>202</c> with a monitor
     /// URL, and the new item's id only appears once that monitor says <c>completed</c>. The destination is
     /// cleared first, by the same ADR-0021 rule <see cref="MoveAsync"/> follows — here proactively, because
-    /// a name collision would otherwise surface minutes later as a failed monitor rather than as a
-    /// refusal.</summary>
+    /// a name collision would otherwise surface minutes later as a failed monitor rather than as a refusal.
+    /// The copy itself still carries <c>conflictBehavior: fail</c>, so a name taken in between is never
+    /// overwritten server-side. A copy whose destination is held by its own source is refused rather than
+    /// clearing the source.</summary>
     public async Task<TransferResult> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
     {
         var itemId = OneDriveRefs.FromRef(@ref);
 
-        await ClearDestinationAsync(to, "copy object", ct).ConfigureAwait(false);
+        if (await ClearDestinationAsync(to, itemId, "copy object", mayDelete: true, ct).ConfigureAwait(false) == Clearance.HeldBySource)
+        {
+            throw new StorageException(Provider, "copy object failed: the destination is the source itself.");
+        }
 
         var monitor = await StartCopyAsync(itemId, to, ct).ConfigureAwait(false);
         var newId = await AwaitCopyAsync(monitor, ct).ConfigureAwait(false);
@@ -585,17 +599,56 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
         return GraphJson.ReadItem(body, "stamp mtime");
     }
 
-    /// <summary>Makes room at a destination name, and says whether it had to. A FILE carrying the name is
-    /// content the caller already asked to replace (ADR-0021, named in FS §7's closed list). A FOLDER is
-    /// never cleared — deleting it would take its whole subtree — so the transfer is refused instead and
-    /// nothing is deleted at all. The refusal names neither the path nor a token: it travels out to the API
-    /// surface, and the conflict is fully described without them.</summary>
-    private async Task<bool> ClearDestinationAsync(ProviderPath to, string operation, CancellationToken ct)
+    /// <summary>What <see cref="ClearDestinationAsync"/> found at a destination name.</summary>
+    private enum Clearance
+    {
+        /// <summary>Nothing holds the name.</summary>
+        Vacant,
+
+        /// <summary>A different file held exactly the name, and it has been deleted.</summary>
+        Cleared,
+
+        /// <summary>The transfer's own source holds exactly the name.</summary>
+        HeldBySource,
+
+        /// <summary>A different file holds exactly the name, and the caller did not allow a delete.</summary>
+        Occupied,
+    }
+
+    /// <summary>Makes room at a destination name, and says what it found. Graph resolves the path
+    /// case-insensitively, so the occupant's own name is compared with the destination's ordinally (both in
+    /// NFC) before anything else is decided:
+    /// <list type="bullet">
+    /// <item>spelled differently (<c>Report.txt</c> for <c>report.txt</c>) — a DIFFERENT name in ps-ps' tree,
+    /// which the caller never asked to replace, so the transfer is refused as a conflict and nothing is
+    /// deleted. That holds when the occupant is the source itself too: a case-only rename Graph refused is
+    /// not a rename that happened;</item>
+    /// <item>the source itself, spelled exactly — reported, never deleted;</item>
+    /// <item>a FOLDER — never cleared, because deleting it would take its whole subtree; refused;</item>
+    /// <item>a different FILE spelled exactly — content the caller asked to replace (ADR-0021, named in FS
+    /// §7's closed list): deleted by id, unless <paramref name="mayDelete"/> is false (the name was cleared
+    /// once already), when it is only reported.</item>
+    /// </list>
+    /// A refusal names neither the path nor a token: it travels out to the API surface, and the conflict is
+    /// fully described without them.</summary>
+    private async Task<Clearance> ClearDestinationAsync(ProviderPath to, string sourceId, string operation, bool mayDelete, CancellationToken ct)
     {
         var occupant = await StatItemAsync(to, operation, ct).ConfigureAwait(false);
         if (occupant is null)
         {
-            return false;
+            return Clearance.Vacant;
+        }
+
+        if (!string.Equals(Nfc(occupant.Name), to.Name, StringComparison.Ordinal))
+        {
+            throw new StorageConflictException(
+                Provider,
+                $"{operation} failed: the destination name differs from an existing object's only by case, and the provider treats the two as one name; nothing was replaced.");
+        }
+
+        if (string.Equals(occupant.Id, sourceId, StringComparison.Ordinal))
+        {
+            return Clearance.HeldBySource;
         }
 
         if (occupant.IsFolder)
@@ -605,8 +658,13 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
                 $"{operation} failed: a folder already occupies the destination name, and a folder is never cleared (ADR-0021).");
         }
 
+        if (!mayDelete)
+        {
+            return Clearance.Occupied;
+        }
+
         await DeleteAsync(OneDriveRefs.ToRef(occupant.Id), ct).ConfigureAwait(false);
-        return true;
+        return Clearance.Cleared;
     }
 
     private async Task<Uri> StartCopyAsync(string itemId, ProviderPath to, CancellationToken ct)
@@ -616,6 +674,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
         {
             ["parentReference"] = ParentReference(to.Parent),
             ["name"] = to.Name,
+            ["@microsoft.graph.conflictBehavior"] = "fail",
         };
 
         return await _pipeline.ExecuteAsync(
@@ -770,11 +829,14 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
         return at < 0 ? fullPath : fullPath[(at + 1)..];
     }
 
+    /// <summary><c>fail</c>, never <c>replace</c>: every overwrite goes through
+    /// <see cref="ClearDestinationAsync"/>, which is the only place that can tell an exact-name occupant from
+    /// one Graph matched case-insensitively.</summary>
     private JsonObject MoveBody(ProviderPath to) => new()
     {
         ["parentReference"] = ParentReference(to.Parent),
         ["name"] = to.Name,
-        ["@microsoft.graph.conflictBehavior"] = "replace",
+        ["@microsoft.graph.conflictBehavior"] = "fail",
     };
 
     /// <summary>Names a destination folder the way Graph's <c>itemReference</c> wants it: a path rooted at

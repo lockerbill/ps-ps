@@ -199,8 +199,10 @@ adapter does not advertise `ProviderSha256`.
   stores ever ends up in the Drive bin.
 - **Move and copy clear the destination name first.** Drive has no atomic rename-over: `files.update` would
   happily leave a second file of the same name in the folder, and "oldest wins" would then keep answering with
-  the object that was supposed to be replaced. So any FILE occupying the destination name is deleted and the
-  update or copy follows (ADR-0021). Core never moves onto a live path without trashing it first, so what is
+  the object that was supposed to be replaced. So any FILE carrying exactly the destination name is deleted and
+  the update or copy follows (ADR-0021). A file whose name differs only by case is a different object in
+  ps-ps' tree and is never deleted: the move or copy is refused as a conflict instead (the file being moved is
+  exempt, so a case-only rename is Drive's plain rename). Core never moves onto a live path without trashing it first, so what is
   deleted here is already a dead name; a crash inside the window leaves the destination missing rather than
   wrong.
 - **A folder occupying the destination name is never cleared — the move or copy fails instead.**

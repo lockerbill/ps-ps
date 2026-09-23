@@ -490,6 +490,86 @@ public sealed class GoogleDriveOperationsTests
         handler.RequestsMatching(r => r.Path.EndsWith("/copy", StringComparison.Ordinal)).Should().BeEmpty();
     }
 
+    /// <summary>Drive's by-name lookup can hand back a DIFFERENT live file whose name differs only by case
+    /// (<c>Report.txt</c> for <c>report.txt</c>). That is not the name the caller asked to replace — ps-ps'
+    /// own tree holds them as two objects — so the move is refused as a conflict before anything is deleted
+    /// or renamed (FS §7, ADR-0021).</summary>
+    [Fact]
+    public async Task MoveAsync_refuses_an_occupant_differing_only_by_case_and_deletes_nothing()
+    {
+        var handler = new ScriptedHandler().WithToken().WithRoot();
+        handler.WithFolder(RootId, "dest", "fldr-dest", times: int.MaxValue);
+        handler.On(GoogleDriveTestClient.IsGet, _ => Scripted.Json(
+            "{\"kind\":\"drive#file\",\"id\":\"id-src\",\"parents\":[\"fldr-src\"]}"));
+        handler.On(
+            GoogleDriveTestClient.ListNamedIn("fldr-dest", "report.txt"),
+            _ => Scripted.Json(GoogleDriveTestClient.FileListJson([GoogleDriveTestClient.FileJson("id-sibling", "Report.txt", size: 1)])));
+        handler.Always(GoogleDriveTestClient.IsDelete, _ => Scripted.Empty(HttpStatusCode.NoContent));
+        handler.On(GoogleDriveTestClient.IsUpdate, _ => Scripted.Json(GoogleDriveTestClient.FileJson("id-src", "report.txt")));
+
+        await using var adapter = GoogleDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.MoveAsync(
+            GoogleDriveRefs.ToRef("id-src"), ProviderPath.Parse("dest/report.txt"), CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageConflictException>()).Which;
+        thrown.Message.Should().Contain("only by case");
+        thrown.Message.Should().NotContain("report.txt", "a refusal names the conflict, not the user's path");
+        handler.RequestsMatching(GoogleDriveTestClient.WasDelete).Should().BeEmpty();
+        handler.RequestsMatching(r => r.Method == HttpMethod.Patch).Should().BeEmpty("nothing is renamed either");
+    }
+
+    /// <summary>A case-only rename of the SAME file lists the file itself as the "occupant". It is the object
+    /// being moved, so it is neither refused nor cleared: Drive renames it in place and nothing is
+    /// deleted.</summary>
+    [Fact]
+    public async Task MoveAsync_a_case_only_rename_of_the_same_file_renames_it_and_deletes_nothing()
+    {
+        var handler = new ScriptedHandler().WithToken().WithRoot();
+        handler.WithFolder(RootId, "dest", "fldr-dest", times: int.MaxValue);
+        handler.On(GoogleDriveTestClient.IsGet, _ => Scripted.Json(
+            "{\"kind\":\"drive#file\",\"id\":\"id-src\",\"parents\":[\"fldr-dest\"]}"));
+        handler.On(
+            GoogleDriveTestClient.ListNamedIn("fldr-dest", "report.txt"),
+            _ => Scripted.Json(GoogleDriveTestClient.FileListJson([GoogleDriveTestClient.FileJson("id-src", "Report.txt", size: 1)])));
+        handler.Always(GoogleDriveTestClient.IsDelete, _ => Scripted.Empty(HttpStatusCode.NoContent));
+        handler.On(GoogleDriveTestClient.IsUpdate, _ => Scripted.Json(GoogleDriveTestClient.FileJson("id-src", "report.txt")));
+
+        await using var adapter = GoogleDriveTestClient.Adapter(handler);
+
+        var result = await adapter.MoveAsync(
+            GoogleDriveRefs.ToRef("id-src"), ProviderPath.Parse("dest/report.txt"), CancellationToken.None);
+
+        result.Ref.Should().Be(GoogleDriveRefs.ToRef("id-src"));
+        handler.RequestsMatching(GoogleDriveTestClient.WasDelete).Should().BeEmpty();
+        var update = handler.RequestsMatching(r => r.Method == HttpMethod.Patch).Should().ContainSingle().Which;
+        JsonDocument.Parse(update.DecodedBody).RootElement.GetProperty("name").GetString().Should().Be("report.txt");
+    }
+
+    /// <summary>The copy half of the case rule. The occupant here is the copy's own SOURCE, which a copy never
+    /// excludes — before the rule, clearing it would have deleted the very file being copied.</summary>
+    [Fact]
+    public async Task CopyAsync_refuses_an_occupant_differing_only_by_case_and_deletes_nothing()
+    {
+        var handler = new ScriptedHandler().WithToken().WithRoot();
+        handler.On(GoogleDriveTestClient.IsGet, _ => Scripted.Json(
+            GoogleDriveTestClient.FileJson("id-src", "Report.txt", modified: Modified)));
+        handler.On(
+            GoogleDriveTestClient.ListNamedIn(RootId, "report.txt"),
+            _ => Scripted.Json(GoogleDriveTestClient.FileListJson([GoogleDriveTestClient.FileJson("id-src", "Report.txt", size: 1)])));
+        handler.Always(GoogleDriveTestClient.IsDelete, _ => Scripted.Empty(HttpStatusCode.NoContent));
+        handler.On(GoogleDriveTestClient.IsCopy, _ => Scripted.Json(GoogleDriveTestClient.FileJson("id-copy", "report.txt")));
+
+        await using var adapter = GoogleDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.CopyAsync(
+            GoogleDriveRefs.ToRef("id-src"), ProviderPath.Parse("report.txt"), CancellationToken.None);
+
+        (await act.Should().ThrowAsync<StorageConflictException>()).Which.Message.Should().Contain("only by case");
+        handler.RequestsMatching(GoogleDriveTestClient.WasDelete).Should().BeEmpty();
+        handler.RequestsMatching(r => r.Path.EndsWith("/copy", StringComparison.Ordinal)).Should().BeEmpty();
+    }
+
     [Fact]
     public async Task CopyAsync_uses_files_copy_and_carries_the_source_mtime_over()
     {

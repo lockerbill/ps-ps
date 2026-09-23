@@ -442,11 +442,13 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
     /// <summary>A move or a copy, with ADR-0021's destination clearing.
     ///
     /// <para>Dropbox answers an occupied destination with <c>to/conflict/file</c> or
-    /// <c>to/conflict/folder</c>. A FILE is content the caller asked to replace: it is statted, deleted BY
-    /// ID (so a folder that appeared at the name in the meantime can never be what goes), and the transfer
-    /// is tried exactly once more. A FOLDER is never cleared — deleting it would take its whole subtree — so
-    /// the transfer is refused and nothing is deleted. Any other conflict (<c>file_ancestor</c>) surfaces
-    /// unchanged.</para>
+    /// <c>to/conflict/folder</c>. A FILE carrying exactly the destination name is content the caller asked
+    /// to replace: it is statted, deleted BY ID (so a folder that appeared at the name in the meantime can
+    /// never be what goes), and the transfer is tried exactly once more. Dropbox matches names
+    /// case-insensitively, so the stat can also find a file whose name differs only by case — a different
+    /// object in ps-ps' tree, which is refused as a conflict and never deleted. A FOLDER is never cleared —
+    /// deleting it would take its whole subtree — so the transfer is refused and nothing is deleted. Any
+    /// other conflict (<c>file_ancestor</c>) surfaces unchanged.</para>
     ///
     /// <para><b>The retry trap.</b> The call is retried by the pipeline, and a move whose success was lost in
     /// transit is then retried onto its own destination — where Dropbox finds the name occupied by the very
@@ -502,8 +504,9 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
     /// <summary>What to do about a <c>to/conflict/file</c>. Returns the occupant when it IS the moved object
     /// (the move already happened — a lost answer, retried); returns null once a foreign file occupant has
     /// been cleared and the transfer should be tried again; throws in every other case — nothing at the
-    /// name any more (the provider's conflict surfaces), a folder (ADR-0021), a copy onto its own source,
-    /// or a second foreign occupant after one has already been cleared (the name is never cleared twice).</summary>
+    /// name any more (the provider's conflict surfaces), a folder (ADR-0021), an occupant spelled
+    /// differently only by case (the source itself included), a copy onto its own source, or a second
+    /// foreign occupant after one has already been cleared (the name is never cleared twice).</summary>
     private async Task<DropboxEntry?> ResolveFileConflictAsync(
         string sourceId,
         ProviderPath to,
@@ -522,6 +525,16 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
         if (occupant.IsFolder)
         {
             throw FolderRefusal(operation);
+        }
+
+        // Dropbox resolved the path case-insensitively. An occupant spelled differently is a DIFFERENT name
+        // in ps-ps' tree, which the caller never asked to replace — refused, nothing deleted. That holds when
+        // the occupant is the source itself as well: a case-only rename Dropbox refused has not happened.
+        if (!string.Equals(DropboxPaths.Nfc(occupant.Name), to.Name, StringComparison.Ordinal))
+        {
+            throw new StorageConflictException(
+                Provider,
+                $"{operation} failed: the destination name differs from an existing object's only by case, and the provider treats the two as one name; nothing was replaced.");
         }
 
         if (string.Equals(occupant.Id, sourceId, StringComparison.Ordinal))

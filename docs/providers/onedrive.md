@@ -241,11 +241,13 @@ kind and fails the upload on a mismatch; a resumable put does the same at comple
   `ObjectInfo` this adapter builds therefore carries the PROVIDER's own spelling in its leaf segment,
   NFC-normalised (ADR-0015): whatever OneDrive actually stored the name as, not necessarily what the caller
   asked for.
-- **Move and copy clear the destination name first**, the same ADR-0021 rule Drive follows: Graph's
-  `conflictBehavior:replace` is not honoured on every conflict shape, so a FILE occupying the destination is
-  deleted and the operation retried once, while a FOLDER occupant refuses the move or copy outright and
-  deletes nothing — a folder delete would take its whole subtree with it, far beyond what a name collision
-  authorises.
+- **Move and copy clear the destination name themselves**, the same ADR-0021 rule Drive follows. Both are
+  sent with `conflictBehavior:fail`, never `replace`: Graph matches names case-insensitively, so a
+  server-side replace of `report.txt` could overwrite a different file called `Report.txt`. On
+  `nameAlreadyExists` the adapter stats the destination: a FILE carrying exactly the destination name is
+  deleted and the operation retried once; a file whose name differs only by case is refused as a conflict
+  and deletes nothing; a FOLDER occupant refuses the move or copy outright and deletes nothing — a folder
+  delete would take its whole subtree with it, far beyond what a name collision authorises.
 - **A move reports no new hash.** Moving preserves the object's identity, so the caller keeps whatever
   provider hash it already had; only a resumable or simple PUT ever reports a fresh one (ADR-0016).
 - **Deletes go to OneDrive's own recycle bin — documented, not relied on.** ps-ps keeps its own trash so that
@@ -286,7 +288,11 @@ Beyond the shared adapter contract, the live run is what confirms:
   **adopted-completion** path — the driveItem arrives on the last fragment's own response rather than a
   separate completion request;
 - `GET /me/drive` reports the account's quota;
-- `BeginUploadAsync` with no declared length refuses before any request goes out.
+- `BeginUploadAsync` with no declared length refuses before any request goes out;
+- a move or copy sent with `conflictBehavior:fail` onto an occupied name answers `nameAlreadyExists` (the
+  adapter's own clearing depends on seeing it), and whether Graph accepts a case-only rename of an item
+  (`Report.txt` → `report.txt`) — if it does not, the adapter refuses the rename as a conflict and nothing is
+  deleted, but the rename does not happen.
 
 Every fact writes under a per-test prefix below the partition's `ps-ps/` folder and cleans up what it
 creates; the inherited contract facts leave their `t-<guid>/` folders behind, so delete the `ps-ps` folder in

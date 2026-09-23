@@ -602,6 +602,13 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
     /// answer that cannot destroy data: Core's own sibling rules mean a live folder and a live file never
     /// share a path, so reaching this is a provider-side conflict a rescan has to reconcile.</para>
     ///
+    /// <para>Only an occupant carrying EXACTLY the destination name is ever cleared. Drive's by-name lookup
+    /// may match regardless of case, and a file called <c>Report.txt</c> is a different object in ps-ps' tree
+    /// from <c>report.txt</c> — one the caller never asked to replace — so such an occupant refuses the
+    /// transfer as a conflict. The object being moved (<paramref name="exceptFileId"/>) is skipped before
+    /// that check, so a case-only rename of a file is Drive's plain rename and deletes nothing. A copy has
+    /// no exception: its own source spelled differently only by case refuses the copy.</para>
+    ///
     /// <para>The whole listing is judged before the first delete goes out, so a refused destination costs no
     /// deletes at all — not even of the files beside the folder.</para></summary>
     private async Task ClearDestinationAsync(string parentId, string name, string? exceptFileId, string operation, CancellationToken ct)
@@ -616,6 +623,13 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
             if (occupant.Id is not { Length: > 0 } id || string.Equals(id, exceptFileId, StringComparison.Ordinal))
             {
                 continue;
+            }
+
+            if (!string.Equals(Nfc(occupant.Name ?? string.Empty), name, StringComparison.Ordinal))
+            {
+                throw new StorageConflictException(
+                    Provider,
+                    $"{operation} failed: the destination name differs from an existing object's only by case, and the provider treats the two as one name; nothing was replaced.");
             }
 
             if (string.Equals(occupant.MimeType, GoogleDriveLimits.FolderMime, StringComparison.Ordinal))
@@ -633,6 +647,21 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
         foreach (var id in clearable)
         {
             await DeleteAsync(GoogleDriveRefs.ToRef(id), ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>A provider-reported name in NFC, the form <see cref="ProviderPath"/> holds, so that two
+    /// spellings of one name are never mistaken for a case difference. A name that cannot be normalised (an
+    /// unpaired surrogate) is kept as the provider spelled it.</summary>
+    private static string Nfc(string name)
+    {
+        try
+        {
+            return name.IsNormalized(NormalizationForm.FormC) ? name : name.Normalize(NormalizationForm.FormC);
+        }
+        catch (ArgumentException)
+        {
+            return name;
         }
     }
 }

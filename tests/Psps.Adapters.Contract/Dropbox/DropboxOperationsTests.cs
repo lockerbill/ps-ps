@@ -741,6 +741,51 @@ public sealed class DropboxOperationsTests
         handler.RequestsMatching(DropboxTestClient.WasRpc("files/move_v2")).Should().ContainSingle();
     }
 
+    /// <summary>Dropbox resolves <c>report.txt</c> to a DIFFERENT live file called <c>Report.txt</c>. That is
+    /// not the name the caller asked to replace — ps-ps' own tree holds them as two objects — so the move is
+    /// refused as a conflict and nothing is deleted (FS §7, ADR-0021).</summary>
+    [Fact]
+    public async Task MoveAsync_refuses_an_occupant_differing_only_by_case_and_deletes_nothing()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(DropboxTestClient.IsRpc("files/move_v2"), _ => DropboxTestClient.Conflict("to/conflict/file"));
+        handler.Always(
+            DropboxTestClient.IsRpc("files/get_metadata", "path", "/ps-ps/x/report.txt"),
+            _ => Scripted.Json(DropboxTestClient.FileJson("id:SIBLING", "Report.txt", 9, "/ps-ps/x/Report.txt")));
+        handler.Always(DropboxTestClient.IsRpc("files/delete_v2"), _ => Scripted.Json(DropboxTestClient.Wrapped(DropboxTestClient.FileJson("id:SIBLING", "Report.txt", 9))));
+
+        await using var adapter = DropboxTestClient.Adapter(handler);
+
+        var act = async () => await adapter.MoveAsync(DropboxRefs.ToRef(FileId), ProviderPath.Parse("x/report.txt"), CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageConflictException>()).Which;
+        thrown.Message.Should().Contain("only by case");
+        thrown.Message.Should().NotContain("report.txt", "a refusal names the conflict, not the user's path");
+        handler.RequestsMatching(DropboxTestClient.WasRpc("files/delete_v2")).Should().BeEmpty();
+        handler.RequestsMatching(DropboxTestClient.WasRpc("files/move_v2")).Should().ContainSingle();
+    }
+
+    /// <summary>A case-only rename of the SAME file (<c>Report.txt</c> to <c>report.txt</c>) that Dropbox
+    /// answers with <c>to/conflict/file</c> finds the file itself at the destination, still spelled the old
+    /// way. That is not a move that already happened — the name the caller asked for is not there — and the
+    /// only object at the name is the caller's own: refused as a conflict, nothing deleted.</summary>
+    [Fact]
+    public async Task MoveAsync_a_refused_case_only_rename_of_the_same_file_is_a_conflict_and_deletes_nothing()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(DropboxTestClient.IsRpc("files/move_v2"), _ => DropboxTestClient.Conflict("to/conflict/file"));
+        handler.Always(
+            DropboxTestClient.IsRpc("files/get_metadata"),
+            _ => Scripted.Json(DropboxTestClient.FileJson(FileId, "Report.txt", 3, "/ps-ps/x/Report.txt")));
+
+        await using var adapter = DropboxTestClient.Adapter(handler);
+
+        var act = async () => await adapter.MoveAsync(DropboxRefs.ToRef(FileId), ProviderPath.Parse("x/report.txt"), CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageConflictException>();
+        handler.RequestsMatching(DropboxTestClient.WasRpc("files/delete_v2")).Should().BeEmpty();
+    }
+
     /// <summary>A conflict with a file ANCESTOR is not a name collision ADR-0021 authorises clearing.</summary>
     [Fact]
     public async Task MoveAsync_under_a_file_ancestor_is_refused_without_clearing()
@@ -811,6 +856,25 @@ public sealed class DropboxOperationsTests
 
         (await act.Should().ThrowAsync<StorageException>()).Which.Message.Should().Contain("folder");
         handler.RequestsMatching(DropboxTestClient.WasRpc("files/delete_v2")).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task CopyAsync_refuses_an_occupant_differing_only_by_case_and_deletes_nothing()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(DropboxTestClient.IsRpc("files/copy_v2"), _ => DropboxTestClient.Conflict("to/conflict/file"));
+        handler.Always(
+            DropboxTestClient.IsRpc("files/get_metadata", "path", "/ps-ps/x/report.txt"),
+            _ => Scripted.Json(DropboxTestClient.FileJson("id:SIBLING", "Report.txt", 9, "/ps-ps/x/Report.txt")));
+        handler.Always(DropboxTestClient.IsRpc("files/delete_v2"), _ => Scripted.Json(DropboxTestClient.Wrapped(DropboxTestClient.FileJson("id:SIBLING", "Report.txt", 9))));
+
+        await using var adapter = DropboxTestClient.Adapter(handler);
+
+        var act = async () => await adapter.CopyAsync(DropboxRefs.ToRef(FileId), ProviderPath.Parse("x/report.txt"), CancellationToken.None);
+
+        (await act.Should().ThrowAsync<StorageConflictException>()).Which.Message.Should().Contain("only by case");
+        handler.RequestsMatching(DropboxTestClient.WasRpc("files/delete_v2")).Should().BeEmpty();
+        handler.RequestsMatching(DropboxTestClient.WasRpc("files/copy_v2")).Should().ContainSingle();
     }
 
     /// <summary>Copying a file onto its own name finds ITSELF at the destination. Clearing it would delete

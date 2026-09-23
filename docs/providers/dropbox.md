@@ -203,9 +203,10 @@ Dropbox partition speaks — unlike OneDrive, where the hash kind varies by driv
   asked for.
 - **Move and copy clear the destination name first**, the same ADR-0021 rule Drive and OneDrive follow:
   Dropbox never overwrites on `move_v2`/`copy_v2` and answers `to/conflict/file` for an occupied destination,
-  so a FILE occupying the destination is deleted by id and the operation retried once, while a FOLDER occupant
-  refuses the move or copy outright and deletes nothing — a folder delete would take its whole subtree with
-  it, far beyond what a name collision authorises.
+  so a FILE carrying exactly the destination name is deleted by id and the operation retried once, while a
+  file whose name differs only by case (`Report.txt` found for `report.txt`) is refused as a conflict and a
+  FOLDER occupant refuses the move or copy outright — neither deletes anything; a folder delete would take its
+  whole subtree with it, far beyond what a name collision authorises.
 - **A move reports no new hash.** Moving preserves the object's identity, so the caller keeps whatever
   provider hash it already had; only a resumable or simple upload ever reports a fresh one (ADR-0016). A copy
   DOES report a fresh hash — it falls out of `copy_v2`'s own response, costs no extra request, and is the same
@@ -244,7 +245,10 @@ Beyond the shared adapter contract, the live run is what confirms:
 - a **320 MiB** resumable upload round-trips through several real `append_v2` calls (drop to a smaller total
   and note it if the live account cannot hold that much);
 - a **zero-byte** resumable upload completes with no append at all;
-- `users/get_space_usage` reports the account's quota.
+- `users/get_space_usage` reports the account's quota;
+- whether `move_v2` accepts a case-only rename of a file (`Report.txt` → `report.txt`) — if it answers
+  `to/conflict/file` instead, the adapter refuses the rename as a conflict and nothing is deleted, but the
+  rename does not happen.
 
 The case-insensitivity fact — writing `Report.txt` then `report.txt` answers `409` — runs separately, through
 the **Server harness** (`Psps.Server.Tests.Api.DropboxCaseGuardTests`): against a real Dropbox partition when

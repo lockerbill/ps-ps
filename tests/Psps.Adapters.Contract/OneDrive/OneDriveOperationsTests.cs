@@ -577,7 +577,9 @@ public sealed class OneDriveOperationsTests
         var body = OneDriveTestClient.Json(patch.Body);
         body.GetProperty("name").GetString().Should().Be("to.txt");
         body.GetProperty("parentReference").GetProperty("path").GetString().Should().Be("/drive/root:/ps-ps/dest");
-        body.GetProperty("@microsoft.graph.conflictBehavior").GetString().Should().Be("replace");
+        body.GetProperty("@microsoft.graph.conflictBehavior").GetString().Should().Be(
+            "fail",
+            "Graph matches names case-insensitively, so a server-side replace could overwrite a sibling differing only by case; every overwrite goes through the adapter's own clearing");
     }
 
     /// <summary>ADR-0021 authorises clearing the destination NAME. A file carrying it is what the caller
@@ -652,6 +654,138 @@ public sealed class OneDriveOperationsTests
         await act.Should().ThrowAsync<StorageConflictException>();
     }
 
+    /// <summary>Graph resolves <c>dest/report.txt</c> to a DIFFERENT live file called <c>Report.txt</c>. That
+    /// is not the name the caller asked to replace — ps-ps' own tree holds them as two objects — so the move
+    /// is refused as a conflict and nothing is deleted (FS §7, ADR-0021).</summary>
+    [Fact]
+    public async Task MoveAsync_refuses_an_occupant_differing_only_by_case_and_deletes_nothing()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Patch, $"/items/{ItemId}"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Conflict, "nameAlreadyExists"));
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/report.txt"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson("sibling", "Report.txt", size: 3)));
+        handler.Always(OneDriveTestClient.IsGraph(HttpMethod.Delete, "/items/sibling"), _ => Scripted.Empty(HttpStatusCode.NoContent));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.MoveAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/report.txt"), CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageConflictException>()).Which;
+        thrown.Message.Should().Contain("only by case");
+        thrown.Message.Should().NotContain("report.txt", "a refusal names the conflict, not the user's path");
+        handler.RequestsMatching(request => request.Method == HttpMethod.Delete).Should().BeEmpty();
+        handler.RequestsMatching(OneDriveTestClient.WasGraph(HttpMethod.Patch, $"/items/{ItemId}")).Should()
+            .ContainSingle("the second PATCH is never attempted");
+    }
+
+    /// <summary>The retry trap: a PATCH whose success was lost in transit is retried, and the retry may find
+    /// the name held by the very item that was just moved there. That occupant is the caller's own file; the
+    /// move already happened and is reported as done.</summary>
+    [Fact]
+    public async Task MoveAsync_that_finds_the_moved_item_itself_at_the_destination_is_done_and_deletes_nothing()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Patch, $"/items/{ItemId}"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Conflict, "nameAlreadyExists"));
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/to.txt"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, "to.txt", size: 7)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var result = await adapter.MoveAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/to.txt"), CancellationToken.None);
+
+        result.Ref.Should().Be(OneDriveRefs.ToRef(ItemId));
+        handler.RequestsMatching(request => request.Method == HttpMethod.Delete).Should().BeEmpty("the occupant IS the moved item");
+        handler.RequestsMatching(OneDriveTestClient.WasGraph(HttpMethod.Patch, $"/items/{ItemId}")).Should().ContainSingle();
+    }
+
+    /// <summary>The same trap on the SECOND attempt: the occupant is cleared, the retried PATCH lands but its
+    /// answer is lost, and the next conflict finds the moved item itself at the name. That is success, and
+    /// the name is cleared only once.</summary>
+    [Fact]
+    public async Task MoveAsync_whose_retry_after_clearing_meets_the_moved_item_is_still_a_success()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Patch, $"/items/{ItemId}"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Conflict, "nameAlreadyExists"));
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/to.txt"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson("occupant", "to.txt", size: 3)));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Delete, "/items/occupant"), _ => Scripted.Empty(HttpStatusCode.NoContent));
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Patch, $"/items/{ItemId}"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Conflict, "nameAlreadyExists"));
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/to.txt"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, "to.txt", size: 7)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var result = await adapter.MoveAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/to.txt"), CancellationToken.None);
+
+        result.Ref.Should().Be(OneDriveRefs.ToRef(ItemId));
+        handler.RequestsMatching(request => request.Method == HttpMethod.Delete).Should().ContainSingle("the name is cleared at most once");
+    }
+
+    /// <summary>A second conflict after clearing, with somebody ELSE's file now at the name, surfaces: there
+    /// is never a second clearing.</summary>
+    [Fact]
+    public async Task MoveAsync_never_clears_the_destination_twice()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Patch, $"/items/{ItemId}"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Conflict, "nameAlreadyExists"));
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/to.txt"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson("occupant", "to.txt", size: 3)));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Delete, "/items/occupant"), _ => Scripted.Empty(HttpStatusCode.NoContent));
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Patch, $"/items/{ItemId}"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Conflict, "nameAlreadyExists"));
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/to.txt"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson("someone-else", "to.txt", size: 1)));
+        handler.Always(OneDriveTestClient.IsGraph(HttpMethod.Delete, "/items/someone-else"), _ => Scripted.Empty(HttpStatusCode.NoContent));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.MoveAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/to.txt"), CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageConflictException>();
+        handler.RequestsMatching(request => request.Method == HttpMethod.Delete).Should().ContainSingle()
+            .Which.Path.Should().EndWith("/items/occupant");
+    }
+
+    /// <summary>A case-only rename of an item (<c>Report.txt</c> to <c>report.txt</c>) that Graph answers
+    /// with <c>nameAlreadyExists</c> finds the item ITSELF at the destination, still spelled the old way. The
+    /// rename did not happen, and the only object at the name is the caller's own: it is refused as a
+    /// conflict, and nothing is deleted.</summary>
+    [Fact]
+    public async Task MoveAsync_a_refused_case_only_rename_of_the_same_item_is_a_conflict_and_deletes_nothing()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Patch, $"/items/{ItemId}"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Conflict, "nameAlreadyExists"));
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/report.txt"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson(ItemId, "Report.txt", size: 7)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.MoveAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/report.txt"), CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageConflictException>();
+        handler.RequestsMatching(request => request.Method == HttpMethod.Delete).Should().BeEmpty();
+    }
+
     // ---- CopyAsync ----------------------------------------------------------
 
     /// <summary>Graph's copy is asynchronous: <c>202</c> and a monitor URL, polled until it says
@@ -680,6 +814,9 @@ public sealed class OneDriveOperationsTests
         var body = OneDriveTestClient.Json(post.Body);
         body.GetProperty("name").GetString().Should().Be("copy.txt");
         body.GetProperty("parentReference").GetProperty("path").GetString().Should().Be("/drive/root:/ps-ps/dest");
+        body.GetProperty("@microsoft.graph.conflictBehavior").GetString().Should().Be(
+            "fail",
+            "an occupied destination is the adapter's own clearing to judge, never a server-side overwrite");
 
         var polls = handler.RequestsMatching(r => r.Uri.ToString() == Monitor);
         polls.Should().HaveCount(2);
@@ -764,6 +901,26 @@ public sealed class OneDriveOperationsTests
         handler.RequestsMatching(request => request.Method == HttpMethod.Delete).Should().BeEmpty();
         handler.GraphRequests().Where(request => request.Method == HttpMethod.Post).Should()
             .BeEmpty("nothing is copied onto a folder");
+    }
+
+    /// <summary>The copy half of the case rule: a different live file whose name differs only by case is
+    /// not the name the caller asked to replace, so the copy is refused and nothing is deleted.</summary>
+    [Fact]
+    public async Task CopyAsync_refuses_an_occupant_differing_only_by_case_and_deletes_nothing()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/report.txt"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson("sibling", "Report.txt", size: 3)));
+        handler.Always(OneDriveTestClient.IsGraph(HttpMethod.Delete, "/items/sibling"), _ => Scripted.Empty(HttpStatusCode.NoContent));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.CopyAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/report.txt"), CancellationToken.None);
+
+        (await act.Should().ThrowAsync<StorageConflictException>()).Which.Message.Should().Contain("only by case");
+        handler.RequestsMatching(request => request.Method == HttpMethod.Delete).Should().BeEmpty();
+        handler.GraphRequests().Where(request => request.Method == HttpMethod.Post).Should().BeEmpty("nothing is copied");
     }
 
     // ---- DeleteAsync --------------------------------------------------------
