@@ -7,6 +7,9 @@ API and an S3-compatible API.
 
 ## Documentation
 
+- [`docs/providers/README.md`](docs/providers/README.md) — the provider matrix (capabilities, hash kind,
+  upload limits, quota source) and setup docs for each of Google Drive, OneDrive, Dropbox, S3-compatible
+  buckets and a local disk.
 - [`docs/s3-api.md`](docs/s3-api.md) — using ps-ps as an S3 endpoint: pointing rclone, the AWS CLI and
   Cyberduck at it, credentials, addressing, what is supported and what is not.
 - [`docs/FUNCTIONAL_SPEC.md`](docs/FUNCTIONAL_SPEC.md) — what the system does.

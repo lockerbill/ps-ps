@@ -360,13 +360,13 @@ Capabilities: `ServerSideMove | ServerSideCopy | ReportsQuota | RangeRead | Prov
 
 | Criterion (IP M10) | Evidence |
 |---|---|
-| OneDrive live contract suite green on one account | |
-| Dropbox live contract suite green on one account | |
-| Mixed deployment passes FS §20 scenarios 1–3 and 7, with throughput numbers in `docs/providers/README.md` | |
-| OAuth flows, `partition add onedrive\|dropbox`, `reauth` | |
-| Provider docs (`onedrive.md`, `dropbox.md`, `README.md`) | |
-| M9 carry-ins closed | |
-| Gate | |
+| OneDrive live contract suite green on one account | **Gap.** `tests/Psps.Adapters.Live/OneDrive/OneDriveLiveContractTests.cs` is written and skips cleanly on `PSPS_LIVE_ONEDRIVE_CONFIG`; no OneDrive account exists in this environment, so it has not been run. Command and JSON shape: `docs/providers/onedrive.md` ("Live verification"). |
+| Dropbox live contract suite green on one account | **Gap.** `tests/Psps.Adapters.Live/Dropbox/DropboxLiveContractTests.cs` (plus the live half of `DropboxCaseGuardTests`) is written and skips cleanly on `PSPS_LIVE_DROPBOX_CONFIG`; no Dropbox account exists in this environment, so it has not been run. Command and JSON shape: `docs/providers/dropbox.md` ("Live verification"). |
+| Mixed deployment passes FS §20 scenarios 1–3 and 7, with throughput numbers in `docs/providers/README.md` | **Partial.** The CI-runnable half is green: `tests/Psps.Server.Tests/Acceptance/MixedDeploymentTests.cs` (5 facts, five partitions of four kinds — LocalFs ×2 plus `gdrive`/`onedrive`/`dropbox` fakes via `AdapterFactoryOverrides`) proves scenario 1's free-space-descending placement (plus the `X-Psps-Partition` override), scenario 2's shape (a rule's sole target, `507` once full, and the same fallback shape for an unknown-size upload skipping `onedrive-fake`'s `RequiresUploadLength`), and scenario 7 (drain across provider kinds with paths and a pre-existing share unchanged). **Gap:** the live half — real Drive/R2/OneDrive/Dropbox accounts, scenario 3 (rclone) and the throughput table — is not run; no live accounts exist in this environment. The exact procedure and an empty throughput table are in `docs/providers/README.md` ("Manual runbook"). |
+| OAuth flows, `partition add onedrive\|dropbox`, `reauth` | **Done**, in CI. `psps partition add onedrive` (`OneDriveOAuthFlow`, ADR-0022, `--tenant`) and `psps partition add dropbox` (`DropboxOAuthFlow`, PKCE, `token_access_type=offline`) both drive the loopback-listener flow against the server's `oauth/start`/`POST /v1/partitions`; `reauth`/`reauth/complete` are covered for both providers (`tests/Psps.Server.Tests/Cli/PartitionAddOnedriveTests.cs`, `PartitionAddDropboxTests.cs`, `PartitionReauthTests.cs`). Only the redirect URI's exact match against a real Entra/Dropbox registration is unverified (see the "not yet run against a real tenant/app" notes in both provider docs). |
+| Provider docs (`onedrive.md`, `dropbox.md`, `README.md`) | **Done.** `docs/providers/onedrive.md` and `docs/providers/dropbox.md` were written in Tasks 6 and 9; `docs/providers/README.md` (this task) adds the cross-provider matrix and the manual runbook and links all four provider docs plus `localfs.md`/`s3.md`. |
+| M9 carry-ins closed | **Done.** All four items Task 1 was dispatched against are implemented and reviewed clean (commit range `bb2c162..9ddd922`, review clean): the presigned `X-Amz-Signature` no longer reaches the access log, `/s/{token}` answers a uniform `404 share not found` on every dead end, the whole M9 whole-branch-review carry list (`ShareRepository.UpdateAsync`, the cursor split, the lockout sweep, etc.), and `CapturingLogSink.Shared`'s cross-class line loss. See `docs/IMPLEMENTATION_PLAN.md` M10's evidence paragraph for the full list. |
+| Gate | **Green.** `dotnet build -warnaserror` clean; `dotnet test -- --filter-not-trait Category=Conformance --filter-not-trait Category=Perf` green (see `task-10-report.md` for the exact count run at this task's commit). |
 
 ## Rulings made while writing this plan (the executor's ledger records execution rulings)
 

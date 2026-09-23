@@ -227,19 +227,85 @@ Steps: implement DS §7.4 and §7.5 including OAuth flows, upload sessions with 
 
 Acceptance: live contract suite green on one account each; a mixed deployment (Drive + R2 + OneDrive + Dropbox + LocalFs) passes a manual run of FS §20 scenarios 1–3, 7 documented in `docs/providers/README.md` with the observed throughput numbers.
 
-**Progress.** The OneDrive adapter is complete: config/client/errors/pipeline/operations, the 320 KiB
-resumable session (`OneDriveUploadSession`), the PKCE OAuth flow (`OneDriveOAuthFlow`, ADR-0022),
-`psps partition add onedrive`, and `docs/providers/onedrive.md`. Its live contract suite
-(`tests/Psps.Adapters.Live/OneDrive/OneDriveLiveContractTests.cs`) is env-gated on
-`PSPS_LIVE_ONEDRIVE_CONFIG` and skips cleanly without it — no live OneDrive account is available yet, so it
-has not been run against a real drive. The Dropbox adapter has not been started.
+**Done.** Both adapters are complete: OneDrive (config/client/errors/pipeline/operations, the 320 KiB
+resumable session `OneDriveUploadSession`, `psps partition add onedrive`, `--tenant`, `docs/providers/onedrive.md`)
+and Dropbox (config/client/errors/pipeline/operations, the 150 MiB sequential `DropboxUploadSession`,
+`psps partition add dropbox --app-key/--app-secret`, `docs/providers/dropbox.md`), both authorising with PKCE
+for a public OAuth client (`OAuthStart.FlowState`, ADR-0022) through the same server-side flow Drive uses
+(ADR-0020). Evidence, criterion by criterion, is the Acceptance table in
+`docs/superpowers/plans/2026-09-21-m10-onedrive-dropbox.md`. The scripted-HTTP contract suites are green in CI
+(`tests/Psps.Adapters.Contract/{OneDrive,Dropbox}`: 401 replay, `Retry-After`, resumable fragments/sessions,
+session-expiry → `UploadExpired`, the adopted-completion and `correct_offset` rewind paths). `AdapterCapabilities.RequiresUploadLength`
+(ADR-0023) and the case-insensitive sibling guard (DS §7.5, applied in `UploadPreparer.PrepareOneAsync`) are
+Core-level additions both adapters exercise for real: OneDrive declares the former (Graph's fragment protocol
+needs the whole size up front) and neither adapter declares `CaseSensitive`. `docs/providers/README.md` (new
+in this task) is the cross-provider matrix — capabilities, provider hash kind, upload cut-off/chunking, quota
+source, case sensitivity, declared-size requirement, provider-delete behaviour and the live-test variable, for
+all five adapters — plus the manual FS §20 runbook.
 
-**Carried in from M9** (each reviewed on its own, not folded into another change):
+`tests/Psps.Server.Tests/Acceptance/MixedDeploymentTests.cs` is the CI-runnable half of the mixed-deployment
+acceptance criterion: five partitions of four KINDS (two LocalFs, plus `gdrive`/`onedrive`/`dropbox` fakes
+registered through `AdapterFactoryOverrides`, one declaring `RequiresUploadLength` and one with
+`CaseSensitive` suppressed) prove FS §20 scenario 1's shape (free-space-descending placement, no partition
+ever exceeds capacity, `GET /v1/status` sums correctly, and the `X-Psps-Partition` override), scenario 2's
+shape (a rule's sole target, `507 InsufficientStorage` once it is full, and the same fallback shape for a
+declared-size filter — an unknown-size upload skips the partition that requires one and lands on another
+rather than failing), and scenario 7 (draining one partition migrates every blob onto a DIFFERENT provider
+kind, with paths unchanged and a share created before the drain still serving the same bytes at the same URL
+after it).
+
+DS §7.6 already recorded the widened OneDrive hash-kind rule (business/documentLibrary → `quickxor`, personal
+→ `sha256`, decided by the one-time drive probe in `CreateAsync`) from Task 4's own pass over that section —
+re-checked in this task and needs no further change.
+
+**Carried in from M9, closed by Task 1** (commit range `bb2c162..9ddd922`, task review clean — each item
+reviewed on its own, not folded into another change):
 
 1. **The S3 presigned `X-Amz-Signature` reaches the access log.** A presigned S3 URL carries a live credential in its query string, and `RequestPathRedactionEnricher` redacts by value only under `/s/`, so a presigned request writes its signature into a file on disk. This is the same class of leak M9 closed for share tokens — the difference is only which surface it is on — and it is the one remaining place a live credential is written to the log.
 2. **A uniform error surface on `/s/{token}`.** FS §10 says every dead end on the public route is an identical `404 share not found`, but `DownloadService.ResolveContentAsync` can still reach an anonymous caller with `BlobNotFoundException("Blob 'bl_…' not found.")` (code `BlobNotFound`, not `NotFound`) or `NotFoundException("Partition 'pt_…' not found.")`, and an adapter `StorageException` answers `502` carrying `details.provider`. All three need an FK-violating index state, so none is urgent; one defensive `catch (PspsException) when (…) → NotFoundException(GoneMessage)` in `SharePublicEndpoints.ServeAsync`, carefully written so the deliberate `503` still gets through, would close the class.
 3. Everything the M9 whole-branch review ruled "carry": the whole-row `ShareRepository.UpdateAsync`, the `ShareToken`/`ApiKeyFormat` mirroring, the `InMemoryIndex` cursor split, the `ShareLockout` sweep threshold and its `Count` cost, the `ShareService.ListAsync` N+1, the missing log-readback test, the `/s/a/b` enricher over-redaction, the `Math.Max(1, …)` floor in the limiter, the duplicated 304/416 blocks, `Task.Delay(50)` in the revoke test, and `POST /v1/partitions` answering `201`. The intermittent `JobsApiTests.An_enqueued_job_appears_in_the_list_with_its_params_and_progress` (an M8 progress race) is carried with them.
 4. **`CapturingLogSink.Shared` loses a host's own log lines under full-suite parallelism.** The sink is process-wide and `UseSerilog` reassigns the global `Log.Logger` on every host build (`PspsServer.cs:110`), so a test can capture other classes' lines and miss its own — observed once as a spurious failure of `SharePublicEndpointTests.The_access_log_records_neither_the_token_nor_the_password`, which passes in isolation and on re-run. Whoever fixes the sink must also re-check `tests/Psps.Server.Tests/Hosting/TrustedProxyWarningTests.cs`: its positive case reads back through `TextSince` the same way and is exposed to the same line loss. Giving each case a unique `publicUrl` cures misattribution, not loss. Its negative case fails safe (a lost line reads as "not warned", which is what it asserts).
+
+**Gap.** No live account exists in the environment M10 was built in for any of Drive, OneDrive, Dropbox or an
+S3-compatible bucket (R2), so three things remain unrun and are recorded rather than faked: the OneDrive live
+contract suite (`PSPS_LIVE_ONEDRIVE_CONFIG`), the Dropbox live contract suite (`PSPS_LIVE_DROPBOX_CONFIG`),
+and the manual mixed-deployment runbook (FS §20 scenario 3's rclone pass and the throughput table) in
+`docs/providers/README.md`. Each provider doc's "Live verification" table and `docs/providers/README.md`'s
+runbook give the exact commands. Both provider docs also flag the one thing that genuinely needs a real
+tenant/app to confirm: whether the registered loopback redirect URI (`http://127.0.0.1/callback/`, no port)
+matches what Entra ID and Dropbox actually redirect to.
+
+**Left open at this task's close, pending the M10 whole-branch final review** (which may close some of
+these; none blocks the milestone's own acceptance criteria):
+
+- *Carried forward from earlier M10 tasks, not yet acted on:* `GoogleDriveUploadSession.cs`'s session URI is
+  missing the same absolute-HTTPS check OneDrive's session got; the ancestor-directory list-then-delete race
+  in `DeleteFolderIfEmptyAsync` is identical on Drive and OneDrive and wants a shared fix (a `LeasedAdapter`
+  ancestor lease, with an ADR) rather than a per-adapter patch; an upload's "response after the body is fully
+  sent" timer and bounding an error-body read after headers are still open follow-ups on both new pipelines;
+  and the intermittent hang seen once in `Psps.Index.Tests` under a full concurrent `dotnet test` run (passes
+  alone in seconds) has not recurred since but has not been root-caused either.
+- *Minor, deferred throughout M10* (cosmetic or narrow enough that fixing them cost more than leaving a note):
+  a stale "Drive chunk" wording in `ChunkAligner`'s error messages; `BuildAddDropbox` is a third near-verbatim
+  copy of the CLI's `BuildAdd*` OAuth action body; `OAuthClientFields` keeps Dropbox's `appKey`/`appSecret`
+  field names in Core, hand-mirrored in the test-only `FakeOAuthAdapterFactory.BuildSchema`; the Dropbox
+  no-client-id error hints at the wrong field name (`appKey` in the message, `clientId` on the wire);
+  `GoogleDriveOAuthFlow`'s account-email lookup still lets an `HttpClient` timeout escape its catch, the same
+  gap Task 6 left open for OneDrive's own flow; a few narrow test-quality notes (an untested `StartFlowOrDiscard`
+  branch, a live cleanup that can mask its own failure, a case guard whose reach is leaf-only rather than
+  whole-path). None of these change behaviour a caller can observe under the documented contract.
+- *Open questions only a live run can answer*, already recorded as such in `docs/providers/onedrive.md` and
+  `docs/providers/dropbox.md`: whether Graph honours `conflictBehavior:replace` on a move and a copy, whether
+  a `503` always carries `Retry-After`, the `parentReference` shape on an explicit SharePoint `driveId`,
+  whether a `fileSystemInfo.lastModifiedDateTime` PATCH sticks on SharePoint, zero-byte OneDrive session
+  completion, the OneDrive `202` `nextExpectedRanges` start check, and the Dropbox 320 MiB resumable
+  round-trip.
+
+**Carries into M11:** `deploy/docker-compose.yml` and `deploy/Caddyfile` do not exist yet (M11 step 1) — this
+task's runbook therefore documents adding OneDrive/Dropbox partitions by hand against the dev Compose profile
+as a note for whoever writes that file, rather than editing a file that is not there yet. The `LeasedAdapter`
+ancestor-lease fix above, if it lands, is naturally an M11-or-later change since it touches Drive and OneDrive
+both. Box (DS §7.7) remains explicitly deferred to M11 per the design spec.
 
 ## M11 — Deployment, hardening, release
 
