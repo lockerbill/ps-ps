@@ -93,12 +93,14 @@ internal sealed partial class OneDriveUploadSession
                     // Under the longer completion bound: Graph assembles the object before it answers.
                     using var request = new HttpRequestMessage(HttpMethod.Put, _url) { Content = FinalContent() };
                     using var message = await _client
-                        .SendRawCompletionAsync(request, HttpCompletionOption.ResponseContentRead, token)
+                        .SendRawCompletionAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
                         .ConfigureAwait(false);
 
+                    using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+
                     return message.IsSuccessStatusCode
-                        ? await message.Content.ReadAsStringAsync(token).ConfigureAwait(false)
-                        : throw await OneDriveErrors.FromSessionResponseAsync(message, CompleteOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
+                        ? await message.Content.ReadAsStringAsync(read.Token).ConfigureAwait(false)
+                        : throw await OneDriveErrors.FromSessionResponseAsync(message, CompleteOperation, _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false);
                 },
                 retry: false,
                 CompleteOperation,
@@ -155,9 +157,13 @@ internal sealed partial class OneDriveUploadSession
                         using var request = new HttpRequestMessage(HttpMethod.Delete, _url);
                         using var message = await Send(request, token).ConfigureAwait(false);
 
-                        return message.IsSuccessStatusCode
-                            ? true
-                            : throw await OneDriveErrors.FromSessionResponseAsync(message, AbortOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
+                        if (message.IsSuccessStatusCode)
+                        {
+                            return true;
+                        }
+
+                        using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+                        throw await OneDriveErrors.FromSessionResponseAsync(message, AbortOperation, _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false);
                     },
                     retry: true,
                     AbortOperation,
@@ -181,12 +187,14 @@ internal sealed partial class OneDriveUploadSession
                 using var request = new HttpRequestMessage(HttpMethod.Get, _url);
                 using var message = await Send(request, token).ConfigureAwait(false);
 
+                using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+
                 if (!message.IsSuccessStatusCode)
                 {
-                    throw await OneDriveErrors.FromSessionResponseAsync(message, ProbeOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
+                    throw await OneDriveErrors.FromSessionResponseAsync(message, ProbeOperation, _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false);
                 }
 
-                var body = await message.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+                var body = await message.Content.ReadAsStringAsync(read.Token).ConfigureAwait(false);
 
                 return GraphJson.ReadNextExpectedStart(body, ProbeOperation)
                     ?? throw new StorageException(Provider, $"{ProbeOperation} failed: the provider's expected range could not be read.");

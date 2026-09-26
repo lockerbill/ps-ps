@@ -167,6 +167,13 @@ internal static class OneDriveErrors
             Scrub(message));
     }
 
+    /// <summary>Turns a failed raw response into the adapter's exception. The wall clock and the default
+    /// error-body cap — good enough for a test that maps a response by hand, never for a live call, which
+    /// goes through the <see cref="TimeProvider"/>/cap overload below with the owning
+    /// <see cref="OneDriveClient"/>'s own values.</summary>
+    public static Task<StorageException> FromResponseAsync(HttpResponseMessage response, string operation, CancellationToken ct) =>
+        FromResponseAsync(response, operation, TimeProvider.System, OneDriveResilienceOptions.DefaultMaxErrorBodyBytes, ct);
+
     /// <summary>Turns a failed raw response into the adapter's exception, reading the provider's message and
     /// its <c>Retry-After</c> out of it first. Does NOT dispose the response — the caller owns it.
     ///
@@ -174,25 +181,39 @@ internal static class OneDriveErrors
     /// pass the same clock the owning <see cref="OneDriveClient"/> uses, or a fake clock in a test would move
     /// only part of the call. <paramref name="maxErrorBodyBytes"/> caps how much of the body is read: an
     /// error body is never the caller's own content, but a misbehaving proxy or gateway can still answer with
-    /// megabytes of HTML, and mapping a failure must not buffer all of it (DS §7.4).</para></summary>
+    /// megabytes of HTML, and mapping a failure must not buffer all of it (DS §7.4). Both are required and
+    /// come before <paramref name="ct"/>, which stays last (DS conventions) — an overload, not a trailing
+    /// default, is what lets a caller that only has a response and an operation name skip them.</para></summary>
     public static Task<StorageException> FromResponseAsync(
         HttpResponseMessage response,
         string operation,
-        CancellationToken ct,
-        TimeProvider? timeProvider = null,
-        int maxErrorBodyBytes = OneDriveResilienceOptions.DefaultMaxErrorBodyBytes) =>
-        ReadAndMapAsync(response, operation, MapResponse, timeProvider ?? TimeProvider.System, maxErrorBodyBytes, ct);
+        TimeProvider timeProvider,
+        int maxErrorBodyBytes,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        return ReadAndMapAsync(response, operation, MapResponse, timeProvider, maxErrorBodyBytes, ct);
+    }
 
-    /// <inheritdoc cref="FromResponseAsync"/>
+    /// <inheritdoc cref="FromResponseAsync(HttpResponseMessage, string, CancellationToken)"/>
+    /// <summary>The same, for a request against an upload session URL (see
+    /// <see cref="MapSessionResponse"/>).</summary>
+    public static Task<StorageException> FromSessionResponseAsync(HttpResponseMessage response, string operation, CancellationToken ct) =>
+        FromSessionResponseAsync(response, operation, TimeProvider.System, OneDriveResilienceOptions.DefaultMaxErrorBodyBytes, ct);
+
+    /// <inheritdoc cref="FromResponseAsync(HttpResponseMessage, string, TimeProvider, int, CancellationToken)"/>
     /// <summary>The same, for a request against an upload session URL (see
     /// <see cref="MapSessionResponse"/>).</summary>
     public static Task<StorageException> FromSessionResponseAsync(
         HttpResponseMessage response,
         string operation,
-        CancellationToken ct,
-        TimeProvider? timeProvider = null,
-        int maxErrorBodyBytes = OneDriveResilienceOptions.DefaultMaxErrorBodyBytes) =>
-        ReadAndMapAsync(response, operation, MapSessionResponse, timeProvider ?? TimeProvider.System, maxErrorBodyBytes, ct);
+        TimeProvider timeProvider,
+        int maxErrorBodyBytes,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        return ReadAndMapAsync(response, operation, MapSessionResponse, timeProvider, maxErrorBodyBytes, ct);
+    }
 
     /// <summary>Whether the pipeline may retry a failure. Only ever applied to requests without a body: the
     /// caller's content stream is forward-only, so a simple put or an upload fragment can never be replayed

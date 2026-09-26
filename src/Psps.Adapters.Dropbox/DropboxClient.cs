@@ -99,6 +99,12 @@ internal sealed class DropboxClient : IDisposable
     /// handed so a fake clock in a test moves the whole call, not just the send.</summary>
     internal TimeProvider Time => _time;
 
+    /// <summary>What bounds one attempt, exposed so a caller that fetched a response under
+    /// <see cref="HttpCompletionOption.ResponseHeadersRead"/> can open its OWN gate, on this same clock and
+    /// timeout, to bound reading the body — the send's own gate is already gone by the time the caller sees
+    /// the response.</summary>
+    internal TimeSpan AttemptTimeout => _attemptTimeout;
+
     public static Uri Rpc(string endpoint)
     {
         ArgumentException.ThrowIfNullOrEmpty(endpoint);
@@ -283,10 +289,5 @@ internal sealed class DropboxClient : IDisposable
         return await _http.SendAsync(request, completion, gate.Token).ConfigureAwait(false);
     }
 
-    private TimedGate Attempt(CancellationToken ct, TimeSpan timeout)
-    {
-        var gate = new TimedGate(ct, _time, timeout);
-        gate.Arm();
-        return gate;
-    }
+    private TimedGate Attempt(CancellationToken ct, TimeSpan timeout) => TimedGate.Armed(ct, _time, timeout);
 }

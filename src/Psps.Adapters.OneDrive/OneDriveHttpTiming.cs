@@ -49,6 +49,17 @@ internal sealed class TimedGate : IDisposable
         _timer = _time.CreateTimer(static state => ((CancellationTokenSource)state!).Cancel(), _source, _timeout, Timeout.InfiniteTimeSpan);
     }
 
+    /// <summary>A gate already armed — the ordinary shape for bounding a READ that follows a send whose own
+    /// gate is already gone (a response fetched under <see cref="HttpCompletionOption.ResponseHeadersRead"/>
+    /// must not then be read under nothing but the caller's bare token, or a huge or slow-trickling body
+    /// would defeat the point of not having buffered it up front).</summary>
+    public static TimedGate Armed(CancellationToken ct, TimeProvider time, TimeSpan timeout)
+    {
+        var gate = new TimedGate(ct, time, timeout);
+        gate.Arm();
+        return gate;
+    }
+
     public void Dispose()
     {
         _timer?.Dispose();

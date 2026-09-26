@@ -161,6 +161,13 @@ internal static partial class DropboxErrors
         return mapped;
     }
 
+    /// <summary>Turns a failed raw response into the adapter's exception. The wall clock and the default
+    /// error-body cap — good enough for a test that maps a response by hand, never for a live call, which
+    /// goes through the <see cref="TimeProvider"/>/cap overload below with the owning
+    /// <see cref="DropboxClient"/>'s own values.</summary>
+    public static Task<StorageException> FromResponseAsync(HttpResponseMessage response, string operation, CancellationToken ct) =>
+        FromResponseAsync(response, operation, TimeProvider.System, DropboxResilienceOptions.DefaultMaxErrorBodyBytes, ct);
+
     /// <summary>Turns a failed raw response into the adapter's exception, reading the body and the
     /// <c>Retry-After</c> header first. Does NOT dispose the response — the caller owns it.
     ///
@@ -168,15 +175,18 @@ internal static partial class DropboxErrors
     /// pass the same clock the owning <see cref="DropboxClient"/> uses, or a fake clock in a test would move
     /// only part of the call. <paramref name="maxErrorBodyBytes"/> caps how much of the body is read: an
     /// error body is never the caller's own content, but a misbehaving proxy or gateway can still answer with
-    /// megabytes of HTML, and mapping a failure must not buffer all of it (DS §7.5).</para></summary>
+    /// megabytes of HTML, and mapping a failure must not buffer all of it (DS §7.5). Both are required and
+    /// come before <paramref name="ct"/>, which stays last (DS conventions) — an overload, not a trailing
+    /// default, is what lets a caller that only has a response and an operation name skip them.</para></summary>
     public static async Task<StorageException> FromResponseAsync(
         HttpResponseMessage response,
         string operation,
-        CancellationToken ct,
-        TimeProvider? timeProvider = null,
-        int maxErrorBodyBytes = DropboxResilienceOptions.DefaultMaxErrorBodyBytes)
+        TimeProvider timeProvider,
+        int maxErrorBodyBytes,
+        CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(response);
+        ArgumentNullException.ThrowIfNull(timeProvider);
 
         string? body = null;
         try
@@ -188,7 +198,7 @@ internal static partial class DropboxErrors
             // A body we cannot read tells us nothing; the status still does.
         }
 
-        return MapResponse(response.StatusCode, body, operation, RetryAfterOf(response, timeProvider ?? TimeProvider.System));
+        return MapResponse(response.StatusCode, body, operation, RetryAfterOf(response, timeProvider));
     }
 
     /// <summary>Reads at most <paramref name="maxBytes"/> of a response's content as UTF-8 text (DS §7.5) —

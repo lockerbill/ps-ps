@@ -885,12 +885,44 @@ public sealed class OneDriveOperationsTests
             _ => OneDriveTestClient.GraphError(HttpStatusCode.TooManyRequests, "activityLimitReached", retryAfterSeconds: 7));
         handler.On(request => request.RequestUri?.ToString() == Monitor, _ => Scripted.Json("{\"status\":\"completed\",\"resourceId\":\"new-id\"}"));
 
-        await using var adapter = OneDriveTestClient.Adapter(handler, timeProvider: time);
+        // MaxDelay well above the 7 s Retry-After: this fact is about preferring the monitor's own number
+        // over CopyPollInterval, not about the ceiling — that is the next fact below.
+        var resilience = OneDriveTestClient.NoResilience with { MaxDelay = TimeSpan.FromSeconds(60) };
+        await using var adapter = OneDriveTestClient.Adapter(handler, resilience: resilience, timeProvider: time);
 
         var result = await adapter.CopyAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/copy.txt"), CancellationToken.None);
 
         result.Ref.Should().Be(OneDriveRefs.ToRef("new-id"));
         time.Delays.Should().ContainSingle().Which.Should().Be(TimeSpan.FromSeconds(7), "the monitor's own Retry-After, not CopyPollInterval");
+    }
+
+    /// <summary>The monitor's own <c>Retry-After</c> beats a guess, but a provider — or a proxy in front of
+    /// one — asking for an hour must not hold this poll loop for an hour: clamped at the SAME
+    /// <c>MaxDelay</c> ceiling the retry ladder's own delay generator already uses (DS §7.4). Fake time, so
+    /// the fact does not itself wait out whatever it asserts was clamped away.</summary>
+    [Fact]
+    public async Task CopyAsync_clamps_the_monitors_retry_after_to_MaxDelay()
+    {
+        const string Monitor = "https://monitor.example/copy/6";
+        var time = new RecordingTimeProvider();
+        var resilience = OneDriveTestClient.NoResilience with { MaxDelay = TimeSpan.FromSeconds(60) };
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/copy.txt"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.NotFound, "itemNotFound"));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Post, $"/items/{ItemId}/copy"), _ => OneDriveTestClient.CopyAccepted(Monitor));
+        handler.On(
+            request => request.RequestUri?.ToString() == Monitor,
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.TooManyRequests, "activityLimitReached", retryAfterSeconds: 3600));
+        handler.On(request => request.RequestUri?.ToString() == Monitor, _ => Scripted.Json("{\"status\":\"completed\",\"resourceId\":\"new-id\"}"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler, resilience: resilience, timeProvider: time);
+
+        var result = await adapter.CopyAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/copy.txt"), CancellationToken.None);
+
+        result.Ref.Should().Be(OneDriveRefs.ToRef("new-id"));
+        time.Delays.Should().ContainSingle().Which.Should().Be(resilience.MaxDelay, "an hour is clamped to the ladder's own ceiling");
     }
 
     [Fact]

@@ -110,8 +110,8 @@ internal sealed partial class DropboxUploadSession : IUploadSession
         long? totalLength,
         PutOptions options,
         DropboxContentHash? hasher,
-        CancellationToken ct,
-        int maxErrorBodyBytes = DropboxResilienceOptions.DefaultMaxErrorBodyBytes)
+        int maxErrorBodyBytes,
+        CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(pipeline);
@@ -128,15 +128,17 @@ internal sealed partial class DropboxUploadSession : IUploadSession
                 using var response = await client.SendAsync(
                     () => DropboxClient.UploadRequest("files/upload_session/start", argument, new MemoryStream([]), 0),
                     replayable: true,
-                    HttpCompletionOption.ResponseContentRead,
+                    HttpCompletionOption.ResponseHeadersRead,
                     token).ConfigureAwait(false);
+
+                using var read = TimedGate.Armed(token, client.Time, client.AttemptTimeout);
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    throw await DropboxErrors.FromResponseAsync(response, BeginOperation, token, client.Time, maxErrorBodyBytes).ConfigureAwait(false);
+                    throw await DropboxErrors.FromResponseAsync(response, BeginOperation, client.Time, maxErrorBodyBytes, read.Token).ConfigureAwait(false);
                 }
 
-                return ReadSessionId(await response.Content.ReadAsStringAsync(token).ConfigureAwait(false));
+                return ReadSessionId(await response.Content.ReadAsStringAsync(read.Token).ConfigureAwait(false));
             },
             retry: true,
             BeginOperation,
@@ -349,13 +351,14 @@ internal sealed partial class DropboxUploadSession : IUploadSession
                 using var response = await _client.SendAsync(
                     () => DropboxClient.UploadRequest("files/upload_session/append_v2", argument, chunk, length),
                     replayable: false,
-                    HttpCompletionOption.ResponseContentRead,
+                    HttpCompletionOption.ResponseHeadersRead,
                     token).ConfigureAwait(false);
 
                 if (!response.IsSuccessStatusCode)
                 {
+                    using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
                     throw DropboxErrors.ForSession(
-                        await DropboxErrors.FromResponseAsync(response, WriteOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false),
+                        await DropboxErrors.FromResponseAsync(response, WriteOperation, _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false),
                         WriteOperation);
                 }
 

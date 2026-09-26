@@ -97,17 +97,19 @@ internal sealed partial class DropboxUploadSession
                     // and a finish cut off at the ordinary 100 s is retried into a session already closed.
                     using var response = await _client.SendCompletionAsync(
                         () => DropboxClient.UploadRequest("files/upload_session/finish", argument, new MemoryStream([]), 0),
-                        HttpCompletionOption.ResponseContentRead,
+                        HttpCompletionOption.ResponseHeadersRead,
                         token).ConfigureAwait(false);
+
+                    using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
 
                     if (!response.IsSuccessStatusCode)
                     {
                         throw DropboxErrors.ForSession(
-                            await DropboxErrors.FromResponseAsync(response, CompleteOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false),
+                            await DropboxErrors.FromResponseAsync(response, CompleteOperation, _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false),
                             CompleteOperation);
                     }
 
-                    return DropboxJson.ReadMetadata(await response.Content.ReadAsStringAsync(token).ConfigureAwait(false), CompleteOperation);
+                    return DropboxJson.ReadMetadata(await response.Content.ReadAsStringAsync(read.Token).ConfigureAwait(false), CompleteOperation);
                 },
                 retry: true,
                 CompleteOperation,
@@ -148,7 +150,7 @@ internal sealed partial class DropboxUploadSession
                 using var response = await _client.SendAsync(
                     () => DropboxClient.UploadRequest("files/upload_session/append_v2", argument, new MemoryStream([]), 0),
                     replayable: true,
-                    HttpCompletionOption.ResponseContentRead,
+                    HttpCompletionOption.ResponseHeadersRead,
                     token).ConfigureAwait(false);
 
                 if (response.IsSuccessStatusCode)
@@ -156,8 +158,9 @@ internal sealed partial class DropboxUploadSession
                     return _offset;
                 }
 
+                using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
                 var mapped = DropboxErrors.ForSession(
-                    await DropboxErrors.FromResponseAsync(response, ProbeOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false),
+                    await DropboxErrors.FromResponseAsync(response, ProbeOperation, _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false),
                     ProbeOperation);
 
                 if (DropboxErrors.HasSummary(mapped, "incorrect_offset") && DropboxErrors.CorrectOffsetOf(mapped) is { } correct)
@@ -206,15 +209,17 @@ internal sealed partial class DropboxUploadSession
                     using var response = await _client.SendAsync(
                         () => DropboxClient.RpcRequest("files/get_metadata", new JsonObject { ["path"] = _path }),
                         replayable: true,
-                        HttpCompletionOption.ResponseContentRead,
+                        HttpCompletionOption.ResponseHeadersRead,
                         token).ConfigureAwait(false);
+
+                    using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
 
                     if (!response.IsSuccessStatusCode)
                     {
-                        throw await DropboxErrors.FromResponseAsync(response, CompleteOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
+                        throw await DropboxErrors.FromResponseAsync(response, CompleteOperation, _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false);
                     }
 
-                    return DropboxJson.ReadMetadata(await response.Content.ReadAsStringAsync(token).ConfigureAwait(false), CompleteOperation);
+                    return DropboxJson.ReadMetadata(await response.Content.ReadAsStringAsync(read.Token).ConfigureAwait(false), CompleteOperation);
                 },
                 retry: true,
                 CompleteOperation,

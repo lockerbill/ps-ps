@@ -8,6 +8,7 @@ using Psps.Adapters.Contract.Http;
 using Psps.Adapters.Dropbox;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Auth;
+using Psps.Core.Paths;
 
 namespace Psps.Adapters.Contract.Dropbox;
 
@@ -283,7 +284,7 @@ public sealed class DropboxErrorMappingTests
         var counting = new CountingStream(new MemoryStream(Encoding.UTF8.GetBytes(padded)));
         using var response = new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StreamContent(counting) };
 
-        var mapped = await DropboxErrors.FromResponseAsync(response, "list objects", CancellationToken.None, maxErrorBodyBytes: Cap);
+        var mapped = await DropboxErrors.FromResponseAsync(response, "list objects", TimeProvider.System, Cap, CancellationToken.None);
 
         mapped.Should().BeOfType<StorageRateLimitedException>("the tag, not just the 409 status, decided this");
         counting.BytesRead.Should().BeLessThanOrEqualTo(Cap, "the reader must never drain the whole 10 MiB body");
@@ -301,7 +302,7 @@ public sealed class DropboxErrorMappingTests
         var counting = new CountingStream(new MemoryStream(Encoding.UTF8.GetBytes(json)));
         using var response = new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StreamContent(counting) };
 
-        var mapped = await DropboxErrors.FromResponseAsync(response, "list objects", CancellationToken.None, maxErrorBodyBytes: Cap);
+        var mapped = await DropboxErrors.FromResponseAsync(response, "list objects", TimeProvider.System, Cap, CancellationToken.None);
 
         mapped.GetType().Should().Be(typeof(StorageException), "the tag never came through; only the 409 status did");
         counting.BytesRead.Should().Be(Cap);
@@ -317,8 +318,62 @@ public sealed class DropboxErrorMappingTests
         using var response = DropboxTestClient.DropboxError(HttpStatusCode.TooManyRequests, "too_many_requests");
         response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(fakeNow.AddSeconds(30));
 
-        var mapped = await DropboxErrors.FromResponseAsync(response, "list objects", CancellationToken.None, new FixedTimeProvider(fakeNow));
+        var mapped = await DropboxErrors.FromResponseAsync(
+            response, "list objects", new FixedTimeProvider(fakeNow), DropboxResilienceOptions.DefaultMaxErrorBodyBytes, CancellationToken.None);
 
         mapped.Data[DropboxErrors.RetryAfterKey].Should().Be(TimeSpan.FromSeconds(30));
+    }
+
+    /// <summary>End-to-end, through the REAL <see cref="HttpClient"/> over the scripted handler — not a
+    /// hand-built <see cref="HttpResponseMessage"/>. This is the fact the unit-level ones above cannot stand
+    /// in for: <see cref="HttpCompletionOption.ResponseContentRead"/> has <c>HttpClient</c> itself call
+    /// <c>LoadIntoBufferAsync</c> on EVERY response before any of our own code ever sees it, which would
+    /// silently defeat <see cref="DropboxResilienceOptions.MaxErrorBodyBytes"/>-style bounding regardless of
+    /// how carefully <c>FromResponseAsync</c> reads afterwards. Failing here means the adapter is still
+    /// asking for <c>ResponseContentRead</c> somewhere on this call's path.</summary>
+    [Fact]
+    public async Task An_ordinary_RPC_call_reads_a_huge_error_body_only_up_to_the_cap()
+    {
+        var json = "{\"error_summary\":\"path/too_many_write_operations/..\",\"error\":{}}";
+        var padded = json + new string(' ', (10 * 1024 * 1024) - json.Length);
+        var counting = new CountingStream(new MemoryStream(Encoding.UTF8.GetBytes(padded)));
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            DropboxTestClient.IsRpc("files/get_metadata"),
+            _ => new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StreamContent(counting) });
+
+        await using var adapter = DropboxTestClient.Adapter(handler);
+
+        var act = async () => await adapter.StatAsync(ProviderPath.Parse("probe.bin"), CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageRateLimitedException>();
+        counting.BytesRead.Should().BeLessThanOrEqualTo(
+            Cap + 128 * 1024,
+            "at most the cap, plus at most one read-buffer's worth the reader had already asked for");
+    }
+
+    /// <inheritdoc cref="An_ordinary_RPC_call_reads_a_huge_error_body_only_up_to_the_cap"/>
+    /// <summary>The same, for the <c>files/upload</c> path — a different caller of the same fixed
+    /// helper.</summary>
+    [Fact]
+    public async Task An_upload_reads_a_huge_error_body_only_up_to_the_cap()
+    {
+        var json = "{\"error_summary\":\"path/too_many_write_operations/..\",\"error\":{}}";
+        var padded = json + new string(' ', (10 * 1024 * 1024) - json.Length);
+        var counting = new CountingStream(new MemoryStream(Encoding.UTF8.GetBytes(padded)));
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            DropboxTestClient.IsContent("files/upload"),
+            _ => new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StreamContent(counting) });
+
+        await using var adapter = DropboxTestClient.Adapter(handler);
+
+        var act = async () => await adapter.PutAsync(
+            ProviderPath.Parse("x"), new MemoryStream([1, 2, 3]), 3, new PutOptions(), CancellationToken.None);
+
+        await act.Should().ThrowAsync<StorageRateLimitedException>();
+        counting.BytesRead.Should().BeLessThanOrEqualTo(Cap + 128 * 1024);
     }
 }

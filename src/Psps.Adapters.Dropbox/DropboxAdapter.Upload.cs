@@ -27,7 +27,7 @@ internal sealed partial class DropboxAdapter
         }
 
         return await DropboxUploadSession
-            .BeginAsync(_client, _pipeline, _limits, _time, Api(path), totalLength, options, hasher: null, ct, _maxErrorBodyBytes)
+            .BeginAsync(_client, _pipeline, _limits, _time, Api(path), totalLength, options, hasher: null, _maxErrorBodyBytes, ct)
             .ConfigureAwait(false);
     }
 
@@ -53,7 +53,7 @@ internal sealed partial class DropboxAdapter
         var hasher = new DropboxContentHash();
 
         var session = await DropboxUploadSession
-            .BeginAsync(_client, _pipeline, _limits, _time, Api(path), length, options, hasher, ct, _maxErrorBodyBytes)
+            .BeginAsync(_client, _pipeline, _limits, _time, Api(path), length, options, hasher, _maxErrorBodyBytes, ct)
             .ConfigureAwait(false);
 
         await using (session.ConfigureAwait(false))

@@ -28,7 +28,7 @@ internal sealed partial class OneDriveAdapter
         }
 
         return await OneDriveUploadSession
-            .BeginAsync(_client, _pipeline, _limits, _hashKind, path, Full(path), totalLength, options, hasher: null, ct, _maxErrorBodyBytes)
+            .BeginAsync(_client, _pipeline, _limits, _hashKind, path, Full(path), totalLength, options, hasher: null, _maxErrorBodyBytes, ct)
             .ConfigureAwait(false);
     }
 
@@ -54,7 +54,7 @@ internal sealed partial class OneDriveAdapter
         var hasher = OneDriveHasher.For(_hashKind);
 
         var session = await OneDriveUploadSession
-            .BeginAsync(_client, _pipeline, _limits, _hashKind, path, Full(path), length, options, hasher, ct, _maxErrorBodyBytes)
+            .BeginAsync(_client, _pipeline, _limits, _hashKind, path, Full(path), length, options, hasher, _maxErrorBodyBytes, ct)
             .ConfigureAwait(false);
 
         PutResult result;

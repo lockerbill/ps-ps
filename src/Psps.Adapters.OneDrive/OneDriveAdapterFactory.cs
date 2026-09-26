@@ -139,7 +139,7 @@ public sealed partial class OneDriveAdapterFactory(IPspsSettings settings, ILogg
     {
         using var pipeline = new OneDrivePipeline(OneDriveResilienceOptions.Default);
         var drive = await OneDriveAdapter
-            .ReadDriveAsync(client, pipeline, "resolve the drive", retry: true, ct)
+            .ReadDriveAsync(client, pipeline, "resolve the drive", retry: true, OneDriveResilienceOptions.DefaultMaxErrorBodyBytes, ct)
             .ConfigureAwait(false);
 
         return drive.DriveType;

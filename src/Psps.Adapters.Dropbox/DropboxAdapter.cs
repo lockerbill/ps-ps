@@ -148,7 +148,8 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
                 {
                     if (!sent.IsSuccessStatusCode)
                     {
-                        throw await DropboxErrors.FromResponseAsync(sent, "open object", token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
+                        using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+                        throw await DropboxErrors.FromResponseAsync(sent, "open object", _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false);
                     }
 
                     // A server may ignore Range and answer 200 with the whole object; handing that to a caller
@@ -233,16 +234,18 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
                     using var response = await _client.SendAsync(
                         () => DropboxClient.UploadRequest("files/upload", argument, body, length),
                         replayable: false,
-                        HttpCompletionOption.ResponseContentRead,
+                        HttpCompletionOption.ResponseHeadersRead,
                         token).ConfigureAwait(false);
+
+                    using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
 
                     if (!response.IsSuccessStatusCode)
                     {
-                        throw await DropboxErrors.FromResponseAsync(response, "put object", token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
+                        throw await DropboxErrors.FromResponseAsync(response, "put object", _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false);
                     }
 
                     return DropboxJson.ReadMetadata(
-                        await response.Content.ReadAsStringAsync(token).ConfigureAwait(false),
+                        await response.Content.ReadAsStringAsync(read.Token).ConfigureAwait(false),
                         "put object");
                 },
                 retry: false,
@@ -413,15 +416,17 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
                 using var response = await _client.SendAsync(
                     () => DropboxClient.RpcRequest(endpoint, argument),
                     replayable: true,
-                    HttpCompletionOption.ResponseContentRead,
+                    HttpCompletionOption.ResponseHeadersRead,
                     token).ConfigureAwait(false);
+
+                using var readGate = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    throw await DropboxErrors.FromResponseAsync(response, operation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
+                    throw await DropboxErrors.FromResponseAsync(response, operation, _client.Time, _maxErrorBodyBytes, readGate.Token).ConfigureAwait(false);
                 }
 
-                return read(await response.Content.ReadAsStringAsync(token).ConfigureAwait(false), operation);
+                return read(await response.Content.ReadAsStringAsync(readGate.Token).ConfigureAwait(false), operation);
             },
             retry,
             operation,

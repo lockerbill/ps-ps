@@ -142,8 +142,8 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
         long? totalLength,
         PutOptions options,
         OneDriveHasher? hasher,
-        CancellationToken ct,
-        int maxErrorBodyBytes = OneDriveResilienceOptions.DefaultMaxErrorBodyBytes)
+        int maxErrorBodyBytes,
+        CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(pipeline);
@@ -166,12 +166,14 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
                 // A factory, not a message: the initiate's body is a small JSON document that can be rebuilt,
                 // so this is one of the few upload calls the pipeline may retry at all (DS §5.3).
                 using var response = await client
-                    .SendAsync(() => GraphRequests.Json(HttpMethod.Post, endpoint, payload), replayable: true, HttpCompletionOption.ResponseContentRead, token)
+                    .SendAsync(() => GraphRequests.Json(HttpMethod.Post, endpoint, payload), replayable: true, HttpCompletionOption.ResponseHeadersRead, token)
                     .ConfigureAwait(false);
 
+                using var read = TimedGate.Armed(token, client.Time, client.AttemptTimeout);
+
                 return response.IsSuccessStatusCode
-                    ? await response.Content.ReadAsStringAsync(token).ConfigureAwait(false)
-                    : throw await OneDriveErrors.FromResponseAsync(response, BeginOperation, token, client.Time, maxErrorBodyBytes).ConfigureAwait(false);
+                    ? await response.Content.ReadAsStringAsync(read.Token).ConfigureAwait(false)
+                    : throw await OneDriveErrors.FromResponseAsync(response, BeginOperation, client.Time, maxErrorBodyBytes, read.Token).ConfigureAwait(false);
             },
             retry: true,
             BeginOperation,
@@ -430,9 +432,13 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
             {
                 using var message = await Send(request, token, carriesCallerBody: true).ConfigureAwait(false);
 
+                // The send's own gate (attempt-bound, or response-wait-bound for this body-carrying PUT) is
+                // gone the moment headers arrive; the read that follows opens a fresh one on the same clock.
+                using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+
                 if (message.StatusCode == HttpStatusCode.Accepted)
                 {
-                    var body = await message.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+                    var body = await message.Content.ReadAsStringAsync(read.Token).ConfigureAwait(false);
                     return new Fragment(Expect(body, end + 1), null);
                 }
 
@@ -440,7 +446,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
                 // it here. The item is adopted — the upload URL is spent from now on.
                 if (message.IsSuccessStatusCode)
                 {
-                    var answer = await message.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+                    var answer = await message.Content.ReadAsStringAsync(read.Token).ConfigureAwait(false);
                     return new Fragment(end + 1, Adopted(answer, WriteOperation));
                 }
 
@@ -449,7 +455,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
                 // on the next resume reconciles the boundary.
                 throw message.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable
                     ? new StorageException(Provider, $"{WriteOperation} failed: the provider already holds these bytes.")
-                    : await OneDriveErrors.FromSessionResponseAsync(message, WriteOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
+                    : await OneDriveErrors.FromSessionResponseAsync(message, WriteOperation, _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false);
             },
             retry: false,
             WriteOperation,
@@ -461,9 +467,13 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
     ///
     /// <para>Under the attempt timeout unless <paramref name="carriesCallerBody"/>: a fragment's body is the
     /// caller's stream and may take as long as the line needs, while the probe, the completing PUT (a tail
-    /// under 320 KiB, already in memory) and the abort are bounded like any other bodiless call.</para></summary>
+    /// under 320 KiB, already in memory) and the abort are bounded like any other bodiless call. Fetched
+    /// under <see cref="HttpCompletionOption.ResponseHeadersRead"/> in every case — never
+    /// <c>ResponseContentRead</c>, which would buffer a failure body in full before anything here ever reads
+    /// it (up to <c>MaxResponseContentBufferSize</c>, 2 GiB by default), defeating
+    /// <see cref="OneDriveErrors.ReadBoundedStringAsync"/>'s cap entirely.</para></summary>
     private Task<HttpResponseMessage> Send(HttpRequestMessage request, CancellationToken ct, bool carriesCallerBody = false) =>
-        _client.SendRawAsync(request, HttpCompletionOption.ResponseContentRead, bounded: !carriesCallerBody, ct);
+        _client.SendRawAsync(request, HttpCompletionOption.ResponseHeadersRead, bounded: !carriesCallerBody, ct);
 
     /// <summary>The byte Graph says it wants next, checked against the one this fragment just filled. A
     /// different answer means the session and the provider disagree about where the object ends, which is
