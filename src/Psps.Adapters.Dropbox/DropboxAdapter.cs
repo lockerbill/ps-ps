@@ -122,7 +122,7 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
             return null;
         }
 
-        return ToObjectInfo(path.IsRoot ? ProviderPath.Root : path.Parent.Combine(DropboxPaths.Nfc(entry.Name)), entry);
+        return ToObjectInfo(path.IsRoot ? ProviderPath.Root : path.Parent.Combine(Nfc.Of(entry.Name)), entry);
     }
 
     /// <summary><c>files/download</c> on the content host, the id in <c>Dropbox-API-Arg</c> and the caller's
@@ -285,11 +285,23 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
 
     /// <summary><c>mkdir -p</c>: <c>files/create_folder_v2</c> per level from the partition root down, and a
     /// <c>path/conflict/folder</c> is SUCCESS — somebody got there first. A <c>path/conflict/file</c> is
-    /// not: a file sits where the folder must go, and that surfaces.</summary>
+    /// not: a file sits where the folder must go, and that surfaces.
+    ///
+    /// <para>A <c>path/conflict/folder</c> is success only when the existing folder is spelled EXACTLY as asked
+    /// (ADR-0025). Dropbox matches names case-insensitively, so the conflict for <c>Docs</c> may mean a folder
+    /// called <c>docs</c>, a different folder in ps-ps' tree; accepting it would silently merge the two. For a
+    /// level below the partition root the existing folder is therefore statted and its own name compared with
+    /// the requested segment ordinally (both NFC): a case-only match is a
+    /// <see cref="StorageConflictException"/>, and nothing below it is created. The partition root's own
+    /// segments are the operator's configuration, not a ps-ps name, and are not judged.</para></summary>
     public async Task EnsureFolderAsync(ProviderPath folder, CancellationToken ct)
     {
-        foreach (var level in Levels(folder))
+        var levels = Levels(folder).ToList();
+        var firstFolderLevel = levels.Count - folder.Segments.Length;
+
+        for (var index = 0; index < levels.Count; index++)
         {
+            var level = levels[index];
             if (_knownFolders.ContainsKey(level))
             {
                 continue;
@@ -299,10 +311,30 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
             {
                 if (!_knownFolders.ContainsKey(level))
                 {
-                    await CreateFolderAsync(level, ct).ConfigureAwait(false);
+                    var created = await CreateFolderAsync(level, ct).ConfigureAwait(false);
+                    if (!created && index >= firstFolderLevel)
+                    {
+                        await EnsureExactSpellingAsync(
+                            ProviderPath.Parse(string.Join('/', folder.Segments.Take(index - firstFolderLevel + 1))), ct).ConfigureAwait(false);
+                    }
+
                     _knownFolders[level] = true;
                 }
             }
+        }
+    }
+
+    /// <summary>ADR-0025: the folder Dropbox says already holds <paramref name="folder"/>'s name must carry
+    /// exactly that name. A refusal names neither the path nor a token: it travels out to the API
+    /// surface.</summary>
+    private async Task EnsureExactSpellingAsync(ProviderPath folder, CancellationToken ct)
+    {
+        var existing = await StatEntryAsync(folder, "create folder", ct).ConfigureAwait(false);
+        if (existing is not null && !string.Equals(Nfc.Of(existing.Name), folder.Name, StringComparison.Ordinal))
+        {
+            throw new StorageConflictException(
+                Provider,
+                "create folder failed: the folder name differs from an existing object's only by case, and the provider treats the two as one name.");
         }
     }
 
@@ -530,7 +562,7 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
         // Dropbox resolved the path case-insensitively. An occupant spelled differently is a DIFFERENT name
         // in ps-ps' tree, which the caller never asked to replace — refused, nothing deleted. That holds when
         // the occupant is the source itself as well: a case-only rename Dropbox refused has not happened.
-        if (!string.Equals(DropboxPaths.Nfc(occupant.Name), to.Name, StringComparison.Ordinal))
+        if (!string.Equals(Nfc.Of(occupant.Name), to.Name, StringComparison.Ordinal))
         {
             throw new StorageConflictException(
                 Provider,
@@ -553,7 +585,10 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
         return null;
     }
 
-    private async Task CreateFolderAsync(string apiPath, CancellationToken ct)
+    /// <summary>Creates one folder level; true when it was created, false when Dropbox answered
+    /// <c>path/conflict/folder</c> (a folder already holds the name — see <see cref="EnsureFolderAsync"/> for
+    /// what is then checked).</summary>
+    private async Task<bool> CreateFolderAsync(string apiPath, CancellationToken ct)
     {
         try
         {
@@ -566,11 +601,13 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
                 "create folder",
                 static (_, _) => true,
                 ct).ConfigureAwait(false);
+            return true;
         }
         catch (StorageConflictException ex) when (DropboxErrors.HasSummary(ex, "path/conflict/folder"))
         {
             // Somebody created it first, which is exactly what mkdir -p wants. Narrowed to THIS summary: a
             // path/conflict/file means a file is in the way, and that is not a folder being there.
+            return false;
         }
     }
 

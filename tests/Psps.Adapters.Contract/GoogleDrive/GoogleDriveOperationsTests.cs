@@ -570,6 +570,33 @@ public sealed class GoogleDriveOperationsTests
         handler.RequestsMatching(r => r.Path.EndsWith("/copy", StringComparison.Ordinal)).Should().BeEmpty();
     }
 
+    /// <summary>A copy aimed at its own source's exact name in the same folder finds the source itself as the
+    /// destination's occupant. Clearing it would delete the very file being copied (a delete FS §7 never
+    /// authorised), so the copy is refused with a <see cref="StorageConflictException"/> — the way OneDrive
+    /// and Dropbox refuse it — and no <c>files.delete</c> and no <c>files.copy</c> goes out.</summary>
+    [Fact]
+    public async Task CopyAsync_onto_its_own_exact_name_in_the_same_parent_is_refused_and_deletes_nothing()
+    {
+        var handler = new ScriptedHandler().WithToken().WithRoot();
+        handler.On(GoogleDriveTestClient.IsGet, _ => Scripted.Json(
+            GoogleDriveTestClient.FileJson("id-src", "report.txt", modified: Modified)));
+        handler.On(
+            GoogleDriveTestClient.ListNamedIn(RootId, "report.txt"),
+            _ => Scripted.Json(GoogleDriveTestClient.FileListJson([GoogleDriveTestClient.FileJson("id-src", "report.txt", size: 1)])));
+        handler.Always(GoogleDriveTestClient.IsDelete, _ => Scripted.Empty(HttpStatusCode.NoContent));
+        handler.On(GoogleDriveTestClient.IsCopy, _ => Scripted.Json(GoogleDriveTestClient.FileJson("id-copy", "report.txt")));
+
+        await using var adapter = GoogleDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.CopyAsync(
+            GoogleDriveRefs.ToRef("id-src"), ProviderPath.Parse("report.txt"), CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageConflictException>()).Which;
+        thrown.Message.Should().NotContain("report.txt", "a refusal names the conflict, not the user's path");
+        handler.RequestsMatching(GoogleDriveTestClient.WasDelete).Should().BeEmpty("the source is never cleared");
+        handler.RequestsMatching(r => r.Path.EndsWith("/copy", StringComparison.Ordinal)).Should().BeEmpty();
+    }
+
     [Fact]
     public async Task CopyAsync_uses_files_copy_and_carries_the_source_mtime_over()
     {
@@ -649,6 +676,65 @@ public sealed class GoogleDriveOperationsTests
         creates.Select(c => JsonDocument.Parse(c.DecodedBody).RootElement.GetProperty("name").GetString()).Should().Equal("a", "b");
         creates.Select(c => JsonDocument.Parse(c.DecodedBody).RootElement.GetProperty("mimeType").GetString())
             .Should().AllBe(GoogleDriveLimits.FolderMime);
+    }
+
+    /// <summary>ADR-0025: Drive's by-name folder lookup may match regardless of case, so asking for
+    /// <c>Docs</c> can find a folder called <c>docs</c> — a DIFFERENT folder in ps-ps' tree. Resolving to it
+    /// would silently merge the two, so a case-only match is a <see cref="StorageConflictException"/> and no
+    /// folder is created, at that level or below.</summary>
+    [Fact]
+    public async Task EnsureFolderAsync_refuses_a_folder_that_exists_only_under_a_case_variant_and_creates_nothing()
+    {
+        var handler = new ScriptedHandler().WithToken().WithRoot();
+        handler.On(
+            GoogleDriveTestClient.ListNamedIn(RootId, "Docs"),
+            _ => Scripted.Json(GoogleDriveTestClient.FileListJson([GoogleDriveTestClient.FileJson("fldr-docs", "docs", GoogleDriveLimits.FolderMime)])));
+        handler.Always(GoogleDriveTestClient.IsCreate, _ => Scripted.Json(GoogleDriveTestClient.FileJson("fldr-new", "x", GoogleDriveLimits.FolderMime)));
+
+        await using var adapter = GoogleDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.EnsureFolderAsync(ProviderPath.Parse("Docs/sub"), CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageConflictException>()).Which;
+        thrown.Message.Should().Contain("only by case");
+        thrown.Message.Should().NotContain("Docs", "a refusal names the conflict, not the user's path");
+        handler.RequestsMatching(GoogleDriveTestClient.WasCreate).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task EnsureFolderAsync_accepts_a_folder_that_exists_under_exactly_the_requested_spelling()
+    {
+        var handler = new ScriptedHandler().WithToken().WithRoot();
+        handler.WithFolder(RootId, "Docs", "fldr-docs");
+
+        await using var adapter = GoogleDriveTestClient.Adapter(handler);
+
+        await adapter.EnsureFolderAsync(ProviderPath.Parse("Docs"), CancellationToken.None);
+
+        handler.RequestsMatching(GoogleDriveTestClient.WasCreate).Should().BeEmpty();
+    }
+
+    /// <summary>Drive allows duplicate names, so a case variant and the exact spelling can both exist; the
+    /// exact one is the folder asked for, whichever is older.</summary>
+    [Fact]
+    public async Task EnsureFolderAsync_prefers_the_exact_spelling_over_an_older_case_variant()
+    {
+        var handler = new ScriptedHandler().WithToken().WithRoot();
+        handler.On(
+            GoogleDriveTestClient.ListNamedIn(RootId, "Docs"),
+            _ => Scripted.Json(GoogleDriveTestClient.FileListJson(
+            [
+                GoogleDriveTestClient.FileJson("fldr-lower", "docs", GoogleDriveLimits.FolderMime, created: Modified),
+                GoogleDriveTestClient.FileJson("fldr-exact", "Docs", GoogleDriveLimits.FolderMime, created: Modified.AddDays(1)),
+            ])));
+        handler.On(GoogleDriveTestClient.ListNamedIn("fldr-exact", "a.txt"), _ => Scripted.Json(GoogleDriveTestClient.FileListJson([])));
+
+        await using var adapter = GoogleDriveTestClient.Adapter(handler);
+
+        await adapter.EnsureFolderAsync(ProviderPath.Parse("Docs"), CancellationToken.None);
+        (await adapter.StatAsync(ProviderPath.Parse("Docs/a.txt"), CancellationToken.None)).Should().BeNull("the lookup ran in the exact folder");
+
+        handler.RequestsMatching(GoogleDriveTestClient.WasCreate).Should().BeEmpty();
     }
 
     [Fact]

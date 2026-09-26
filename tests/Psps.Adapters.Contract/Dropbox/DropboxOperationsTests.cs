@@ -947,12 +947,54 @@ public sealed class DropboxOperationsTests
     {
         var handler = new ScriptedHandler().WithToken();
         handler.Always(DropboxTestClient.IsRpc("files/create_folder_v2"), _ => DropboxTestClient.Conflict("path/conflict/folder"));
+        handler.On(
+            DropboxTestClient.IsRpc("files/get_metadata", "path", "/ps-ps/a"),
+            _ => Scripted.Json(DropboxTestClient.FolderJson("id:A", "a", "/ps-ps/a")));
 
         await using var adapter = DropboxTestClient.Adapter(handler);
 
         var act = async () => await adapter.EnsureFolderAsync(ProviderPath.Parse("a"), CancellationToken.None);
 
         await act.Should().NotThrowAsync();
+    }
+
+    /// <summary>ADR-0025: Dropbox matches names case-insensitively, so <c>path/conflict/folder</c> for
+    /// <c>Docs</c> may mean a folder called <c>docs</c> — a DIFFERENT folder in ps-ps' tree. The existing
+    /// folder's own spelling is read back and compared ordinally (NFC): a case-only match is a
+    /// <see cref="StorageConflictException"/>, and nothing below it is created.</summary>
+    [Fact]
+    public async Task EnsureFolderAsync_refuses_a_folder_that_exists_only_under_a_case_variant_and_creates_nothing_below_it()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(DropboxTestClient.IsRpc("files/create_folder_v2"), _ => DropboxTestClient.Conflict("path/conflict/folder"));
+        handler.On(
+            DropboxTestClient.IsRpc("files/get_metadata", "path", "/ps-ps/Docs"),
+            _ => Scripted.Json(DropboxTestClient.FolderJson("id:D", "docs", "/ps-ps/docs")));
+
+        await using var adapter = DropboxTestClient.Adapter(handler);
+
+        var act = async () => await adapter.EnsureFolderAsync(ProviderPath.Parse("Docs/sub"), CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageConflictException>()).Which;
+        thrown.Message.Should().Contain("only by case");
+        thrown.Message.Should().NotContain("Docs");
+        handler.RequestsMatching(DropboxTestClient.WasRpc("files/create_folder_v2"))
+            .Select(r => r.Body().GetProperty("path").GetString())
+            .Should().NotContain("/ps-ps/Docs/sub", "nothing is created under the refused level");
+    }
+
+    [Fact]
+    public async Task EnsureFolderAsync_accepts_a_folder_that_exists_under_exactly_the_requested_spelling()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(DropboxTestClient.IsRpc("files/create_folder_v2"), _ => DropboxTestClient.Conflict("path/conflict/folder"));
+        handler.On(
+            DropboxTestClient.IsRpc("files/get_metadata", "path", "/ps-ps/Docs"),
+            _ => Scripted.Json(DropboxTestClient.FolderJson("id:D", "Docs", "/ps-ps/Docs")));
+
+        await using var adapter = DropboxTestClient.Adapter(handler);
+
+        await adapter.EnsureFolderAsync(ProviderPath.Parse("Docs"), CancellationToken.None);
     }
 
     /// <summary>A FILE sitting where a folder must go is not "somebody got there first".</summary>

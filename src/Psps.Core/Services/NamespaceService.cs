@@ -188,6 +188,10 @@ public sealed partial class NamespaceService(
             }
         }
 
+        // ADR-0025: before anything is created, trashed or asked of a provider. The node being moved is
+        // excluded, so a case-only rename of the node itself (/x/a.txt -> /x/A.txt) is still a rename.
+        await EnsureNoCaseSiblingOnPartitionsOfAsync(source, from, to, excludingNodeId: source.Id, ct).ConfigureAwait(false);
+
         if (!to.Parent.IsRoot)
         {
             await EnsureFolderAsync(to.Parent, ct).ConfigureAwait(false);
@@ -221,7 +225,7 @@ public sealed partial class NamespaceService(
 
         if (source.Kind == NodeKind.Folder)
         {
-            return await CopyFolderRequestAsync(from, to, overwrite, ct).ConfigureAwait(false);
+            return await CopyFolderRequestAsync(source, from, to, overwrite, ct).ConfigureAwait(false);
         }
 
         if (to.IsRoot || to.IsVolume)
@@ -274,6 +278,10 @@ public sealed partial class NamespaceService(
         {
             throw new PartitionUnavailableException(sourcePartition.Name, $"Partition '{sourcePartition.Name}' is {sourcePartition.State}.");
         }
+
+        // ADR-0025. Nothing is excluded: a copy keeps its source, so even the source itself spelled
+        // differently only by case would have to share one provider name with the copy.
+        await EnsureNoCaseSiblingAsync(sourcePartition, to, excludingNodeId: null, ct).ConfigureAwait(false);
 
         if (!to.Parent.IsRoot)
         {
@@ -432,7 +440,7 @@ public sealed partial class NamespaceService(
     /// <summary>The folder half of <see cref="CopyAsync"/>: the path rules a folder destination has (which are
     /// not a file's — a folder may be copied to a whole new volume), then the enqueue decision in
     /// <c>NamespaceService.Folders.cs</c>.</summary>
-    private async Task<MoveOutcome> CopyFolderRequestAsync(VirtualPath from, VirtualPath to, bool overwrite, CancellationToken ct)
+    private async Task<MoveOutcome> CopyFolderRequestAsync(Node source, VirtualPath from, VirtualPath to, bool overwrite, CancellationToken ct)
     {
         if (to.IsRoot)
         {
@@ -463,7 +471,14 @@ public sealed partial class NamespaceService(
             {
                 throw new AlreadyExistsException($"'{to}' already exists.");
             }
+        }
 
+        // ADR-0025, before the overwrite below trashes anything: every partition the copied files live on
+        // (each file is copied on its own partition) must be free of a case-only sibling at the target.
+        await EnsureNoCaseSiblingOnPartitionsOfAsync(source, from, to, excludingNodeId: null, ct).ConfigureAwait(false);
+
+        if (destination is not null)
+        {
             // FS §7: the file standing where the folder is about to be goes to the trash first.
             await trash.TrashFileAsync(destination, TrashReasons.Overwrite, ct).ConfigureAwait(false);
         }
@@ -620,6 +635,140 @@ public sealed partial class NamespaceService(
         }
 
         return partition;
+    }
+
+    /// <summary>ADR-0025 for a move or copy of <paramref name="source"/>: runs <see cref="EnsureNoCaseSiblingAsync"/>
+    /// for every partition the operation will touch at <paramref name="to"/>. For a file that is its blob's
+    /// partition (a file with no content has no object anywhere, so nothing to collide); for a folder, every
+    /// partition a live file under <paramref name="from"/> lives on — a folder with no files under it is pure
+    /// index work and puts nothing on any provider.</summary>
+    private async Task EnsureNoCaseSiblingOnPartitionsOfAsync(
+        Node source,
+        VirtualPath from,
+        VirtualPath to,
+        string? excludingNodeId,
+        CancellationToken ct)
+    {
+        IReadOnlyList<string> partitionIds;
+        if (source.Kind == NodeKind.File)
+        {
+            var blob = source.BlobId is null ? null : await blobs.GetByIdAsync(source.BlobId, ct).ConfigureAwait(false);
+            if (blob is null)
+            {
+                return;
+            }
+
+            partitionIds = [blob.PartitionId];
+        }
+        else
+        {
+            partitionIds = await nodes.ListPartitionIdsUnderAsync(from, ct).ConfigureAwait(false);
+        }
+
+        foreach (var partitionId in partitionIds)
+        {
+            var partition = await partitions.GetByIdAsync(partitionId, ct).ConfigureAwait(false);
+            if (partition is not null)
+            {
+                await EnsureNoCaseSiblingAsync(partition, to, excludingNodeId, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>ADR-0025: the Core case guard. A partition whose adapter does not set
+    /// <see cref="AdapterCapabilities.CaseSensitive"/> matches names case-insensitively, so it cannot hold
+    /// <c>report.txt</c> beside <c>Report.txt</c> even though ps-ps' tree can. Walks every segment of
+    /// <paramref name="target"/> from the volume down and, at each level, looks through the INDEX's live
+    /// children of the parent for a different node whose name equals the segment after NFC under
+    /// <see cref="StringComparison.OrdinalIgnoreCase"/> but not ordinally. Such a sibling is a conflict when it
+    /// occupies <paramref name="partition"/> — a file whose blob lives there, or a folder with at least one
+    /// live file there — and the operation is refused with a <see cref="ConflictException"/> before anything
+    /// is created, trashed or asked of a provider. A sibling on a different partition is a different provider
+    /// namespace and is no conflict. <paramref name="excludingNodeId"/> (the node being moved) never counts,
+    /// which is what keeps a case-only rename of the node itself a rename.
+    ///
+    /// <para>Index-only by design: no adapter <c>StatAsync</c> fallback. What the index does not know (an
+    /// object put on the provider behind ps-ps' back) is still caught by the adapters' own refusal of a
+    /// case-only occupant, which now answers <c>409</c> as well (FS §15).</para></summary>
+    private async Task EnsureNoCaseSiblingAsync(Partition partition, VirtualPath target, string? excludingNodeId, CancellationToken ct)
+    {
+        if (await IsCaseSensitiveAsync(partition, ct).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        string? parentId = null;
+        foreach (var segment in target.Segments)
+        {
+            var folded = Nfc.Of(segment);
+            Node? exact = null;
+            string? cursor = null;
+            do
+            {
+                var page = await nodes.ListChildrenAsync(parentId, cursor, SubtreePageSize, ct).ConfigureAwait(false);
+                foreach (var child in page.Items)
+                {
+                    if (string.Equals(child.Name, segment, StringComparison.Ordinal))
+                    {
+                        exact = child;
+                        continue;
+                    }
+
+                    if (string.Equals(child.Id, excludingNodeId, StringComparison.Ordinal) ||
+                        !string.Equals(Nfc.Of(child.Name), folded, StringComparison.OrdinalIgnoreCase) ||
+                        !await OccupiesPartitionAsync(child, partition.Id, ct).ConfigureAwait(false))
+                    {
+                        continue;
+                    }
+
+                    throw new ConflictException(
+                        $"'{target}' differs only by letter case from the existing '{child.Path}' on partition '{partition.Name}', whose provider matches names case-insensitively.");
+                }
+
+                cursor = page.NextCursor;
+            }
+            while (cursor is not null);
+
+            // Nothing below a level that does not exist (or is a file) can exist either.
+            if (exact is not { Kind: NodeKind.Folder })
+            {
+                return;
+            }
+
+            parentId = exact.Id;
+        }
+    }
+
+    /// <summary>Whether <paramref name="partition"/>'s adapter sets <see cref="AdapterCapabilities.CaseSensitive"/>.
+    /// An adapter that cannot be built right now counts as case-INSENSITIVE — the safe default, the same one
+    /// LocalFs' own probe falls back to — because the guard that follows reads only the index and can never
+    /// do harm beyond a refusal; the operation itself will meet the unreachable partition soon enough.</summary>
+    private async Task<bool> IsCaseSensitiveAsync(Partition partition, CancellationToken ct)
+    {
+        try
+        {
+            var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
+            return adapter.Capabilities.HasFlag(AdapterCapabilities.CaseSensitive);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            log.LogDebug(ex, "Could not build the adapter for partition {Partition}; treating it as case-insensitive", partition.Name);
+            return false;
+        }
+    }
+
+    /// <summary>Whether <paramref name="node"/> has anything on <paramref name="partitionId"/>'s provider:
+    /// a file whose blob lives there, or a folder holding at least one live file there.</summary>
+    private async Task<bool> OccupiesPartitionAsync(Node node, string partitionId, CancellationToken ct)
+    {
+        if (node.Kind == NodeKind.File)
+        {
+            var blob = node.BlobId is null ? null : await blobs.GetByIdAsync(node.BlobId, ct).ConfigureAwait(false);
+            return blob is not null && string.Equals(blob.PartitionId, partitionId, StringComparison.Ordinal);
+        }
+
+        var under = await nodes.ListPartitionIdsUnderAsync(VirtualPath.Parse(node.Path), ct).ConfigureAwait(false);
+        return under.Contains(partitionId, StringComparer.Ordinal);
     }
 
     private async Task DeleteFolderIfEmptyBestEffortAsync(VirtualPath folderPath, Partition partition, CancellationToken ct)

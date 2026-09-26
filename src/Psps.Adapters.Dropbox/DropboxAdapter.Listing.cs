@@ -116,7 +116,7 @@ internal sealed partial class DropboxAdapter
         var infos = new List<ObjectInfo>(entries.Count);
         while (Take(entries) is { } entry)
         {
-            infos.Add(ToObjectInfo(folder.Combine(DropboxPaths.Nfc(entry.Name)), entry));
+            infos.Add(ToObjectInfo(folder.Combine(Nfc.Of(entry.Name)), entry));
         }
 
         return infos;
@@ -163,10 +163,10 @@ internal sealed partial class DropboxAdapter
                     ? ancestor
                     : display.Length == lower.Length ? display[depth] : lower[depth];
 
-                path = path.Combine(DropboxPaths.Nfc(name));
+                path = path.Combine(Nfc.Of(name));
             }
 
-            infos.Add(ToObjectInfo(path.Combine(DropboxPaths.Nfc(entry.Name)), entry));
+            infos.Add(ToObjectInfo(path.Combine(Nfc.Of(entry.Name)), entry));
         }
 
         return infos;

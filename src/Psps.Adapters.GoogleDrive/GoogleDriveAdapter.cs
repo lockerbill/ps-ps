@@ -341,7 +341,7 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
         var destinationParent = await RequireFolderAsync(to.Parent, ct).ConfigureAwait(false);
         var current = await GetFileAsync(fileId, "id,parents", "move object", ct).ConfigureAwait(false);
 
-        await ClearDestinationAsync(destinationParent, to.Name, fileId, "move object", ct).ConfigureAwait(false);
+        await ClearDestinationAsync(destinationParent, to.Name, fileId, sourceMayOccupy: true, "move object", ct).ConfigureAwait(false);
 
         var oldParents = string.Join(
             ',',
@@ -377,7 +377,9 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
         // explicitly or the partition would quietly stop honouring PreservesMtime.
         var source = await GetFileAsync(fileId, "id,modifiedTime", "copy object", ct).ConfigureAwait(false);
 
-        await ClearDestinationAsync(destinationParent, to.Name, exceptFileId: null, "copy object", ct).ConfigureAwait(false);
+        // A copy aimed at its own source's exact name in the same folder is refused inside, before any delete:
+        // clearing the name would delete the very file being copied.
+        await ClearDestinationAsync(destinationParent, to.Name, fileId, sourceMayOccupy: false, "copy object", ct).ConfigureAwait(false);
 
         var copied = await _pipeline.ExecuteAsync(
             token =>
@@ -605,13 +607,16 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
     /// <para>Only an occupant carrying EXACTLY the destination name is ever cleared. Drive's by-name lookup
     /// may match regardless of case, and a file called <c>Report.txt</c> is a different object in ps-ps' tree
     /// from <c>report.txt</c> — one the caller never asked to replace — so such an occupant refuses the
-    /// transfer as a conflict. The object being moved (<paramref name="exceptFileId"/>) is skipped before
-    /// that check, so a case-only rename of a file is Drive's plain rename and deletes nothing. A copy has
-    /// no exception: its own source spelled differently only by case refuses the copy.</para>
+    /// transfer as a conflict. On a move (<paramref name="sourceMayOccupy"/>) the object being moved
+    /// (<paramref name="sourceFileId"/>) is skipped before that check, so a case-only rename of a file is
+    /// Drive's plain rename and deletes nothing. A copy has no exception: its own source spelled differently
+    /// only by case refuses the copy, and so does its own source under EXACTLY the destination name — a copy
+    /// onto itself, where clearing the name would delete the file being copied. Both refusals are a
+    /// <see cref="StorageConflictException"/>.</para>
     ///
     /// <para>The whole listing is judged before the first delete goes out, so a refused destination costs no
     /// deletes at all — not even of the files beside the folder.</para></summary>
-    private async Task ClearDestinationAsync(string parentId, string name, string? exceptFileId, string operation, CancellationToken ct)
+    private async Task ClearDestinationAsync(string parentId, string name, string sourceFileId, bool sourceMayOccupy, string operation, CancellationToken ct)
     {
         var occupants = await _folders
             .ListAsync(GoogleDriveQueries.ChildNamed(parentId, name), pageSize: _limits.PageSize, pageToken: null, "list destination", ct)
@@ -620,16 +625,27 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
         var clearable = new List<string>();
         foreach (var occupant in occupants.Files ?? [])
         {
-            if (occupant.Id is not { Length: > 0 } id || string.Equals(id, exceptFileId, StringComparison.Ordinal))
+            if (occupant.Id is not { Length: > 0 } id)
             {
                 continue;
             }
 
-            if (!string.Equals(Nfc(occupant.Name ?? string.Empty), name, StringComparison.Ordinal))
+            var isSource = string.Equals(id, sourceFileId, StringComparison.Ordinal);
+            if (isSource && sourceMayOccupy)
+            {
+                continue;
+            }
+
+            if (!string.Equals(Nfc.Of(occupant.Name ?? string.Empty), name, StringComparison.Ordinal))
             {
                 throw new StorageConflictException(
                     Provider,
                     $"{operation} failed: the destination name differs from an existing object's only by case, and the provider treats the two as one name; nothing was replaced.");
+            }
+
+            if (isSource)
+            {
+                throw new StorageConflictException(Provider, $"{operation} failed: the destination is the source itself; nothing was replaced.");
             }
 
             if (string.Equals(occupant.MimeType, GoogleDriveLimits.FolderMime, StringComparison.Ordinal))
@@ -647,21 +663,6 @@ internal sealed partial class GoogleDriveAdapter : IStorageAdapter
         foreach (var id in clearable)
         {
             await DeleteAsync(GoogleDriveRefs.ToRef(id), ct).ConfigureAwait(false);
-        }
-    }
-
-    /// <summary>A provider-reported name in NFC, the form <see cref="ProviderPath"/> holds, so that two
-    /// spellings of one name are never mistaken for a case difference. A name that cannot be normalised (an
-    /// unpaired surrogate) is kept as the provider spelled it.</summary>
-    private static string Nfc(string name)
-    {
-        try
-        {
-            return name.IsNormalized(NormalizationForm.FormC) ? name : name.Normalize(NormalizationForm.FormC);
-        }
-        catch (ArgumentException)
-        {
-            return name;
         }
     }
 }

@@ -188,16 +188,39 @@ internal sealed class FolderIdCache(GoogleDriveClient client, GoogleDrivePipelin
                 ct)
             .ConfigureAwait(false);
 
-        var folder = Oldest(existing.Files);
+        // ADR-0025: Drive's by-name lookup may match regardless of case, so the folders found are split into
+        // the ones carrying EXACTLY the requested name (ordinal, NFC) and case-only variants. Only an exact
+        // one is ever this path's folder — the oldest of them, as everywhere else. The partition root's own
+        // name is the operator's configuration, not a ps-ps name, and is taken as found.
+        var files = existing.Files ?? [];
+        var exact = path.IsRoot
+            ? files
+            : files.Where(f => string.Equals(Nfc.Of(f.Name ?? string.Empty), name, StringComparison.Ordinal)).ToList();
+
+        var folder = Oldest(exact);
         if (folder?.Id is { Length: > 0 } id)
         {
             _ids[path.Value] = id;
             return id;
         }
 
+        var caseVariantExists = exact.Count < files.Count;
+
         if (!createMissing)
         {
+            // A read asking for Docs where only docs exists: Docs does not exist under that spelling, and
+            // nothing is cached, so a later create is judged afresh.
             return null;
+        }
+
+        if (caseVariantExists)
+        {
+            // Creating Docs beside docs would give ps-ps a folder the provider cannot tell from another one,
+            // and resolving to docs would silently merge two of ps-ps' folders. Refused; nothing is created.
+            // The message names neither the path nor a token: it travels out to the API surface.
+            throw new StorageConflictException(
+                GoogleDriveErrors.Provider,
+                "create folder failed: the folder name differs from an existing folder's only by case, and the provider's lookup treats the two as one name.");
         }
 
         var created = await pipeline.ExecuteAsync(

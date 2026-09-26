@@ -132,6 +132,11 @@ public sealed class InMemoryAdapter : IStorageAdapter
         Record($"stat {path}");
         CheckThrow("stat", path);
 
+        if (MatchesNamesCaseInsensitively && !path.IsRoot)
+        {
+            return Task.FromResult(StatIgnoringCase(path));
+        }
+
         if (!_objects.TryGetValue(path.Value, out var data))
         {
             return Task.FromResult<ObjectInfo?>(null);
@@ -313,6 +318,40 @@ public sealed class InMemoryAdapter : IStorageAdapter
         Record($"delete-folder-if-empty {folder}");
         CheckThrow("delete-folder-if-empty", folder);
         return Task.CompletedTask;
+    }
+
+    /// <summary>When true, <see cref="StatAsync"/> behaves like a case-insensitive provider (Dropbox,
+    /// OneDrive, a case-insensitive LocalFs host): a path matches an object — or a folder implied by an
+    /// object's path — whatever its case, and the returned <see cref="ObjectInfo.Path"/> carries the STORED
+    /// spelling of the leaf segment (DS §5). The object store itself stays keyed ordinally.</summary>
+    public bool MatchesNamesCaseInsensitively { get; set; }
+
+    private ObjectInfo? StatIgnoringCase(ProviderPath path)
+    {
+        var file = _objects.Keys.FirstOrDefault(k => string.Equals(k, path.Value, StringComparison.OrdinalIgnoreCase));
+        if (file is not null)
+        {
+            var stored = ProviderPath.Parse(file);
+            return ToObjectInfo(stored, _objects[file]) with { Path = path.Parent.Combine(stored.Name) };
+        }
+
+        var depth = path.Segments.Length;
+        foreach (var key in _objects.Keys)
+        {
+            var segments = key.Split('/');
+            if (segments.Length <= depth)
+            {
+                continue;
+            }
+
+            var prefix = string.Join('/', segments.Take(depth));
+            if (string.Equals(prefix, path.Value, StringComparison.OrdinalIgnoreCase))
+            {
+                return new ObjectInfo(path.Parent.Combine(segments[depth - 1]), MakeRef(ProviderPath.Parse(prefix)), true, 0, null, null, null, null, null);
+            }
+        }
+
+        return null;
     }
 
     public ValueTask DisposeAsync()

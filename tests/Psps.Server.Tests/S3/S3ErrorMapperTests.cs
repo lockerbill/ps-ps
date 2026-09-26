@@ -32,6 +32,7 @@ public sealed class S3ErrorMapperTests
         { new PartitionUnavailableException("p1", "down"), 503, "ServiceUnavailable" },
         { new StorageUnavailableException("s3", "down"), 503, "ServiceUnavailable" },
         { new StorageRateLimitedException("s3", "slow down"), 503, "SlowDown" },
+        { new StorageConflictException("dropbox", "only by case"), 409, "OperationAborted" },
         { new PartitionReadOnlyException("read only"), 403, "AccessDenied" },
         { new RangeNotSatisfiableException("bad range"), 416, "InvalidRange" },
         { new UnauthorizedException("no"), 403, "AccessDenied" },

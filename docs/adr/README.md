@@ -25,4 +25,5 @@ Decisions from the design interview of 2026-09-03. Add new ADRs with the next nu
 - [ADR-0021: The Drive adapter clears the destination name before a move or a copy](0021-gdrive-move-copy-clear-destination.md)
 - [ADR-0022: OneDrive and Dropbox authenticate with PKCE; the verifier is an opaque, server-only `OAuthStart.FlowState`](0022-pkce-for-public-oauth-clients.md)
 - [ADR-0023: A provider that needs a declared upload size is a placement filter, not a prepare failure](0023-declared-upload-size-is-a-placement-filter.md)
+- [ADR-0025: Case-only collisions answer `409` from Core, before any provider call](0025-case-only-collisions-answer-409.md)
 - [ADR-0026: Rotated refresh tokens are written back without moving `updated_at`](0026-rotated-refresh-tokens-are-written-back.md)

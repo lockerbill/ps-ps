@@ -38,6 +38,13 @@ public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IE
             // client is given, so it is still one grep away.
             log.LogError(exception, "Provider error for request {RequestId}", httpContext.TraceIdentifier);
         }
+        else if (exception is StorageConflictException)
+        {
+            // A provider refused a name the client asked for (FS §15, ADR-0025): the client's to resolve, not
+            // an outage, so a Warning rather than an Error — but still logged, because it means Core's own
+            // case guard did not see the collision coming (something on the provider the index does not know).
+            log.LogWarning(exception, "Provider conflict for request {RequestId}", httpContext.TraceIdentifier);
+        }
 
         httpContext.Response.StatusCode = status;
         httpContext.Response.ContentType = "application/json; charset=utf-8";
@@ -96,6 +103,10 @@ public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IE
         StorageRateLimitedException e => (StatusCodes.Status503ServiceUnavailable, "ProviderError", e.Message, ProviderDetails(e, retryable: true)),
         StorageUnavailableException e => (StatusCodes.Status503ServiceUnavailable, "ProviderError", e.Message, ProviderDetails(e, retryable: true)),
         StorageNotFoundException e => (StatusCodes.Status404NotFound, "NotFound", e.Message, null),
+        // FS §15 / ADR-0025: a provider refusing a name — most often one that differs only by letter case
+        // from an existing object on a case-insensitive provider — is a conflict, the same answer Core's own
+        // case guard gives. The adapters word these messages themselves and keep paths and tokens out of them.
+        StorageConflictException e => (StatusCodes.Status409Conflict, "Conflict", e.Message, ProviderDetails(e, retryable: false)),
         // Deliberately NOT e.Message: a base StorageException's message is the provider's/BCL's own text and
         // can contain absolute paths or keys. Everything the client can act on is in details; the full
         // message is logged against the same request id (see TryHandleAsync).

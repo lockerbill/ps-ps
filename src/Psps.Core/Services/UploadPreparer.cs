@@ -205,22 +205,36 @@ public sealed class UploadPreparer(
         return prepared with { PreflightResult = preflightResult };
     }
 
-    /// <summary>DS §7.5: a provider that does not report <see cref="AdapterCapabilities.CaseSensitive"/> treats
-    /// two names differing only by case as one object, even though ps-ps' own tree keeps them apart. Stats the
-    /// exact destination path — which such a provider matches regardless of case (DS §5: its
-    /// <see cref="ObjectInfo.Path"/> then carries the provider's OWN spelling, not the one asked for) — and
-    /// throws when what comes back is spelled differently. An exact-case match is an ordinary overwrite, not a
-    /// conflict, and is let through. Runs before the parent folder is even created, so a rejected upload
-    /// leaves no trace at the provider; a <see cref="StorageException"/> raised by the stat itself is not
-    /// caught here and takes the normal prepare-failure path (fallback, or an immediate failure) instead of
-    /// becoming a conflict.</summary>
+    /// <summary>DS §7.5 / ADR-0025: a provider that does not report <see cref="AdapterCapabilities.CaseSensitive"/>
+    /// treats two names differing only by case as one object, even though ps-ps' own tree keeps them apart.
+    /// Stats EVERY segment of the destination below the partition root, from the volume down to the leaf —
+    /// each of which such a provider matches regardless of case (DS §5: the <see cref="ObjectInfo.Path"/> it
+    /// returns carries the provider's OWN spelling of the leaf segment asked about) — and throws when one comes
+    /// back spelled differently (compared ordinally, both in NFC). Comparing only the leaf would let
+    /// <c>/vol/Docs/new.txt</c> land inside an existing <c>vol/docs</c>, silently merging two of ps-ps'
+    /// folders. The walk stops at the first segment the provider does not hold: nothing can exist below it. An
+    /// exact-case match is an ordinary overwrite, not a conflict, and is let through. Runs before the parent
+    /// folder is even created, so a rejected upload leaves no trace at the provider; a
+    /// <see cref="StorageException"/> raised by a stat itself is not caught here and takes the normal
+    /// prepare-failure path (fallback, or an immediate failure) instead of becoming a conflict.</summary>
     private static async Task GuardAgainstCaseOnlySiblingAsync(IStorageAdapter adapter, Partition candidate, VirtualPath path, CancellationToken ct)
     {
-        var existing = await adapter.StatAsync(path.ToProviderPath(), ct).ConfigureAwait(false);
-        if (existing is not null && !string.Equals(existing.Path.Name, path.Name, StringComparison.Ordinal))
+        var level = ProviderPath.Root;
+        foreach (var segment in path.Segments)
         {
-            throw new ConflictException(
-                $"'{path}' differs from the existing '{existing.Path.Name}' on partition '{candidate.Name}' only by case, and that partition's provider is case-insensitive.");
+            level = level.Combine(segment);
+
+            var existing = await adapter.StatAsync(level, ct).ConfigureAwait(false);
+            if (existing is null)
+            {
+                return;
+            }
+
+            if (!string.Equals(Nfc.Of(existing.Path.Name), segment, StringComparison.Ordinal))
+            {
+                throw new ConflictException(
+                    $"'{path}' differs from the existing '{existing.Path.Name}' on partition '{candidate.Name}' only by case, and that partition's provider is case-insensitive.");
+            }
         }
     }
 

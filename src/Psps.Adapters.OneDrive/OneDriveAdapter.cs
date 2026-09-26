@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Storage;
@@ -191,7 +190,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
         // partition root has no name of its own to report.
         return path.IsRoot
             ? new ObjectInfo(ProviderPath.Root, OneDriveRefs.ToRef(item.Id), IsFolder: true, 0, item.LastModified, null, null, null, item.ETag)
-            : ToObjectInfo(path.Parent.Combine(Nfc(item.Name)), item);
+            : ToObjectInfo(path.Parent.Combine(Nfc.Of(item.Name)), item);
     }
 
     /// <summary>A plain <c>GET {ItemById}/content</c>, with the redirect followed by hand.
@@ -410,13 +409,24 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
     /// <c>@microsoft.graph.conflictBehavior: fail</c>, and a <c>409 nameAlreadyExists</c> is SUCCESS — Graph
     /// serialises the race itself, and that answer means somebody got there first.
     ///
+    /// <para>... but only when what got there first is spelled EXACTLY as asked (ADR-0025). Graph matches
+    /// names case-insensitively, so <c>nameAlreadyExists</c> for <c>Docs</c> may mean a folder called
+    /// <c>docs</c>, a different folder in ps-ps' tree; accepting it would silently merge the two. For a level
+    /// below the partition root the existing item is therefore statted and its own name compared with the
+    /// requested segment ordinally (both NFC): a case-only match is a <see cref="StorageConflictException"/>,
+    /// and nothing below it is created. The partition root's own segments are the operator's configuration,
+    /// not a ps-ps name, and are not judged.</para>
+    ///
     /// <para>What the lock and the memo buy is request count, not correctness: sixteen uploads racing into
     /// one new folder issue one create per level between them instead of sixteen.</para></summary>
     public async Task EnsureFolderAsync(ProviderPath folder, CancellationToken ct)
     {
         var parent = "";
+        var levels = Levels(folder).ToList();
+        var firstFolderLevel = levels.Count - folder.Segments.Length;
+        var index = 0;
 
-        foreach (var level in Levels(folder))
+        foreach (var level in levels)
         {
             if (!_knownFolders.ContainsKey(level))
             {
@@ -424,13 +434,34 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
                 {
                     if (!_knownFolders.ContainsKey(level))
                     {
-                        await CreateFolderAsync(parent, NameOf(level), ct).ConfigureAwait(false);
+                        var created = await CreateFolderAsync(parent, NameOf(level), ct).ConfigureAwait(false);
+                        if (!created && index >= firstFolderLevel)
+                        {
+                            await EnsureExactSpellingAsync(ProviderPath.Parse(string.Join('/', folder.Segments.Take(index - firstFolderLevel + 1))), ct)
+                                .ConfigureAwait(false);
+                        }
+
                         _knownFolders[level] = true;
                     }
                 }
             }
 
             parent = level;
+            index++;
+        }
+    }
+
+    /// <summary>ADR-0025: the folder Graph says already holds <paramref name="folder"/>'s name must carry
+    /// exactly that name. A refusal names neither the path nor a token: it travels out to the API
+    /// surface.</summary>
+    private async Task EnsureExactSpellingAsync(ProviderPath folder, CancellationToken ct)
+    {
+        var existing = await StatItemAsync(folder, "create folder", ct).ConfigureAwait(false);
+        if (existing is not null && !string.Equals(Nfc.Of(existing.Name), folder.Name, StringComparison.Ordinal))
+        {
+            throw new StorageConflictException(
+                Provider,
+                "create folder failed: the folder name differs from an existing object's only by case, and the provider treats the two as one name.");
         }
     }
 
@@ -639,7 +670,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
             return Clearance.Vacant;
         }
 
-        if (!string.Equals(Nfc(occupant.Name), to.Name, StringComparison.Ordinal))
+        if (!string.Equals(Nfc.Of(occupant.Name), to.Name, StringComparison.Ordinal))
         {
             throw new StorageConflictException(
                 Provider,
@@ -758,7 +789,10 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
         throw new StorageUnavailableException(Provider, "copy object failed: the provider did not finish the copy in time.");
     }
 
-    private async Task CreateFolderAsync(string parent, string name, CancellationToken ct)
+    /// <summary>Creates one folder level; true when it was created, false when Graph answered
+    /// <c>nameAlreadyExists</c> (something already holds the name — see <see cref="EnsureFolderAsync"/> for
+    /// what is then checked).</summary>
+    private async Task<bool> CreateFolderAsync(string parent, string name, CancellationToken ct)
     {
         var payload = new JsonObject
         {
@@ -774,12 +808,14 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
                 retry: true,
                 "create folder",
                 ct).ConfigureAwait(false);
+            return true;
         }
         catch (StorageConflictException ex) when (OneDriveErrors.HasCode(ex, "nameAlreadyExists"))
         {
             // Somebody created it first, which is exactly what mkdir -p wants. Narrowed to THIS code rather
             // than to the 409 status: `resourceModified` and `resourceLocked` are also conflicts, and
             // neither of them means the folder is now there.
+            return false;
         }
     }
 
@@ -890,19 +926,4 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
         _ => AdapterCapabilities.None,
     };
 
-    /// <summary>ADR-0015: a provider-reported name becomes a <see cref="ProviderPath"/> only in NFC. macOS
-    /// clients hand Graph decomposed names, and Core compares provider paths ordinally — two spellings of
-    /// the same name would otherwise read as two different objects. A name that cannot be normalised (an
-    /// unpaired surrogate) is kept as the provider spelled it; refusing to list it would be worse.</summary>
-    private static string Nfc(string name)
-    {
-        try
-        {
-            return name.IsNormalized(NormalizationForm.FormC) ? name : name.Normalize(NormalizationForm.FormC);
-        }
-        catch (ArgumentException)
-        {
-            return name;
-        }
-    }
 }

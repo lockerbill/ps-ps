@@ -86,7 +86,7 @@ internal sealed partial class OneDriveAdapter
             foreach (var item in items)
             {
                 // DS §5 / ADR-0015: the PROVIDER's spelling, NFC-normalised, is what becomes the path.
-                entries.Add(ToObjectInfo(folder.Combine(Nfc(item.Name)), item));
+                entries.Add(ToObjectInfo(folder.Combine(Nfc.Of(item.Name)), item));
             }
 
             if (nextLink is null)

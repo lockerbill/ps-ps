@@ -1,4 +1,3 @@
-using System.Text;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Paths;
 
@@ -71,7 +70,7 @@ internal static class DropboxPaths
 
         for (var i = 0; i < rootSegments.Length; i++)
         {
-            if (!string.Equals(Nfc(segments[i]), Nfc(rootSegments[i]), StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(Nfc.Of(segments[i]), Nfc.Of(rootSegments[i]), StringComparison.OrdinalIgnoreCase))
             {
                 throw OutsideRoot();
             }
@@ -87,26 +86,7 @@ internal static class DropboxPaths
         var relative = segments[rootSegments.Length..];
         return relative.Length == 0
             ? ProviderPath.Root
-            : new ProviderPath(string.Join('/', relative.Select(Nfc)));
-    }
-
-    /// <summary>ADR-0015: a provider-reported name becomes a <see cref="ProviderPath"/> only in NFC. macOS
-    /// clients hand Dropbox decomposed names, and Core compares provider paths ordinally — two spellings of
-    /// the same name would otherwise read as two different objects, and the case-only-sibling guard would
-    /// see a difference that is not there. A name that cannot be normalised (an unpaired surrogate) is kept
-    /// as the provider spelled it; refusing to list it would be worse.</summary>
-    public static string Nfc(string name)
-    {
-        ArgumentNullException.ThrowIfNull(name);
-
-        try
-        {
-            return name.IsNormalized(NormalizationForm.FormC) ? name : name.Normalize(NormalizationForm.FormC);
-        }
-        catch (ArgumentException)
-        {
-            return name;
-        }
+            : new ProviderPath(string.Join('/', relative.Select(Nfc.Of)));
     }
 
     private static StorageException OutsideRoot() =>

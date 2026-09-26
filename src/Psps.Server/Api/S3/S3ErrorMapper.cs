@@ -77,6 +77,12 @@ public static class S3ErrorMapper
                 new S3Exception(403, "SignatureDoesNotMatch", e.Message, resource),
             S3ProtocolException e => new S3Exception(400, e.Code, e.Message, resource),
 
+            // FS §15 / ADR-0025: a provider refusing a name (a case-only collision on a case-insensitive
+            // provider, most often). S3 has no plain "Conflict" code; OperationAborted is its 409 for "a
+            // conflicting operation" and does not claim a bucket is involved the way BucketNotEmpty or
+            // BucketAlreadyExists would. The adapters keep paths and tokens out of these messages.
+            StorageConflictException e => new S3Exception(409, "OperationAborted", e.Message, resource),
+
             StorageRateLimitedException e => new S3Exception(503, "SlowDown", e.Message, resource),
             StorageUnavailableException e => new S3Exception(503, "ServiceUnavailable", e.Message, resource),
 

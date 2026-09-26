@@ -986,10 +986,51 @@ public sealed class OneDriveOperationsTests
         handler.Always(
             OneDriveTestClient.IsGraphContaining(HttpMethod.Post, "/children"),
             _ => OneDriveTestClient.GraphError(HttpStatusCode.Conflict, "nameAlreadyExists"));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/a"), _ => Scripted.Json(OneDriveTestClient.ItemJson("fldr-a", "a", folder: true)));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/a/b"), _ => Scripted.Json(OneDriveTestClient.ItemJson("fldr-b", "b", folder: true)));
 
         await using var adapter = OneDriveTestClient.Adapter(handler);
 
         await adapter.EnsureFolderAsync(ProviderPath.Parse("a/b"), CancellationToken.None);
+    }
+
+    /// <summary>ADR-0025: Graph matches names case-insensitively, so <c>nameAlreadyExists</c> for <c>Docs</c>
+    /// may mean a folder called <c>docs</c> — a DIFFERENT folder in ps-ps' tree. Treating that as success
+    /// would silently merge <c>/Docs</c> into <c>/docs</c>, so the existing folder's own spelling is read back
+    /// and compared ordinally (NFC): a case-only match is a <see cref="StorageConflictException"/>, and nothing
+    /// below it is created.</summary>
+    [Fact]
+    public async Task EnsureFolderAsync_refuses_a_folder_that_exists_only_under_a_case_variant_and_creates_nothing_below_it()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraphContaining(HttpMethod.Post, "/children"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Conflict, "nameAlreadyExists"));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/Docs"), _ => Scripted.Json(OneDriveTestClient.ItemJson("fldr-docs", "docs", folder: true)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        var act = async () => await adapter.EnsureFolderAsync(ProviderPath.Parse("Docs/sub"), CancellationToken.None);
+
+        var thrown = (await act.Should().ThrowAsync<StorageConflictException>()).Which;
+        thrown.Message.Should().Contain("only by case");
+        thrown.Message.Should().NotContain("Docs", "a refusal names the conflict, not the user's path");
+        handler.RequestsMatching(OneDriveTestClient.WasGraphContaining(HttpMethod.Post, "/root:/ps-ps/Docs:/children"))
+            .Should().BeEmpty("nothing is created under the refused level");
+    }
+
+    [Fact]
+    public async Task EnsureFolderAsync_accepts_a_folder_that_exists_under_exactly_the_requested_spelling()
+    {
+        var handler = new ScriptedHandler().WithToken();
+        handler.Always(
+            OneDriveTestClient.IsGraphContaining(HttpMethod.Post, "/children"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.Conflict, "nameAlreadyExists"));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/Docs"), _ => Scripted.Json(OneDriveTestClient.ItemJson("fldr-docs", "Docs", folder: true)));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler);
+
+        await adapter.EnsureFolderAsync(ProviderPath.Parse("Docs"), CancellationToken.None);
     }
 
     /// <summary>Only <c>nameAlreadyExists</c> means "the folder is there now". Another <c>409</c> —

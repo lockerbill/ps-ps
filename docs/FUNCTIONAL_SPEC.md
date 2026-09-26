@@ -429,6 +429,8 @@ REST errors return the appropriate HTTP status with:
 
 Codes (non-exhaustive): `InvalidPath`, `NotFound`, `BlobNotFound`, `AlreadyExists`, `Conflict`, `PreconditionFailed`, `ChecksumMismatch`, `LengthRequired`, `PartOutOfOrder`, `InvalidPart`, `UploadExpired`, `UploadCorrupted`, `InsufficientStorage`, `PartitionUnavailable`, `PartitionReadOnly`, `RuleValidation`, `Unauthorized`, `Forbidden`, `RateLimited`, `ProviderError` (with `provider`, `providerStatus`, `retryable`), `JobConflict` (e.g. draining a partition that is already draining), `Internal`.
 
+A move, copy, folder move, upload or folder creation whose target differs only by letter case from a different live sibling on a partition whose provider matches names case-insensitively answers `409 Conflict` and changes nothing. A provider that refuses a name on its own (`StorageConflictException`, DS §5.4) also answers `409 Conflict` on REST, carrying `provider`, `providerStatus` and `retryable: false` in `details`, and `409 OperationAborted` on S3; it is never a `502 ProviderError`.
+
 A `RateLimited` response also carries `Retry-After`, in seconds: the time left in the rate-limit window, or the time left on a share's password lockout (§10).
 
 Every response carries `X-Request-Id`; every log line for that request carries the same id.

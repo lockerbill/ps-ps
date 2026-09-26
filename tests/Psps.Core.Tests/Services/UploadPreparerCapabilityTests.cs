@@ -100,8 +100,8 @@ public sealed class UploadPreparerCapabilityTests
         var adapter = new StubAdapter
         {
             Capabilities = AdapterCapabilities.None,
-            StatResult = new ObjectInfo(ProviderPath.Parse("docs/Report.txt"), new ProviderRef("x"), false, 3, null, null, null, null, null),
         };
+        adapter.Holds("docs/Report.txt");
         using var harness = new ServiceTestHarness(new FakeAdapterFactory("fake1", adapter));
         harness.AddPartition("p1", provider: "fake1", capacityBytes: 1000);
 
@@ -118,8 +118,8 @@ public sealed class UploadPreparerCapabilityTests
         var adapter = new StubAdapter
         {
             Capabilities = AdapterCapabilities.CaseSensitive,
-            StatResult = new ObjectInfo(ProviderPath.Parse("docs/Report.txt"), new ProviderRef("x"), false, 3, null, null, null, null, null),
         };
+        adapter.Holds("docs/Report.txt");
         using var harness = new ServiceTestHarness(new FakeAdapterFactory("fake1", adapter));
         var partition = harness.AddPartition("p1", provider: "fake1", capacityBytes: 1000);
 
@@ -136,8 +136,8 @@ public sealed class UploadPreparerCapabilityTests
         var adapter = new StubAdapter
         {
             Capabilities = AdapterCapabilities.None,
-            StatResult = new ObjectInfo(ProviderPath.Parse("docs/report.txt"), new ProviderRef("x"), false, 3, null, null, null, null, null),
         };
+        adapter.Holds("docs/report.txt");
         using var harness = new ServiceTestHarness(new FakeAdapterFactory("fake1", adapter));
         var partition = harness.AddPartition("p1", provider: "fake1", capacityBytes: 1000);
 
@@ -169,20 +169,41 @@ public sealed class UploadPreparerCapabilityTests
     }
 
     /// <summary>Enough of <see cref="IStorageAdapter"/> for the case guard alone: a settable
-    /// <see cref="Capabilities"/>, a canned (or throwing) <see cref="StatAsync"/>, and a flag proving whether
+    /// <see cref="Capabilities"/>, a <see cref="StatAsync"/> that answers like a case-insensitive provider for
+    /// the paths given to <see cref="Holds"/> (the stored spelling of the leaf, whatever case was asked — and
+    /// every ancestor folder as a folder) or throws <see cref="StatException"/>, and a flag proving whether
     /// <see cref="EnsureFolderAsync"/> was ever reached. Every other member is unreached by these tests.</summary>
     private sealed class StubAdapter : IStorageAdapter
     {
-        public AdapterCapabilities Capabilities { get; set; }
+        private readonly Dictionary<string, ObjectInfo> _held = new(StringComparer.OrdinalIgnoreCase);
 
-        public ObjectInfo? StatResult { get; set; }
+        public AdapterCapabilities Capabilities { get; set; }
 
         public Exception? StatException { get; set; }
 
         public bool FolderTouched { get; private set; }
 
-        public Task<ObjectInfo?> StatAsync(ProviderPath path, CancellationToken ct) =>
-            StatException is null ? Task.FromResult(StatResult) : throw StatException;
+        /// <summary>Makes the provider hold a file at <paramref name="storedPath"/>, spelled exactly so, and
+        /// the folders above it spelled as they are written there.</summary>
+        public void Holds(string storedPath)
+        {
+            var path = ProviderPath.Parse(storedPath);
+            _held[path.Value] = new ObjectInfo(path, new ProviderRef("x"), false, 3, null, null, null, null, null);
+            for (var folder = path.Parent; !folder.IsRoot; folder = folder.Parent)
+            {
+                _held[folder.Value] = new ObjectInfo(folder, new ProviderRef("f"), true, 0, null, null, null, null, null);
+            }
+        }
+
+        public Task<ObjectInfo?> StatAsync(ProviderPath path, CancellationToken ct)
+        {
+            if (StatException is not null)
+            {
+                throw StatException;
+            }
+
+            return Task.FromResult(_held.TryGetValue(path.Value, out var info) ? info with { Path = path.Parent.Combine(info.Path.Name) } : null);
+        }
 
         public Task EnsureFolderAsync(ProviderPath folder, CancellationToken ct)
         {
