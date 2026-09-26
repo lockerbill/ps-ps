@@ -16,7 +16,7 @@ jobs:
       - name: Build (warnings are errors)
         run: dotnet build --no-restore -warnaserror
       - name: Test
-        run: dotnet test --no-build -- --filter-not-trait "Category=Perf" --filter-not-trait "Category=Conformance" --report-trx
+        run: dotnet test --no-build -- --filter-not-trait "Category=Perf" --filter-not-trait "Category=Conformance" --filter-not-trait "Category=Release" --report-trx
       # Scoped to the one project that has Perf tests: an assembly where the filter matches nothing reports
       # "zero tests ran", which the test platform exits non-zero on, and there is no way to opt out
       # (--minimum-expected-tests refuses 0).

@@ -1,12 +1,28 @@
 # syntax=docker/dockerfile:1
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+
+# --platform=$BUILDPLATFORM pins the SDK stage to the machine actually running the build, never emulated: the
+# publish below cross-compiles for TARGETARCH instead of running the whole SDK under QEMU, which is what makes
+# an arm64 image buildable on an amd64 CI runner (and vice versa) in reasonable time (M11.8; FS §19 "one Docker
+# image (linux/amd64, linux/arm64)"). Buildx sets both platform args; TARGETARCH is one of Docker's own
+# ("amd64"/"arm64"), and `dotnet publish -a` has accepted those spellings directly since .NET 6 (verified
+# against this image's own SDK: `-a amd64` resolves to `linux-x64`, `-a arm64` to `linux-arm64`).
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+ARG TARGETARCH
+ARG VERSION=0.0.0-dev
 WORKDIR /src
 COPY global.json Directory.Build.props Directory.Build.targets Directory.Packages.props psps.sln ./
 COPY src/ src/
-RUN dotnet restore src/Psps.Cli/Psps.Cli.csproj
-RUN dotnet publish src/Psps.Cli/Psps.Cli.csproj -c Release -o /out --no-restore
+RUN dotnet restore src/Psps.Cli/Psps.Cli.csproj -a $TARGETARCH
+RUN dotnet publish src/Psps.Cli/Psps.Cli.csproj -c Release -o /out --no-restore \
+    -a $TARGETARCH -p:Version=$VERSION -p:InformationalVersion=$VERSION
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+ARG VERSION=0.0.0-dev
+ARG REVISION=
+ARG SOURCE=https://github.com/lockerbill/ps-ps
+LABEL org.opencontainers.image.source=$SOURCE \
+      org.opencontainers.image.version=$VERSION \
+      org.opencontainers.image.revision=$REVISION
 RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -r psps && useradd -r -g psps -d /data psps \

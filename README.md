@@ -33,6 +33,36 @@ docker compose -f deploy/docker-compose.yml --profile dev up -d --build --wait
 
 To deploy on a VPS with a real certificate, follow [`deploy/README.md`](deploy/README.md).
 
+## Installing the CLI
+
+Each tagged release (`.github/workflows/release.yml`, ADR-0029) publishes a self-contained single-file `psps`
+binary for Windows, macOS (Apple Silicon) and Linux — no .NET runtime needed. From the
+[releases page](../../releases/latest):
+
+```
+# Linux (x64)
+curl -LO https://github.com/lockerbill/ps-ps/releases/latest/download/psps-<version>-linux-x64.tar.gz
+tar xzf psps-<version>-linux-x64.tar.gz
+./psps --version
+
+# macOS (Apple Silicon)
+curl -LO https://github.com/lockerbill/ps-ps/releases/latest/download/psps-<version>-osx-arm64.tar.gz
+tar xzf psps-<version>-osx-arm64.tar.gz
+./psps --version
+
+# Windows (x64), PowerShell
+Invoke-WebRequest https://github.com/lockerbill/ps-ps/releases/latest/download/psps-<version>-win-x64.zip -OutFile psps.zip
+Expand-Archive psps.zip
+.\psps\psps.exe --version
+```
+
+`SHA256SUMS` on the same release verifies every archive. Point the binary at a running server with
+`--server`/`--key` (or `psps profile add`, `docs/providers/README.md`'s per-provider setup docs).
+
+The server itself runs from the image the same workflow pushes to `ghcr.io/<owner>/psps:<version>` (also
+`:latest`, `linux/amd64` + `linux/arm64`) — that is what `deploy/docker-compose.yml` pulls; see
+[`deploy/README.md`](deploy/README.md).
+
 ## Building and testing
 
 ```

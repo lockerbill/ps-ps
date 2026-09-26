@@ -36,7 +36,8 @@ ps-ps ("Personal Storage Proxy Server", binary `psps`) presents many cloud stora
 dotnet build
 dotnet test                                   # unit + index + contract(LocalFs; MinIO via Testcontainers when Docker is available, otherwise skipped) + integration
 dotnet test tests/Psps.S3Conformance -- --filter-trait Category=Conformance   # rclone/aws-cli/TransferUtility; needs Docker, or rclone+aws on PATH
-dotnet test -- --filter-not-trait Category=Conformance --filter-not-trait Category=Perf   # what CI's main test step runs
+dotnet test -- --filter-not-trait Category=Conformance --filter-not-trait Category=Perf --filter-not-trait Category=Release   # what CI's main test step runs
+dotnet test tests/Psps.Server.Tests -- --filter-trait Category=Release       # the release version fact (VersionTests.cs); a real `dotnet publish` subprocess, slow — release.yml and Task 11 run it
 # A trait filter must name one project: an assembly the filter matches nothing in reports "zero tests ran", which fails the run.
 PSPS_LIVE_S3_CONFIG='{...}' dotnet test tests/Psps.Adapters.Live                          # live adapter contract; PSPS_LIVE_GDRIVE_CONFIG for Drive (docs/providers/gdrive.md), PSPS_LIVE_ONEDRIVE_CONFIG for OneDrive (docs/providers/onedrive.md), PSPS_LIVE_DROPBOX_CONFIG for Dropbox (docs/providers/dropbox.md)
 PSPS_LIVE_GDRIVE_CONFIG='{...}' dotnet test tests/Psps.Server.Tests -- --filter-trait Category=Live   # the 2 GiB Drive restart-resume acceptance

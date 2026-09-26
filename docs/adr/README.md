@@ -30,3 +30,4 @@ Decisions from the design interview of 2026-09-03. Add new ADRs with the next nu
 - [ADR-0026: Rotated refresh tokens are written back without moving `updated_at`](0026-rotated-refresh-tokens-are-written-back.md)
 - [ADR-0027: Compose profiles pick the server service; seeding creates and never edits](0027-compose-profiles-pick-the-server-service.md)
 - [ADR-0028: `/metrics` needs an `ro` key unless `metrics.allowAnonymous` is set](0028-metrics-endpoint-authentication.md)
+- [ADR-0029: The CLI ships as a self-contained single-file executable, not AOT](0029-cli-ships-self-contained-single-file.md)

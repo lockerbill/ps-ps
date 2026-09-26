@@ -352,7 +352,7 @@ matches what Entra ID and Dropbox actually redirect to.
 Steps:
 1. `docker-compose.yml` + `Caddyfile` (DS §12), `PSPS_SEED_PARTITIONS` dev seeding, `deploy/README.md` (VPS walkthrough: DNS, Caddy, volumes, backups of `master.key`).
 2. Prometheus metrics, `/metrics`, log redaction tests, security headers, `dotnet list package --vulnerable` and Semgrep in CI, dependency review.
-3. Multi-arch image build on tag; CLI native binaries (win-x64, osx-arm64, linux-x64) via `dotnet publish -p:PublishAot=true` where the dependency set allows, else self-contained single-file.
+3. Multi-arch image build on tag; CLI native binaries (win-x64, osx-arm64, linux-x64) via self-contained single-file publish (ADR-0029: AOT refused — `serve` pulls in ASP.NET Core, EF Core, AWSSDK and Google.Apis, none AOT-clean).
 4. Final pass on docs: OpenAPI published, `README.md` quick start, all FS §20 scenarios listed with the test that covers each or "manual".
 5. Stretch: Box adapter; folder shares; S3 `UploadPartCopy` on the API surface.
 

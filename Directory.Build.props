@@ -13,7 +13,11 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
     <Version>0.1.0</Version>
-    <InformationalVersion>0.1.0</InformationalVersion>
+    <!-- Defaults to Version, not a second literal: a release build passes only -p:Version=<tag> (the
+         Dockerfile's VERSION build-arg, the release workflow's CLI publish), and that alone must flow to
+         both (M11.8, ADR-0029; the .NET SDK still appends its own +<sourcerevisionid> to whatever this
+         resolves to, for any build taken inside a git checkout). -->
+    <InformationalVersion Condition="'$(InformationalVersion)' == ''">$(Version)</InformationalVersion>
     <Authors>ps-ps</Authors>
     <Product>ps-ps</Product>
     <RootNamespace>$(MSBuildProjectName)</RootNamespace>

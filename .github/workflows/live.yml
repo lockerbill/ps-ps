@@ -1,0 +1,58 @@
+name: live
+
+# Live provider tests (DS §14 "Live tests are a separate manual workflow"; CLAUDE.md "never run them in CI by
+# default and never commit credentials"): each `PSPS_LIVE_<PROVIDER>_CONFIG` names a real account, so this
+# workflow is never triggered by a push or a pull request — only a human, from the Actions tab, choosing which
+# provider to spend real API calls (and real storage) against.
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: Provider to run the live contract suite (and, for gdrive, the 2 GiB restart-resume acceptance) against.
+        required: true
+        type: choice
+        options:
+          - s3
+          - gdrive
+          - onedrive
+          - dropbox
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    # The config secret's name depends on which provider was chosen; GitHub Actions has no dynamic secret
+    # lookup by a runtime value, so every provider's secret is passed in and the step for every OTHER
+    # provider is skipped by name instead.
+    env:
+      PSPS_LIVE_S3_CONFIG: ${{ secrets.PSPS_LIVE_S3_CONFIG }}
+      PSPS_LIVE_GDRIVE_CONFIG: ${{ secrets.PSPS_LIVE_GDRIVE_CONFIG }}
+      PSPS_LIVE_ONEDRIVE_CONFIG: ${{ secrets.PSPS_LIVE_ONEDRIVE_CONFIG }}
+      PSPS_LIVE_DROPBOX_CONFIG: ${{ secrets.PSPS_LIVE_DROPBOX_CONFIG }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Restore
+        run: dotnet restore
+      - name: Build (warnings are errors)
+        run: dotnet build --no-restore -warnaserror
+      # tests/Psps.Adapters.Live skips cleanly for any provider whose env var is unset (CLAUDE.md), so running
+      # the whole project is safe even though only the chosen provider's secret is non-empty.
+      - name: Live adapter contract suite — ${{ inputs.provider }}
+        run: dotnet test tests/Psps.Adapters.Live --no-build
+      # The Drive restart-resume acceptance (a real 2 GiB upload) only runs for gdrive; for any other choice
+      # this step's filter matches nothing in every OTHER project and only the Live-trait fact in this one,
+      # which itself skips without PSPS_LIVE_GDRIVE_CONFIG (Assert.Skip, GdriveRestartResumeTests.cs).
+      - name: Drive restart-resume acceptance (2 GiB)
+        if: inputs.provider == 'gdrive'
+        run: dotnet test tests/Psps.Server.Tests --no-build -- --filter-trait "Category=Live"
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-test-results-${{ inputs.provider }}
+          path: "**/TestResults/*.trx"

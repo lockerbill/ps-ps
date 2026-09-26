@@ -80,8 +80,18 @@ public static class StatusEndpoints
             : Math.Max(0, capacity.Value - partition.UsedBytes - partition.ReservedBytes - ReservationService.HeadroomBytesFor(partition));
     }
 
-    private static string GetVersion() =>
-        typeof(StatusEndpoints).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+    /// <summary>The release version (M11.8, ADR-0029): the assembly's informational version, with any
+    /// <c>+&lt;sourcerevisionid&gt;</c> suffix the .NET SDK appends for a build taken inside a git checkout
+    /// stripped off, so a release built with <c>-p:Version=1.2.3</c> reports exactly <c>1.2.3</c> here — a
+    /// clean semantic version for programmatic callers, not a build-diagnostic string. `psps --version`
+    /// (System.CommandLine's own default) is unaffected and keeps the suffix.</summary>
+    private static string GetVersion()
+    {
+        var informational = typeof(StatusEndpoints).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
             ?? typeof(StatusEndpoints).Assembly.GetName().Version?.ToString()
             ?? "0.0.0";
+
+        var plusIndex = informational.IndexOf('+', StringComparison.Ordinal);
+        return plusIndex < 0 ? informational : informational[..plusIndex];
+    }
 }
