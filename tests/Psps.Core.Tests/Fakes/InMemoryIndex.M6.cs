@@ -30,6 +30,14 @@ public sealed partial class InMemoryIndex
     Task<int> IJobRepository.CountActiveByKindAsync(string kind, CancellationToken ct) =>
         Task.FromResult(ActiveJobs().Count(j => string.Equals(j.Kind, kind, StringComparison.Ordinal)));
 
+    Task<IReadOnlyList<JobCount>> IJobRepository.CountByKindAndStatusAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<JobCount>>(
+        [
+            .. _jobs.Values
+                .GroupBy(j => (j.Kind, j.Status))
+                .Select(g => new JobCount(g.Key.Kind, g.Key.Status, g.Count())),
+        ]);
+
     /// <summary>The conditional transition. The fake has no transactions, but every caller reaches it on one
     /// thread at a time through this dictionary, so checking the STORED status (never the caller's copy) is
     /// exactly the guarantee the SQLite implementation buys with <c>BEGIN IMMEDIATE</c>.</summary>

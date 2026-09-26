@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using Psps.Core.Abstractions;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
@@ -13,15 +14,22 @@ namespace Psps.Core.Services;
 /// (<see cref="UploadPreparer"/>) → stream the body to a temp object, hashing on the way → commit
 /// (<see cref="UploadCommitter"/>, steps 7-10). Resumable sessions run the same preparer and committer around
 /// a different middle (see <see cref="UploadSessionService"/>), which is the whole point of the split: there
-/// is exactly one implementation of placement fallback and exactly one of the commit seam.</summary>
+/// is exactly one implementation of placement fallback and exactly one of the commit seam.
+///
+/// <para>A committed upload's bytes are counted into its partition as
+/// <c>psps_transfer_bytes_total{direction="in"}</c> (DS §13) — after the commit, so a body that was refused
+/// (a digest mismatch, a wrong length, a provider failure) is never counted as having arrived.</para></summary>
 public sealed class UploadService(
     INodeRepository nodes,
     NamespaceService namespaceService,
     UploadPreparer preparer,
     UploadCommitter committer,
     JobService jobs,
-    ILogger<UploadService> log)
+    ILogger<UploadService> log,
+    IPspsMetrics? metrics = null)
 {
+    private readonly IPspsMetrics _metrics = metrics ?? NullPspsMetrics.Instance;
+
     /// <summary>FS §3.3: an upload refuses while a queued or running job holds a lock at, under or above the
     /// target path.</summary>
     private Task EnsureWritableAsync(VirtualPath path, CancellationToken ct) => jobs.EnsureNotLockedAsync(path, ct);
@@ -158,7 +166,7 @@ public sealed class UploadService(
 
         log.LogDebug("Streamed {Bytes} bytes to {Partition} for {Path}", putResult.Size, partition.Name, request.Path);
 
-        return await committer.CommitAsync(
+        var outcome = await committer.CommitAsync(
             new CommitInput(
                 request.Path,
                 partition,
@@ -175,5 +183,8 @@ public sealed class UploadService(
                 prepared.Reservation,
                 request.FailIfExists),
             ct).ConfigureAwait(false);
+
+        _metrics.TransferBytes(PspsMetricValues.In, partition.Name, putResult.Size);
+        return outcome;
     }
 }

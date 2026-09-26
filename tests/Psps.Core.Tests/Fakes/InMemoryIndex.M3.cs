@@ -83,6 +83,9 @@ public sealed partial class InMemoryIndex
     Task<IReadOnlyList<Upload>> IUploadRepository.ListExpiredAsync(DateTimeOffset now, CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<Upload>>([.. _uploads.Values.Where(u => u.ExpiresAt < now)]);
 
+    Task<int> IUploadRepository.CountActiveAsync(DateTimeOffset now, CancellationToken ct) =>
+        Task.FromResult(_uploads.Values.Count(u => u.ExpiresAt >= now));
+
     Task<IReadOnlyList<UploadPart>> IUploadRepository.GetPartsAsync(string uploadId, CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<UploadPart>>(
             [.. _uploadParts.Values

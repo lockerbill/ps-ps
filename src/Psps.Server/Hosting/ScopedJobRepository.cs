@@ -28,6 +28,9 @@ internal sealed class ScopedJobRepository(IServiceScopeFactory scopeFactory) : I
     public Task<int> CountActiveByKindAsync(string kind, CancellationToken ct) =>
         InScopeAsync(repo => repo.CountActiveByKindAsync(kind, ct));
 
+    public Task<IReadOnlyList<JobCount>> CountByKindAndStatusAsync(CancellationToken ct) =>
+        InScopeAsync(repo => repo.CountByKindAndStatusAsync(ct));
+
     /// <summary>Still atomic despite the per-call scope: the whole read-check-write runs inside the one
     /// `BEGIN IMMEDIATE` the scoped repository opens for it.</summary>
     public Task<Job?> TryTransitionAsync(string id, string fromStatus, string toStatus, Action<Job>? mutate, CancellationToken ct) =>

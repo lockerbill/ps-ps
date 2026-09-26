@@ -3,6 +3,7 @@ using Psps.Core.Options;
 using Psps.Core.Paths;
 using Psps.Server.Api.S3.Auth;
 using Psps.Server.Api.S3.Handlers;
+using Psps.Server.Metrics;
 using Serilog;
 
 namespace Psps.Server.Api.S3;
@@ -104,6 +105,16 @@ public sealed class S3Router(
             // Bucket, but never the key: FS §14 keys are user data and DS §13 keeps them out of the log.
             diagnostics.Set("S3Bucket", bucket);
 
+            // Resolved before the signature is checked, but only so the request is COUNTED under its
+            // operation name (psps_requests_total's route label, DS §13) — an unsigned GetObject is still a
+            // GetObject. A method S3 has no operation for is not refused until after verification, below, so
+            // the order in which errors are reported is unchanged.
+            var resolved = TryResolve(http.Request, bucket, key);
+            if (resolved is { } name && http.Features.Get<RequestMetricsFeature>() is { } metricsLabel)
+            {
+                metricsLabel.Route = name.ToString();
+            }
+
             var verified = await verifier
                 .VerifyAsync(S3RequestParser.CreateView(http.Request), http.RequestAborted)
                 .ConfigureAwait(false);
@@ -114,7 +125,7 @@ public sealed class S3Router(
                 return;
             }
 
-            operation = Resolve(http.Request, bucket, key);
+            operation = resolved ?? Resolve(http.Request, bucket, key);
             diagnostics.Set("S3Op", operation.ToString());
 
             var principal = verified.Principal!;
@@ -229,6 +240,19 @@ public sealed class S3Router(
         if (!VirtualPath.TryParse("/" + bucket, out _, out _))
         {
             throw new S3Exception(404, "NoSuchBucket", "The specified bucket does not exist.", resource);
+        }
+    }
+
+    /// <summary><see cref="Resolve"/>, or null where it would refuse the method.</summary>
+    private static S3Operation? TryResolve(HttpRequest request, string? bucket, string key)
+    {
+        try
+        {
+            return Resolve(request, bucket, key);
+        }
+        catch (S3Exception)
+        {
+            return null;
         }
     }
 

@@ -39,6 +39,11 @@ public interface IJobRepository
     /// check behind <see cref="Psps.Core.Jobs.JobKinds.Singletons"/>.</summary>
     Task<int> CountActiveByKindAsync(string kind, CancellationToken ct);
 
+    /// <summary>One row per (<c>kind</c>, <c>status</c>) pair that has any jobs, with how many — a single
+    /// <c>GROUP BY</c> over the whole table, for the <c>psps_jobs{kind,status}</c> gauge (DS §13). Pairs with
+    /// no rows are absent, not zero.</summary>
+    Task<IReadOnlyList<JobCount>> CountByKindAndStatusAsync(CancellationToken ct);
+
     /// <summary>Moves a job from <paramref name="fromStatus"/> to <paramref name="toStatus"/> ONLY if it is
     /// still in <paramref name="fromStatus"/>, applying <paramref name="mutate"/> (timestamps, flags) in the
     /// same write. Returns the updated row, or null when the row is gone or has moved on — the caller lost
@@ -49,3 +54,6 @@ public interface IJobRepository
     /// let exactly one of them win (DS §8.9).</para></summary>
     Task<Job?> TryTransitionAsync(string id, string fromStatus, string toStatus, Action<Job>? mutate, CancellationToken ct);
 }
+
+/// <summary>How many jobs of <see cref="Kind"/> are in <see cref="Status"/> (<see cref="IJobRepository.CountByKindAndStatusAsync"/>).</summary>
+public sealed record JobCount(string Kind, string Status, int Count);

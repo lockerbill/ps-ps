@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using Psps.Core.Abstractions;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Adapters;
@@ -41,8 +42,12 @@ public sealed partial class UploadSessionService(
     UploadLocks locks,
     JobService jobs,
     IPspsSettings settings,
-    ILogger<UploadSessionService> log) : IUploadSessionAborter
+    ILogger<UploadSessionService> log,
+    IPspsMetrics? metrics = null) : IUploadSessionAborter
 {
+    /// <summary>Where a forwarded part's bytes are counted into the session's partition (DS §13).</summary>
+    private readonly IPspsMetrics _metrics = metrics ?? NullPspsMetrics.Instance;
+
     internal const string StatusForwarded = "forwarded";
     internal const string StatusBuffered = "buffered";
 

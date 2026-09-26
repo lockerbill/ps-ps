@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using Psps.Core.Abstractions;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
@@ -151,6 +152,11 @@ public sealed partial class UploadSessionService
                 await uploads.UpdateAsync(row, innerCt).ConfigureAwait(false);
             },
             ct).ConfigureAwait(false);
+
+        // Counted here, once the part is at the provider and recorded — not when it arrived: a part that
+        // was buffered ahead of the gap reaches the partition (and this line) only when it is drained, and
+        // an idempotent resend never gets this far (DS §13).
+        _metrics.TransferBytes(PspsMetricValues.In, partition.Name, written);
 
         return md5Hex;
     }

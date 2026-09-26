@@ -279,4 +279,31 @@ public sealed class JobRepositoryTests(SqliteFixture fixture) : IClassFixture<Sq
 
         result.Should().BeNull();
     }
+
+    /// <summary>The <c>psps_jobs{kind,status}</c> gauge (DS §13) is one GROUP BY, not a listing of the whole
+    /// job history — every (kind, status) pair that has rows, with its count, and nothing for a pair that has
+    /// none.</summary>
+    [Fact]
+    public async Task CountByKindAndStatusAsync_groups_every_row_by_kind_and_status()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+        var a = "count-a-" + Id.New(Id.Job);
+        var b = "count-b-" + Id.New(Id.Job);
+        var now = DateTimeOffset.UtcNow;
+
+        await repo.AddAsync(NewJob(a, "queued", now), CancellationToken.None);
+        await repo.AddAsync(NewJob(a, "queued", now), CancellationToken.None);
+        await repo.AddAsync(NewJob(a, "succeeded", now), CancellationToken.None);
+        await repo.AddAsync(NewJob(b, "running", now), CancellationToken.None);
+
+        var counts = await repo.CountByKindAndStatusAsync(CancellationToken.None);
+
+        counts.Where(c => c.Kind == a || c.Kind == b).Should().BeEquivalentTo(
+        [
+            new JobCount(a, "queued", 2),
+            new JobCount(a, "succeeded", 1),
+            new JobCount(b, "running", 1),
+        ]);
+    }
 }

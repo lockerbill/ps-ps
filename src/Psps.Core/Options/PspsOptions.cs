@@ -28,6 +28,8 @@ public sealed class PspsOptions
 
     public S3Options S3 { get; set; } = new();
 
+    public MetricsOptions Metrics { get; set; } = new();
+
     public ProvidersOptions Providers { get; set; } = new();
 }
 
@@ -131,6 +133,14 @@ public sealed class S3Options
 {
     /// <summary>e.g. "s3.example.com" to enable "bucket.s3.example.com"; unset disables virtual-hosted style.</summary>
     public string? VirtualHostBase { get; set; }
+}
+
+public sealed class MetricsOptions
+{
+    /// <summary><c>metrics.allowAnonymous</c> (FS §18, ADR-0028): false (default) means <c>GET /metrics</c>
+    /// needs an API key of at least <c>ro</c> scope, because partition names and sizes are operator data.
+    /// Start-time only — it is not in the runtime-tunable settings catalog.</summary>
+    public bool AllowAnonymous { get; set; }
 }
 
 public sealed class ProvidersOptions

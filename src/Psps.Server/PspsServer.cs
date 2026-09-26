@@ -8,6 +8,7 @@ using Psps.Adapters.GoogleDrive;
 using Psps.Adapters.LocalFs;
 using Psps.Adapters.OneDrive;
 using Psps.Adapters.S3;
+using Psps.Core.Abstractions;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Security;
 using Psps.Core.Abstractions.Storage;
@@ -26,6 +27,7 @@ using Psps.Server.Api.S3;
 using Psps.Server.Api.S3.Auth;
 using Psps.Server.Api.S3.Handlers;
 using Psps.Server.Hosting;
+using Psps.Server.Metrics;
 using Psps.Server.Security;
 using Serilog;
 using Serilog.Core;
@@ -220,6 +222,13 @@ public static class PspsServer
         // password check (DS §8.5).
         builder.Services.AddSingleton<IPasswordHasher, Argon2PasswordHasher>();
         builder.Services.AddSingleton<IClock, Psps.Core.Time.SystemClock>();
+
+        // Metrics (DS §13). One registry per host, owned by PrometheusPspsMetrics, which is also Core's
+        // IPspsMetrics: AdapterRegistry meters provider calls through it and the upload services count bytes
+        // in. The gauges are read from the index on scrape, by the collector.
+        builder.Services.AddSingleton<PrometheusPspsMetrics>();
+        builder.Services.AddSingleton<IPspsMetrics>(sp => sp.GetRequiredService<PrometheusPspsMetrics>());
+        builder.Services.AddSingleton<StateGaugesCollector>();
         builder.Services.AddSingleton<IStorageAdapterFactory, LocalFsAdapterFactory>();
         builder.Services.AddSingleton<IStorageAdapterFactory, S3AdapterFactory>();
 
@@ -411,8 +420,9 @@ public static class PspsServer
             .AddScheme<AuthenticationSchemeOptions, ApiKeyAuthenticationHandler>(ApiKeyAuthenticationHandler.SchemeName, _ => { });
 
         builder.Services.AddSingleton<IAuthorizationHandler, ScopeAuthorizationHandler>();
+        builder.Services.AddSingleton<IAuthorizationHandler, MetricsAccessHandler>();
         builder.Services.AddSingleton<IAuthorizationMiddlewareResultHandler, ForbiddenResultHandler>();
-        builder.Services.AddAuthorization(options => options.AddPspsScopePolicies());
+        builder.Services.AddAuthorization(options => options.AddPspsScopePolicies().AddMetricsPolicy());
 
         // ExceptionHandlerMiddleware refuses to start unless it has an ExceptionHandlingPath, an
         // ExceptionHandler delegate, or a registered IProblemDetailsService as a fallback — even though our
@@ -470,6 +480,11 @@ public static class PspsServer
             };
         });
 
+        // Outside everything that can answer a request — the 413 envelope, the plain-HTTP refusal, the
+        // exception handler — so every status a client can see is counted (DS §13). The route label is
+        // filled in after routing, below.
+        app.UseMiddleware<RequestMetricsMiddleware>();
+
         // Must sit outside UseExceptionHandler (and everything else) — see the type's doc comment for why
         // the 413 it fills in never reaches PspsExceptionHandler as an exception in the first place.
         app.UseMiddleware<PayloadTooLargeEnvelopeMiddleware>();
@@ -491,6 +506,10 @@ public static class PspsServer
         // every middleware registered above, which would put endpoint selection before the relabelling.
         app.UseRouting();
 
+        // Right after routing, before anything that can refuse the request (the share limiter's 429, a 401),
+        // so those refusals are counted under the route they were aimed at.
+        RequestMetricsMiddleware.UseRequestMetricsRouteLabel(app);
+
         // Between routing and authentication: the limiter has to know which endpoint was chosen (it keys
         // off the share route's marker and its {token} route value), and a flood must be refused before it
         // costs an index read for an API key it may not even have sent.
@@ -500,6 +519,7 @@ public static class PspsServer
         app.UseAuthorization();
 
         app.MapHealthEndpoints();
+        app.MapMetricsEndpoints();
         app.MapStatusEndpoints();
         app.MapFilesEndpoints();
         app.MapFoldersEndpoints();

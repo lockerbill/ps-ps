@@ -45,6 +45,9 @@ internal sealed class UploadRepository(PspsDbContext db) : IUploadRepository
     public async Task<IReadOnlyList<Upload>> ListExpiredAsync(DateTimeOffset now, CancellationToken ct) =>
         await db.Uploads.AsNoTracking().Where(u => u.ExpiresAt < now).ToListAsync(ct).ConfigureAwait(false);
 
+    public async Task<int> CountActiveAsync(DateTimeOffset now, CancellationToken ct) =>
+        await db.Uploads.AsNoTracking().CountAsync(u => u.ExpiresAt >= now, ct).ConfigureAwait(false);
+
     public async Task<IReadOnlyList<UploadPart>> GetPartsAsync(string uploadId, CancellationToken ct) =>
         await db.UploadParts.AsNoTracking()
             .Where(p => p.UploadId == uploadId)

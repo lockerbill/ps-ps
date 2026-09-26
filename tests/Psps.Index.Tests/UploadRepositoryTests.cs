@@ -337,4 +337,25 @@ public sealed class UploadRepositoryTests(SqliteFixture fixture) : IClassFixture
         var act = () => repo.AddAsync(second, CancellationToken.None);
         await act.Should().ThrowAsync<AlreadyExistsException>();
     }
+
+    /// <summary>The <c>psps_upload_sessions_active</c> gauge (DS §13): a session counts until it expires —
+    /// one past its <c>expires_at</c> is only waiting for the cleanup job, and is no longer active.</summary>
+    [Fact]
+    public async Task CountActiveAsync_counts_the_sessions_that_have_not_expired()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+        var partition = await SeedPartitionAsync(scope.ServiceProvider);
+        var now = DateTimeOffset.UtcNow;
+        var before = await repo.CountActiveAsync(now, CancellationToken.None);
+
+        var live = NewUpload(partition.Id);
+        live.ExpiresAt = now.AddHours(1);
+        var expired = NewUpload(partition.Id);
+        expired.ExpiresAt = now.AddMinutes(-1);
+        await repo.AddAsync(live, CancellationToken.None);
+        await repo.AddAsync(expired, CancellationToken.None);
+
+        (await repo.CountActiveAsync(now, CancellationToken.None)).Should().Be(before + 1);
+    }
 }

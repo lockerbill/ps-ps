@@ -23,6 +23,10 @@ internal sealed class ServiceTestHarness : IDisposable
 
     public FakeSecretProtector Protector { get; } = new();
 
+    /// <summary>What Core reported through <see cref="Psps.Core.Abstractions.IPspsMetrics"/> (DS §13): the
+    /// registry's metered adapters, and the upload services' transfer bytes.</summary>
+    public RecordingPspsMetrics Metrics { get; } = new();
+
     public List<FakeAdapterFactory> Factories { get; }
 
     public AdapterRegistry Registry { get; }
@@ -170,7 +174,7 @@ internal sealed class ServiceTestHarness : IDisposable
     {
         Factories = [.. (factories.Length > 0 ? factories : [new FakeAdapterFactory()])];
         OAuthStates = new OAuthStateStore(Clock);
-        Registry = new AdapterRegistry(Factories, Protector, NullLogger<AdapterRegistry>.Instance);
+        Registry = new AdapterRegistry(Factories, Protector, NullLogger<AdapterRegistry>.Instance, secrets: null, metrics: Metrics);
         Jobs = new JobService(Index, Clock, Signal, CurrentJob);
         Blobs = new BlobService(Index, Index, Index, Registry, Index, Clock, Jobs, NullLogger<BlobService>.Instance);
         Dispatcher = new JobDispatcher(
@@ -190,8 +194,8 @@ internal sealed class ServiceTestHarness : IDisposable
         PartBuffer = new PartBufferService(DataDir, Settings, Index);
         Sessions = new UploadSessionService(
             Index, Index, Index, Registry, Index, Index, Clock, Namespace, Preparer, Committer,
-            PartBuffer, Locks, Jobs, Settings, NullLogger<UploadSessionService>.Instance);
-        Upload = new UploadService(Index, Namespace, Preparer, Committer, Jobs, NullLogger<UploadService>.Instance);
+            PartBuffer, Locks, Jobs, Settings, NullLogger<UploadSessionService>.Instance, Metrics);
+        Upload = new UploadService(Index, Namespace, Preparer, Committer, Jobs, NullLogger<UploadService>.Instance, Metrics);
         Download = new DownloadService(Index, Index, Index, Registry, Clock, NullLogger<DownloadService>.Instance);
         ApiKeys = new ApiKeyService(Index, Clock);
         Lockout = new ShareLockout(Clock);
@@ -331,7 +335,7 @@ internal sealed class ServiceTestHarness : IDisposable
         return new UploadSessionService(
             Index, Index, Index, Registry, Index, Index, Clock, Namespace, preparer, committer,
             new PartBufferService(DataDir, Settings, Index), new UploadLocks(), Jobs, Settings,
-            NullLogger<UploadSessionService>.Instance);
+            NullLogger<UploadSessionService>.Instance, Metrics);
     }
 
     public InMemoryAdapter AdapterFor(Partition partition) =>

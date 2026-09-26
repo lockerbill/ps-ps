@@ -228,6 +228,29 @@ single share rate-limit budget (`share.rateLimitPerMinute`, FS §10), where one 
 Caddy answers `/metrics` with `404` itself unless `PSPS_EXPOSE_METRICS` is set to any non-empty value in
 `.env`; leave it unset unless a Prometheus outside this host needs to scrape ps-ps.
 
+Even when Caddy lets it through, ps-ps itself answers `/metrics` only to an API key of `ro` scope or above
+(ADR-0028): partition names and free space are operator data. Create one for the scraper on the server host
+(`docker compose exec psps dotnet psps.dll auth key create --name prometheus --scope ro --data-dir /data`,
+or `psps auth key create --name prometheus --scope ro` with an existing admin key from anywhere) and give it to Prometheus as a bearer token:
+
+```yaml
+scrape_configs:
+  - job_name: psps
+    scheme: https
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/psps-ro.key   # the psps_… token, alone on one line
+    static_configs:
+      - targets: ["psps.example.com"]                 # your PSPS_PUBLIC_HOST
+```
+
+(`credentials: psps_…` inline works too; Prometheus before 2.26 calls it `bearer_token` /
+`bearer_token_file`.) Scraping `psps:8080` directly from a container on `psps-net` is plain HTTP from an
+address that is not a trusted proxy, which ps-ps refuses (FS §12.4) — go through Caddy as above. On a private
+network where an unauthenticated scrape is what you want, set `PSPS_METRICS__ALLOWANONYMOUS=true` on the
+server service instead; anyone who can reach the port can then read the metrics.
+
 ## Development: the `dev` profile
 
 From the repository root, with nothing configured:

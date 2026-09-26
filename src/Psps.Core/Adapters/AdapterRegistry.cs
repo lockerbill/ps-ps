@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
+using Psps.Core.Abstractions;
 using Psps.Core.Abstractions.Security;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
@@ -27,27 +28,35 @@ namespace Psps.Core.Adapters;
 /// config (ADR-0026). That write never moves <c>updated_at</c>, so it never re-keys this cache: the adapter
 /// that rotated the token stays the live one. An instance that has already been retired does not write
 /// back at all: it has been superseded (by a config edit or a reauth, whose token must not be overwritten
-/// by an older grant's) or its partition is gone.</para></summary>
+/// by an older grant's) or its partition is gone.</para>
+///
+/// <para>Given an <see cref="IPspsMetrics"/>, it also puts a <see cref="MeteredAdapter"/> between the lease
+/// and the built instance, so every call the partition answers is counted under the partition's name and
+/// provider kind (DS §13). Without one (tests, tools) the lease wraps the built instance directly.</para></summary>
 public sealed class AdapterRegistry : IAdapterRegistry
 {
     private readonly ISecretProtector _protector;
     private readonly ILogger<AdapterRegistry> _log;
     private readonly IPartitionSecretWriter? _secrets;
+    private readonly IPspsMetrics? _metrics;
     private readonly ConcurrentDictionary<string, Lazy<Task<LeasedAdapter>>> _cache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _currentKeyByPartitionId = new(StringComparer.Ordinal);
 
     /// <param name="secrets">Where a rotated secret is written back; null (tests, tools) means an adapter's
     /// <see cref="PartitionConfig.PersistSecret"/> is null and a rotation lives in memory only.</param>
+    /// <param name="metrics">Where provider requests are counted; null means they are not.</param>
     public AdapterRegistry(
         IEnumerable<IStorageAdapterFactory> factories,
         ISecretProtector protector,
         ILogger<AdapterRegistry> log,
-        IPartitionSecretWriter? secrets = null)
+        IPartitionSecretWriter? secrets = null,
+        IPspsMetrics? metrics = null)
     {
         ArgumentNullException.ThrowIfNull(factories);
         _protector = protector ?? throw new ArgumentNullException(nameof(protector));
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _secrets = secrets;
+        _metrics = metrics;
         Factories = factories.ToDictionary(f => f.ProviderKind, StringComparer.Ordinal);
     }
 
@@ -117,7 +126,10 @@ public sealed class AdapterRegistry : IAdapterRegistry
             : null;
 
         var partitionConfig = new PartitionConfig(partition.Id, partition.Name, partition.Root, config, persist);
-        built = new LeasedAdapter(await factory.CreateAsync(partitionConfig, CancellationToken.None).ConfigureAwait(false));
+        var adapter = await factory.CreateAsync(partitionConfig, CancellationToken.None).ConfigureAwait(false);
+        built = new LeasedAdapter(_metrics is null
+            ? adapter
+            : new MeteredAdapter(adapter, _metrics, partition.Provider, partition.Name));
         return built;
     }
 

@@ -329,6 +329,7 @@ Base path `/v1`. JSON request/response bodies, `application/json; charset=utf-8`
 |---|---|---|
 | `GET /v1/status` | ro | Totals (capacity/used/free across partitions), partition summaries, integrity counts, job counts, version. |
 | `GET /healthz`, `GET /readyz` | none | Liveness / readiness (readiness fails until the index is open and migrations applied). |
+| `GET /metrics` | ro (none when `metrics.allowAnonymous`) | Prometheus text exposition, format 0.0.4, of the DS §13 metric families (requests, bytes in/out per partition, provider requests by outcome, free bytes per partition, jobs by kind and status, open upload sessions, part-buffer bytes). No label ever carries a path, key, token or query string (ADR-0028). Only `GET` is routed: `metrics` stays a reserved bucket name. |
 | `GET /v1/files?path=&recursive=&cursor=&limit=` | ro | List children (default `limit` 1000, max 5000). |
 | `GET /v1/files/stat?path=` | ro | Node metadata incl. partition, blob, `canonical`, `refCount`, `integrity`. |
 | `HEAD/GET /v1/files/content?path=` | ro | Download (§6.3). |
@@ -489,6 +490,7 @@ Sources in precedence order: runtime overrides stored in the index `settings` ta
 | `server.publicUrl` | required | Used in share URLs and OAuth redirect URIs. Unset, a share URL falls back to the requesting scheme and host and the server logs one Warning per process saying so. |
 | `server.trustedProxies` | `[]` | Addresses allowed to set `X-Forwarded-*`. Left empty behind a reverse proxy, every request keys to the proxy's address, so the per-IP share limit (`share.rateLimitPerMinute`, §10) degrades to a single global budget for all share traffic. The server logs one Warning at startup when this is empty while `server.publicUrl` is set. |
 | `s3.virtualHostBase` | unset | e.g. `s3.example.com` to enable `bucket.s3.example.com`. |
+| `metrics.allowAnonymous` | `false` | `GET /metrics` without an API key. Off by default because partition names and free space are operator data (ADR-0028). Start-time only (environment `PSPS_METRICS__ALLOWANONYMOUS` or `appsettings.json`); not a runtime-tunable, so `PATCH /v1/config` refuses it. |
 | `upload.partSize` | 32 MiB | REST resumable part size. |
 | `upload.singleShotMaxBytes` | 256 MiB | CLI threshold. The CLI overrides it per run with `psps cp --single-shot-max <bytes>` or `PSPS_SINGLE_SHOT_MAX` (client-side env var, not a server setting). |
 | `upload.partBufferBytes` | 1 GiB | Disk budget for out-of-order parts. |
@@ -541,7 +543,7 @@ becomes ready. Entries earlier in the list that were created stay created.
 - **Listing** — listing a folder of 10 000 children returns the first page within 200 ms from the index; recursive listing of 1 M nodes streams pages without loading them all in memory.
 - **Durability** — the index is written with SQLite WAL and synchronous=NORMAL at minimum; an unclean shutdown loses at most the last in-flight transaction. No operation acknowledges a write to the client before the provider has acknowledged the object and the index row is committed.
 - **Restart safety** — resumable uploads, jobs, and reservations survive restarts; on start the server reconciles reservations against upload sessions.
-- **Observability** — structured JSON logs with request ids; `/metrics` in Prometheus format (requests, bytes in/out per partition, provider errors, job states, free bytes per partition).
+- **Observability** — structured JSON logs with request ids; `/metrics` in Prometheus format (requests, bytes in/out per partition, provider errors, job states, free bytes per partition), behind an `ro` key unless `metrics.allowAnonymous` (§13, §18).
 - **Security** — no directory traversal (paths are normalised and validated before use), secrets never logged or returned, constant-time key comparison, share endpoint rate-limited, dependency vulnerability scan in CI.
 - **Portability** — one Docker image (`linux/amd64`, `linux/arm64`); the CLI also ships as native executables for Windows, macOS and Linux.
 

@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Globalization;
+using Psps.Core.Abstractions;
 using Psps.Core.Errors;
 using Psps.Core.Services;
 
@@ -187,11 +189,19 @@ internal static class ContentStreaming
 
     /// <summary>Streams the body. <paramref name="logName"/> names the thing being downloaded in the one log
     /// line this can write — a virtual path for <c>/v1/files/content</c>, a share id for <c>/s/{token}</c>,
-    /// where the path is not the anonymous caller's to have.</summary>
-    public static async Task CopyAsync(HttpContext http, DownloadResult result, ILogger log, string logName, CancellationToken ct)
+    /// where the path is not the anonymous caller's to have. The bytes written are counted out of the blob's
+    /// partition (<see cref="CopyCountingAsync"/>).</summary>
+    public static async Task CopyAsync(
+        HttpContext http,
+        DownloadResult result,
+        IPspsMetrics metrics,
+        ILogger log,
+        string logName,
+        CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(result);
+        ArgumentNullException.ThrowIfNull(metrics);
         ArgumentNullException.ThrowIfNull(log);
 
         http.Response.StatusCode = result.IsPartial ? StatusCodes.Status206PartialContent : StatusCodes.Status200OK;
@@ -200,7 +210,8 @@ internal static class ContentStreaming
         {
             // The stream DownloadService hands back is already held to `length` and throws when the
             // provider ends early (having flagged the blob size-mismatch), so this is a plain copy.
-            await result.Content.CopyToAsync(http.Response.Body, CopyBufferSize, ct).ConfigureAwait(false);
+            await CopyCountingAsync(result.Content, http.Response.Body, metrics, result.Node.Partition?.Name, ct)
+                .ConfigureAwait(false);
         }
         catch (TruncatedContentException ex)
         {
@@ -208,6 +219,42 @@ internal static class ContentStreaming
             // left is to kill the connection: a short body must never look like a complete one.
             log.LogError(ex, "Adapter stream for {Subject} ended early; aborting the response", logName);
             http.Abort();
+        }
+    }
+
+    /// <summary>The download copy both surfaces serve bodies through (this type and S3 <c>GetObject</c>):
+    /// <c>CopyToAsync</c>'s loop, except that every chunk the response ACCEPTED is counted as
+    /// <c>psps_transfer_bytes_total{direction="out",partition}</c> as soon as its write returns (DS §13). A
+    /// client that goes away, or a provider stream that ends early, leaves the count at exactly what was
+    /// written — never the whole promised length, and never the chunk whose write failed. A
+    /// <paramref name="partition"/> of null (no partition row behind the blob) counts nothing.</summary>
+    internal static async Task CopyCountingAsync(
+        Stream source,
+        Stream destination,
+        IPspsMetrics metrics,
+        string? partition,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(destination);
+        ArgumentNullException.ThrowIfNull(metrics);
+
+        var buffer = ArrayPool<byte>.Shared.Rent(CopyBufferSize);
+        try
+        {
+            int read;
+            while ((read = await source.ReadAsync(buffer.AsMemory(0, CopyBufferSize), ct).ConfigureAwait(false)) > 0)
+            {
+                await destination.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                if (partition is not null)
+                {
+                    metrics.TransferBytes(PspsMetricValues.Out, partition, read);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 

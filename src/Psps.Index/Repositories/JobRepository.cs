@@ -60,6 +60,13 @@ internal sealed class JobRepository(PspsDbContext db, IUnitOfWork uow) : IJobRep
             .CountAsync(j => j.Kind == kind && (j.Status == ActiveQueued || j.Status == ActiveRunning), ct)
             .ConfigureAwait(false);
 
+    public async Task<IReadOnlyList<JobCount>> CountByKindAndStatusAsync(CancellationToken ct) =>
+        await db.Jobs.AsNoTracking()
+            .GroupBy(j => new { j.Kind, j.Status })
+            .Select(g => new JobCount(g.Key.Kind, g.Key.Status, g.Count()))
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
     /// <summary>The conditional transition. Read and write happen inside one `BEGIN IMMEDIATE`
     /// (<see cref="IUnitOfWork.RunInTransactionAsync{T}"/>), so a concurrent transition of the same row either
     /// runs entirely before this one — in which case the status check fails and null comes back — or entirely

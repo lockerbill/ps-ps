@@ -1,3 +1,4 @@
+using Psps.Core.Abstractions;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Errors;
 using Psps.Core.Security;
@@ -47,12 +48,13 @@ public static class SharePublicEndpoints
         string token,
         ShareService shares,
         DownloadService download,
+        IPspsMetrics metrics,
         ILogger<SharePublicEndpointsMarker> log,
         CancellationToken ct)
     {
         try
         {
-            return await StreamAsync(http, token, shares, download, log, ct).ConfigureAwait(false);
+            return await StreamAsync(http, token, shares, download, metrics, log, ct).ConfigureAwait(false);
         }
         catch (PspsException ex) when (IsDeadEnd(ex))
         {
@@ -92,6 +94,7 @@ public static class SharePublicEndpoints
         string token,
         ShareService shares,
         DownloadService download,
+        IPspsMetrics metrics,
         ILogger log,
         CancellationToken ct)
     {
@@ -146,7 +149,7 @@ public static class SharePublicEndpoints
                 access.Share.Downloads,
                 access.Share.MaxDownloads);
 
-            await ContentStreaming.CopyAsync(http, result, log, access.Share.Id, ct).ConfigureAwait(false);
+            await ContentStreaming.CopyAsync(http, result, metrics, log, access.Share.Id, ct).ConfigureAwait(false);
         }
 
         return Results.Empty;

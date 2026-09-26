@@ -16,8 +16,8 @@
 	header Strict-Transport-Security "max-age=31536000"
 
 	# /metrics is answered 404 here, before it reaches ps-ps, unless PSPS_EXPOSE_METRICS is set in the
-	# environment (docker-compose.yml passes it through). Leave it unset unless a scraper outside this host
-	# needs it; a scraper on psps-net can reach psps:8080/metrics directly.
+	# environment (docker-compose.yml passes it through). Leave it unset unless a scraper needs it; ps-ps
+	# still wants an ro API key as a bearer token (ADR-0028, deploy/README.md "Metrics").
 	@metrics {
 		path /metrics /metrics/*
 		expression `{env.PSPS_EXPOSE_METRICS} == ""`

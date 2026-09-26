@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Xml;
 using Microsoft.Extensions.Primitives;
+using Psps.Core.Abstractions;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
@@ -25,6 +26,7 @@ public sealed class ObjectHandlers(
     NamespaceService names,
     UploadService uploads,
     DownloadService downloads,
+    IPspsMetrics metrics,
     ILogger<ObjectHandlers> log)
 {
     /// <summary>MD5 of nothing, quoted — the ETag S3 reports for a zero-byte object, which is what a folder
@@ -37,8 +39,6 @@ public sealed class ObjectHandlers(
     /// plus room for the framing around them. A document larger than this is refused by the reader itself,
     /// which surfaces as <c>MalformedXML</c> like any other unparseable body.</summary>
     private const long MaxDeleteDocumentChars = 1024 * 1024;
-
-    private const int CopyBufferSize = 81920;
 
     /// <summary>A single-shot upload (DS §6.1). The body is streamed to the partition placement picked, and
     /// nothing about the request is trusted until it has been: both the SHA-256 the client declared and its
@@ -461,7 +461,8 @@ public sealed class ObjectHandlers(
 
             try
             {
-                await result.Content.CopyToAsync(ctx.Response.Body, CopyBufferSize, ctx.Ct).ConfigureAwait(false);
+                await ContentStreaming.CopyCountingAsync(result.Content, ctx.Response.Body, metrics, result.Node.Partition?.Name, ctx.Ct)
+                    .ConfigureAwait(false);
             }
             catch (TruncatedContentException ex)
             {

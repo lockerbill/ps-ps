@@ -31,6 +31,11 @@ public interface IUploadRepository
     /// <summary><c>expires_at &lt; now</c>.</summary>
     Task<IReadOnlyList<Upload>> ListExpiredAsync(DateTimeOffset now, CancellationToken ct);
 
+    /// <summary>How many sessions have <c>expires_at &gt;= now</c> — the complement of
+    /// <see cref="ListExpiredAsync"/>, counted in one query for the <c>psps_upload_sessions_active</c> gauge
+    /// (DS §13).</summary>
+    Task<int> CountActiveAsync(DateTimeOffset now, CancellationToken ct);
+
     /// <summary>Ordered by <c>part_number</c> ascending.</summary>
     Task<IReadOnlyList<UploadPart>> GetPartsAsync(string uploadId, CancellationToken ct);
 

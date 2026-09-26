@@ -1,4 +1,5 @@
 using System.Globalization;
+using Psps.Core.Abstractions;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
@@ -78,6 +79,7 @@ public static class FilesEndpoints
         string? path,
         NamespaceService namespaceService,
         DownloadService download,
+        IPspsMetrics metrics,
         ILogger<FilesEndpointsMarker> log,
         CancellationToken ct)
     {
@@ -120,7 +122,7 @@ public static class FilesEndpoints
         var result = await download.OpenAsync(vp, range, ct).ConfigureAwait(false);
         await using (result.ConfigureAwait(false))
         {
-            await ContentStreaming.CopyAsync(http, result, log, vp.Value, ct).ConfigureAwait(false);
+            await ContentStreaming.CopyAsync(http, result, metrics, log, vp.Value, ct).ConfigureAwait(false);
         }
 
         return Results.Empty;

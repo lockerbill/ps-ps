@@ -33,16 +33,8 @@ public static class StatusEndpoints
 
         foreach (var partition in all)
         {
-            // Same arithmetic placement uses (PartitionSnapshot.FreeBytes / ReservationService.HeadroomBytesFor):
-            // capacity = PartitionCapacity.EffectiveCapacityBytes, free = capacity - used - reserved -
-            // headroom. Clamped at zero here because "free" on a status page is what could still be written,
-            // and a partition whose headroom currently exceeds its remaining space has none — not a negative
-            // amount of it.
             var capacity = partition.EffectiveCapacityBytes();
-            var headroom = ReservationService.HeadroomBytesFor(partition);
-            long? free = capacity is null
-                ? null
-                : Math.Max(0, capacity.Value - partition.UsedBytes - partition.ReservedBytes - headroom);
+            var free = FreeBytes(partition);
 
             if (capacity is not null)
             {
@@ -72,6 +64,20 @@ public static class StatusEndpoints
         var totals = new StatusTotalsJson(totalCapacity, totalUsed, totalReserved, totalFree, all.Count, unknownCapacity);
         var counts = await integrity.CountsAsync(ct).ConfigureAwait(false);
         return Results.Ok(new StatusJson(GetVersion(), totals, items, IntegrityCountsJson.From(counts)));
+    }
+
+    /// <summary>What a partition can still take, or null while its capacity is unknown — the one definition
+    /// both this endpoint and the <c>psps_partition_free_bytes</c> gauge report (DS §13). Same arithmetic
+    /// placement uses (PartitionSnapshot.FreeBytes / ReservationService.HeadroomBytesFor): capacity =
+    /// PartitionCapacity.EffectiveCapacityBytes, free = capacity - used - reserved - headroom. Clamped at
+    /// zero because "free" is what could still be written, and a partition whose headroom currently exceeds
+    /// its remaining space has none — not a negative amount of it.</summary>
+    internal static long? FreeBytes(Partition partition)
+    {
+        var capacity = partition.EffectiveCapacityBytes();
+        return capacity is null
+            ? null
+            : Math.Max(0, capacity.Value - partition.UsedBytes - partition.ReservedBytes - ReservationService.HeadroomBytesFor(partition));
     }
 
     private static string GetVersion() =>

@@ -381,6 +381,8 @@ public sealed class JobServiceTests
 
         public Task<int> CountActiveByKindAsync(string kind, CancellationToken ct) => inner.CountActiveByKindAsync(kind, ct);
 
+        public Task<IReadOnlyList<JobCount>> CountByKindAndStatusAsync(CancellationToken ct) => inner.CountByKindAndStatusAsync(ct);
+
         public Task<Job?> TryTransitionAsync(string id, string fromStatus, string toStatus, Action<Job>? mutate, CancellationToken ct) =>
             inner.TryTransitionAsync(id, fromStatus, toStatus, mutate, ct);
     }
