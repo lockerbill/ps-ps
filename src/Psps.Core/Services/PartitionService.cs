@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
@@ -88,15 +89,23 @@ public sealed partial class PartitionService(
             // after it and leaves existing ones exactly as the user tuned them.
             HeadroomBytes = settings.Placement.DefaultHeadroomBytes,
             HeadroomPercent = settings.Placement.DefaultHeadroomPercent,
-            ConfigJson = EncryptConfig(create.Config, factory.ConfigSchema).ToJsonString(),
             CreatedAt = now,
             UpdatedAt = now,
         };
 
         // Pre-flight against a throwaway adapter built straight from the (plaintext) submitted config —
-        // the persisted, encrypted config only needs to round-trip through the registry later.
+        // the persisted, encrypted config only needs to round-trip through the registry later. There is no
+        // row yet for a rotated refresh token to be written back to, so a rotation during the pre-flight is
+        // captured here and becomes the value the row is created with (ADR-0026): a provider that retires
+        // the old token on rotation would otherwise leave the new partition holding a dead one.
         var rootHasContent = false;
-        var preflightConfig = new PartitionConfig(partition.Id, partition.Name, partition.Root, create.Config);
+        var rotatedDuringPreflight = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        var preflightConfig = new PartitionConfig(
+            partition.Id,
+            partition.Name,
+            partition.Root,
+            create.Config,
+            (field, value, _) => CapturePreflightSecret(rotatedDuringPreflight, factory.ConfigSchema, partition.Name, field, value));
         var adapter = await factory.CreateAsync(preflightConfig, ct).ConfigureAwait(false);
         try
         {
@@ -120,6 +129,18 @@ public sealed partial class PartitionService(
         {
             await adapter.DisposeAsync().ConfigureAwait(false);
         }
+
+        var finalConfig = create.Config;
+        if (!rotatedDuringPreflight.IsEmpty)
+        {
+            finalConfig = JsonNode.Parse(create.Config.ToJsonString()) as JsonObject ?? [];
+            foreach (var (field, value) in rotatedDuringPreflight)
+            {
+                finalConfig[field] = value;
+            }
+        }
+
+        partition.ConfigJson = EncryptConfig(finalConfig, factory.ConfigSchema).ToJsonString();
 
         if (TryReadInteger(create.Config, "capacityBytes", out var capacityOverride))
         {
@@ -163,6 +184,60 @@ public sealed partial class PartitionService(
         }
 
         return partition;
+    }
+
+    /// <summary>The pre-flight adapter's <see cref="PartitionConfig.PersistSecret"/>: records the newest value
+    /// per secret field for <see cref="AddAsync"/> to create the row with. A rotation from one token source is
+    /// delivered in order, so the last write is the newest. A field the schema does not mark secret is ignored
+    /// (and warned about) rather than let a pre-flight adapter rewrite arbitrary config.</summary>
+    private Task CapturePreflightSecret(
+        ConcurrentDictionary<string, string> captured,
+        ConfigSchema schema,
+        string partitionName,
+        string field,
+        string value)
+    {
+        if (schema.SecretFieldNames.Contains(field, StringComparer.Ordinal))
+        {
+            captured[field] = value;
+        }
+        else
+        {
+            log.LogWarning(
+                "Ignored a write-back of non-secret config field {ConfigField} during the pre-flight of partition {PartitionName}",
+                field,
+                partitionName);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Writes a secret an adapter learned at run time — a rotated OAuth refresh token — into the
+    /// partition's stored config (DS §9.1, ADR-0026): encrypted through <see cref="ISecretProtector"/>, ONE
+    /// field, one UPDATE, and <c>updated_at</c> untouched so the adapter registry keeps the adapter that
+    /// already holds the new value. Only a field the provider's schema marks secret (<c>x-secret</c>) may be
+    /// written this way; any other name is an <see cref="ArgumentException"/> — this is a write-back channel
+    /// for credentials, not a back door around <c>PATCH</c>. Strict: a missing partition is a
+    /// <see cref="NotFoundException"/>. The best-effort, log-don't-throw wrapper is the host's
+    /// <see cref="IPartitionSecretWriter"/>.</summary>
+    public async Task PersistSecretAsync(string partitionId, string field, string value, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(partitionId);
+        ArgumentException.ThrowIfNullOrEmpty(field);
+        ArgumentException.ThrowIfNullOrEmpty(value);
+
+        var partition = await partitions.GetByIdAsync(partitionId, ct).ConfigureAwait(false)
+            ?? throw new NotFoundException($"Partition '{partitionId}' not found.");
+
+        if (!adapters.Factories.TryGetValue(partition.Provider, out var factory) ||
+            !factory.ConfigSchema.SecretFieldNames.Contains(field, StringComparer.Ordinal))
+        {
+            throw new ArgumentException(
+                $"'{field}' is not a secret field of provider '{partition.Provider}'; only secret fields are written back.",
+                nameof(field));
+        }
+
+        await partitions.UpdateConfigFieldAsync(partition.Id, field, protector.Protect(value), ct).ConfigureAwait(false);
     }
 
     /// <summary>Whether the partition root holds anything at all — ONE non-recursive listing, stopped at its

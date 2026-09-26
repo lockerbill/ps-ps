@@ -71,7 +71,8 @@ public sealed class DropboxAdapterFactory(IPspsSettings settings, ILoggerFactory
             http.CreateClient(HttpClientName),
             new SystemClock(),
             DropboxResilienceOptions.Default.EffectiveAttemptTimeout,
-            DropboxResilienceOptions.Default.EffectiveCompleteAttemptTimeout);
+            DropboxResilienceOptions.Default.EffectiveCompleteAttemptTimeout,
+            RotationWriteBack(config));
 
         return Task.FromResult<IStorageAdapter>(new DropboxAdapter(
             client,
@@ -80,6 +81,11 @@ public sealed class DropboxAdapterFactory(IPspsSettings settings, ILoggerFactory
             DropboxResilienceOptions.Default,
             loggers.CreateLogger<DropboxAdapterFactory>()));
     }
+
+    /// <summary>Where a rotated refresh token goes: the registry's write-back into the partition's encrypted
+    /// config (ADR-0026), or nowhere when the caller supplied none.</summary>
+    private static Func<string, CancellationToken, Task>? RotationWriteBack(PartitionConfig config) =>
+        config.PersistSecret is { } persist ? (token, ct) => persist("refreshToken", token, ct) : null;
 
     /// <summary>The partition's root folder, relative to the account root. It may be nested
     /// (<c>team/ps-ps</c>) but must be a legal provider path AND a name Dropbox would accept — refused here,

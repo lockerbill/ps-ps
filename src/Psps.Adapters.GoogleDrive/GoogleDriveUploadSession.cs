@@ -154,6 +154,14 @@ internal sealed class GoogleDriveUploadSession : IUploadSession
             throw new StorageException(Provider, "begin resumable upload failed: the provider returned no session URI.");
         }
 
+        // Every later chunk of the caller's bytes goes to this URI, so it is held to what OneDrive's upload
+        // URL is (GraphJson.IsUploadUrl): absolute HTTPS, after a relative Location has been resolved above.
+        // The URI itself stays out of the message — it is a capability for the upload.
+        if (!IsSessionUri(location))
+        {
+            throw new StorageUnavailableException(Provider, "begin resumable upload failed: the provider's session URI is not an absolute https URI.");
+        }
+
         var state = new SessionState(
             StateVersion,
             location,
@@ -500,8 +508,20 @@ internal sealed class GoogleDriveUploadSession : IUploadSession
             throw new StorageException(Provider, "invalid upload session state.");
         }
 
+        // A well-formed state that nonetheless cannot name a live Drive session (a plain-HTTP or relative
+        // URI — BeginAsync never persists one) is a session lost, not corruption: Core starts the upload over.
+        if (!IsSessionUri(state.Uri))
+        {
+            throw new StorageSessionLostException(Provider, "the upload session's URI is not an absolute https URI; it cannot be resumed.");
+        }
+
         return state;
     }
+
+    /// <summary>The session-URI rule, shared by <see cref="BeginAsync"/> and <see cref="ParseState"/>: absolute
+    /// and HTTPS — the same check as OneDrive's <c>GraphJson.IsUploadUrl</c>.</summary>
+    private static bool IsSessionUri(string? value) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps;
 
     /// <summary>Sends one aligned chunk and returns what Drive holds after it. The chunk is the caller's
     /// forward-only body, so it enters the pipeline with the retry off (DS §5.3) — Core re-sends the part,

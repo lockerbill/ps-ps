@@ -31,6 +31,12 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
 
     public AdapterCapabilities Capabilities => Inner.Capabilities;
 
+    /// <summary>Whether <see cref="Retire"/> has been called — the instance has been superseded (a config edit,
+    /// a reauth) or dropped (the partition was removed). What <see cref="AdapterRegistry"/> checks before it
+    /// writes back a token this instance rotated: a superseded adapter must not overwrite what its successor
+    /// was built from (ADR-0026).</summary>
+    public bool IsRetired => Volatile.Read(ref _retired) == 1;
+
     /// <summary>Takes the instance out of service. It is disposed here if nothing is using it, and otherwise
     /// by whichever operation happens to release the last lease.
     ///

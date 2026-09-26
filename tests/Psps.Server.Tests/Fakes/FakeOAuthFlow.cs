@@ -31,6 +31,14 @@ public sealed class FakeOAuthFlow(string providerKind, bool publicClient = false
 
     public bool RequiresClientSecret => !publicClient;
 
+    /// <summary>A tenant <see cref="Start"/> refuses the way <c>OneDriveOAuthFlow</c> refuses a malformed one:
+    /// a non-auth <see cref="StorageException"/>, which the server answers as a 400.</summary>
+    public const string RefusedTenant = "refused-tenant";
+
+    /// <summary>The state the last <see cref="Start"/> call was handed — recorded BEFORE anything can throw, so
+    /// a test can hold on to the state of a flow whose start was refused and prove it was discarded.</summary>
+    public string? LastStartedState { get; private set; }
+
     /// <summary>The PKCE verifier the last <see cref="Start"/> call minted, for a <paramref name="publicClient"/>
     /// flow. Null until then, and always null for a confidential one.</summary>
     public string? LastVerifier { get; private set; }
@@ -38,6 +46,12 @@ public sealed class FakeOAuthFlow(string providerKind, bool publicClient = false
     public OAuthStart Start(OAuthClientCredentials client, string redirectUri, string state)
     {
         ArgumentNullException.ThrowIfNull(client);
+        LastStartedState = state;
+
+        if (string.Equals(client.Tenant, RefusedTenant, StringComparison.Ordinal))
+        {
+            throw new StorageException(ProviderKind, "'tenant' is not a valid Entra ID authority.");
+        }
 
         var url = $"https://fake.example/authorize?state={Uri.EscapeDataString(state)}&redirect={Uri.EscapeDataString(redirectUri)}";
 

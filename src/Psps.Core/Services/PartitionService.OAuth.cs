@@ -244,8 +244,8 @@ public sealed partial class PartitionService
         if (partialConfig is not null)
         {
             var (idField, secretField) = OAuthClientFields.For(providerKind);
-            CopyClientField(config, partialConfig, "clientId", idField);
-            CopyClientField(config, partialConfig, "clientSecret", secretField);
+            CopyClientField(config, partialConfig, OAuthClientFields.ClientId, idField);
+            CopyClientField(config, partialConfig, OAuthClientFields.ClientSecret, secretField);
             CopyClientField(config, partialConfig, "tenant", "tenant");
         }
 

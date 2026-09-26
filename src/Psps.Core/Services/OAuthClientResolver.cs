@@ -34,8 +34,8 @@ internal sealed class OAuthClientResolver(IPspsSettings settings, ISecretProtect
         // (OAuthStartRequest.ClientId/ClientSecret), which is all a pending add's partialConfig ever has,
         // since a partition does not exist yet to hold the provider-specific one. For every provider but
         // Dropbox the two names are identical, so the second read is a harmless repeat of the first.
-        var clientId = ReadString(config, idField) ?? ReadString(config, "clientId") ?? settingId;
-        var clientSecret = ReadString(config, secretField) ?? ReadString(config, "clientSecret") ?? settingSecret;
+        var clientId = ReadString(config, idField) ?? ReadString(config, OAuthClientFields.ClientId) ?? settingId;
+        var clientSecret = ReadString(config, secretField) ?? ReadString(config, OAuthClientFields.ClientSecret) ?? settingSecret;
 
         // Not a secret, so no server-wide fallback and no protector involvement beyond what ReadString does
         // for every field (a no-op here, since a tenant is never stored encrypted): OneDrive is the only
@@ -44,18 +44,27 @@ internal sealed class OAuthClientResolver(IPspsSettings settings, ISecretProtect
 
         if (string.IsNullOrEmpty(clientId))
         {
-            throw new ValidationException(
-                $"no OAuth client id for '{providerKind}': set providers.{providerKind}.{idField} or pass '{idField}' in the partition config.");
+            throw new ValidationException(MissingHint("client id", providerKind, idField, OAuthClientFields.ClientId));
         }
 
         if (secretRequired && string.IsNullOrEmpty(clientSecret))
         {
-            throw new ValidationException(
-                $"no OAuth client secret for '{providerKind}': set providers.{providerKind}.{secretField} or pass '{secretField}' in the partition config.");
+            throw new ValidationException(MissingHint("client secret", providerKind, secretField, OAuthClientFields.ClientSecret));
         }
 
         return new OAuthClientCredentials(clientId, clientSecret, tenant);
     }
+
+    /// <summary>What to tell a caller who supplied no client id (or secret). For an aliased provider it names
+    /// BOTH spellings: the setting and stored field under the provider's own name (<c>appKey</c>), and the
+    /// neutral wire name <c>oauth/start</c> actually carries it as (<c>clientId</c> — which is what the CLI's
+    /// <c>--app-key</c> sends). Naming only the first sends a REST caller looking for a request field that
+    /// does not exist.</summary>
+    private static string MissingHint(string what, string providerKind, string storedField, string wireField) =>
+        string.Equals(storedField, wireField, StringComparison.Ordinal)
+            ? $"no OAuth {what} for '{providerKind}': set providers.{providerKind}.{storedField} or pass '{storedField}' in the partition config."
+            : $"no OAuth {what} for '{providerKind}': set providers.{providerKind}.{storedField}, or send it as '{wireField}' " +
+              $"in the oauth/start request (it is stored as '{storedField}' in the partition config).";
 
     private (string? ClientId, string? ClientSecret) FromSettings(string providerKind)
     {

@@ -425,6 +425,86 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
         after.ProviderUsedBytes.Should().BeNull();
     }
 
+    /// <summary>The rotated-refresh-token write-back (ADR-0026): ONE field of <c>config_json</c> and nothing
+    /// else — not the other config fields, not any other column and above all not <c>updated_at</c>, which
+    /// would re-key the adapter registry's cache and rebuild the very adapter that just rotated the token.</summary>
+    [Fact]
+    public async Task UpdateConfigFieldAsync_rewrites_one_config_field_and_leaves_updated_at_alone()
+    {
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"config-field-{id}");
+        partition.ConfigJson = """{"refreshToken":"enc:v1:old","clientId":"cid","path":"/x","capacityBytes":42}""";
+        partition.Priority = 7;
+        await AddAsync(partition);
+        var before = await ReadAsync(id);
+
+        using var scope = fixture.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<IPartitionRepository>()
+            .UpdateConfigFieldAsync(id, "refreshToken", "enc:v1:new", CancellationToken.None);
+
+        var after = await ReadAsync(id);
+        var config = System.Text.Json.Nodes.JsonNode.Parse(after.ConfigJson)!.AsObject();
+        config["refreshToken"]!.GetValue<string>().Should().Be("enc:v1:new");
+        config["clientId"]!.GetValue<string>().Should().Be("cid");
+        config["path"]!.GetValue<string>().Should().Be("/x");
+        config["capacityBytes"]!.GetValue<long>().Should().Be(42);
+        config.Count.Should().Be(4, "no field is added or dropped");
+        after.Priority.Should().Be(7);
+        after.UpdatedAt.Should().Be(before.UpdatedAt, "a token write-back is not a configuration change and must not re-key the adapter registry");
+    }
+
+    [Fact]
+    public async Task UpdateConfigFieldAsync_adds_a_field_the_config_does_not_have_yet()
+    {
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"config-field-add-{id}");
+        partition.ConfigJson = """{"path":"/x"}""";
+        await AddAsync(partition);
+
+        using var scope = fixture.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<IPartitionRepository>()
+            .UpdateConfigFieldAsync(id, "refreshToken", "enc:v1:new", CancellationToken.None);
+
+        var config = System.Text.Json.Nodes.JsonNode.Parse((await ReadAsync(id)).ConfigJson)!.AsObject();
+        config["refreshToken"]!.GetValue<string>().Should().Be("enc:v1:new");
+        config["path"]!.GetValue<string>().Should().Be("/x");
+    }
+
+    /// <summary>A partition removed while its adapter was still refreshing: nothing to write, and the caller
+    /// has to be told so it can log the lost write-back rather than believe it landed.</summary>
+    [Fact]
+    public async Task UpdateConfigFieldAsync_on_a_missing_partition_throws_NotFoundException()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+
+        var act = () => repo.UpdateConfigFieldAsync(Id.New(Id.Partition), "refreshToken", "enc:v1:x", CancellationToken.None);
+
+        await act.Should().ThrowAsync<NotFoundException>();
+    }
+
+    /// <summary>The field name becomes a JSON path inside the UPDATE, so anything but a plain identifier is
+    /// refused before it gets there.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("a.b")]
+    [InlineData("a\"b")]
+    [InlineData("$")]
+    [InlineData("x[0]")]
+    public async Task UpdateConfigFieldAsync_refuses_a_field_name_that_is_not_a_plain_identifier(string field)
+    {
+        var id = Id.New(Id.Partition);
+        await AddAsync(NewPartition(id, $"config-field-bad-{id}"));
+
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+
+        var act = () => repo.UpdateConfigFieldAsync(id, field, "enc:v1:x", CancellationToken.None);
+
+        await act.Should().ThrowAsync<ArgumentException>();
+        (await ReadAsync(id)).ConfigJson.Should().Be("{}");
+    }
+
     private static Reservation NewReservation(string partitionId, long bytes) => new()
     {
         Id = Id.New(Id.Reservation),

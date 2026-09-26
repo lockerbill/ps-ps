@@ -82,18 +82,28 @@ public sealed class DropboxCaseGuardTests : IAsyncLifetime
     {
         FaultyAdapterControl.Reset(Partition);
 
-        if (_isLive)
+        try
         {
-            // A real Dropbox account must not accumulate this fact's file across runs: ps-ps' own trash
-            // would otherwise hold it forever (nothing else ever purges a test account), so this asks for a
-            // PERMANENT delete rather than the ordinary trash move every other cleanup in this suite relies
-            // on the temp data directory being thrown away for.
-            using var client = _factory.CreateClient();
-            using var response = await client.DeleteAsync(HttpExtensions.DeleteUri("/vol/Report.txt", permanent: true));
-            response.EnsureSuccessStatusCode();
+            if (_isLive)
+            {
+                // A real Dropbox account must not accumulate this fact's file across runs: ps-ps' own trash
+                // would otherwise hold it forever (nothing else ever purges a test account), so this asks for
+                // a PERMANENT delete rather than the ordinary trash move every other cleanup in this suite
+                // relies on the temp data directory being thrown away for. A 404 is fine — the fact failed
+                // before it created the file, or never ran — and must not bury the fact's own failure under a
+                // teardown one.
+                using var client = _factory.CreateClient();
+                using var response = await client.DeleteAsync(HttpExtensions.DeleteUri("/vol/Report.txt", permanent: true));
+                if (response.StatusCode != HttpStatusCode.NotFound)
+                {
+                    response.EnsureSuccessStatusCode();
+                }
+            }
         }
-
-        await _factory.DisposeAsync();
+        finally
+        {
+            await _factory.DisposeAsync();
+        }
     }
 
     /// <summary>A client error distinct from <c>AlreadyExists</c>, because a silent write to whatever

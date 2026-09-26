@@ -66,6 +66,87 @@ public sealed class GoogleDriveUploadSessionTests
         initiate.Header("X-Upload-Content-Type").Should().Be("application/octet-stream");
     }
 
+    // ---- session URI --------------------------------------------------------
+
+    /// <summary>A relative <c>Location</c> is resolved against the initiate's own endpoint — and what comes
+    /// out is then held to the same rule as any other: absolute HTTPS (the check OneDrive's session got in
+    /// M10, <c>GraphJson.IsUploadUrl</c>).</summary>
+    [Fact]
+    public async Task BeginUploadAsync_resolves_a_relative_location_against_the_endpoint()
+    {
+        var handler = new ScriptedHandler().WithToken().WithRoot()
+            .On(GoogleDriveTestClient.IsResumableInitiate, _ => SessionAt("/upload/drive/v3/files?uploadType=resumable&upload_id=rel-1", UriKind.Relative));
+
+        await using var adapter = Adapter(handler);
+        await using var session = await adapter.BeginUploadAsync(TargetPath, PartSize, new PutOptions(), Ct);
+
+        var initiate = handler.RequestsMatching(GoogleDriveTestClient.WasResumableInitiate).Single();
+        var uri = new Uri(State(session).GetProperty("uri").GetString()!);
+        uri.IsAbsoluteUri.Should().BeTrue();
+        uri.Scheme.Should().Be(Uri.UriSchemeHttps);
+        uri.Authority.Should().Be(initiate.Uri.Authority, "a relative Location names a path on the host that answered");
+        uri.PathAndQuery.Should().Be("/upload/drive/v3/files?uploadType=resumable&upload_id=rel-1");
+    }
+
+    /// <summary>The session URI is where every later chunk of the caller's bytes is sent, bearer token and
+    /// all. A plain-HTTP one is refused at the source rather than trusted with the upload — as a provider
+    /// fault (the answer made no sense), which is what an unavailable provider already is to Core.</summary>
+    [Fact]
+    public async Task BeginUploadAsync_refuses_a_location_that_is_not_https()
+    {
+        var handler = new ScriptedHandler().WithToken().WithRoot()
+            .On(GoogleDriveTestClient.IsResumableInitiate, _ => SessionAt("http://upload.example.test/resumable/session-1", UriKind.Absolute));
+
+        await using var adapter = Adapter(handler);
+
+        var act = async () => await adapter.BeginUploadAsync(TargetPath, PartSize, new PutOptions(), Ct);
+
+        await act.Should().ThrowAsync<StorageUnavailableException>();
+        handler.RequestsMatching(r => r.Method == HttpMethod.Put).Should().BeEmpty("nothing is sent to a session URI that failed the check");
+    }
+
+    /// <summary>A persisted state whose URI is not absolute HTTPS cannot name a live Drive session: it is
+    /// a session lost (Core starts the upload over), and nothing is sent to it.</summary>
+    [Theory]
+    [InlineData("http://upload.example.test/resumable/session-1")]
+    [InlineData("/upload/drive/v3/files?upload_id=rel-1")]
+    [InlineData("upload.example.test/resumable/session-1")]
+    [InlineData("ftp://upload.example.test/resumable/session-1")]
+    public async Task Resume_of_a_state_whose_uri_is_not_absolute_https_is_a_lost_session(string uri)
+    {
+        var handler = Script().AcceptChunks(Aligned);
+        await using var adapter = Adapter(handler);
+
+        var (state, _) = await WriteOnePartAsync(adapter);
+        var tampered = state.Replace($"\"uri\":\"{SessionUri}\"", $"\"uri\":\"{uri}\"", StringComparison.Ordinal);
+        tampered.Should().NotBe(state);
+        var before = handler.Requests.Count;
+
+        var act = async () => await adapter.ResumeUploadAsync(tampered, Ct);
+
+        await act.Should().ThrowAsync<StorageSessionLostException>();
+        handler.Requests.Count.Should().Be(before);
+    }
+
+    [Fact]
+    public async Task Resume_of_a_state_with_an_https_uri_round_trips_it()
+    {
+        var handler = Script().AcceptChunks(Aligned);
+        await using var adapter = Adapter(handler);
+
+        var (state, _) = await WriteOnePartAsync(adapter);
+        await using var resumed = await adapter.ResumeUploadAsync(state, Ct);
+
+        State(resumed).GetProperty("uri").GetString().Should().Be(SessionUri);
+    }
+
+    private static HttpResponseMessage SessionAt(string location, UriKind kind)
+    {
+        var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("") };
+        response.Headers.Location = new Uri(location, kind);
+        return response;
+    }
+
     // ---- parts --------------------------------------------------------------
 
     [Fact]

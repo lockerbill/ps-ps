@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Domain;
+using Psps.Core.Errors;
 
 namespace Psps.Index.Repositories;
 
@@ -141,6 +142,31 @@ internal sealed class PartitionRepository(PspsDbContext db) : IPartitionReposito
             .Where(p => p.Id == id)
             .ExecuteUpdateAsync(setters => setters.SetProperty(p => p.CapacityShrunkBytes, (long?)null), ct)
             .ConfigureAwait(false);
+
+    /// <summary>One UPDATE through SQLite's <c>json_set</c>, so the rest of <c>config_json</c> is never read
+    /// into the process and written back — a read-modify-write here could roll back a concurrent reauth's
+    /// config. The field name is interpolated into the JSON path (it cannot be a parameter there), which is
+    /// why it is held to a plain identifier first; the value is a parameter like any other.</summary>
+    public async Task UpdateConfigFieldAsync(string partitionId, string field, string encryptedValue, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(partitionId);
+        ArgumentNullException.ThrowIfNull(encryptedValue);
+        if (string.IsNullOrEmpty(field) || !field.All(c => char.IsAsciiLetterOrDigit(c) || c == '_'))
+        {
+            throw new ArgumentException("A config field name must be a plain identifier.", nameof(field));
+        }
+
+        var path = "$." + field;
+        var rows = await db.Database.ExecuteSqlInterpolatedAsync(
+                $"UPDATE partitions SET config_json = json_set(config_json, {path}, {encryptedValue}) WHERE id = {partitionId}",
+                ct)
+            .ConfigureAwait(false);
+
+        if (rows == 0)
+        {
+            throw new NotFoundException($"Partition '{partitionId}' not found.");
+        }
+    }
 
     public async Task<int> CountBlobsAsync(string partitionId, CancellationToken ct) =>
         await db.Blobs.AsNoTracking().CountAsync(b => b.PartitionId == partitionId, ct).ConfigureAwait(false);

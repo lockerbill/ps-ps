@@ -83,5 +83,16 @@ public interface IPartitionRepository
     /// (FS §5.4 step 6, "until the next successful health check").</summary>
     Task ClearCapacityShrinkAsync(string id, CancellationToken ct);
 
+    /// <summary>Sets ONE top-level field of <c>config_json</c> to <paramref name="encryptedValue"/> in a single
+    /// UPDATE — the rotated-refresh-token write-back (DS §9.1, ADR-0026). Every other config field, every other
+    /// column and deliberately <c>updated_at</c> are left alone: the adapter that rotated the token is live and
+    /// already holds it, and moving <c>updated_at</c> would re-key the adapter registry's cache and rebuild it
+    /// mid-request. Narrow for the same reason as <see cref="RecordHealthAsync"/>: it runs while other
+    /// requests are mid-flight on the partition. The caller encrypts; this stores what it is given.
+    /// <paramref name="field"/> must be a plain identifier (letters, digits, <c>_</c>), or
+    /// <see cref="ArgumentException"/>; a partition that no longer exists is a
+    /// <see cref="Errors.NotFoundException"/>.</summary>
+    Task UpdateConfigFieldAsync(string partitionId, string field, string encryptedValue, CancellationToken ct);
+
     Task<int> CountBlobsAsync(string partitionId, CancellationToken ct);
 }

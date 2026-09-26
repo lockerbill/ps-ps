@@ -93,10 +93,11 @@ public sealed class PartitionAddDropboxTests : IAsyncLifetime
     }
 
     /// <summary>An app key is still required — only the SECRET is optional for a public client. Without one
-    /// anywhere (no <c>--app-key</c>, no <c>providers.dropbox.appKey</c>), the server's 400 names the
-    /// setting — Dropbox's own field name, not the generic <c>clientId</c> the wire contract carries it
-    /// under (<c>OAuthClientResolver</c> maps each provider's stored-config field names via
-    /// <c>OAuthClientFields</c>).</summary>
+    /// anywhere (no <c>--app-key</c>, no <c>providers.dropbox.appKey</c>), the server's 400 names BOTH
+    /// spellings: the setting under Dropbox's own field name, and the generic <c>clientId</c> that
+    /// <c>oauth/start</c> (and so <c>--app-key</c>) actually carries it as — a hint naming only
+    /// <c>appKey</c> sends a REST caller looking for a request field that does not exist
+    /// (<c>OAuthClientFields</c>' alias map).</summary>
     [Fact]
     public async Task Add_dropbox_without_an_app_key_anywhere_surfaces_the_servers_400()
     {
@@ -110,5 +111,6 @@ public sealed class PartitionAddDropboxTests : IAsyncLifetime
 
         result.Exit.Should().Be(ExitCodes.Usage);
         result.Err.Should().Contain("providers.dropbox.appKey");
+        result.Err.Should().Contain("'clientId'", "that is the oauth/start field the app key travels in");
     }
 }

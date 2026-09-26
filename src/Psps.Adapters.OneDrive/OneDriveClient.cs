@@ -44,12 +44,15 @@ internal sealed class OneDriveClient : IDisposable
     /// <param name="completeAttemptTimeout">What bounds one attempt at the PUT that completes an upload
     /// session (see <see cref="SendRawCompletionAsync"/>); defaults to
     /// <see cref="OneDriveResilienceOptions.DefaultCompleteAttemptTimeout"/>.</param>
+    /// <param name="onRotatedRefreshToken">Handed a rotated refresh token (DS §9.1, ADR-0026); the factory
+    /// wires it to <c>PartitionConfig.PersistSecret("refreshToken", …)</c> so the stored config keeps up.</param>
     public OneDriveClient(
         OneDriveConfig config,
         HttpClient http,
         IClock clock,
         TimeSpan? attemptTimeout = null,
-        TimeSpan? completeAttemptTimeout = null)
+        TimeSpan? completeAttemptTimeout = null,
+        Func<string, CancellationToken, Task>? onRotatedRefreshToken = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(http);
@@ -68,7 +71,8 @@ internal sealed class OneDriveClient : IDisposable
             // Entra's v2 endpoint wants the scopes named on a refresh as well as on the original grant.
             new Dictionary<string, string>(StringComparer.Ordinal) { ["scope"] = Scopes },
             OneDriveErrors.Map,
-            clock);
+            clock,
+            onRotatedRefreshToken);
     }
 
     /// <summary>What the OAuth flow asks for and what a refresh re-states. <c>Files.ReadWrite.All</c> rather

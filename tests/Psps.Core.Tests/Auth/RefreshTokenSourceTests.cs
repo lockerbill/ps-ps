@@ -124,6 +124,158 @@ public sealed class RefreshTokenSourceTests
     }
 
     [Fact]
+    public async Task A_response_carrying_a_new_refresh_token_hands_it_to_onRotated_once()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var handler = new ScriptedTokenHandler();
+        handler.Enqueue(Json("at-1", 3600, rotatedRefreshToken: "rt-2"));
+        var rotated = new List<string>();
+        using var source = NewSource(handler, clientSecret: null, onRotated: (token, _) =>
+        {
+            rotated.Add(token);
+            return Task.CompletedTask;
+        });
+
+        var token = await source.GetAccessTokenAsync(ct);
+        await source.GetAccessTokenAsync(ct);
+
+        token.Should().Be("at-1");
+        rotated.Should().Equal("rt-2");
+    }
+
+    /// <summary>Only a CHANGE is a rotation: Google repeats nothing, some servers echo the token they were
+    /// sent, and neither is worth a write to the index.</summary>
+    [Theory]
+    [InlineData("rt-1", "the response repeats the token held")]
+    [InlineData(null, "the response omits refresh_token")]
+    public async Task A_response_without_a_different_refresh_token_does_not_call_onRotated(string? echoed, string because)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var handler = new ScriptedTokenHandler();
+        handler.Enqueue(Json("at-1", 3600, rotatedRefreshToken: echoed));
+        var calls = 0;
+        using var source = NewSource(handler, clientSecret: null, onRotated: (_, _) =>
+        {
+            calls++;
+            return Task.CompletedTask;
+        });
+
+        await source.GetAccessTokenAsync(ct);
+
+        calls.Should().Be(0, because);
+    }
+
+    /// <summary>The write-back is the index's problem, not the provider call's: a failing
+    /// <c>onRotated</c> must not turn a token the provider already issued into a failed request — and the
+    /// rotated token is still what the next refresh spends, because the provider may already have retired
+    /// the old one.</summary>
+    [Fact]
+    public async Task An_onRotated_that_throws_does_not_fail_the_call_and_the_token_is_still_cached()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var handler = new ScriptedTokenHandler();
+        handler.Enqueue(Json("at-1", 3600, rotatedRefreshToken: "rt-2"));
+        handler.Enqueue(Json("at-2", 3600, rotatedRefreshToken: null));
+        using var source = NewSource(handler, clientSecret: null, onRotated: (_, _) => throw new InvalidOperationException("index locked"));
+
+        var first = await source.GetAccessTokenAsync(ct);
+        var cached = await source.GetAccessTokenAsync(ct);
+
+        first.Should().Be("at-1");
+        cached.Should().Be("at-1", "the failed write-back must not stop the access token being cached");
+        handler.Requests.Should().ContainSingle();
+
+        source.Invalidate();
+        await source.GetAccessTokenAsync(ct);
+        handler.Requests[1].Should().Contain("refresh_token=rt-2", "the rotated token is held in memory whatever the write-back did");
+    }
+
+    /// <summary>The same for a delegate that faults asynchronously rather than throwing on the call.</summary>
+    [Fact]
+    public async Task An_onRotated_that_faults_asynchronously_does_not_fail_the_call()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var handler = new ScriptedTokenHandler();
+        handler.Enqueue(Json("at-1", 3600, rotatedRefreshToken: "rt-2"));
+        using var source = NewSource(handler, clientSecret: null, onRotated: async (_, _) =>
+        {
+            await Task.Yield();
+            throw new InvalidOperationException("partition removed");
+        });
+
+        (await source.GetAccessTokenAsync(ct)).Should().Be("at-1");
+    }
+
+    [Fact]
+    public async Task Two_sequential_rotations_are_delivered_in_order()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var handler = new ScriptedTokenHandler();
+        handler.Enqueue(Json("at-1", 3600, rotatedRefreshToken: "rt-A"));
+        handler.Enqueue(Json("at-2", 3600, rotatedRefreshToken: "rt-B"));
+        var rotated = new List<string>();
+        using var source = NewSource(handler, clientSecret: null, onRotated: (token, _) =>
+        {
+            rotated.Add(token);
+            return Task.CompletedTask;
+        });
+
+        await source.GetAccessTokenAsync(ct);
+        source.Invalidate();
+        await source.GetAccessTokenAsync(ct);
+
+        rotated.Should().Equal("rt-A", "rt-B");
+        handler.Requests[1].Should().Contain("refresh_token=rt-A");
+    }
+
+    /// <summary>The callback runs inside the single-flight section: a refresh arriving while it is still
+    /// writing waits for it, so a slow write-back of an older rotation can never land after a newer one.
+    /// Here the first write-back is held open while a forced second refresh is attempted — the second must
+    /// not even reach the token endpoint until the first callback has returned.</summary>
+    [Fact]
+    public async Task A_refresh_waits_for_the_previous_rotation_callback_to_finish()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var handler = new ScriptedTokenHandler();
+        handler.Enqueue(Json("at-1", 3600, rotatedRefreshToken: "rt-A"));
+        handler.Enqueue(Json("at-2", 3600, rotatedRefreshToken: "rt-B"));
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var order = new List<string>();
+        using var source = NewSource(handler, clientSecret: null, onRotated: async (token, _) =>
+        {
+            lock (order)
+            {
+                order.Add("begin " + token);
+            }
+
+            if (token == "rt-A")
+            {
+                entered.TrySetResult();
+                await release.Task.ConfigureAwait(false);
+            }
+
+            lock (order)
+            {
+                order.Add("end " + token);
+            }
+        });
+
+        var first = source.GetAccessTokenAsync(ct).AsTask();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        source.Invalidate();
+        var second = source.GetAccessTokenAsync(ct).AsTask();
+        await Task.Delay(100, ct);
+        handler.Requests.Should().ContainSingle("the second refresh must wait for the first rotation's write-back");
+
+        release.SetResult();
+        await Task.WhenAll(first, second);
+
+        order.Should().Equal("begin rt-A", "end rt-A", "begin rt-B", "end rt-B");
+    }
+
+    [Fact]
     public async Task A_refusal_is_mapped_through_the_injected_mapper()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -168,7 +320,8 @@ public sealed class RefreshTokenSourceTests
         ScriptedTokenHandler handler,
         string? clientSecret,
         FakeClock? clock = null,
-        Func<Exception, string, StorageException>? map = null) =>
+        Func<Exception, string, StorageException>? map = null,
+        Func<string, CancellationToken, Task>? onRotated = null) =>
         new(
             new HttpClient(handler),
             TokenEndpoint,
@@ -177,7 +330,8 @@ public sealed class RefreshTokenSourceTests
             "rt-1",
             extraParameters: null,
             map ?? DefaultMap,
-            clock ?? new FakeClock());
+            clock ?? new FakeClock(),
+            onRotated);
 
     private static StorageException DefaultMap(Exception ex, string operation) => new("fake", $"{operation} failed: {ex.Message}", inner: ex);
 

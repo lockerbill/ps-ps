@@ -18,9 +18,13 @@ namespace Psps.Core.Auth;
 /// every other provider failure — this class has no opinion on what is retryable or permanent, only on
 /// <em>when</em> to ask the token endpoint again.</para>
 ///
-/// <para>A rotated <c>refresh_token</c> in a response replaces the one held here, in memory, for later
-/// refreshes; the encrypted copy in the partition's config is not rewritten (out of scope for this task —
-/// see the M10.2 report).</para></summary>
+/// <para>A rotated <c>refresh_token</c> in a response replaces the one held here for later refreshes, and is
+/// handed to <paramref name="onRotated"/> — which is how the partition's encrypted config learns it (DS §9.1,
+/// ADR-0026). The callback runs inside the same single-flight section as the refresh that produced the token,
+/// so two rotations are delivered strictly in order and a slow write of an older one can never land after a
+/// newer one. It is a write-back, not part of the refresh: whatever it throws is swallowed here (the
+/// delegate's owner logs its own failure), because the provider has already issued the token and failing the
+/// call that asked for it would turn an index hiccup into a provider outage.</para></summary>
 public sealed class RefreshTokenSource(
     HttpClient httpClient,
     Uri tokenEndpoint,
@@ -29,7 +33,8 @@ public sealed class RefreshTokenSource(
     string refreshToken,
     IReadOnlyDictionary<string, string>? extraParameters,
     Func<Exception, string, StorageException> map,
-    IClock clock) : IDisposable
+    IClock clock,
+    Func<string, CancellationToken, Task>? onRotated = null) : IDisposable
 {
     /// <summary>How long before the cached access token's own <c>expires_in</c> a call must mint a fresh one
     /// instead of handing out one that could expire mid-request.</summary>
@@ -148,14 +153,37 @@ public sealed class RefreshTokenSource(
             _accessToken = accessToken;
             _expiresAt = clock.UtcNow + TimeSpan.FromSeconds(Math.Max(0, token.ExpiresIn));
 
-            // In memory only: the encrypted copy in the partition's config is not rewritten, so a restart
-            // goes back to the stored token (docs/providers/onedrive.md says what that costs on OneDrive).
-            if (token.RefreshToken is { Length: > 0 } rotated)
+            // Held in memory first, so the next refresh spends the new token whatever the write-back does:
+            // a provider that rotates (Entra, on every refresh) may already have retired the old one.
+            if (token.RefreshToken is { Length: > 0 } rotated && !string.Equals(rotated, _refreshToken, StringComparison.Ordinal))
             {
                 _refreshToken = rotated;
+                await NotifyRotatedAsync(rotated).ConfigureAwait(false);
             }
 
             return accessToken;
+        }
+    }
+
+    /// <summary>Hands a rotated token to <paramref name="onRotated"/>, still inside the single-flight section.
+    /// With <see cref="CancellationToken.None"/>, deliberately: the provider has already spent the old token,
+    /// so a caller that gives up now must not also abandon the one write that keeps the stored copy alive.
+    /// Any failure is swallowed (see the class summary) — the delegate's owner is the one that logs it.</summary>
+    private async Task NotifyRotatedAsync(string rotated)
+    {
+        if (onRotated is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await onRotated(rotated, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Backstop only: the owner's delegate catches and logs its own failure (partition id, never the
+            // value). Nothing is logged here — this class has no logger, and the token must not reach one.
         }
     }
 

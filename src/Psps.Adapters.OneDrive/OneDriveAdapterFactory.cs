@@ -103,7 +103,8 @@ public sealed partial class OneDriveAdapterFactory(IPspsSettings settings, ILogg
             http.CreateClient(HttpClientName),
             new SystemClock(),
             OneDriveResilienceOptions.Default.EffectiveAttemptTimeout,
-            OneDriveResilienceOptions.Default.EffectiveCompleteAttemptTimeout);
+            OneDriveResilienceOptions.Default.EffectiveCompleteAttemptTimeout,
+            RotationWriteBack(config));
 
         try
         {
@@ -141,6 +142,11 @@ public sealed partial class OneDriveAdapterFactory(IPspsSettings settings, ILogg
 
         return drive.DriveType;
     }
+
+    /// <summary>Where a rotated refresh token goes: the registry's write-back into the partition's encrypted
+    /// config (ADR-0026), or nowhere when the caller supplied none.</summary>
+    private static Func<string, CancellationToken, Task>? RotationWriteBack(PartitionConfig config) =>
+        config.PersistSecret is { } persist ? (token, ct) => persist("refreshToken", token, ct) : null;
 
     /// <summary>The partition's root folder under the drive root. Unlike Drive's, it may be nested — Graph
     /// addresses by path, so <c>team/ps-ps</c> costs nothing extra — but it still has to be a legal provider

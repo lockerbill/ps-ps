@@ -20,19 +20,34 @@ namespace Psps.Core.Adapters;
 /// once the last operation running on it has finished: the in-flight calls, the download streams still being
 /// read, and the upload sessions still open all hold a lease (M4 review I2). Callers still must not cache
 /// the returned adapter across requests — a retired one answers no new work — but a reference held for the
-/// length of one operation is safe.</para></summary>
+/// length of one operation is safe.</para>
+///
+/// <para>Every adapter it builds gets a <see cref="PartitionConfig.PersistSecret"/> bound to its partition,
+/// forwarding to the <see cref="IPartitionSecretWriter"/> — how a rotated refresh token reaches the stored
+/// config (ADR-0026). That write never moves <c>updated_at</c>, so it never re-keys this cache: the adapter
+/// that rotated the token stays the live one. An instance that has already been retired does not write
+/// back at all: it has been superseded (by a config edit or a reauth, whose token must not be overwritten
+/// by an older grant's) or its partition is gone.</para></summary>
 public sealed class AdapterRegistry : IAdapterRegistry
 {
     private readonly ISecretProtector _protector;
     private readonly ILogger<AdapterRegistry> _log;
+    private readonly IPartitionSecretWriter? _secrets;
     private readonly ConcurrentDictionary<string, Lazy<Task<LeasedAdapter>>> _cache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _currentKeyByPartitionId = new(StringComparer.Ordinal);
 
-    public AdapterRegistry(IEnumerable<IStorageAdapterFactory> factories, ISecretProtector protector, ILogger<AdapterRegistry> log)
+    /// <param name="secrets">Where a rotated secret is written back; null (tests, tools) means an adapter's
+    /// <see cref="PartitionConfig.PersistSecret"/> is null and a rotation lives in memory only.</param>
+    public AdapterRegistry(
+        IEnumerable<IStorageAdapterFactory> factories,
+        ISecretProtector protector,
+        ILogger<AdapterRegistry> log,
+        IPartitionSecretWriter? secrets = null)
     {
         ArgumentNullException.ThrowIfNull(factories);
         _protector = protector ?? throw new ArgumentNullException(nameof(protector));
         _log = log ?? throw new ArgumentNullException(nameof(log));
+        _secrets = secrets;
         Factories = factories.ToDictionary(f => f.ProviderKind, StringComparer.Ordinal);
     }
 
@@ -93,8 +108,41 @@ public sealed class AdapterRegistry : IAdapterRegistry
         }
 
         var config = DecryptConfig(partition.ConfigJson, factory.ConfigSchema);
-        var partitionConfig = new PartitionConfig(partition.Id, partition.Name, partition.Root, config);
-        return new LeasedAdapter(await factory.CreateAsync(partitionConfig, CancellationToken.None).ConfigureAwait(false));
+
+        // Assigned once the factory returns; a rotation during the build itself (OneDrive's factory probes
+        // the drive) sees null, which is "not retired" — the instance about to go live.
+        LeasedAdapter? built = null;
+        Func<string, string, CancellationToken, Task>? persist = _secrets is { } secrets
+            ? (field, value, ct) => PersistSecretAsync(secrets, partition.Id, built, field, value, ct)
+            : null;
+
+        var partitionConfig = new PartitionConfig(partition.Id, partition.Name, partition.Root, config, persist);
+        built = new LeasedAdapter(await factory.CreateAsync(partitionConfig, CancellationToken.None).ConfigureAwait(false));
+        return built;
+    }
+
+    /// <summary>The <see cref="PartitionConfig.PersistSecret"/> every built adapter gets. Skips (with a
+    /// Warning naming the partition and field, never the value) when the instance that learned the value has
+    /// been retired; otherwise hands it to the writer, which encrypts it, writes the one field and logs its
+    /// own failure.</summary>
+    private async Task PersistSecretAsync(
+        IPartitionSecretWriter secrets,
+        string partitionId,
+        LeasedAdapter? adapter,
+        string field,
+        string value,
+        CancellationToken ct)
+    {
+        if (adapter is { IsRetired: true })
+        {
+            _log.LogWarning(
+                "A rotated {ConfigField} for partition {PartitionId} was not written back: the adapter that obtained it has been retired (the partition was edited, re-authorised or removed)",
+                field,
+                partitionId);
+            return;
+        }
+
+        await secrets.PersistSecretAsync(partitionId, field, value, ct).ConfigureAwait(false);
     }
 
     private JsonObject DecryptConfig(string configJson, ConfigSchema schema)

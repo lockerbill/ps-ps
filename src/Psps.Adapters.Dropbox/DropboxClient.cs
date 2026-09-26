@@ -52,12 +52,15 @@ internal sealed class DropboxClient : IDisposable
     /// <param name="completeAttemptTimeout">What bounds one attempt at an upload session's finish (see
     /// <see cref="SendCompletionAsync"/>); defaults to
     /// <see cref="DropboxResilienceOptions.DefaultCompleteAttemptTimeout"/>.</param>
+    /// <param name="onRotatedRefreshToken">Handed a rotated refresh token (DS §9.1, ADR-0026); the factory
+    /// wires it to <c>PartitionConfig.PersistSecret("refreshToken", …)</c> so the stored config keeps up.</param>
     public DropboxClient(
         DropboxConfig config,
         HttpClient http,
         IClock clock,
         TimeSpan? attemptTimeout = null,
-        TimeSpan? completeAttemptTimeout = null)
+        TimeSpan? completeAttemptTimeout = null,
+        Func<string, CancellationToken, Task>? onRotatedRefreshToken = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(http);
@@ -74,7 +77,8 @@ internal sealed class DropboxClient : IDisposable
             config.RefreshToken,
             extraParameters: null,
             DropboxErrors.Map,
-            clock);
+            clock,
+            onRotatedRefreshToken);
     }
 
     public static Uri Rpc(string endpoint)

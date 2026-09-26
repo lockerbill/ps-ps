@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 using FluentAssertions;
@@ -218,26 +219,30 @@ public sealed class DropboxLiveContractTests : StorageAdapterContractTests
     // ---- helpers -------------------------------------------------------------
 
     /// <summary>Uploads <paramref name="partSizes"/> through one resumable session, completes it and proves
-    /// the stored object byte for byte: the size and provider hash the session reports, and the bytes a raw
-    /// download brings back.</summary>
+    /// the stored object byte for byte: the size and provider hash the session reports, and the SHA-256 of
+    /// what a raw download streams back against the SHA-256 of what was generated.
+    ///
+    /// <para>Nothing is held whole in memory: each part is a <see cref="GeneratedPart"/> drawn from one seeded
+    /// generator and hashed as it is read, and the download is hashed as it streams in. Materialising the
+    /// payload and the download as two arrays would hold twice the object size — ~640 MiB for the 320 MiB
+    /// fact — for a comparison two digests make just as well.</para></summary>
     private async Task RoundTripResumableAsync(string name, long total, int[] partSizes)
     {
         partSizes.Sum(p => (long)p).Should().Be(total, "the declared total must be exactly what the parts carry");
 
         await using var adapter = await CreateAdapterAsync();
         var path = UniquePath(name);
-        var payload = DeterministicBytes(total);
+        var generator = new Random(20260921);
+        using var sent = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
         var session = await adapter.BeginUploadAsync(path, total, new PutOptions(), CancellationToken.None);
         PutResult result;
         await using (session)
         {
-            var offset = 0L;
             for (var i = 0; i < partSizes.Length; i++)
             {
-                using var part = new MemoryStream(payload, (int)offset, partSizes[i], writable: false);
+                await using var part = new GeneratedPart(generator, partSizes[i], sent);
                 await session.WritePartAsync(i + 1, part, partSizes[i], CancellationToken.None);
-                offset += partSizes[i];
             }
 
             result = await session.CompleteAsync(new CompleteOptions(), CancellationToken.None);
@@ -253,10 +258,9 @@ public sealed class DropboxLiveContractTests : StorageAdapterContractTests
             stat!.Size.Should().Be(total);
             stat.ProviderHash.Should().Be(result.ProviderHash);
 
-            var raw = await ReadRawAsync(path);
-            raw.Should().NotBeNull();
-            raw!.LongLength.Should().Be(total);
-            raw.Should().Equal(payload);
+            var (length, sha256) = await HashRawAsync(path, CancellationToken.None);
+            length.Should().Be(total);
+            sha256.Should().Be(Convert.ToHexStringLower(sent.GetHashAndReset()), "the stored bytes are exactly the generated ones");
         }
         finally
         {
@@ -264,13 +268,89 @@ public sealed class DropboxLiveContractTests : StorageAdapterContractTests
         }
     }
 
-    /// <summary>Deterministic, not zero-filled: a payload of all zero bytes would round-trip fine even if the
-    /// adapter silently truncated it to whatever the provider happened to already hold at that offset.</summary>
-    private static byte[] DeterministicBytes(long count)
+    /// <summary>A raw <c>files/download</c>, streamed rather than buffered: the byte count and SHA-256 of what
+    /// Dropbox holds, in constant memory whatever the object's size.</summary>
+    private static async Task<(long Length, string Sha256)> HashRawAsync(ProviderPath path, CancellationToken ct)
     {
-        var bytes = new byte[count];
-        new Random(20260921).NextBytes(bytes);
-        return bytes;
+        using var client = RawClient();
+        using var response = await client
+            .SendAsync(() => DropboxClient.ContentRequest("files/download", new JsonObject { ["path"] = Api(path) }), replayable: true, HttpCompletionOption.ResponseHeadersRead, ct)
+            .ConfigureAwait(false);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await DropboxErrors.FromResponseAsync(response, "read raw content", ct).ConfigureAwait(false);
+        }
+
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        await using var body = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var buffer = new byte[1024 * 1024];
+        long length = 0;
+        int read;
+        while ((read = await body.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        {
+            hash.AppendData(buffer, 0, read);
+            length += read;
+        }
+
+        return (length, Convert.ToHexStringLower(hash.GetHashAndReset()));
+    }
+
+    /// <summary>One part's worth of a deterministic byte sequence: exactly <c>length</c> bytes drawn, in order,
+    /// from a generator shared by every part of the upload — deterministic, not zero-filled, so a truncation
+    /// that left the provider's stale bytes in place could not pass — and appended to <c>sent</c> as they are
+    /// read. Forward-only, like the request bodies Core hands an adapter.</summary>
+    private sealed class GeneratedPart(Random generator, long length, IncrementalHash sent) : Stream
+    {
+        private readonly long _length = length;
+        private long _remaining = length;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => _length;
+
+        public override long Position
+        {
+            get => _length - _remaining;
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            var n = (int)Math.Min(buffer.Length, _remaining);
+            if (n == 0)
+            {
+                return 0;
+            }
+
+            var chunk = buffer[..n];
+            generator.NextBytes(chunk);
+            sent.AppendData(chunk);
+            _remaining -= n;
+            return n;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            Task.FromResult(Read(buffer.AsSpan(offset, count)));
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(Read(buffer.Span));
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private static string Api(ProviderPath path) => DropboxPaths.ToApiPath(RootName, path);

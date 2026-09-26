@@ -479,6 +479,26 @@ public sealed partial class InMemoryIndex :
         return Task.CompletedTask;
     }
 
+    /// <summary>Mirrors <c>PartitionRepository.UpdateConfigFieldAsync</c>: one config field, never
+    /// <see cref="Partition.UpdatedAt"/>, and a missing row is a <see cref="NotFoundException"/>.</summary>
+    Task IPartitionRepository.UpdateConfigFieldAsync(string partitionId, string field, string encryptedValue, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(field) || !field.All(c => char.IsAsciiLetterOrDigit(c) || c == '_'))
+        {
+            throw new ArgumentException("A config field name must be a plain identifier.", nameof(field));
+        }
+
+        if (!_partitions.TryGetValue(partitionId, out var partition))
+        {
+            throw new NotFoundException($"Partition '{partitionId}' not found.");
+        }
+
+        var config = System.Text.Json.Nodes.JsonNode.Parse(partition.ConfigJson) as System.Text.Json.Nodes.JsonObject ?? [];
+        config[field] = encryptedValue;
+        partition.ConfigJson = config.ToJsonString();
+        return Task.CompletedTask;
+    }
+
     /// <summary>The health/upload-owned half of a partition row — everything
     /// <c>PartitionRepository.UpdateAsync</c> marks <c>IsModified = false</c> beyond the two counters.</summary>
     private readonly record struct PartitionOwnedColumns(

@@ -35,14 +35,15 @@ public sealed class FakeOAuthAdapterFactory(string providerKind = "fake", bool p
     /// <c>clientId</c>/<c>clientSecret</c> every other provider uses (DS §7.5, <c>DropboxConfig</c>) — a
     /// schema that declared <c>clientId</c>/<c>clientSecret</c> for a <c>dropbox</c>-kind fake would mask a
     /// regression that wrote the wrong field name into the stored config, so the schema is genuinely
-    /// per-provider, not just a per-test-convenience field.</summary>
+    /// per-provider. The names come from <see cref="OAuthClientFields.For"/>, the one alias map Core itself
+    /// uses, rather than a hand-kept copy of it.</summary>
     public ConfigSchema ConfigSchema { get; } = BuildSchema(providerKind);
 
     public IOAuthFlow? OAuth => Flow;
 
     private static ConfigSchema BuildSchema(string providerKind)
     {
-        var (idField, secretField) = providerKind == "dropbox" ? ("appKey", "appSecret") : ("clientId", "clientSecret");
+        var (idField, secretField) = OAuthClientFields.For(providerKind);
 
         var fields = new List<ConfigField>
         {

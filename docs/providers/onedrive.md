@@ -133,14 +133,16 @@ open it on any machine, the redirect goes to `127.0.0.1` on the machine running 
 `updated_at` so the adapter is rebuilt, and runs a health check — which is what clears an
 `unreachable (authFailure)` partition (FS §4.3).
 
-**A long-running server needs a `reauth` after a restart.** Entra ID hands back a new refresh token with
-every refresh and retires the old one, and a refresh token that goes unused for its inactivity lifetime
-(90 days) expires. ps-ps keeps the rotated token in memory only: the copy stored in the partition's config is
-the one the OAuth flow (or the last `reauth`) produced, and it is read only when the process starts. So a
-server that has run for longer than 90 days since the last `add`/`reauth` meets `invalid_grant` on its next
-restart, and every OneDrive partition then shows `unreachable (authFailure)` until `psps partition reauth` is
-run for it. Dropbox is unaffected: its refresh tokens do not rotate and do not expire from disuse. Writing the
-rotated token back to the stored config is planned for M11.
+**Rotated refresh tokens are persisted.** Entra ID hands back a new refresh token with every refresh, and a
+refresh token that goes unused for its inactivity lifetime (90 days) expires. ps-ps writes each rotated token
+back into the partition's stored config the moment it arrives — encrypted like every other secret, one field,
+without moving `updated_at`, so the adapter that received it keeps running (DS §9.1, ADR-0026) — and a
+rotation during `add`'s own pre-flight is what the partition is created with. A restart therefore starts
+from the newest token, however long the server has been up; only a grant that is revoked, or left unused for
+90 days, needs `psps partition reauth`. A write-back that cannot land (the index busy, the partition removed
+at that moment) is logged as a Warning naming the partition — never the token — and the running adapter
+carries on with the new token regardless. Dropbox refresh tokens do not rotate, so the write-back never fires
+there.
 
 ## Health check
 

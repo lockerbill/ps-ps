@@ -41,6 +41,13 @@ public sealed class CapturingLogSink : ILogEventSink
     /// <summary>A point in the log to read forward from.</summary>
     public long Mark() => Interlocked.Read(ref _sequence);
 
+    /// <summary>The rendered message of every Warning-or-worse event logged after <paramref name="mark"/>, in
+    /// order — for a test that has to count them, not just search for one.</summary>
+    public IReadOnlyList<string> WarningsSince(long mark) =>
+        [.. _events
+            .Where(e => e.Sequence > mark && e.Event.Level >= LogEventLevel.Warning)
+            .Select(e => e.Event.RenderMessage(CultureInfo.InvariantCulture))];
+
     /// <summary>Everything logged after <paramref name="mark"/>, as a sink would be able to write it out:
     /// each event's rendered message plus every property VALUE. A secret that reached the logger at all
     /// shows up here, whether it went into the message or rode along as a structured property that the JSON
