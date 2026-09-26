@@ -15,9 +15,13 @@ public sealed class MinioFixture : IAsyncLifetime
 {
     public const string Bucket = "psps-test";
 
-    /// <summary>The image Testcontainers.Minio 4.14.0 defaults to internally (its parameterless builder is
-    /// obsolete, so the tag is spelled out here). Pinned so a contract run is reproducible.</summary>
-    private const string Image = "minio/minio:RELEASE.2023-01-31T02-24-19Z";
+    /// <summary>Pinned so a contract run is reproducible — and the same build the dev Compose profile runs
+    /// (<c>deploy/docker-compose.yml</c>, <c>PSPS_DEV_MINIO_IMAGE</c>). Not <c>minio/minio</c>, the image
+    /// Testcontainers.Minio defaults to: that repository can no longer be pulled from Docker Hub, so a fresh
+    /// CI runner (where <c>PSPS_REQUIRE_DOCKER=1</c> turns a failed start into a failure) could not run a
+    /// single MinIO-backed fact. <c>pgsty/minio</c> is a pinned rebuild of the same server, started with the
+    /// same <c>server /data</c> command and root-credential variables the builder already uses.</summary>
+    private const string Image = "pgsty/minio:RELEASE.2026-08-04T00-00-00Z";
 
     private MinioContainer? _container;
 

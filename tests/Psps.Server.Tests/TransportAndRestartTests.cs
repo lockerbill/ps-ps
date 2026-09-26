@@ -1,5 +1,6 @@
 using System.Net;
 using FluentAssertions;
+using Microsoft.AspNetCore.Http;
 using Psps.Server.Tests.Support;
 
 namespace Psps.Server.Tests;
@@ -27,6 +28,123 @@ public sealed class TransportAndRestartTests
         var envelope = await Envelope.ReadAsync(response, ct);
         envelope.Code.Should().Be("Forbidden");
     }
+
+    private const string Proxy = "10.20.30.40";
+    private const string Stranger = "203.0.113.7";
+    private const string Client = "198.51.100.23";
+
+    [Theory]
+    [InlineData("127.0.0.1")]
+    [InlineData("::1")]
+    [InlineData("::ffff:127.0.0.1")]
+    public async Task Plain_http_from_a_loopback_peer_passes(string peer)
+    {
+        await using var factory = await StrictFactoryAsync(trustedProxies: []);
+
+        var context = await SendAsync(factory, peer);
+
+        context.Response.StatusCode.Should().Be(StatusCodes.Status200OK);
+    }
+
+    [Theory]
+    [InlineData(Proxy, Proxy)]
+    [InlineData(Proxy, "::ffff:" + Proxy)]
+    [InlineData("::ffff:" + Proxy, Proxy)]
+    public async Task Plain_http_from_a_trusted_proxy_passes_whichever_way_its_ipv4_address_is_spelled(string configured, string peer)
+    {
+        await using var factory = await StrictFactoryAsync(trustedProxies: [configured]);
+
+        var context = await SendAsync(factory, peer);
+
+        context.Response.StatusCode.Should().Be(StatusCodes.Status200OK);
+    }
+
+    [Theory]
+    [InlineData(Stranger)]
+    [InlineData("::ffff:" + Stranger)]
+    public async Task Plain_http_from_an_untrusted_peer_is_refused(string peer)
+    {
+        await using var factory = await StrictFactoryAsync(trustedProxies: [Proxy]);
+
+        var context = await SendAsync(factory, peer);
+
+        context.Response.StatusCode.Should().Be(StatusCodes.Status403Forbidden);
+    }
+
+    /// <summary>An untrusted peer cannot talk its way past the plain-HTTP refusal by claiming the hop before
+    /// it was TLS: the decision never reads a forwarded header.</summary>
+    [Fact]
+    public async Task X_forwarded_proto_https_from_an_untrusted_peer_does_not_lift_the_refusal()
+    {
+        await using var factory = await StrictFactoryAsync(trustedProxies: [Proxy]);
+
+        var context = await SendAsync(factory, Stranger, forwardedProto: "https", forwardedFor: Client);
+
+        context.Response.StatusCode.Should().Be(StatusCodes.Status403Forbidden);
+    }
+
+    /// <summary>With the refusal out of the way (<c>server.allowInsecure</c>), what <c>UseForwardedHeaders</c>
+    /// does is visible on the context the pipeline ran on: an untrusted peer's <c>X-Forwarded-Proto</c> and
+    /// <c>X-Forwarded-For</c> are ignored, a trusted proxy's are applied — including when that proxy arrives
+    /// as an IPv4-mapped IPv6 address, which is how a <c>[::]</c> listener sees an IPv4 hop.</summary>
+    [Theory]
+    [InlineData(Stranger, false)]
+    [InlineData(Proxy, true)]
+    [InlineData("::ffff:" + Proxy, true)]
+    public async Task Forwarded_headers_are_honoured_only_from_a_trusted_proxy(string peer, bool honoured)
+    {
+        await using var factory = await PspsFactory.CreateAsync(o =>
+        {
+            o.AllowInsecure = true;
+            o.CreateDefaultPartition = false;
+            o.ExtraConfig["Server:TrustedProxies:0"] = Proxy;
+        });
+
+        var context = await SendAsync(factory, peer, forwardedProto: "https", forwardedFor: Client);
+
+        context.Response.StatusCode.Should().Be(StatusCodes.Status200OK);
+        if (honoured)
+        {
+            context.Request.Scheme.Should().Be("https");
+            context.Connection.RemoteIpAddress.Should().Be(IPAddress.Parse(Client));
+        }
+        else
+        {
+            context.Request.Scheme.Should().Be("http", "an untrusted peer's X-Forwarded-Proto is not honoured");
+            context.Connection.RemoteIpAddress.Should().Be(IPAddress.Parse(peer), "nor is its X-Forwarded-For");
+        }
+    }
+
+    private static Task<PspsFactory> StrictFactoryAsync(string[] trustedProxies) =>
+        PspsFactory.CreateAsync(o =>
+        {
+            o.AllowInsecure = false;
+            o.CreateDefaultPartition = false;
+            for (var i = 0; i < trustedProxies.Length; i++)
+            {
+                o.ExtraConfig[$"Server:TrustedProxies:{i}"] = trustedProxies[i];
+            }
+        });
+
+    private static Task<HttpContext> SendAsync(PspsFactory factory, string peer, string? forwardedProto = null, string? forwardedFor = null) =>
+        factory.SendRawAsync(
+            context =>
+            {
+                context.Request.Method = HttpMethods.Get;
+                context.Request.Scheme = "http";
+                context.Request.Path = "/healthz";
+                context.Connection.RemoteIpAddress = IPAddress.Parse(peer);
+                if (forwardedProto is not null)
+                {
+                    context.Request.Headers["X-Forwarded-Proto"] = forwardedProto;
+                }
+
+                if (forwardedFor is not null)
+                {
+                    context.Request.Headers["X-Forwarded-For"] = forwardedFor;
+                }
+            },
+            TestContext.Current.CancellationToken);
 
     [Fact]
     public async Task Restart_preserves_uploaded_file_and_bootstrap_key()

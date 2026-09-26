@@ -39,8 +39,9 @@ x-psps-env: &psps-env
   # Caddy's fixed addresses on psps-net: X-Forwarded-For/-Proto are honoured from them and nothing else,
   # which keeps the per-IP share rate limit per client instead of one budget for everyone (FS §18, DS §9.4).
   # The server listens on 0.0.0.0, so Caddy's hop arrives from its IPv4 address; the IPv6 one covers a hop
-  # made over IPv6. Keep server.listen on 0.0.0.0: a [::] listener sees the IPv4 hop as ::ffff:172.30.0.2,
-  # which matches neither entry, and refuses Caddy. The second line is IPv6-only (deploy/README.md).
+  # made over IPv6. A [::] listener would see the IPv4 hop as ::ffff:172.30.0.2; the server folds that
+  # IPv4-mapped form to 172.30.0.2 before comparing, so it would still match. The second line is IPv6-only
+  # (deploy/README.md).
   PSPS_SERVER__TRUSTEDPROXIES__0: ${PSPS_PROXY_IP:-172.30.0.2}
   PSPS_SERVER__TRUSTEDPROXIES__1: ${PSPS_PROXY_IP6:-fd7e:5d1a:9c3b::2}   # IPv6
   # Creates the first admin key on first start, and only then (FS §12.3). Shape: psps_<8>_<43>.

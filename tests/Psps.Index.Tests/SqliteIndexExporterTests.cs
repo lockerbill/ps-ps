@@ -90,6 +90,19 @@ public sealed class SqliteIndexExporterTests(SqliteFixture fixture) : IClassFixt
         await act.Should().ThrowAsync<ArgumentException>();
     }
 
+    /// <summary>The destination is a bound parameter, not text spliced into the statement, so a path holding
+    /// SQL's own quote character is just a path.</summary>
+    [Fact]
+    public async Task A_destination_holding_a_single_quote_is_written_where_it_says()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var destination = Path.Combine(fixture.DataDir, "exports", "it's-" + Ulid.NewString() + ".db");
+
+        await Exporter().ExportAsync(destination, ct);
+
+        IntegrityCheck(destination).Should().Be("ok");
+    }
+
     [Fact]
     public async Task An_existing_destination_is_replaced_rather_than_refused()
     {

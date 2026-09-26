@@ -4,43 +4,129 @@ using Serilog.Events;
 namespace Psps.Server.Hosting;
 
 /// <summary>Serilog enricher that masks the VALUE of any log event property whose NAME matches <c>*secret*</c>,
-/// <c>*token*</c>, <c>*key*</c> or <c>authorization</c> (case-insensitive, DS §9.4) — belt-and-suspenders
-/// against a call site accidentally logging a secret/token/key as a structured property.
+/// <c>*token*</c>, <c>*key*</c>, <c>*authorization*</c>, <c>*password*</c>, <c>*passphrase*</c> or
+/// <c>*credential*</c> (case-insensitive, DS §9.4) — belt-and-suspenders against a call site accidentally
+/// logging a credential as a structured property.
 ///
-/// Naming rule for anything that intentionally surfaces part of a credential (FS §12.1: an API key's prefix
+/// <para><b>Every depth.</b> The name test is applied to the event's own properties and, recursively, to the
+/// fields of a destructured object (<see cref="StructureValue"/>), the keys of a dictionary
+/// (<see cref="DictionaryValue"/>) and every element of a sequence (<see cref="SequenceValue"/>) — so
+/// <c>{@Config}</c> over an object with a <c>SecretAccessKey</c> field logs the object with that one field
+/// masked. A matching name masks its whole value, whatever its shape. An event with nothing to mask is left
+/// exactly as it was: only a value that actually contains a match is rebuilt.</para>
+///
+/// <para>This is an enricher rather than a destructuring policy because a policy only sees objects as they
+/// are destructured — never a scalar property named <c>ClientSecret</c>, nor a dictionary built by a sink
+/// or another enricher — while an enricher sees the finished event.</para>
+///
+/// <para>Naming rule for anything that intentionally surfaces part of a credential (FS §12.1: an API key's prefix
 /// is public information, the key itself never is): never call the property <c>*Key*</c> — spell it
 /// <c>...Prefix</c>/<c>...Id</c>/etc. instead. <see cref="Patterns"/> below does not contain "prefix", so a
 /// property merely *ending* in "Prefix" (e.g. request logging's <c>AuthPrefix</c>, set in
 /// <c>PspsServer.ConfigurePipeline</c>'s <c>UseSerilogRequestLogging</c> enrichment) is never masked — but a
 /// literally-named <c>KeyPrefix</c> WOULD be, because it still contains "key". This is deliberate: rename
-/// around the pattern rather than special-case the enricher.</summary>
+/// around the pattern rather than special-case the enricher.</para></summary>
 public sealed class LogRedactionEnricher : ILogEventEnricher
 {
-    private static readonly string[] Patterns = ["secret", "token", "key", "authorization"];
+    private static readonly string[] Patterns = ["secret", "token", "key", "authorization", "password", "passphrase", "credential"];
+
+    private static readonly ScalarValue Redacted = new("***");
 
     public void Enrich(LogEvent logEvent, ILogEventPropertyFactory propertyFactory)
     {
         ArgumentNullException.ThrowIfNull(logEvent);
         ArgumentNullException.ThrowIfNull(propertyFactory);
 
-        List<string>? toRedact = null;
-        foreach (var name in logEvent.Properties.Keys)
+        List<LogEventProperty>? replacements = null;
+        foreach (var (name, value) in logEvent.Properties)
         {
-            if (ShouldRedact(name))
+            var redacted = ShouldRedact(name) ? Redacted : Redact(value);
+            if (!ReferenceEquals(redacted, value))
             {
-                (toRedact ??= []).Add(name);
+                (replacements ??= []).Add(new LogEventProperty(name, redacted));
             }
         }
 
-        if (toRedact is null)
+        if (replacements is null)
         {
             return;
         }
 
-        foreach (var name in toRedact)
+        foreach (var property in replacements)
         {
-            logEvent.AddOrUpdateProperty(propertyFactory.CreateProperty(name, "***"));
+            logEvent.AddOrUpdateProperty(property);
         }
+    }
+
+    /// <summary>The value with every secret-named member masked, or the very same instance when there is
+    /// nothing in it to mask.</summary>
+    private static LogEventPropertyValue Redact(LogEventPropertyValue value) => value switch
+    {
+        StructureValue structure => RedactStructure(structure),
+        DictionaryValue dictionary => RedactDictionary(dictionary),
+        SequenceValue sequence => RedactSequence(sequence),
+        _ => value,
+    };
+
+    private static LogEventPropertyValue RedactStructure(StructureValue structure)
+    {
+        LogEventProperty[]? rebuilt = null;
+        var properties = structure.Properties;
+
+        for (var i = 0; i < properties.Count; i++)
+        {
+            var property = properties[i];
+            var redacted = ShouldRedact(property.Name) ? Redacted : Redact(property.Value);
+            if (ReferenceEquals(redacted, property.Value))
+            {
+                continue;
+            }
+
+            rebuilt ??= [.. properties];
+            rebuilt[i] = new LogEventProperty(property.Name, redacted);
+        }
+
+        return rebuilt is null ? structure : new StructureValue(rebuilt, structure.TypeTag);
+    }
+
+    private static LogEventPropertyValue RedactDictionary(DictionaryValue dictionary)
+    {
+        List<KeyValuePair<ScalarValue, LogEventPropertyValue>>? rebuilt = null;
+        var index = 0;
+
+        foreach (var (key, value) in dictionary.Elements)
+        {
+            var redacted = key.Value is string name && ShouldRedact(name) ? Redacted : Redact(value);
+            if (!ReferenceEquals(redacted, value))
+            {
+                rebuilt ??= [.. dictionary.Elements];
+                rebuilt[index] = new KeyValuePair<ScalarValue, LogEventPropertyValue>(key, redacted);
+            }
+
+            index++;
+        }
+
+        return rebuilt is null ? dictionary : new DictionaryValue(rebuilt);
+    }
+
+    private static LogEventPropertyValue RedactSequence(SequenceValue sequence)
+    {
+        LogEventPropertyValue[]? rebuilt = null;
+        var elements = sequence.Elements;
+
+        for (var i = 0; i < elements.Count; i++)
+        {
+            var redacted = Redact(elements[i]);
+            if (ReferenceEquals(redacted, elements[i]))
+            {
+                continue;
+            }
+
+            rebuilt ??= [.. elements];
+            rebuilt[i] = redacted;
+        }
+
+        return rebuilt is null ? sequence : new SequenceValue(rebuilt);
     }
 
     private static bool ShouldRedact(string propertyName)

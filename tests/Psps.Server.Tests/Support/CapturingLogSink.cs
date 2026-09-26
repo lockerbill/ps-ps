@@ -49,7 +49,7 @@ public sealed class CapturingLogSink : ILogEventSink
             .Select(e => e.Event.RenderMessage(CultureInfo.InvariantCulture))];
 
     /// <summary>Everything logged after <paramref name="mark"/>, as a sink would be able to write it out:
-    /// each event's rendered message plus every property VALUE. A secret that reached the logger at all
+    /// each event's rendered message, its exception (if any) and every property VALUE. A secret that reached the logger at all
     /// shows up here, whether it went into the message or rode along as a structured property that the JSON
     /// formatter would emit.</summary>
     public string TextSince(long mark)
@@ -65,6 +65,13 @@ public sealed class CapturingLogSink : ILogEventSink
 
             logEvent.RenderMessage(writer, CultureInfo.InvariantCulture);
             writer.WriteLine();
+
+            // The exception too: CompactJsonFormatter writes it (as @x, message and stack) on every event that
+            // carries one, so a secret inside an exception message would reach a real sink just the same.
+            if (logEvent.Exception is not null)
+            {
+                writer.WriteLine(logEvent.Exception.ToString());
+            }
 
             foreach (var (name, value) in logEvent.Properties)
             {

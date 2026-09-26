@@ -139,6 +139,26 @@ public sealed class PspsFactory : IAsyncDisposable
         return client;
     }
 
+    /// <summary>Sends one request straight into a TestServer factory's pipeline with the
+    /// <see cref="Microsoft.AspNetCore.Http.HttpContext"/> shaped by <paramref name="configure"/> first — the
+    /// only way to give a request a peer address (<c>Connection.RemoteIpAddress</c>), which an
+    /// <see cref="HttpClient"/> over TestServer always leaves null. The returned context is the one the
+    /// pipeline ran on, so a test can read what middleware such as <c>UseForwardedHeaders</c> did to its
+    /// scheme and peer address as well as the response status.</summary>
+    public Task<Microsoft.AspNetCore.Http.HttpContext> SendRawAsync(
+        Action<Microsoft.AspNetCore.Http.HttpContext> configure,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+
+        if (_app is null || _options.UseKestrel)
+        {
+            throw new InvalidOperationException("SendRawAsync needs a started TestServer factory.");
+        }
+
+        return _app.GetTestServer().SendAsync(configure, ct);
+    }
+
     /// <summary>The running server's DI container, so a test can resolve a real service (inside a scope of
     /// its own) and drive it directly. Used where an HTTP request cannot reach the code under test — a
     /// failure raised after the response has already started, for instance, which by definition never

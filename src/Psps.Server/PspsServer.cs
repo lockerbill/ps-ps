@@ -54,6 +54,10 @@ public static class PspsServer
         builder.WebHost.ConfigureKestrel(kestrel =>
         {
             kestrel.AllowSynchronousIO = false;
+
+            // No `Server: Kestrel` banner (DS §9.4): REST answers without a Server header at all, and the S3
+            // surface sets its own `Server: psps` (S3Headers) that nothing then has to compete with.
+            kestrel.AddServerHeader = false;
             kestrel.Limits.MaxRequestBodySize = null;
             kestrel.Limits.MinRequestBodyDataRate = new MinDataRate(240, TimeSpan.FromSeconds(30));
         });
@@ -91,7 +95,7 @@ public static class PspsServer
             // exposed when the whole suite ran and more than one PspsFactory was alive.
             preserveStaticLogger: true);
 
-        var trustedProxies = ConfigureServices(builder, dataDir, settingsSource);
+        ConfigureServices(builder, dataDir, settingsSource);
 
         configure?.Invoke(builder);
 
@@ -108,7 +112,7 @@ public static class PspsServer
             .GetRequiredService<ILoggerFactory>()
             .CreateLogger<SettingsConfigurationProvider>();
 
-        ConfigurePipeline(app, trustedProxies);
+        ConfigurePipeline(app);
         return app;
     }
 
@@ -197,9 +201,8 @@ public static class PspsServer
         builder.Configuration["urls"] = string.IsNullOrEmpty(listen) ? new ServerOptions().Listen : listen;
     }
 
-    /// <summary>Registers everything except the pipeline itself. Returns the configured trusted-proxy list so
-    /// <see cref="ConfigurePipeline"/> knows whether to add <c>UseForwardedHeaders</c>.</summary>
-    private static IReadOnlyList<string> ConfigureServices(
+    /// <summary>Registers everything except the pipeline itself.</summary>
+    private static void ConfigureServices(
         WebApplicationBuilder builder,
         string dataDir,
         SettingsConfigurationSource settingsSource)
@@ -433,29 +436,38 @@ public static class PspsServer
 
         builder.Services.AddOpenApi("v1");
 
-        var trustedProxies = builder.Configuration.GetSection("Server:TrustedProxies").Get<string[]>() ?? [];
-        if (trustedProxies.Length > 0)
+        // Bound when the options are first resolved — from the finished configuration, so a source added
+        // after this method runs (an embedding host's, a test's) is heard — and never again: the options are
+        // a singleton, so forwarded-header processing is RESTART-ONLY (FS §18), unlike the plain-HTTP check,
+        // which reads server.trustedProxies live. Only consulted when ConfigurePipeline wires the middleware.
+        builder.Services.AddOptions<ForwardedHeadersOptions>().Configure<IConfiguration>((options, configuration) =>
         {
-            builder.Services.Configure<ForwardedHeadersOptions>(options =>
+            options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+            options.KnownProxies.Clear();
+            foreach (var proxy in TrustedProxies(configuration))
             {
-                options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
-                options.KnownProxies.Clear();
-                foreach (var proxy in trustedProxies)
+                if (IPAddress.TryParse(proxy, out var ip))
                 {
-                    if (IPAddress.TryParse(proxy, out var ip))
-                    {
-                        options.KnownProxies.Add(ip);
-                    }
+                    // IPv4 form: the middleware maps an IPv4-mapped PEER to IPv4 before matching, but compares a
+                    // configured entry verbatim, so a `::ffff:a.b.c.d` entry would otherwise match nothing.
+                    options.KnownProxies.Add(InsecureTransportMiddleware.Normalize(ip));
                 }
-            });
-        }
-
-        return trustedProxies;
+            }
+        });
     }
 
-    private static void ConfigurePipeline(WebApplication app, IReadOnlyList<string> trustedProxies)
+    private static string[] TrustedProxies(IConfiguration configuration) =>
+        configuration.GetSection("Server:TrustedProxies").Get<string[]>() ?? [];
+
+    private static void ConfigurePipeline(WebApplication app)
     {
         app.UseMiddleware<RequestIdMiddleware>();
+
+        // Right after request-id, outside everything else that can answer, so every response — REST, S3,
+        // health, the 413 envelope, the plain-HTTP refusal, an exception mapped to 500 — carries the global
+        // security headers (DS §9.4). The middleware registers an OnStarting callback, so the exception
+        // handler's Response.Clear() does not wipe them.
+        app.UseMiddleware<SecurityHeadersMiddleware>();
 
         // Right after request-id (not after the exception handler) so every request is logged exactly once,
         // including ones the insecure-transport check rejects and ones an unhandled exception maps to 500 —
@@ -492,9 +504,17 @@ public static class PspsServer
         app.UseMiddleware<InsecureTransportMiddleware>();
         app.UseExceptionHandler();
 
-        if (trustedProxies.Count > 0)
+        var trustedProxies = TrustedProxies(app.Configuration);
+        if (trustedProxies.Length > 0)
         {
             app.UseForwardedHeaders();
+
+            // Once, at startup: this list is what X-Forwarded-* is honoured from until the next restart. Our
+            // own category, not the middleware's: Microsoft.AspNetCore is held at Warning (BuildApp).
+            var log = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Psps.Server.Hosting.ForwardedHeaders");
+            log.LogInformation(
+                "Forwarded headers are honoured from {TrustedProxyCount} trusted proxies; a change to server.trustedProxies takes effect for them only after a restart",
+                trustedProxies.Length);
         }
 
         // Before routing, and therefore before UseRouting is called explicitly below: a bodyless request has

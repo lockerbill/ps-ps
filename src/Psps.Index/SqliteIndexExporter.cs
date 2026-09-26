@@ -11,8 +11,8 @@ public sealed class SqliteIndexExporter(string dataDir) : IIndexExporter
     {
         ArgumentException.ThrowIfNullOrEmpty(destinationFile);
 
-        // A NUL would terminate the SQL string literal below early and leave the rest of the path as
-        // statement text, so it is refused rather than quoted — no legitimate destination holds one.
+        // SQLite reads a file name only up to its first NUL, so the rest of the path would be silently
+        // dropped and the copy written somewhere else — refused instead; no legitimate destination holds one.
         if (destinationFile.Contains('\0', StringComparison.Ordinal))
         {
             throw new ArgumentException("The export destination must not contain a NUL character.", nameof(destinationFile));
@@ -30,9 +30,10 @@ public sealed class SqliteIndexExporter(string dataDir) : IIndexExporter
         await using var connection = await IndexInitializer.OpenConnectionAsync(dataDir, ct).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
 
-        // VACUUM INTO takes no bound parameters — its argument is a SQL string literal — so the path is
-        // quoted the way SQLite quotes literals: single quotes doubled.
-        command.CommandText = $"VACUUM INTO '{destinationFile.Replace("'", "''", StringComparison.Ordinal)}'";
+        // VACUUM INTO's argument is an expression, so the path is a bound parameter rather than text spliced
+        // into the statement — no quoting rules to get right, whatever characters the data directory holds.
+        command.CommandText = "VACUUM INTO $destination";
+        command.Parameters.AddWithValue("$destination", destinationFile);
         await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 }

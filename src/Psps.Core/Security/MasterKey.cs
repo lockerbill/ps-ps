@@ -58,6 +58,7 @@ public sealed class MasterKey
         var path = Path.Combine(dataDir, "master.key");
         if (File.Exists(path))
         {
+            // nosemgrep: csharp.lang.security.filesystem.unsafe-path-combine.unsafe-path-combine -- dataDir is the operator's own --data-dir and the file name is a constant; no request input reaches this path.
             return FromEnvironmentValue(File.ReadAllText(path).Trim());
         }
 
@@ -67,6 +68,7 @@ public sealed class MasterKey
 
         if (OperatingSystem.IsWindows())
         {
+            // nosemgrep: csharp.lang.security.filesystem.unsafe-path-combine.unsafe-path-combine -- same path as above: operator-chosen directory, constant file name.
             File.WriteAllText(path, contents);
             return generated;
         }

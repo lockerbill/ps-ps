@@ -35,6 +35,43 @@ jobs:
         with:
           name: test-results
           path: "**/TestResults/*.trx"
+  # Supply-chain and static checks (DS §9.4, docs/SECURITY.md). Semgrep runs first, on the bare checkout,
+  # so nothing a restore writes is scanned; `.semgrepignore` lists the few test files that hold a fake
+  # credential on purpose, each by path.
+  security:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      # The container runs as root over a checkout the runner user owns, so git would refuse the repository
+      # as "dubious ownership" — and Semgrep asks git which files to scan. The GIT_CONFIG_* variables mark it
+      # safe at command-line scope, one of the scopes git reads safe.directory from.
+      - name: Semgrep (p/csharp, p/secrets)
+        run: >-
+          docker run --rm -v "$PWD:/src" -w /src
+          -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src
+          semgrep/semgrep
+          semgrep scan --config p/csharp --config p/secrets --error
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Restore
+        run: dotnet restore
+      # `dotnet list package --vulnerable` exits 0 whatever it finds, so the verdict is read off its output:
+      # every project with a finding prints "has the following vulnerable packages". pipefail (shell: bash)
+      # makes a failure of the command itself fail the step too, rather than pass as "nothing found".
+      - name: Vulnerable NuGet packages (direct and transitive)
+        shell: bash
+        run: |
+          dotnet list package --vulnerable --include-transitive 2>&1 | tee vulnerable.txt
+          if grep -q "has the following vulnerable packages" vulnerable.txt; then
+            echo "::error::a NuGet package with a known vulnerability is referenced (see the list above)"
+            exit 1
+          fi
+      - name: Dependency review
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@v4
   docker:
     runs-on: ubuntu-latest
     needs: build-test

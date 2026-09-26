@@ -317,7 +317,7 @@ The first `admin` key is created with `psps auth key create` run locally against
 
 ### 12.4 Transport
 
-The server listens on plain HTTP on a private port and MUST be deployed behind a TLS-terminating reverse proxy (Caddy in the reference deployment). It trusts `X-Forwarded-*` headers only from configured proxy addresses. Requests over plain HTTP from non-loopback, non-proxy sources are rejected unless `server.allowInsecure=true`.
+The server listens on plain HTTP on a private port and MUST be deployed behind a TLS-terminating reverse proxy (Caddy in the reference deployment). It trusts `X-Forwarded-*` headers only from configured proxy addresses. Requests over plain HTTP from non-loopback, non-proxy sources are rejected unless `server.allowInsecure=true`; that decision is made from the peer address alone, so a forwarded header from anyone else cannot lift it. An IPv4 address matches its IPv4-mapped IPv6 spelling (`::ffff:a.b.c.d`) either way round. The server sends no `Strict-Transport-Security` header of its own — the TLS proxy does (DESIGN §9.4, §12).
 
 ---
 
@@ -488,7 +488,7 @@ Sources in precedence order: runtime overrides stored in the index `settings` ta
 | `server.listen` | `http://0.0.0.0:8080` | |
 | `server.allowInsecure` | `false` | Accept non-loopback plain HTTP without a trusted proxy. |
 | `server.publicUrl` | required | Used in share URLs and OAuth redirect URIs. Unset, a share URL falls back to the requesting scheme and host and the server logs one Warning per process saying so. |
-| `server.trustedProxies` | `[]` | Addresses allowed to set `X-Forwarded-*`. Left empty behind a reverse proxy, every request keys to the proxy's address, so the per-IP share limit (`share.rateLimitPerMinute`, §10) degrades to a single global budget for all share traffic. The server logs one Warning at startup when this is empty while `server.publicUrl` is set. |
+| `server.trustedProxies` | `[]` | Addresses allowed to set `X-Forwarded-*`. Left empty behind a reverse proxy, every request keys to the proxy's address, so the per-IP share limit (`share.rateLimitPerMinute`, §10) degrades to a single global budget for all share traffic. The server logs one Warning at startup when this is empty while `server.publicUrl` is set. Forwarded-header processing reads this list once, at startup: a change reaches it only after a restart (the server logs the count it started with). |
 | `s3.virtualHostBase` | unset | e.g. `s3.example.com` to enable `bucket.s3.example.com`. |
 | `metrics.allowAnonymous` | `false` | `GET /metrics` without an API key. Off by default because partition names and free space are operator data (ADR-0028). Start-time only (environment `PSPS_METRICS__ALLOWANONYMOUS` or `appsettings.json`); not a runtime-tunable, so `PATCH /v1/config` refuses it. |
 | `upload.partSize` | 32 MiB | REST resumable part size. |

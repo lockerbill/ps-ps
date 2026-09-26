@@ -152,6 +152,7 @@ public sealed class UnitOfWorkTests(SqliteFixture fixture) : IClassFixture<Sqlit
     {
         var connection = db.Database.GetDbConnection();
         using var command = connection.CreateCommand();
+        // nosemgrep: csharp.lang.security.sqli.csharp-sqli.csharp-sqli -- a PRAGMA name cannot be a bound parameter, and every caller passes a literal.
         command.CommandText = $"PRAGMA {pragma}";
         return command.ExecuteScalar()?.ToString();
     }

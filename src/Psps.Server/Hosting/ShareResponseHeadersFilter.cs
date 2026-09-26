@@ -1,7 +1,9 @@
 namespace Psps.Server.Hosting;
 
 /// <summary>The headers every <c>/s/{token}</c> response carries (DS §9.4): the browser is told not to sniff
-/// the type and not to run anything the body might contain, whatever the status.
+/// the type, not to run anything the body might contain and to download rather than render it, whatever the
+/// status. The 200 names the file in its own <c>Content-Disposition</c>; every other answer (a 401, 404, 429,
+/// 503 error envelope) gets a bare <c>attachment</c>.
 ///
 /// <para><c>WWW-Authenticate</c> belongs here for the same reason: the 401 that needs it is thrown, not
 /// returned, so the endpoint cannot set it before the exception handler writes.</para></summary>
@@ -18,6 +20,11 @@ internal static class ShareResponseHeaders
         var response = http.Response;
         response.Headers.XContentTypeOptions = "nosniff";
         response.Headers.ContentSecurityPolicy = "sandbox";
+
+        if (string.IsNullOrEmpty(response.Headers.ContentDisposition))
+        {
+            response.Headers.ContentDisposition = "attachment";
+        }
 
         if (response.StatusCode == StatusCodes.Status401Unauthorized)
         {

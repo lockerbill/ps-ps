@@ -13,7 +13,12 @@ namespace Psps.Server.Hosting;
 /// <para>Forwarded headers are not read at all: the decision is made from the peer IP alone. Loopback peers
 /// pass, and a peer listed in <c>server.trustedProxies</c> passes as a whole — trusting the proxy means
 /// trusting that it terminated TLS, whatever it did or did not put in <c>X-Forwarded-Proto</c>. Every other
-/// plain-HTTP peer, and any request with no peer address at all, is rejected.</para></summary>
+/// plain-HTTP peer, and any request with no peer address at all, is rejected.</para>
+///
+/// <para>Addresses are compared after <see cref="Normalize"/>: a listener bound to <c>[::]</c> sees an IPv4
+/// peer as the IPv4-mapped IPv6 address <c>::ffff:a.b.c.d</c>, which is the same host as <c>a.b.c.d</c> in
+/// <c>server.trustedProxies</c> — and the other way round — and a mapped <c>::ffff:127.0.0.1</c> is still
+/// loopback.</para></summary>
 public sealed class InsecureTransportMiddleware(RequestDelegate next, IOptionsMonitor<PspsOptions> options)
 {
     public async Task InvokeAsync(HttpContext context)
@@ -51,7 +56,7 @@ public sealed class InsecureTransportMiddleware(RequestDelegate next, IOptionsMo
         // TestServer must set server.allowInsecure=true (Psps.Server.Tests' PspsFactory does this) rather
         // than have this middleware carve out an exception for "no address" that a real deployment could
         // never legitimately hit.
-        var remoteIp = context.Connection.RemoteIpAddress;
+        var remoteIp = context.Connection.RemoteIpAddress is { } peer ? Normalize(peer) : null;
         if (remoteIp is not null && IPAddress.IsLoopback(remoteIp))
         {
             return false;
@@ -68,7 +73,7 @@ public sealed class InsecureTransportMiddleware(RequestDelegate next, IOptionsMo
     {
         foreach (var candidate in trustedProxies)
         {
-            if (IPAddress.TryParse(candidate, out var parsed) && parsed.Equals(remoteIp))
+            if (IPAddress.TryParse(candidate, out var parsed) && Normalize(parsed).Equals(remoteIp))
             {
                 return true;
             }
@@ -76,4 +81,11 @@ public sealed class InsecureTransportMiddleware(RequestDelegate next, IOptionsMo
 
         return false;
     }
+
+    /// <summary>An IPv4-mapped IPv6 address (<c>::ffff:a.b.c.d</c>) as the plain IPv4 address it stands for;
+    /// every other address unchanged. Also what <c>PspsServer</c> puts in
+    /// <c>ForwardedHeadersOptions.KnownProxies</c>, whose own matching maps a mapped PEER to IPv4 but never a
+    /// mapped configured entry.</summary>
+    internal static IPAddress Normalize(IPAddress address) =>
+        address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
 }
