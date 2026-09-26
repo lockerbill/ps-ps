@@ -86,9 +86,13 @@ public sealed class TransportAndRestartTests
     /// <summary>With the refusal out of the way (<c>server.allowInsecure</c>), what <c>UseForwardedHeaders</c>
     /// does is visible on the context the pipeline ran on: an untrusted peer's <c>X-Forwarded-Proto</c> and
     /// <c>X-Forwarded-For</c> are ignored, a trusted proxy's are applied — including when that proxy arrives
-    /// as an IPv4-mapped IPv6 address, which is how a <c>[::]</c> listener sees an IPv4 hop.</summary>
+    /// as an IPv4-mapped IPv6 address, which is how a <c>[::]</c> listener sees an IPv4 hop. A loopback peer
+    /// is no exception: with the trusted list naming some other address, its forwarded headers change nothing
+    /// (the framework's default <c>KnownIPNetworks</c> would otherwise trust 127.0.0.0/8).</summary>
     [Theory]
     [InlineData(Stranger, false)]
+    [InlineData("127.0.0.1", false)]
+    [InlineData("::1", false)]
     [InlineData(Proxy, true)]
     [InlineData("::ffff:" + Proxy, true)]
     public async Task Forwarded_headers_are_honoured_only_from_a_trusted_proxy(string peer, bool honoured)

@@ -97,10 +97,13 @@ public sealed class S3CredentialService(
         {
             // Fail closed, but say so: without this line a master key that no longer matches the column
             // presents as InvalidAccessKeyId on every S3 request with nothing to explain it. Only the
-            // credential's own identifiers are logged — never the secret, and never the ciphertext.
+            // credential's own identifiers are logged — never the secret, and never the ciphertext. Both
+            // are identifiers (FS §12.2 prints the access key id to the operator), so their property names
+            // steer around the server's log redaction, which masks any name containing "credential" or
+            // "key" (DS §9.4): S3CredId / S3AccessId, not S3CredentialId / S3AccessKeyId.
             log.LogWarning(
                 ex,
-                "S3 credential {S3CredentialId} ({S3AccessKeyId}) could not be decrypted; check the master key",
+                "S3 credential {S3CredId} ({S3AccessId}) could not be decrypted; check the master key",
                 credential.Id,
                 credential.AccessKeyId);
 

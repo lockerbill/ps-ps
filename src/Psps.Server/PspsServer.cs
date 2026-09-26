@@ -443,6 +443,10 @@ public static class PspsServer
         builder.Services.AddOptions<ForwardedHeadersOptions>().Configure<IConfiguration>((options, configuration) =>
         {
             options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+
+            // Both lists, not just the proxies: the framework's default networks include 127.0.0.0/8, which
+            // would honour a loopback peer's X-Forwarded-* without it ever being configured (FS §12.4).
+            options.KnownIPNetworks.Clear();
             options.KnownProxies.Clear();
             foreach (var proxy in TrustedProxies(configuration))
             {

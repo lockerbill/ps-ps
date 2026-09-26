@@ -25,7 +25,10 @@ namespace Psps.Server.Hosting;
 /// property merely *ending* in "Prefix" (e.g. request logging's <c>AuthPrefix</c>, set in
 /// <c>PspsServer.ConfigurePipeline</c>'s <c>UseSerilogRequestLogging</c> enrichment) is never masked — but a
 /// literally-named <c>KeyPrefix</c> WOULD be, because it still contains "key". This is deliberate: rename
-/// around the pattern rather than special-case the enricher.</para></summary>
+/// around the pattern rather than special-case the enricher. The same goes for any other identifier that
+/// merely sounds like a secret: <c>S3CredentialService</c> logs an S3 credential's row id and access key id
+/// as <c>S3CredId</c>/<c>S3AccessId</c>, because <c>S3CredentialId</c>/<c>S3AccessKeyId</c> would be masked
+/// and its warning would name nothing.</para></summary>
 public sealed class LogRedactionEnricher : ILogEventEnricher
 {
     private static readonly string[] Patterns = ["secret", "token", "key", "authorization", "password", "passphrase", "credential"];

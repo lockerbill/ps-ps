@@ -4,6 +4,8 @@ using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
+using Psps.Core.Abstractions.Index;
 using Psps.Core.Domain;
 using Psps.Core.Ids;
 using Psps.Server.Api.Json;
@@ -126,6 +128,40 @@ public sealed partial class SecretsNeverLoggedTests : IAsyncLifetime
         }
 
         AssertNotLogged(mark, secret);
+    }
+
+    /// <summary>The other half of the rule: redaction masks secrets, not the identifiers an operator needs.
+    /// A credential whose stored secret no longer decrypts is refused with a warning that must still name
+    /// which credential it is — its row id and its access key id both survive the enricher — while the
+    /// secret and the ciphertext stay out.</summary>
+    [Fact]
+    public async Task An_undecryptable_s3_credential_is_named_by_its_ids_in_the_warning_and_its_secret_is_not()
+    {
+        var (accessKeyId, secret) = await _factory.CreateS3CredentialAsync(ApiScope.Rw, name: "canary-undecryptable");
+        const string Garbage = "enc:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        string credentialId;
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var repository = scope.ServiceProvider.GetRequiredService<IS3CredentialRepository>();
+            var credential = (await repository.GetByAccessKeyIdAsync(accessKeyId, Ct))!;
+            credentialId = credential.Id;
+            credential.SecretEncrypted = Garbage;
+            await repository.UpdateAsync(credential, Ct);
+        }
+
+        var mark = _factory.Logs.Mark();
+        using var raw = _factory.CreateClient(token: "");
+        using (var request = S3TestClient.Signed(_factory, HttpMethod.Get, "/", accessKeyId, secret))
+        using (var response = await raw.SendAsync(request, Ct))
+        {
+            response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        }
+
+        var warning = _factory.Logs.WarningsSince(mark)
+            .Should().ContainSingle(w => w.Contains("could not be decrypted", StringComparison.Ordinal)).Subject;
+        warning.Should().Contain(credentialId).And.Contain(accessKeyId);
+        AssertNotLogged(mark, secret, Garbage);
     }
 
     [Theory]
