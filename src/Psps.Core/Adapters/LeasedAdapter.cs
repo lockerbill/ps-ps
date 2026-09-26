@@ -1,4 +1,6 @@
 using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Paths;
 
@@ -18,9 +20,26 @@ namespace Psps.Core.Adapters;
 /// when the caller disposes the STREAM it returned, and the lease a <see cref="BeginUploadAsync"/> takes is
 /// released by the first of the session's <c>CompleteAsync</c> / <c>AbortAsync</c> / <c>DisposeAsync</c>
 /// (once, whichever comes first). The inner adapter is disposed when the wrapper has been retired AND the
-/// count has reached zero, whichever of the two happens last.</para></summary>
-internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
+/// count has reached zero, whichever of the two happens last.</para>
+///
+/// <para>It also keeps the instance's <b>folder lease</b> (ADR-0024, DS §5.2). Drive, OneDrive and Dropbox
+/// delete a folder recursively, so <see cref="DeleteFolderIfEmptyAsync"/> — list, then delete when the
+/// listing was empty — would take with it anything that landed in between. Every call that can create
+/// something inside a folder takes a shared lease on that folder and its ancestors: <see cref="PutAsync"/>,
+/// <see cref="BeginUploadAsync"/> and <see cref="ResumeUploadAsync"/> (the file's parent chain, held by the
+/// session until the first of complete/abort/dispose, like its instance lease), <see cref="MoveAsync"/> and
+/// <see cref="CopyAsync"/> (the destination's parent chain), <see cref="EnsureFolderAsync"/> (the folder's
+/// own chain). <see cref="DeleteFolderIfEmptyAsync"/> takes the folder exclusively, waiting at most
+/// <see cref="FolderDeleteWait"/>; a wait that runs out answers as "not empty" without calling the adapter.
+/// The lease is per instance and in-process, which is exactly the scope of the race: one process
+/// (ADR-0004), one adapter instance per partition at a time.</para></summary>
+internal sealed class LeasedAdapter(IStorageAdapter inner, TimeSpan? folderDeleteWait = null) : IStorageAdapter
 {
+    /// <summary>How long an empty-folder delete waits for the writers inside the folder to leave.</summary>
+    internal static readonly TimeSpan DefaultFolderDeleteWait = TimeSpan.FromSeconds(5);
+
+    private readonly FolderLeases _folders = new();
+
     private int _leases;
     private int _retired;
     private int _disposed;
@@ -28,6 +47,10 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
     /// <summary>The adapter the factory actually built. For tests, which assert on the instance rather than
     /// on the wrapper the registry hands out.</summary>
     public IStorageAdapter Inner { get; } = inner;
+
+    /// <summary>The bound on <see cref="DeleteFolderIfEmptyAsync"/>'s wait for its folder's exclusive lease:
+    /// <see cref="DefaultFolderDeleteWait"/> unless a test passes a shorter one.</summary>
+    internal TimeSpan FolderDeleteWait { get; } = folderDeleteWait ?? DefaultFolderDeleteWait;
 
     public AdapterCapabilities Capabilities => Inner.Capabilities;
 
@@ -137,7 +160,10 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
         Enter();
         try
         {
-            return await Inner.PutAsync(path, content, length, options, ct).ConfigureAwait(false);
+            using (await _folders.AcquireSharedAsync(path.Parent, ct).ConfigureAwait(false))
+            {
+                return await Inner.PutAsync(path, content, length, options, ct).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -145,44 +171,67 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
         }
     }
 
-    /// <summary>The lease passes to the returned session, which lives across many requests.</summary>
+    /// <summary>The lease passes to the returned session, which lives across many requests — the instance
+    /// lease and the folder lease on the file's parent chain alike.</summary>
     public async Task<IUploadSession> BeginUploadAsync(ProviderPath path, long? totalLength, PutOptions options, CancellationToken ct)
     {
         Enter();
+        IDisposable? folderLease = null;
         try
         {
+            folderLease = await _folders.AcquireSharedAsync(path.Parent, ct).ConfigureAwait(false);
             var session = await Inner.BeginUploadAsync(path, totalLength, options, ct).ConfigureAwait(false);
-            return new LeasedSession(session, this);
+            return new LeasedSession(session, this, folderLease, path);
         }
         catch
         {
+            folderLease?.Dispose();
             await ExitAsync().ConfigureAwait(false);
             throw;
         }
     }
 
-    /// <inheritdoc cref="BeginUploadAsync"/>
+    /// <summary>Like <see cref="BeginUploadAsync"/>. An adapter's state names no path Core can read, so the
+    /// state a <see cref="LeasedSession"/> serialises carries its target beside the adapter's own
+    /// (<see cref="SessionState"/>); that is where this reads the folder lease's target from, handing the
+    /// adapter back exactly the state it wrote. A state with no target around it (a row written before
+    /// ADR-0024) is passed through unchanged, and its session takes no folder lease.</summary>
     public async Task<IUploadSession> ResumeUploadAsync(string serializedState, CancellationToken ct)
     {
+        var (target, adapterState) = SessionState.Unwrap(serializedState);
+
         Enter();
+        IDisposable? folderLease = null;
         try
         {
-            var session = await Inner.ResumeUploadAsync(serializedState, ct).ConfigureAwait(false);
-            return new LeasedSession(session, this);
+            if (target is { } path)
+            {
+                folderLease = await _folders.AcquireSharedAsync(path.Parent, ct).ConfigureAwait(false);
+            }
+
+            var session = await Inner.ResumeUploadAsync(adapterState, ct).ConfigureAwait(false);
+            return new LeasedSession(session, this, folderLease, target);
         }
         catch
         {
+            folderLease?.Dispose();
             await ExitAsync().ConfigureAwait(false);
             throw;
         }
     }
 
+    /// <summary>Leases the destination's parent chain only. The source is an opaque ref, and taking a child
+    /// OUT of a folder can only make a concurrent delete's listing say "not empty" — a folder left behind,
+    /// never content lost (ADR-0024).</summary>
     public async Task<TransferResult> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)
     {
         Enter();
         try
         {
-            return await Inner.MoveAsync(@ref, to, ct).ConfigureAwait(false);
+            using (await _folders.AcquireSharedAsync(to.Parent, ct).ConfigureAwait(false))
+            {
+                return await Inner.MoveAsync(@ref, to, ct).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -195,7 +244,10 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
         Enter();
         try
         {
-            return await Inner.CopyAsync(@ref, to, ct).ConfigureAwait(false);
+            using (await _folders.AcquireSharedAsync(to.Parent, ct).ConfigureAwait(false))
+            {
+                return await Inner.CopyAsync(@ref, to, ct).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -221,7 +273,10 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
         Enter();
         try
         {
-            await Inner.EnsureFolderAsync(folder, ct).ConfigureAwait(false);
+            using (await _folders.AcquireSharedAsync(folder, ct).ConfigureAwait(false))
+            {
+                await Inner.EnsureFolderAsync(folder, ct).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -229,11 +284,21 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
         }
     }
 
+    /// <summary>Runs the adapter's list-then-delete under an exclusive lease on <paramref name="folder"/>, so
+    /// nothing can land in it between the two. A wait longer than <see cref="FolderDeleteWait"/> gives up and
+    /// returns without calling the adapter — the same answer as a folder that is not empty, which every
+    /// caller already treats as best effort (DS §5.2).</summary>
     public async Task DeleteFolderIfEmptyAsync(ProviderPath folder, CancellationToken ct)
     {
         Enter();
         try
         {
+            using var exclusive = await _folders.TryAcquireExclusiveAsync(folder, FolderDeleteWait, ct).ConfigureAwait(false);
+            if (exclusive is null)
+            {
+                return;
+            }
+
             await Inner.DeleteFolderIfEmptyAsync(folder, ct).ConfigureAwait(false);
         }
         finally
@@ -334,10 +399,11 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
             Interlocked.Exchange(ref _released, 1) == 0 ? owner.ExitAsync() : ValueTask.CompletedTask;
     }
 
-    /// <summary>Holds its adapter's lease for the life of the upload session, releasing it exactly once on
-    /// the first of <c>CompleteAsync</c>, <c>AbortAsync</c> and <c>DisposeAsync</c> — a session that
-    /// completed is still disposed by its caller, and that second call must not release a lease twice.</summary>
-    private sealed class LeasedSession(IUploadSession inner, LeasedAdapter owner) : IUploadSession
+    /// <summary>Holds its adapter's lease — and the folder lease on its target's parent chain, when it has
+    /// one — for the life of the upload session, releasing both exactly once on the first of
+    /// <c>CompleteAsync</c>, <c>AbortAsync</c> and <c>DisposeAsync</c>: a session that completed is still
+    /// disposed by its caller, and that second call must not release a lease twice.</summary>
+    private sealed class LeasedSession(IUploadSession inner, LeasedAdapter owner, IDisposable? folderLease, ProviderPath? target) : IUploadSession
     {
         private int _released;
 
@@ -353,7 +419,11 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
         public Task RewindAsync(long bytesAccepted, int nextPartNumber, CancellationToken ct) =>
             inner.RewindAsync(bytesAccepted, nextPartNumber, ct);
 
-        public string Serialize() => inner.Serialize();
+        /// <summary>The adapter's state, wrapped with the session's target so a later
+        /// <see cref="LeasedAdapter.ResumeUploadAsync"/> can lease the same folders. A session resumed from an
+        /// unwrapped state has no target and serialises exactly as the adapter does.</summary>
+        public string Serialize() =>
+            target is { } path ? SessionState.Wrap(path, inner.Serialize()) : inner.Serialize();
 
         public async Task<PutResult> CompleteAsync(CompleteOptions options, CancellationToken ct)
         {
@@ -385,7 +455,67 @@ internal sealed class LeasedAdapter(IStorageAdapter inner) : IStorageAdapter
             await ReleaseAsync().ConfigureAwait(false);
         }
 
-        private ValueTask ReleaseAsync() =>
-            Interlocked.Exchange(ref _released, 1) == 0 ? owner.ExitAsync() : ValueTask.CompletedTask;
+        private ValueTask ReleaseAsync()
+        {
+            if (Interlocked.Exchange(ref _released, 1) != 0)
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            folderLease?.Dispose();
+            return owner.ExitAsync();
+        }
+    }
+
+    /// <summary>What a <see cref="LeasedSession"/> stores in <c>uploads.provider_session_json</c>: the
+    /// adapter's own state, verbatim as a string, beside the session's target provider path —
+    /// <c>{"folderLeaseTarget":"a/b/.psps-upload-…","adapterState":"…"}</c>. Only this wrapper reads or writes
+    /// it; the adapter never sees the envelope (ADR-0024).</summary>
+    internal static class SessionState
+    {
+        private const string TargetProperty = "folderLeaseTarget";
+        private const string AdapterStateProperty = "adapterState";
+
+        public static string Wrap(ProviderPath target, string adapterState)
+        {
+            using var buffer = new MemoryStream();
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                writer.WriteStartObject();
+                writer.WriteString(TargetProperty, target.Value);
+                writer.WriteString(AdapterStateProperty, adapterState);
+                writer.WriteEndObject();
+            }
+
+            return Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
+        }
+
+        /// <summary>The target and the adapter's own state from a wrapped state; for anything else — JSON that
+        /// is not exactly this envelope, or not JSON at all — no target and the input unchanged.</summary>
+        public static (ProviderPath? Target, string AdapterState) Unwrap(string serialized)
+        {
+            ArgumentNullException.ThrowIfNull(serialized);
+
+            try
+            {
+                using var document = JsonDocument.Parse(serialized);
+                var root = document.RootElement;
+                if (root.ValueKind == JsonValueKind.Object
+                    && root.EnumerateObject().Count() == 2
+                    && root.TryGetProperty(TargetProperty, out var target)
+                    && target.ValueKind == JsonValueKind.String
+                    && root.TryGetProperty(AdapterStateProperty, out var adapterState)
+                    && adapterState.ValueKind == JsonValueKind.String)
+                {
+                    return (new ProviderPath(target.GetString()!), adapterState.GetString()!);
+                }
+            }
+            catch (JsonException)
+            {
+                // Not JSON: an adapter's own state in whatever form it chose, passed through below.
+            }
+
+            return (null, serialized);
+        }
     }
 }
