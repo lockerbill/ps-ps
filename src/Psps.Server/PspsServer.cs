@@ -434,7 +434,11 @@ public static class PspsServer
         builder.Services.AddExceptionHandler<PspsExceptionHandler>();
         builder.Services.AddProblemDetails();
 
-        builder.Services.AddOpenApi("v1");
+        builder.Services.AddOpenApi("v1", options =>
+        {
+            options.AddDocumentTransformer<Psps.Server.OpenApi.PspsOpenApiDocumentTransformer>();
+            options.AddOperationTransformer<Psps.Server.OpenApi.BearerSecurityRequirementTransformer>();
+        });
 
         // Bound when the options are first resolved — from the finished configuration, so a source added
         // after this method runs (an embedding host's, a test's) is heard — and never again: the options are

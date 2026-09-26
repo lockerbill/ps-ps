@@ -551,6 +551,9 @@ becomes ready. Entries earlier in the list that were created stay created.
 
 ## 20. Acceptance scenarios
 
+`docs/ACCEPTANCE.md` maps each scenario below to the automated test(s) that run it, what they scale the
+numbers down to, and which half (if any) stays a manual procedure.
+
 1. Add three LocalFs partitions of 1 GiB, 2 GiB and 5 GiB. Upload 30 files of 200 MiB with no rules → files land such that no partition exceeds capacity − headroom and the fuller partitions are used last; `psps status` sums to the expected totals.
 2. Add rule `/photos/** → gdrive-bill`; upload to `/photos/a.jpg` → lands on `gdrive-bill`; `psps rules test /photos/a.jpg` shows that rule; fill `gdrive-bill` to headroom → next photo upload falls back to most-free and the response header `X-Psps-Partition` shows the fallback.
 3. `rclone sync ./dir ps:photos` then `rclone check` reports 0 differences; `rclone sync` again transfers nothing (ETag/mtime stable).

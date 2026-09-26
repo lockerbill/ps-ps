@@ -12,26 +12,55 @@ API and an S3-compatible API.
   buckets and a local disk.
 - [`docs/s3-api.md`](docs/s3-api.md) — using ps-ps as an S3 endpoint: pointing rclone, the AWS CLI and
   Cyberduck at it, credentials, addressing, what is supported and what is not.
+- [`docs/openapi/v1.json`](docs/openapi/v1.json) — the REST API as an OpenAPI 3 document (also served at
+  `/openapi/v1.json`), for a client generator or for reading by hand.
+- [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md) — FS §20's acceptance scenarios, mapped to the automated tests
+  that run each one and what stays a manual procedure.
+- [`docs/SECURITY.md`](docs/SECURITY.md) — the threat model: what the server protects, what it deliberately
+  does not, and how to report a vulnerability.
+- [`docs/RELEASE.md`](docs/RELEASE.md) — the checklist walked before every tagged release.
 - [`docs/FUNCTIONAL_SPEC.md`](docs/FUNCTIONAL_SPEC.md) — what the system does.
 - [`docs/DESIGN_SPEC.md`](docs/DESIGN_SPEC.md) — how it is built.
 - [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) — milestones and acceptance criteria.
 - [`docs/adr/`](docs/adr) — why the decisions were made.
 
-## Running it
+## Quick start
 
-```
-dotnet run --project src/Psps.Cli -- serve --data-dir ./.data --listen http://localhost:8080
-```
+### Docker Compose
 
-Or with Docker Compose: the dev profile builds the image from this checkout and starts it behind Caddy on
-`https://localhost` (and `http://localhost:8080`), with MinIO and three partitions already created
-(`local-a`, `local-b`, `minio`):
+The `dev` profile builds the image from this checkout and starts it behind Caddy on `https://localhost`
+(and plain `http://localhost:8080`), with MinIO and three partitions already created (`local-a`, `local-b`,
+`minio`) and an admin key minted for you:
 
 ```
 docker compose -f deploy/docker-compose.yml --profile dev up -d --build --wait
+curl -k https://localhost/healthz
+docker compose -f deploy/docker-compose.yml --profile dev exec psps-dev \
+  dotnet psps.dll auth key create --name dev --scope admin --data-dir /data
 ```
 
-To deploy on a VPS with a real certificate, follow [`deploy/README.md`](deploy/README.md).
+Take the printed key and:
+
+```
+dotnet run --project src/Psps.Cli -- --server https://localhost --key psps_... status
+```
+
+To deploy for real, on a VPS with a real certificate, follow [`deploy/README.md`](deploy/README.md).
+
+### `dotnet run`, no Docker
+
+The server never creates an admin key unless one is asked for on its first start (`PSPS_BOOTSTRAP_ADMIN_KEY`,
+FS §18):
+
+```
+export PSPS_BOOTSTRAP_ADMIN_KEY="psps_devlocal_$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 43)"
+dotnet run --project src/Psps.Cli -- serve --data-dir ./.data --listen http://localhost:8080 &
+curl http://localhost:8080/healthz
+dotnet run --project src/Psps.Cli -- --server http://localhost:8080 --key "$PSPS_BOOTSTRAP_ADMIN_KEY" status
+```
+
+From there, add a partition (`docs/providers/README.md`) and start uploading — `psps partition add localfs
+--path ./storage --name local-1`, then `psps cp ./some-file.txt ps:/some-file.txt`.
 
 ## Installing the CLI
 
@@ -62,6 +91,21 @@ Expand-Archive psps.zip
 The server itself runs from the image the same workflow pushes to `ghcr.io/<owner>/psps:<version>` (also
 `:latest`, `linux/amd64` + `linux/arm64`) — that is what `deploy/docker-compose.yml` pulls; see
 [`deploy/README.md`](deploy/README.md).
+
+## Metrics
+
+`GET /metrics` answers the Prometheus text exposition (DS §13) of request counts, transfer bytes,
+provider-request outcomes, free bytes per partition, job counts, active upload sessions and part-buffer
+bytes. It needs an API key of `ro` scope or above — like any other read — unless `metrics.allowAnonymous` is
+set, because partition names and free space are operator data (ADR-0028):
+
+```
+curl -H "Authorization: Bearer psps_..." http://localhost:8080/metrics
+```
+
+Behind the reference Caddy deployment, `/metrics` is additionally closed at the proxy (`404`) unless
+`PSPS_EXPOSE_METRICS` is set — see [`deploy/README.md`](deploy/README.md#metrics) for a full Prometheus
+scrape config.
 
 ## Building and testing
 
