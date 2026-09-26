@@ -1,0 +1,14 @@
+# BuildKit reads this file for deploy/Dockerfile (it takes precedence over a root .dockerignore). The build
+# copies only global.json, the Directory.* files, psps.sln and src/, so keep everything else — and every
+# local build output, which is platform-specific — out of the context.
+**/bin/
+**/obj/
+.git/
+.vs/
+.data/
+TestResults/
+**/TestResults/
+tests/
+docs/
+psps.excalidraw
+deploy/.env

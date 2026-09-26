@@ -2,6 +2,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Psps.Adapters.Dropbox;
 using Psps.Adapters.GoogleDrive;
 using Psps.Adapters.OneDrive;
+using Psps.Adapters.S3;
 using Psps.Core.Abstractions.Storage;
 
 namespace Psps.Server.Tests.Fakes;
@@ -44,6 +45,7 @@ internal static class AdapterFactoryOverrides
         "gdrive" => [typeof(GoogleDriveAdapterFactory)],
         "onedrive" => [typeof(OneDriveAdapterFactory)],
         "dropbox" => [typeof(DropboxAdapterFactory)],
+        "s3" => [typeof(S3AdapterFactory)],
         _ => [],
     };
 }

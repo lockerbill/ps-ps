@@ -57,4 +57,16 @@ public sealed class PspsFactoryOptions
     /// start. Set as a real process environment variable — <c>StartupInitializer</c> reads it off the
     /// environment, not from <c>IConfiguration</c> — under the same gate as the bootstrap admin key.</summary>
     public string? RestoreFrom { get; set; }
+
+    /// <summary><c>PSPS_SEED_PARTITIONS</c> (FS §18, M11.5): the JSON array of partitions the server creates
+    /// on start. Environment-only like <see cref="RestoreFrom"/>, so it is set and restored under the same
+    /// gate — and set again on every <see cref="PspsFactory.RestartAsync"/>, which is what a Compose restart
+    /// does. The options object is read at each start, so a test that keeps a reference to it can change the
+    /// seed between restarts.</summary>
+    public string? SeedPartitionsJson { get; set; }
+
+    /// <summary>The log capture <see cref="PspsFactory.Logs"/> uses. Null (default): the factory makes its
+    /// own. Supplied by a test whose host is EXPECTED to fail to start — <see cref="PspsFactory.CreateAsync"/>
+    /// then throws and never hands back a factory to read the logs from.</summary>
+    public Support.CapturingLogSink? LogSink { get; set; }
 }

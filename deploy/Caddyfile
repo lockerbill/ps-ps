@@ -1,0 +1,52 @@
+# ps-ps behind Caddy (FS §12.4, DS §12). Caddy obtains and renews the certificate for PSPS_PUBLIC_HOST by
+# itself (HTTP-01/TLS-ALPN-01, so ports 80 and 443 must reach this host). For `localhost` — the dev profile's
+# default — it issues one from its own internal CA instead; clients then need `curl -k` or that CA's root.
+
+{
+	# The container has no system trust store worth writing Caddy's local root into.
+	skip_install_trust
+}
+
+{$PSPS_PUBLIC_HOST} {
+	# Uploads are streamed to ps-ps, which enforces its own limits (FS §6); Caddy must not cap or buffer them.
+	request_body {
+		max_size 0
+	}
+
+	header Strict-Transport-Security "max-age=31536000"
+
+	# /metrics is answered 404 here, before it reaches ps-ps, unless PSPS_EXPOSE_METRICS is set in the
+	# environment (docker-compose.yml passes it through). Leave it unset unless a scraper outside this host
+	# needs it; a scraper on psps-net can reach psps:8080/metrics directly.
+	@metrics {
+		path /metrics /metrics/*
+		expression `{env.PSPS_EXPOSE_METRICS} == ""`
+	}
+	respond @metrics 404
+
+	reverse_proxy psps:8080 {
+		# Stream responses (downloads, long listings) as they arrive instead of buffering them.
+		flush_interval -1
+	}
+}
+
+# Optional: virtual-hosted-style S3 (https://<bucket>.s3.example.com). Path-style
+# (https://s3.example.com/<bucket>) works without any of this.
+#
+# A wildcard certificate can only be obtained through the ACME DNS challenge, which needs a Caddy build with
+# your DNS provider's module (https://caddyserver.com/docs/modules/, e.g. `xcaddy build --with
+# github.com/caddy-dns/cloudflare`) and an API token for it. Point *.PSPS_PUBLIC_HOST at this host, set
+# PSPS_S3_VIRTUAL_HOST_BASE=PSPS_PUBLIC_HOST in .env, then uncomment:
+#
+# *.{$PSPS_PUBLIC_HOST} {
+# 	tls {
+# 		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+# 	}
+# 	request_body {
+# 		max_size 0
+# 	}
+# 	header Strict-Transport-Security "max-age=31536000"
+# 	reverse_proxy psps:8080 {
+# 		flush_interval -1
+# 	}
+# }

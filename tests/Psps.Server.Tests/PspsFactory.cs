@@ -15,6 +15,7 @@ using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Core.Ids;
 using Psps.Core.Security;
+using Psps.Core.Services;
 using Psps.Index;
 using Psps.Server.Api.Json;
 using Psps.Server.Hosting;
@@ -46,11 +47,12 @@ public sealed class PspsFactory : IAsyncDisposable
     /// <summary>This factory's own log capture (see <see cref="Support.CapturingLogSink"/> for why it is not
     /// shared with any other factory). Created before the host exists, so nothing logged during startup is
     /// missed.</summary>
-    public Support.CapturingLogSink Logs { get; } = new();
+    public Support.CapturingLogSink Logs { get; }
 
     private PspsFactory(PspsFactoryOptions options, string dataDir, string adminToken)
     {
         _options = options;
+        Logs = options.LogSink ?? new Support.CapturingLogSink();
         DataDir = dataDir;
         AdminToken = adminToken;
     }
@@ -292,6 +294,7 @@ public sealed class PspsFactory : IAsyncDisposable
         await EnvGate.WaitAsync().ConfigureAwait(false);
         var previousBootstrapKey = Environment.GetEnvironmentVariable("PSPS_BOOTSTRAP_ADMIN_KEY");
         var previousRestoreFrom = Environment.GetEnvironmentVariable(IndexRestore.EnvironmentVariable);
+        var previousSeed = Environment.GetEnvironmentVariable(SeedPartitions.EnvironmentVariable);
         try
         {
             Environment.SetEnvironmentVariable("PSPS_BOOTSTRAP_ADMIN_KEY", AdminToken);
@@ -299,6 +302,7 @@ public sealed class PspsFactory : IAsyncDisposable
             // Read by StartupInitializer off the environment for the same reason (FS §18: environment only),
             // so it is set and cleared under the same gate.
             Environment.SetEnvironmentVariable(IndexRestore.EnvironmentVariable, _options.RestoreFrom);
+            Environment.SetEnvironmentVariable(SeedPartitions.EnvironmentVariable, _options.SeedPartitionsJson);
 
             var listenHost = _options.ListenAllInterfaces ? "0.0.0.0" : "127.0.0.1";
             var args = _options.UseKestrel
@@ -354,12 +358,24 @@ public sealed class PspsFactory : IAsyncDisposable
                 _options.ConfigureServices?.Invoke(builder.Services);
             });
 
-            await _app.StartAsync().ConfigureAwait(false);
+            try
+            {
+                await _app.StartAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // A host that failed to start is still holding the index open; release it so the caller (or
+                // the test's own cleanup) can delete the data directory.
+                await _app.DisposeAsync().ConfigureAwait(false);
+                _app = null;
+                throw;
+            }
         }
         finally
         {
             Environment.SetEnvironmentVariable("PSPS_BOOTSTRAP_ADMIN_KEY", previousBootstrapKey);
             Environment.SetEnvironmentVariable(IndexRestore.EnvironmentVariable, previousRestoreFrom);
+            Environment.SetEnvironmentVariable(SeedPartitions.EnvironmentVariable, previousSeed);
             EnvGate.Release();
         }
 

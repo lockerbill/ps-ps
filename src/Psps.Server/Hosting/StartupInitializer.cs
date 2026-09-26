@@ -15,7 +15,8 @@ namespace Psps.Server.Hosting;
 /// <c>settings</c> table now that it exists → verify/record the master-key fingerprint (a mismatch fails the
 /// host to start, so the process never talks to providers with the wrong key) → assign the instance id once →
 /// drop orphaned reservations and recompute <c>reserved_bytes</c> → optionally bootstrap the first admin key
-/// from <c>PSPS_BOOTSTRAP_ADMIN_KEY</c> → mark the server ready. The remaining DS §4.1 steps (upload cleanup,
+/// from <c>PSPS_BOOTSTRAP_ADMIN_KEY</c> → create the partitions <c>PSPS_SEED_PARTITIONS</c> names that do not
+/// exist yet → mark the server ready. The remaining DS §4.1 steps (upload cleanup,
 /// requeuing running jobs) arrive with the milestones that introduce them.</summary>
 public sealed class StartupInitializer(
     IServiceProvider services,
@@ -72,6 +73,8 @@ public sealed class StartupInitializer(
             .ConfigureAwait(false);
 
         await BootstrapAdminKeyAsync(scope.ServiceProvider, cancellationToken).ConfigureAwait(false);
+
+        await SeedPartitionsAsync(scope.ServiceProvider, cancellationToken).ConfigureAwait(false);
 
         WarnIfShareRateLimitIsGlobal();
 
@@ -133,5 +136,58 @@ public sealed class StartupInitializer(
         };
 
         await apiKeys.AddAsync(key, ct).ConfigureAwait(false);
+    }
+
+    /// <summary><c>PSPS_SEED_PARTITIONS</c> (FS §18): creates each seeded partition whose name is not already a
+    /// partition, through <see cref="PartitionService.AddAsync"/> — the same validation, secret encryption and
+    /// pre-flight as <c>POST /v1/partitions</c>. Environment-only and read directly, like the bootstrap key.
+    ///
+    /// <para>The variable stays set for the life of a Compose deployment, so every restart replays it: a seed
+    /// whose name exists is skipped with one Information line — even if its config has since changed, because
+    /// seeding creates and never edits (edit with <c>PATCH</c>). A seed the add refuses fails startup, naming
+    /// the seed: a stack that came up without a partition it was told to create would only fail later,
+    /// somewhere less obvious. Nothing here logs a config value; the add's own exception messages are the
+    /// ones the REST API returns, which never carry a secret.</para></summary>
+    private async Task SeedPartitionsAsync(IServiceProvider scopedServices, CancellationToken ct)
+    {
+        var json = Environment.GetEnvironmentVariable(SeedPartitions.EnvironmentVariable);
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return;
+        }
+
+        var seeds = SeedPartitions.Parse(json);
+        var repository = scopedServices.GetRequiredService<IPartitionRepository>();
+        var partitionService = scopedServices.GetRequiredService<PartitionService>();
+
+        foreach (var seed in seeds)
+        {
+            if (await repository.GetByNameAsync(seed.Name, ct).ConfigureAwait(false) is { } existing)
+            {
+                log.LogInformation(
+                    "Seed partition {PartitionName} already exists ({PartitionId}); left unchanged",
+                    seed.Name,
+                    existing.Id);
+                continue;
+            }
+
+            Partition created;
+            try
+            {
+                created = await partitionService.AddAsync(seed.ToCreate(), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                throw new InvalidOperationException(
+                    $"{SeedPartitions.EnvironmentVariable}: seed partition '{seed.Name}' could not be created: {ex.Message}",
+                    ex);
+            }
+
+            log.LogInformation(
+                "Seed partition {PartitionName} created ({PartitionId}, provider {Provider})",
+                created.Name,
+                created.Id,
+                created.Provider);
+        }
     }
 }

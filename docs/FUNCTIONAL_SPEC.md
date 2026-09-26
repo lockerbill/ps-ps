@@ -483,7 +483,7 @@ Sources in precedence order: runtime overrides stored in the index `settings` ta
 | `PSPS_MASTER_KEY` (env only) | unset | Overrides `master.key` (hex or base64, 32 bytes). |
 | `PSPS_BOOTSTRAP_ADMIN_KEY` (env only) | unset | Creates the first admin key on first start. |
 | `PSPS_RESTORE_FROM` (env only) | unset | Path of an index snapshot to install on start (§11). |
-| `PSPS_SEED_PARTITIONS` (env only) | unset | JSON list of partitions to create on first start (dev/compose). |
+| `PSPS_SEED_PARTITIONS` (env only) | unset | JSON list of partitions to create on start if they do not exist yet (dev/compose); shape below the table. |
 | `server.listen` | `http://0.0.0.0:8080` | |
 | `server.allowInsecure` | `false` | Accept non-loopback plain HTTP without a trusted proxy. |
 | `server.publicUrl` | required | Used in share URLs and OAuth redirect URIs. Unset, a share URL falls back to the requesting scheme and host and the server logs one Warning per process saying so. |
@@ -510,6 +510,27 @@ Sources in precedence order: runtime overrides stored in the index `settings` ta
 | `share.tokenRateLimitPerMinute` | 10 | `/s/{token}` requests per token per minute, on top of the per-IP budget. |
 | `providers.gdrive.clientId/clientSecret` | required to add Drive partitions | Your own Google Cloud OAuth client — a confidential client, so both are required. |
 | `providers.onedrive.clientId` / `providers.dropbox.appKey` | required to add an OneDrive/Dropbox partition | Neither provider issues a client secret to a desktop application: the public identifier alone is enough, and the exchange authenticates with PKCE instead (ADR-0022). No `clientSecret`/`appSecret` setting is needed or read for these two. |
+
+`PSPS_SEED_PARTITIONS` is a JSON array of objects with exactly the properties of a `POST /v1/partitions` body
+— `name`, `provider` and `config` required; `root`, `tags` and `priority` optional; property names are
+case-sensitive and anything else is refused. It is meant for providers that need no interactive consent
+(LocalFs, S3); OAuth providers are added with `psps partition add` (ADR-0027):
+
+```json
+[
+  {"name": "local-a", "provider": "localfs", "tags": ["local"], "config": {"path": "/data/local-a", "capacityBytes": 5368709120}},
+  {"name": "minio", "provider": "s3", "priority": 1,
+   "config": {"endpoint": "http://minio:9000", "bucket": "psps-dev", "accessKeyId": "…", "secretAccessKey": "…", "capacityBytes": 10737418240}}
+]
+```
+
+On every start, after the bootstrap admin key, each entry whose `name` is not already a partition is created
+exactly as `POST /v1/partitions` would create it (config validation, secret encryption, pre-flight, initial
+import of a root that already holds files). An entry whose name exists is skipped with one Information log
+line — even if its config differs, because seeding creates and never edits — so leaving the variable set
+across restarts is safe. An entry that cannot be parsed, or that the create refuses, fails startup with an
+error naming the entry (its index and property, or its `name`; never a config value), and the server never
+becomes ready. Entries earlier in the list that were created stay created.
 
 ---
 

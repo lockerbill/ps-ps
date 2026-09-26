@@ -61,3 +61,6 @@ TestResults/
 
 # SDD controller workspace (ledgers, briefs, review packages)
 .superpowers/
+
+# Compose settings for a real deployment (deploy/README.md); holds the bootstrap admin key
+deploy/.env

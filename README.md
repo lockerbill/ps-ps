@@ -23,11 +23,15 @@ API and an S3-compatible API.
 dotnet run --project src/Psps.Cli -- serve --data-dir ./.data --listen http://localhost:8080
 ```
 
-Or with Docker Compose, including a dev profile with MinIO and seeded local partitions:
+Or with Docker Compose: the dev profile builds the image from this checkout and starts it behind Caddy on
+`https://localhost` (and `http://localhost:8080`), with MinIO and three partitions already created
+(`local-a`, `local-b`, `minio`):
 
 ```
-docker compose -f deploy/docker-compose.yml --profile dev up
+docker compose -f deploy/docker-compose.yml --profile dev up -d --build --wait
 ```
+
+To deploy on a VPS with a real certificate, follow [`deploy/README.md`](deploy/README.md).
 
 ## Building and testing
 

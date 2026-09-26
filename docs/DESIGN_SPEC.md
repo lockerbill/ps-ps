@@ -913,6 +913,16 @@ Exit codes: 0 ok, 1 generic, 2 usage, 3 not found, 4 conflict, 5 insufficient st
 - `docker-compose.yml`: `psps` + `caddy` (auto-TLS from `PSPS_PUBLIC_HOST`), plus a `dev` profile with `minio` and two `localfs` volumes pre-registered via `PSPS_SEED_PARTITIONS` JSON for zero-setup local development.
 - `Caddyfile` reverse-proxies `https://{host}` and `https://*.{host}` (wildcard for virtual-hosted S3 requires DNS challenge — documented as optional; path-style works without it) to `psps:8080`, with `request_body { max_size 0 }` and streaming (`flush_interval -1`).
 
+**As built** (M11.5, `deploy/`, ADR-0027):
+
+- `docker-compose.yml` has two server services from one image definition (`ghcr.io/${PSPS_IMAGE_OWNER:-lockerbill}/psps:${PSPS_VERSION:-latest}`, `build: ..` with `deploy/Dockerfile`): `psps` in profile `prod` (volume `psps-data`, no published port) and `psps-dev` in profile `dev` (its own volume `psps-dev-data`, `PSPS_SEED_PARTITIONS`, `depends_on: minio-init: service_completed_successfully`, and `127.0.0.1:8080` published with `server.allowInsecure=true` for host-side tooling). Compose cannot give one service extra settings per profile, so the profile picks the service; both carry the network alias `psps`, so the Caddyfile names one upstream. `.env.example` sets `COMPOSE_PROFILES=prod`, which makes a plain `docker compose up -d` on a VPS start the production service; `--profile dev` overrides it.
+- Network `psps-net` has a fixed subnet (`172.30.0.0/24`) with dynamic addresses confined to `ip_range 172.30.0.128/25`, so Caddy's fixed `172.30.0.2` can never be taken by a container that started first; that address is `server.trustedProxies[0]`. All three are overridable (`PSPS_NET_SUBNET`, `PSPS_NET_IP_RANGE`, `PSPS_PROXY_IP`), as are Caddy's host ports (`PSPS_HTTP_PORT`, `PSPS_HTTPS_PORT`).
+- Both server services override only the timing of the image's healthcheck (`/healthz`, `start_interval: 2s`) so `docker compose up --wait` returns in seconds; Caddy is healthchecked on its admin endpoint.
+- The dev profile's S3 is MinIO from `pgsty/minio` / `pgsty/mc` (pinned release tags), because `minio/minio` and `minio/mc` are no longer published on Docker Hub; `PSPS_DEV_MINIO_IMAGE` / `PSPS_DEV_MC_IMAGE` override them.
+- The `Caddyfile` serves `{$PSPS_PUBLIC_HOST}` (Caddy's internal CA for `localhost`), adds `Strict-Transport-Security`, and answers `/metrics` with `404` at the proxy unless `PSPS_EXPOSE_METRICS` is non-empty (an `expression` matcher on `{env.PSPS_EXPOSE_METRICS}`). The wildcard block ships commented out, with its DNS-challenge requirement.
+- Seeding is `StartupInitializer.SeedPartitionsAsync`, right after the bootstrap admin key: `SeedPartitions.Parse` (Core; strict; errors name index and property only) then `PartitionService.AddAsync` for each name not yet present. An existing name is skipped with one Information line; a refused create throws, naming the seed, so readiness is never set (FS §18).
+- `deploy/README.md` is the VPS runbook. CI's `compose-smoke` job brings the dev profile up and checks health through Caddy, the three seeded partitions, a PUT/GET through the MinIO partition, `/metrics` closed at the proxy, and a restart that changes nothing.
+
 ---
 
 ## 13. Observability

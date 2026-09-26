@@ -1,0 +1,170 @@
+# ps-ps reference deployment (FS §12.4, DS §12): the server behind Caddy, which terminates TLS with an
+# automatic certificate for PSPS_PUBLIC_HOST. The server publishes no port of its own; Caddy is its only door,
+# and the only address it trusts X-Forwarded-* from.
+#
+#   Production (a VPS; see deploy/README.md):
+#     cp .env.example .env   # set PSPS_PUBLIC_HOST and PSPS_BOOTSTRAP_ADMIN_KEY; it also sets COMPOSE_PROFILES=prod
+#     docker compose up -d
+#
+#   Development (zero setup, from the repository root):
+#     docker compose -f deploy/docker-compose.yml --profile dev up -d --build --wait
+#     -> https://localhost (Caddy's internal CA; curl -k) and http://localhost:8080 (loopback only),
+#        with two LocalFs partitions and one MinIO partition already created by PSPS_SEED_PARTITIONS.
+#
+# The two server services are the same image with different settings. Exactly one runs: `psps` in the `prod`
+# profile, `psps-dev` in the `dev` profile. Both answer to the name `psps` on psps-net, so the Caddyfile does
+# not care which. They keep separate data volumes, so a dev stack never opens a production index.
+
+name: psps
+
+x-psps-server: &psps-server
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  image: ghcr.io/${PSPS_IMAGE_OWNER:-lockerbill}/psps:${PSPS_VERSION:-latest}
+  restart: unless-stopped
+  # The image's own HEALTHCHECK polls every 30 s; start_interval makes the first answer (and so
+  # `docker compose up --wait`) arrive in seconds rather than half a minute.
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://localhost:8080/healthz"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 60s
+    start_interval: 2s
+
+x-psps-env: &psps-env
+  # Share URLs and OAuth redirect URIs are built from this (FS §18).
+  PSPS_SERVER__PUBLICURL: https://${PSPS_PUBLIC_HOST:-localhost}
+  # Caddy's fixed address on psps-net: X-Forwarded-For/-Proto are honoured from it and nothing else, which
+  # keeps the per-IP share rate limit per client instead of one budget for everyone (FS §18, DS §9.4).
+  PSPS_SERVER__TRUSTEDPROXIES__0: ${PSPS_PROXY_IP:-172.30.0.2}
+  # Creates the first admin key on first start, and only then (FS §12.3). Shape: psps_<8>_<43>.
+  PSPS_BOOTSTRAP_ADMIN_KEY: ${PSPS_BOOTSTRAP_ADMIN_KEY:-}
+  # Optional virtual-hosted S3 (bucket.s3.example.com); needs the wildcard block in the Caddyfile.
+  PSPS_S3__VIRTUALHOSTBASE: ${PSPS_S3_VIRTUAL_HOST_BASE:-}
+
+services:
+  psps:
+    <<: *psps-server
+    profiles: ["prod"]
+    environment:
+      <<: *psps-env
+    volumes:
+      - psps-data:/data
+    networks:
+      psps-net:
+        aliases: [psps]
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    # Override the host side only where 80/443 are taken (a dev machine); ACME on a VPS needs 80 and 443.
+    ports:
+      - "${PSPS_HTTP_PORT:-80}:80"
+      - "${PSPS_HTTPS_PORT:-443}:443"
+      - "${PSPS_HTTPS_PORT:-443}:443/udp"
+    environment:
+      PSPS_PUBLIC_HOST: ${PSPS_PUBLIC_HOST:-localhost}
+      # Any non-empty value lets /metrics through to the server; unset, Caddy answers it 404 itself.
+      PSPS_EXPOSE_METRICS: ${PSPS_EXPOSE_METRICS:-}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
+    networks:
+      psps-net:
+        ipv4_address: ${PSPS_PROXY_IP:-172.30.0.2}
+
+  # ---------------------------------------------------------------- dev profile
+
+  minio:
+    profiles: ["dev"]
+    # minio/minio and minio/mc are no longer published on Docker Hub; pgsty/* is the community build of the
+    # same server and client. Override with PSPS_DEV_MINIO_IMAGE / PSPS_DEV_MC_IMAGE.
+    image: ${PSPS_DEV_MINIO_IMAGE:-pgsty/minio:RELEASE.2026-08-04T00-00-00Z}
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      # Development defaults only. Never reuse them anywhere reachable.
+      MINIO_ROOT_USER: ${PSPS_DEV_MINIO_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${PSPS_DEV_MINIO_PASSWORD:-minioadmin}
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s
+    networks: [psps-net]
+
+  minio-init:
+    profiles: ["dev"]
+    image: ${PSPS_DEV_MC_IMAGE:-pgsty/mc:RELEASE.2026-09-16T00-00-00Z}
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${PSPS_DEV_MINIO_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${PSPS_DEV_MINIO_PASSWORD:-minioadmin}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - mc alias set dev http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" && mc mb --ignore-existing dev/psps-dev
+    restart: "no"
+    networks: [psps-net]
+
+  psps-dev:
+    <<: *psps-server
+    profiles: ["dev"]
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *psps-env
+      # Dev only: the loopback-published port below reaches the server as plain HTTP from the Docker
+      # gateway, which FS §12.4 otherwise refuses. Production has no such port and no such setting.
+      PSPS_SERVER__ALLOWINSECURE: "true"
+      # FS §18: created on the first start; every later start finds them by name and changes nothing.
+      PSPS_SEED_PARTITIONS: >-
+        [
+          {"name": "local-a", "provider": "localfs", "tags": ["local"],
+           "config": {"path": "/data/local-a", "capacityBytes": 5368709120}},
+          {"name": "local-b", "provider": "localfs", "tags": ["local"],
+           "config": {"path": "/data/local-b", "capacityBytes": 5368709120}},
+          {"name": "minio", "provider": "s3", "tags": ["s3"],
+           "config": {"endpoint": "http://minio:9000", "region": "us-east-1", "bucket": "psps-dev",
+                      "accessKeyId": "${PSPS_DEV_MINIO_USER:-minioadmin}",
+                      "secretAccessKey": "${PSPS_DEV_MINIO_PASSWORD:-minioadmin}",
+                      "forcePathStyle": true, "capacityBytes": 10737418240}}
+        ]
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - psps-dev-data:/data
+    networks:
+      psps-net:
+        aliases: [psps]
+
+networks:
+  psps-net:
+    ipam:
+      config:
+        # Dynamic addresses come from the upper half only, so no container started before Caddy can take
+        # Caddy's fixed address in the lower half.
+        - subnet: ${PSPS_NET_SUBNET:-172.30.0.0/24}
+          ip_range: ${PSPS_NET_IP_RANGE:-172.30.0.128/25}
+
+volumes:
+  psps-data:        # index (psps.db), master.key, part buffer — back up master.key (deploy/README.md)
+  psps-dev-data:    # the dev server's own data dir, including the seeded LocalFs partitions
+  caddy-data:       # TLS certificates and ACME account
+  caddy-config:
+  minio-data:

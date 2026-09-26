@@ -187,18 +187,22 @@ for however many bytes it moved. Not filled in: no live run has happened in this
 
 ## Adding OneDrive/Dropbox in the dev Docker Compose profile
 
-`deploy/docker-compose.yml` (M11) seeds LocalFs and MinIO partitions automatically through
-`PSPS_SEED_PARTITIONS`, because both need no interactive consent. OneDrive and Dropbox partitions are **not**
-seeded the same way: `partition add onedrive|dropbox` opens a real browser for the OAuth consent screen
-(`--no-browser` prints the URL instead), which a container boot cannot do for you. Bring the dev profile up
-first, then add either provider by hand from the host, against the running server:
+`deploy/docker-compose.yml`'s `dev` profile seeds two LocalFs partitions and one MinIO partition
+automatically through `PSPS_SEED_PARTITIONS` (FS §18), because neither needs interactive consent. OneDrive
+and Dropbox partitions are **not** seeded the same way: `partition add onedrive|dropbox` opens a real browser
+for the OAuth consent screen (`--no-browser` prints the URL instead), which a container boot cannot do for
+you. Bring the dev profile up first, give it an admin key, then add either provider by hand from the host
+against the running server, which the dev profile publishes on `http://localhost:8080`:
 
 ```
-docker compose -f deploy/docker-compose.yml --profile dev up -d
-psps --server http://localhost:8080 --key <the seeded dev key> partition add onedrive --name onedrive-1 --client-id <id>
-psps --server http://localhost:8080 --key <the seeded dev key> partition add dropbox --name dropbox-1 --app-key <key>
+docker compose -f deploy/docker-compose.yml --profile dev up -d --build --wait
+docker compose -f deploy/docker-compose.yml --profile dev exec psps-dev \
+  dotnet psps.dll auth key create --name dev --scope admin --data-dir /data
+psps --server http://localhost:8080 --key <that key> partition add onedrive --name onedrive-1 --client-id <id>
+psps --server http://localhost:8080 --key <that key> partition add dropbox --name dropbox-1 --app-key <key>
 ```
 
-`deploy/docker-compose.yml` and `deploy/Caddyfile` are M11 deliverables and do not exist yet in this branch
-(`deploy/` currently holds only `Dockerfile`) — this note describes the step to add once M11 lands it, so the
-mixed-deployment story does not have to be rediscovered then.
+(Or export `PSPS_BOOTSTRAP_ADMIN_KEY` before the first `up` and use that key.) The OAuth redirect URI is
+built from `server.publicUrl`, which the Compose file sets to `https://${PSPS_PUBLIC_HOST}`
+(`https://localhost` in dev); register that redirect with the provider app. `deploy/README.md` describes the
+rest of the profile.

@@ -44,3 +44,47 @@ jobs:
         run: docker build -f deploy/Dockerfile -t psps:ci .
       - name: Smoke
         run: docker run --rm psps:ci --version
+  # The reference deployment itself (deploy/docker-compose.yml, dev profile): the image built from this
+  # commit behind Caddy, MinIO beside it, and the three partitions PSPS_SEED_PARTITIONS creates. The stack is
+  # thrown away at the end, so its bootstrap key is a fixed, test-shaped value rather than a secret.
+  compose-smoke:
+    runs-on: ubuntu-latest
+    needs: docker
+    env:
+      PSPS_BOOTSTRAP_ADMIN_KEY: psps_cismoke1_compose-smoke-throwaway-key-not-a-secret000
+      COMPOSE: docker compose -f deploy/docker-compose.yml --profile dev
+    steps:
+      - uses: actions/checkout@v4
+      - name: Up (build, then wait for every healthcheck)
+        run: $COMPOSE up -d --build --wait --wait-timeout 300
+      - name: Health through Caddy
+        run: curl -skf --retry 10 --retry-all-errors --retry-delay 2 https://localhost/healthz
+      - name: The seeded partitions are listed
+        run: |
+          curl -skf -H "Authorization: Bearer $PSPS_BOOTSTRAP_ADMIN_KEY" https://localhost/v1/partitions > partitions.json
+          jq -e '[.[].name] | sort == ["local-a", "local-b", "minio"]' partitions.json
+          jq -e 'all(.[]; .state == "active")' partitions.json
+      - name: A PUT/GET round trip through the MinIO partition
+        run: |
+          head -c 3000000 /dev/urandom > smoke.bin
+          curl -skf -X PUT -H "Authorization: Bearer $PSPS_BOOTSTRAP_ADMIN_KEY" -H "X-Psps-Partition: minio" \
+            -H "Content-Type: application/octet-stream" --data-binary @smoke.bin \
+            "https://localhost/v1/files/content?path=%2Fsmoke%2Fhello.bin" > put.json
+          jq -e '.partition.name == "minio"' put.json
+          curl -skf -H "Authorization: Bearer $PSPS_BOOTSTRAP_ADMIN_KEY" \
+            "https://localhost/v1/files/content?path=%2Fsmoke%2Fhello.bin" -o smoke.out
+          cmp smoke.bin smoke.out
+      - name: /metrics is closed at the proxy
+        run: test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/metrics)" = "404"
+      - name: A restart replays the seed and changes nothing
+        run: |
+          $COMPOSE restart psps-dev
+          $COMPOSE up -d --wait --wait-timeout 120
+          curl -skf -H "Authorization: Bearer $PSPS_BOOTSTRAP_ADMIN_KEY" https://localhost/v1/partitions > again.json
+          jq -e --slurpfile before partitions.json '[.[] | {id, name}] == [$before[0][] | {id, name}]' again.json
+      - name: Logs
+        if: always()
+        run: $COMPOSE logs --no-color
+      - name: Down
+        if: always()
+        run: $COMPOSE down -v
