@@ -3,6 +3,10 @@ name: release
 # M11.8 (ADR-0029, task-8-brief.md): a `vX.Y.Z` tag builds and publishes everything a release needs — the
 # multi-arch server image, the three CLI binaries, and a GitHub release with checksums. Never runs on a plain
 # push to main; live provider tests are a separate manual workflow (live.yml, DS §14).
+#
+# Job order: test -> version (computes the version string, owner, pre-release flag, and gates on Task 9's
+# OpenAPI document existing — fix round 1, fold-in b) -> cli -> image (needs cli too, so a tag whose CLI
+# binaries fail never gets an image pushed under it) -> release (needs both, plus version).
 on:
   push:
     tags: ["v*"]
@@ -45,54 +49,43 @@ jobs:
           name: release-test-results
           path: "**/TestResults/*.trx"
 
-  # The tag with its leading `v` stripped (`v1.2.3` -> `1.2.3`) — the one version string every other job
-  # builds with (`-p:Version=`, the Dockerfile's VERSION build-arg) and publishes under — plus the repository
-  # owner lower-cased for the image name (ghcr.io requires it; GitHub Actions expressions have no toLower()).
+  # The tag with its leading `v` stripped (`v1.2.3` -> `1.2.3`), the repository owner lower-cased (ghcr.io
+  # requires it; GitHub Actions expressions have no toLower()), whether it names a pre-release (anything with
+  # a `-`, e.g. `1.2.3-rc.1` — I2), and the one gate every other job inherits by depending on this one.
   version:
     runs-on: ubuntu-latest
     needs: test
     outputs:
       version: ${{ steps.version.outputs.version }}
       owner: ${{ steps.owner.outputs.owner }}
+      prerelease: ${{ steps.prerelease.outputs.prerelease }}
     steps:
+      - uses: actions/checkout@v4
       - name: Version from tag
         id: version
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       - name: Repository owner, lower-cased
         id: owner
         run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
-
-  # Cross-arch server image (FS §19, DS §12), pushed to ghcr.io under the (lower-cased) repository owner —
-  # the same default the compose file's `${PSPS_IMAGE_OWNER:-lockerbill}` expects for anyone else's fork.
-  image:
-    runs-on: ubuntu-latest
-    needs: [test, version]
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          build-args: |
-            VERSION=${{ needs.version.outputs.version }}
-            REVISION=${{ github.sha }}
-            SOURCE=${{ github.server_url }}/${{ github.repository }}
-          tags: |
-            ghcr.io/${{ needs.version.outputs.owner }}/psps:${{ needs.version.outputs.version }}
-            ghcr.io/${{ needs.version.outputs.owner }}/psps:latest
+      - name: Pre-release?
+        id: prerelease
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          case "$VERSION" in
+            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+      # docs/openapi/v1.json is Task 9's, not this task's — it does not exist yet as this task lands. Checked
+      # here, before ANY side effect (fix round 1, fold-in b: this used to be in the `release` job, after the
+      # image was already pushed and the CLI binaries already built) — every other job needs this one, so a
+      # tag missing it fails right here and nothing downstream runs at all.
+      - name: OpenAPI document (Task 9) is present
+        run: |
+          if [ ! -f docs/openapi/v1.json ]; then
+            echo "::error::docs/openapi/v1.json is missing — Task 9 must generate it before a release can attach it"
+            exit 1
+          fi
 
   # Self-contained single-file CLI binaries (ADR-0029): one native executable per OS/arch, built on that
   # OS's own GitHub-hosted runner so no cross-compilation toolchain is needed for any of the three.
@@ -109,38 +102,41 @@ jobs:
             os: macos-14
           - rid: linux-x64
             os: ubuntu-latest
+    env:
+      # Fix round 1, fold-in c: needs.version.outputs.version goes into an env var once, here, rather than
+      # being interpolated with ${{ }} inside every run: script below.
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json
+      # IncludeSourceRevisionInInformationalVersion=false (fix round 1, fold-in a): without it, `psps
+      # --version` on a runner (actions/checkout leaves .git in place) would print "$VERSION+<sha>", not the
+      # exact tag version the milestone's review focus asks for.
       - name: Publish (self-contained, single file)
         shell: bash
         run: >-
           dotnet publish src/Psps.Cli/Psps.Cli.csproj -c Release -r ${{ matrix.rid }}
-          -p:PublishSingleFile=true -p:Version=${{ needs.version.outputs.version }}
+          -p:PublishSingleFile=true "-p:Version=$VERSION"
+          -p:IncludeSourceRevisionInInformationalVersion=false
           -o publish
-      # actions/checkout leaves .git in place, so the .NET SDK still appends its own +<sourcerevisionid> to
-      # InformationalVersion (VersionTests.cs's The_informational_version_is_overridable_at_build_time
-      # confirms this is unconditional for a build inside a git checkout); the tag version is everything
-      # before that '+'.
       - name: Smoke — psps --version equals the tag version
         if: matrix.rid != 'win-x64'
         shell: bash
         run: |
           actual="$(./publish/psps --version)"
-          actual="${actual%%+*}"
-          if [ "$actual" != "${{ needs.version.outputs.version }}" ]; then
-            echo "::error::expected ${{ needs.version.outputs.version }}, got $actual"
+          if [ "$actual" != "$VERSION" ]; then
+            echo "::error::expected $VERSION, got $actual"
             exit 1
           fi
       - name: Smoke — psps --version equals the tag version (Windows)
         if: matrix.rid == 'win-x64'
         shell: pwsh
         run: |
-          $actual = (& ./publish/psps.exe --version).Trim().Split('+')[0]
-          if ($actual -ne "${{ needs.version.outputs.version }}") {
-            Write-Error "expected ${{ needs.version.outputs.version }}, got $actual"
+          $actual = (& ./publish/psps.exe --version).Trim()
+          if ($actual -ne $env:VERSION) {
+            Write-Error "expected $env:VERSION, got $actual"
             exit 1
           }
       - name: Archive (zip) — Windows
@@ -148,17 +144,67 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path publish/psps.exe -DestinationPath "dist/psps-${{ needs.version.outputs.version }}-win-x64.zip"
+          Compress-Archive -Path publish/psps.exe -DestinationPath "dist/psps-$env:VERSION-win-x64.zip"
       - name: Archive (tar.gz) — macOS/Linux
         if: matrix.rid != 'win-x64'
         shell: bash
         run: |
           mkdir -p dist
-          tar -C publish -czf "dist/psps-${{ needs.version.outputs.version }}-${{ matrix.rid }}.tar.gz" psps
+          tar -C publish -czf "dist/psps-$VERSION-${{ matrix.rid }}.tar.gz" psps
       - uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.rid }}
           path: dist/*
+
+  # Cross-arch server image (FS §19, DS §12), pushed to ghcr.io under the (lower-cased) repository owner —
+  # the same default the compose file's `${PSPS_IMAGE_OWNER:-lockerbill}` expects for anyone else's fork.
+  # Needs `cli` too (fix round 1, fold-in b): a tag whose CLI binaries fail to build or smoke-test cannot
+  # produce a release, so it must not push an image under that tag either.
+  image:
+    runs-on: ubuntu-latest
+    needs: [test, version, cli]
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      OWNER: ${{ needs.version.outputs.owner }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # A pre-release (a version with a '-', e.g. 1.2.3-rc.1) never moves :latest (fix round 1, I2) — it
+      # always gets its own exact-version tag; only a clean vX.Y.Z tag also moves :latest.
+      - name: Image tags
+        id: tags
+        run: |
+          TAGS="ghcr.io/$OWNER/psps:$VERSION"
+          if [ "$PRERELEASE" != "true" ]; then
+            TAGS="$(printf '%s\n%s' "$TAGS" "ghcr.io/$OWNER/psps:latest")"
+          fi
+          {
+            echo "tags<<TAGSEOF"
+            printf '%s\n' "$TAGS"
+            echo "TAGSEOF"
+          } >> "$GITHUB_OUTPUT"
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ needs.version.outputs.version }}
+            REVISION=${{ github.sha }}
+            SOURCE=${{ github.server_url }}/${{ github.repository }}
+          tags: ${{ steps.tags.outputs.tags }}
 
   # The GitHub release itself: every CLI archive, the OpenAPI document (Task 9), the deploy bundle, and their
   # combined SHA256SUMS.
@@ -167,6 +213,12 @@ jobs:
     needs: [image, cli, version]
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      # Fix round 1, fold-in c: github.ref_name goes into an env var once, here, rather than being
+      # interpolated with ${{ }} inside the gh release create script below.
+      TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -174,25 +226,25 @@ jobs:
           pattern: cli-*
           path: dist
           merge-multiple: true
-      # docs/openapi/v1.json is Task 9's, not this task's — it does not exist yet as this task lands. Fail
-      # loudly rather than publish a release silently missing it once Task 9 has shipped and something later
-      # regresses the generator.
-      - name: OpenAPI document (Task 9) is present
-        run: |
-          if [ ! -f docs/openapi/v1.json ]; then
-            echo "::error::docs/openapi/v1.json is missing — Task 9 must generate it before a release can attach it"
-            exit 1
-          fi
-          cp docs/openapi/v1.json dist/openapi-v1.json
+      # Existence already gated in the `version` job, before any side effect — this is just the copy.
+      - name: OpenAPI document (Task 9)
+        run: cp docs/openapi/v1.json dist/openapi-v1.json
       - name: Deploy bundle
         run: |
           mkdir -p deploy-bundle
           cp deploy/docker-compose.yml deploy/Caddyfile deploy/.env.example deploy/README.md deploy-bundle/
-          tar -C deploy-bundle -czf "dist/deploy-${{ needs.version.outputs.version }}.tar.gz" .
+          tar -C deploy-bundle -czf "dist/deploy-$VERSION.tar.gz" .
       - name: Checksums
         working-directory: dist
         run: sha256sum -- * > SHA256SUMS
+      # --prerelease (fix round 1, I2): a version with a '-' is marked as a pre-release on GitHub too, not
+      # just left off :latest — it must not read as the latest stable release there either.
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${{ github.ref_name }}" --generate-notes dist/*
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            gh release create "$TAG" --generate-notes --prerelease dist/*
+          else
+            gh release create "$TAG" --generate-notes dist/*
+          fi

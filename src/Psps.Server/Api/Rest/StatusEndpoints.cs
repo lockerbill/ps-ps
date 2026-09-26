@@ -82,9 +82,13 @@ public static class StatusEndpoints
 
     /// <summary>The release version (M11.8, ADR-0029): the assembly's informational version, with any
     /// <c>+&lt;sourcerevisionid&gt;</c> suffix the .NET SDK appends for a build taken inside a git checkout
-    /// stripped off, so a release built with <c>-p:Version=1.2.3</c> reports exactly <c>1.2.3</c> here — a
-    /// clean semantic version for programmatic callers, not a build-diagnostic string. `psps --version`
-    /// (System.CommandLine's own default) is unaffected and keeps the suffix.</summary>
+    /// stripped off, so this endpoint reports a clean semantic version for programmatic callers, never a
+    /// build-diagnostic string. Every release-shaped publish (the CLI matrix, deploy/Dockerfile,
+    /// VersionTests.cs's Release fact) already turns that suffix off at the source
+    /// (<c>IncludeSourceRevisionInInformationalVersion=false</c>, fix round 1, fold-in a), so this strip has
+    /// nothing to do there; it matters for an ordinary local dev build (`dotnet run … -- serve`, no such
+    /// override), where the suffix is still present and still useful on `psps --version`
+    /// (System.CommandLine's own default, left as-is) but not wanted here.</summary>
     private static string GetVersion()
     {
         var informational = typeof(StatusEndpoints).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion

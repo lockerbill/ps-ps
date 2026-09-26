@@ -13,8 +13,14 @@ WORKDIR /src
 COPY global.json Directory.Build.props Directory.Build.targets Directory.Packages.props psps.sln ./
 COPY src/ src/
 RUN dotnet restore src/Psps.Cli/Psps.Cli.csproj -a $TARGETARCH
+# IncludeSourceRevisionInInformationalVersion=false: this build context never has .git (dockerignore keeps it
+# out), so the SDK's own +<sourcerevisionid> suffix is already absent here — set explicitly anyway (fix round
+# 1, fold-in a) so a release image's version string is never accidentally suffixed by a future context change,
+# and so every release-shaped publish (this, the CLI matrix, VersionTests.cs's Release fact) states the same
+# guarantee instead of leaving it to fall out of the current .dockerignore by accident.
 RUN dotnet publish src/Psps.Cli/Psps.Cli.csproj -c Release -o /out --no-restore \
-    -a $TARGETARCH -p:Version=$VERSION -p:InformationalVersion=$VERSION
+    -a $TARGETARCH -p:Version=$VERSION -p:InformationalVersion=$VERSION \
+    -p:IncludeSourceRevisionInInformationalVersion=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 ARG VERSION=0.0.0-dev

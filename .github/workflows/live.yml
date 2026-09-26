@@ -23,14 +23,13 @@ permissions:
 jobs:
   live:
     runs-on: ubuntu-latest
-    # The config secret's name depends on which provider was chosen; GitHub Actions has no dynamic secret
-    # lookup by a runtime value, so every provider's secret is passed in and the step for every OTHER
-    # provider is skipped by name instead.
-    env:
-      PSPS_LIVE_S3_CONFIG: ${{ secrets.PSPS_LIVE_S3_CONFIG }}
-      PSPS_LIVE_GDRIVE_CONFIG: ${{ secrets.PSPS_LIVE_GDRIVE_CONFIG }}
-      PSPS_LIVE_ONEDRIVE_CONFIG: ${{ secrets.PSPS_LIVE_ONEDRIVE_CONFIG }}
-      PSPS_LIVE_DROPBOX_CONFIG: ${{ secrets.PSPS_LIVE_DROPBOX_CONFIG }}
+    # No secret lives in job-level env: fix round 1 (I1) — a job-level env is visible to every step (checkout,
+    # setup-dotnet, restore, which pulls in third-party MSBuild targets), not just the one that needs it, and
+    # a job-level env is unconditional, so `provider: s3` would still hand every OTHER configured secret to
+    # `dotnet test tests/Psps.Adapters.Live` too (that project's own env-gates would then run every provider
+    # that HAD a secret, not just the chosen one). Each secret is scoped to the one step that needs it, and
+    # within that step to the one provider actually chosen — GitHub Actions has no dynamic secret lookup by a
+    # runtime value, so all four names are listed with a ternary that is empty unless it is the chosen one.
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -40,15 +39,21 @@ jobs:
         run: dotnet restore
       - name: Build (warnings are errors)
         run: dotnet build --no-restore -warnaserror
-      # tests/Psps.Adapters.Live skips cleanly for any provider whose env var is unset (CLAUDE.md), so running
-      # the whole project is safe even though only the chosen provider's secret is non-empty.
+      # Every var but the chosen provider's is empty, so tests/Psps.Adapters.Live's own env-gates skip every
+      # OTHER provider's contract suite (CLAUDE.md) — this step genuinely runs only the one chosen.
       - name: Live adapter contract suite — ${{ inputs.provider }}
+        env:
+          PSPS_LIVE_S3_CONFIG: ${{ inputs.provider == 's3' && secrets.PSPS_LIVE_S3_CONFIG || '' }}
+          PSPS_LIVE_GDRIVE_CONFIG: ${{ inputs.provider == 'gdrive' && secrets.PSPS_LIVE_GDRIVE_CONFIG || '' }}
+          PSPS_LIVE_ONEDRIVE_CONFIG: ${{ inputs.provider == 'onedrive' && secrets.PSPS_LIVE_ONEDRIVE_CONFIG || '' }}
+          PSPS_LIVE_DROPBOX_CONFIG: ${{ inputs.provider == 'dropbox' && secrets.PSPS_LIVE_DROPBOX_CONFIG || '' }}
         run: dotnet test tests/Psps.Adapters.Live --no-build
-      # The Drive restart-resume acceptance (a real 2 GiB upload) only runs for gdrive; for any other choice
-      # this step's filter matches nothing in every OTHER project and only the Live-trait fact in this one,
-      # which itself skips without PSPS_LIVE_GDRIVE_CONFIG (Assert.Skip, GdriveRestartResumeTests.cs).
+      # Already gated to gdrive by `if:`, so this step alone may take the secret directly — no other choice
+      # ever reaches it, unlike the step above, which runs for every choice and must gate itself per secret.
       - name: Drive restart-resume acceptance (2 GiB)
         if: inputs.provider == 'gdrive'
+        env:
+          PSPS_LIVE_GDRIVE_CONFIG: ${{ secrets.PSPS_LIVE_GDRIVE_CONFIG }}
         run: dotnet test tests/Psps.Server.Tests --no-build -- --filter-trait "Category=Live"
       - name: Upload test results
         if: always()
