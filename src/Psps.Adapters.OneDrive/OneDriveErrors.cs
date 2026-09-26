@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using Polly.CircuitBreaker;
 using Polly.RateLimiting;
@@ -167,15 +168,31 @@ internal static class OneDriveErrors
     }
 
     /// <summary>Turns a failed raw response into the adapter's exception, reading the provider's message and
-    /// its <c>Retry-After</c> out of it first. Does NOT dispose the response — the caller owns it.</summary>
-    public static Task<StorageException> FromResponseAsync(HttpResponseMessage response, string operation, CancellationToken ct) =>
-        ReadAndMapAsync(response, operation, MapResponse, ct);
+    /// its <c>Retry-After</c> out of it first. Does NOT dispose the response — the caller owns it.
+    ///
+    /// <para><paramref name="timeProvider"/> is what an HTTP-date <c>Retry-After</c> is measured against —
+    /// pass the same clock the owning <see cref="OneDriveClient"/> uses, or a fake clock in a test would move
+    /// only part of the call. <paramref name="maxErrorBodyBytes"/> caps how much of the body is read: an
+    /// error body is never the caller's own content, but a misbehaving proxy or gateway can still answer with
+    /// megabytes of HTML, and mapping a failure must not buffer all of it (DS §7.4).</para></summary>
+    public static Task<StorageException> FromResponseAsync(
+        HttpResponseMessage response,
+        string operation,
+        CancellationToken ct,
+        TimeProvider? timeProvider = null,
+        int maxErrorBodyBytes = OneDriveResilienceOptions.DefaultMaxErrorBodyBytes) =>
+        ReadAndMapAsync(response, operation, MapResponse, timeProvider ?? TimeProvider.System, maxErrorBodyBytes, ct);
 
     /// <inheritdoc cref="FromResponseAsync"/>
     /// <summary>The same, for a request against an upload session URL (see
     /// <see cref="MapSessionResponse"/>).</summary>
-    public static Task<StorageException> FromSessionResponseAsync(HttpResponseMessage response, string operation, CancellationToken ct) =>
-        ReadAndMapAsync(response, operation, MapSessionResponse, ct);
+    public static Task<StorageException> FromSessionResponseAsync(
+        HttpResponseMessage response,
+        string operation,
+        CancellationToken ct,
+        TimeProvider? timeProvider = null,
+        int maxErrorBodyBytes = OneDriveResilienceOptions.DefaultMaxErrorBodyBytes) =>
+        ReadAndMapAsync(response, operation, MapSessionResponse, timeProvider ?? TimeProvider.System, maxErrorBodyBytes, ct);
 
     /// <summary>Whether the pipeline may retry a failure. Only ever applied to requests without a body: the
     /// caller's content stream is forward-only, so a simple put or an upload fragment can never be replayed
@@ -223,29 +240,61 @@ internal static class OneDriveErrors
         HttpResponseMessage response,
         string operation,
         Func<HttpStatusCode, string?, string, TimeSpan?, StorageException> map,
+        TimeProvider time,
+        int maxErrorBodyBytes,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(response);
         ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(time);
 
         string? body = null;
 
         try
         {
-            body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            body = await ReadBoundedStringAsync(response.Content, maxErrorBodyBytes, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
             // A body we cannot read tells us nothing; the status still does.
         }
 
-        return map(response.StatusCode, body, operation, RetryAfterOf(response));
+        return map(response.StatusCode, body, operation, RetryAfterOf(response, time));
+    }
+
+    /// <summary>Reads at most <paramref name="maxBytes"/> of a response's content as UTF-8 text. An error
+    /// body is never the caller's own content, but a misbehaving proxy or gateway can still hand back
+    /// megabytes of HTML, and mapping a failure must not buffer all of it (DS §7.4). What fits is still read
+    /// and parsed as Graph's JSON when it is one; a body cut mid-document falls back to
+    /// <see cref="ParseErrorBody"/>'s plain-text path exactly as a body that was never JSON does.</summary>
+    internal static async Task<string> ReadBoundedStringAsync(HttpContent content, int maxBytes, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
+
+        using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var buffer = new byte[maxBytes];
+        var read = 0;
+
+        while (read < buffer.Length)
+        {
+            var got = await stream.ReadAsync(buffer.AsMemory(read, buffer.Length - read), ct).ConfigureAwait(false);
+            if (got == 0)
+            {
+                break;
+            }
+
+            read += got;
+        }
+
+        return Encoding.UTF8.GetString(buffer, 0, read);
     }
 
     /// <summary>Graph spells <c>Retry-After</c> either as a number of seconds or as an HTTP date; both mean
     /// "do not come back before then". A date already in the past, or a negative delta, means nothing to
-    /// wait for.</summary>
-    private static TimeSpan? RetryAfterOf(HttpResponseMessage response)
+    /// wait for. <paramref name="time"/> is what a date is measured against, so a fake clock in a test moves
+    /// this the same as everything else the owning <see cref="OneDriveClient"/> does.</summary>
+    private static TimeSpan? RetryAfterOf(HttpResponseMessage response, TimeProvider time)
     {
         var header = response.Headers.RetryAfter;
         if (header is null)
@@ -260,7 +309,7 @@ internal static class OneDriveErrors
 
         if (header.Date is { } date)
         {
-            var wait = date - DateTimeOffset.UtcNow;
+            var wait = date - time.GetUtcNow();
             return wait > TimeSpan.Zero ? wait : null;
         }
 

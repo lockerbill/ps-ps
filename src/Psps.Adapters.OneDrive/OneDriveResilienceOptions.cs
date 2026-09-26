@@ -16,8 +16,30 @@ internal sealed record OneDriveResilienceOptions(
     int BreakerFailures,
     TimeSpan BreakDuration,
     TimeSpan? AttemptTimeout = null,
-    TimeSpan? CompleteAttemptTimeout = null)
+    TimeSpan? CompleteAttemptTimeout = null,
+    TimeSpan? ResponseWaitTimeout = null,
+    int? MaxErrorBodyBytes = null)
 {
+    /// <summary>What bounds the wait for a RESPONSE once a caller's request body — a simple put, an upload
+    /// fragment — has gone out completely, when <see cref="ResponseWaitTimeout"/> is not set. The send up to
+    /// that point is bounded only by the caller's own token: a body may take as long as the line needs, but
+    /// once every byte of it is on the wire there has to be some ceiling on how long Graph gets to answer
+    /// (DS §7.4).</summary>
+    public static readonly TimeSpan DefaultResponseWaitTimeout = TimeSpan.FromMinutes(5);
+
+    /// <summary>The response-wait timeout actually applied.</summary>
+    public TimeSpan EffectiveResponseWaitTimeout => ResponseWaitTimeout ?? DefaultResponseWaitTimeout;
+
+    /// <summary>How much of a failed response's body <see cref="OneDriveErrors"/> reads before mapping it,
+    /// when <see cref="MaxErrorBodyBytes"/> is not set. An error body is never the caller's own content, but a
+    /// misbehaving proxy or gateway can still answer with megabytes of HTML, and mapping a failure must not
+    /// buffer all of it (DS §7.4).</summary>
+    public const int DefaultMaxErrorBodyBytes = 64 * 1024;
+
+    /// <summary>The error-body cap actually applied.</summary>
+    public int EffectiveMaxErrorBodyBytes => MaxErrorBodyBytes ?? DefaultMaxErrorBodyBytes;
+
+
     /// <summary>What bounds ONE attempt at the request that COMPLETES an upload session when
     /// <see cref="CompleteAttemptTimeout"/> is not set. Longer than <see cref="DefaultAttemptTimeout"/> on
     /// purpose: the provider assembles the whole object before it answers, which for a multi-gigabyte

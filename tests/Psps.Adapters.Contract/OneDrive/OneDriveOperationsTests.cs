@@ -864,6 +864,35 @@ public sealed class OneDriveOperationsTests
         handler.Requests.Count(r => r.Uri.ToString() == Monitor).Should().Be(OneDriveTestClient.FastLimits.CopyPollAttempts);
     }
 
+    /// <summary>A poll that failed with <c>Retry-After</c> waits exactly that long before the next one,
+    /// instead of the limits' own <c>CopyPollInterval</c> (here zero) — Graph's own number beats a guess, the
+    /// same rule the retry ladder already follows (DS §7.4). Waited on the injected clock (recorded, not
+    /// slept through), and only for the ONE iteration after the failure: the ordinary cadence resumes once a
+    /// poll succeeds.</summary>
+    [Fact]
+    public async Task CopyAsync_waits_the_monitors_retry_after_instead_of_the_poll_interval()
+    {
+        const string Monitor = "https://monitor.example/copy/5";
+        var time = new RecordingTimeProvider();
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Get, "/root:/ps-ps/dest/copy.txt"),
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.NotFound, "itemNotFound"));
+        handler.On(OneDriveTestClient.IsGraph(HttpMethod.Post, $"/items/{ItemId}/copy"), _ => OneDriveTestClient.CopyAccepted(Monitor));
+        handler.On(
+            request => request.RequestUri?.ToString() == Monitor,
+            _ => OneDriveTestClient.GraphError(HttpStatusCode.TooManyRequests, "activityLimitReached", retryAfterSeconds: 7));
+        handler.On(request => request.RequestUri?.ToString() == Monitor, _ => Scripted.Json("{\"status\":\"completed\",\"resourceId\":\"new-id\"}"));
+
+        await using var adapter = OneDriveTestClient.Adapter(handler, timeProvider: time);
+
+        var result = await adapter.CopyAsync(OneDriveRefs.ToRef(ItemId), ProviderPath.Parse("dest/copy.txt"), CancellationToken.None);
+
+        result.Ref.Should().Be(OneDriveRefs.ToRef("new-id"));
+        time.Delays.Should().ContainSingle().Which.Should().Be(TimeSpan.FromSeconds(7), "the monitor's own Retry-After, not CopyPollInterval");
+    }
+
     [Fact]
     public async Task CopyAsync_clears_a_file_occupying_the_destination_before_it_copies()
     {

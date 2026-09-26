@@ -48,8 +48,12 @@ internal static class DropboxSession
         return hash.FinishHex();
     }
 
-    public static DropboxAdapter Adapter(ScriptedHandler handler, DropboxResilienceOptions? resilience = null, DropboxLimits? limits = null) =>
-        DropboxTestClient.Adapter(handler, resilience: resilience, limits: limits ?? Limits);
+    public static DropboxAdapter Adapter(
+        ScriptedHandler handler,
+        DropboxResilienceOptions? resilience = null,
+        DropboxLimits? limits = null,
+        TimeProvider? clientTimeProvider = null) =>
+        DropboxTestClient.Adapter(handler, resilience: resilience, limits: limits ?? Limits, clientTimeProvider: clientTimeProvider);
 
     /// <summary>Token and one <c>upload_session/start</c>.</summary>
     public static ScriptedHandler Script() => new ScriptedHandler().WithToken().WithStart();

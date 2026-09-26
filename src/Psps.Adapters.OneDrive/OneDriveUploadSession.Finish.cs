@@ -98,7 +98,7 @@ internal sealed partial class OneDriveUploadSession
 
                     return message.IsSuccessStatusCode
                         ? await message.Content.ReadAsStringAsync(token).ConfigureAwait(false)
-                        : throw await OneDriveErrors.FromSessionResponseAsync(message, CompleteOperation, token).ConfigureAwait(false);
+                        : throw await OneDriveErrors.FromSessionResponseAsync(message, CompleteOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
                 },
                 retry: false,
                 CompleteOperation,
@@ -157,7 +157,7 @@ internal sealed partial class OneDriveUploadSession
 
                         return message.IsSuccessStatusCode
                             ? true
-                            : throw await OneDriveErrors.FromSessionResponseAsync(message, AbortOperation, token).ConfigureAwait(false);
+                            : throw await OneDriveErrors.FromSessionResponseAsync(message, AbortOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
                     },
                     retry: true,
                     AbortOperation,
@@ -183,7 +183,7 @@ internal sealed partial class OneDriveUploadSession
 
                 if (!message.IsSuccessStatusCode)
                 {
-                    throw await OneDriveErrors.FromSessionResponseAsync(message, ProbeOperation, token).ConfigureAwait(false);
+                    throw await OneDriveErrors.FromSessionResponseAsync(message, ProbeOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
                 }
 
                 var body = await message.Content.ReadAsStringAsync(token).ConfigureAwait(false);

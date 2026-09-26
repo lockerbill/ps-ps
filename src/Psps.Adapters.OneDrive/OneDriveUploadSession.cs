@@ -50,6 +50,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
     private readonly OneDriveClient _client;
     private readonly OneDrivePipeline _pipeline;
     private readonly OneDriveLimits _limits;
+    private readonly int _maxErrorBodyBytes;
     private readonly string? _hashKind;
     private readonly string _url;
 
@@ -89,6 +90,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
         OneDriveClient client,
         OneDrivePipeline pipeline,
         OneDriveLimits limits,
+        int maxErrorBodyBytes,
         string? hashKind,
         SessionState state,
         byte[] tail,
@@ -97,6 +99,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
         _client = client;
         _pipeline = pipeline;
         _limits = limits;
+        _maxErrorBodyBytes = maxErrorBodyBytes;
         _hashKind = hashKind;
         _url = state.Url!;
         _path = state.Path!;
@@ -139,7 +142,8 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
         long? totalLength,
         PutOptions options,
         OneDriveHasher? hasher,
-        CancellationToken ct)
+        CancellationToken ct,
+        int maxErrorBodyBytes = OneDriveResilienceOptions.DefaultMaxErrorBodyBytes)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(pipeline);
@@ -167,7 +171,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
 
                 return response.IsSuccessStatusCode
                     ? await response.Content.ReadAsStringAsync(token).ConfigureAwait(false)
-                    : throw await OneDriveErrors.FromResponseAsync(response, BeginOperation, token).ConfigureAwait(false);
+                    : throw await OneDriveErrors.FromResponseAsync(response, BeginOperation, token, client.Time, maxErrorBodyBytes).ConfigureAwait(false);
             },
             retry: true,
             BeginOperation,
@@ -186,7 +190,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
             Skip: 0,
             Item: null);
 
-        return new OneDriveUploadSession(client, pipeline, limits, hashKind, state, [], hasher);
+        return new OneDriveUploadSession(client, pipeline, limits, maxErrorBodyBytes, hashKind, state, [], hasher);
     }
 
     /// <summary>Rehydrates a session from <c>uploads.provider_session_json</c>. Deliberately synchronous and
@@ -197,7 +201,8 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
         OneDrivePipeline pipeline,
         OneDriveLimits limits,
         string? hashKind,
-        string serializedState)
+        string serializedState,
+        int maxErrorBodyBytes = OneDriveResilienceOptions.DefaultMaxErrorBodyBytes)
     {
         ArgumentNullException.ThrowIfNull(limits);
 
@@ -228,7 +233,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
             throw new StorageException(Provider, "invalid upload session state.");
         }
 
-        return new OneDriveUploadSession(client, pipeline, limits, hashKind, state, tail, hasher: null);
+        return new OneDriveUploadSession(client, pipeline, limits, maxErrorBodyBytes, hashKind, state, tail, hasher: null);
     }
 
     /// <summary>Forwards one part: the carried tail then the caller's content, re-cut onto the 320 KiB grid
@@ -444,7 +449,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
                 // on the next resume reconciles the boundary.
                 throw message.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable
                     ? new StorageException(Provider, $"{WriteOperation} failed: the provider already holds these bytes.")
-                    : await OneDriveErrors.FromSessionResponseAsync(message, WriteOperation, token).ConfigureAwait(false);
+                    : await OneDriveErrors.FromSessionResponseAsync(message, WriteOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
             },
             retry: false,
             WriteOperation,

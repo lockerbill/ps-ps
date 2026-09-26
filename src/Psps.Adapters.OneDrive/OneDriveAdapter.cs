@@ -42,6 +42,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
     private readonly OneDriveLimits _limits;
     private readonly OneDrivePipeline _pipeline;
     private readonly TimeProvider _time;
+    private readonly int _maxErrorBodyBytes;
     private readonly ILogger _logger;
     private readonly string _root;
     private readonly string? _hashKind;
@@ -73,6 +74,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
         _limits = limits;
         _logger = logger;
         _time = timeProvider ?? TimeProvider.System;
+        _maxErrorBodyBytes = resilience.EffectiveMaxErrorBodyBytes;
         _pipeline = new OneDrivePipeline(resilience, timeProvider);
     }
 
@@ -521,16 +523,19 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
     // ---- request plumbing ---------------------------------------------------
 
     /// <summary>One authenticated Graph call through the pipeline, returning the response body. Static so
-    /// the factory can make the drive probe before an adapter exists.</summary>
+    /// the factory can make the drive probe before an adapter exists — which is also why
+    /// <paramref name="maxErrorBodyBytes"/> is a parameter rather than an instance field: the factory has no
+    /// adapter, and therefore no resilience-configured cap, to read one from.</summary>
     private static async Task<string> RequestAsync(
         OneDriveClient client,
         OneDrivePipeline pipeline,
         Func<HttpRequestMessage> build,
         bool retry,
         string operation,
-        CancellationToken ct) =>
+        CancellationToken ct,
+        int maxErrorBodyBytes = OneDriveResilienceOptions.DefaultMaxErrorBodyBytes) =>
         await pipeline.ExecuteAsync(
-            token => SendAsync(client, build, replayable: true, operation, token),
+            token => SendAsync(client, build, replayable: true, operation, token, maxErrorBodyBytes),
             retry,
             operation,
             ct).ConfigureAwait(false);
@@ -540,7 +545,8 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
         Func<HttpRequestMessage> build,
         bool replayable,
         string operation,
-        CancellationToken ct)
+        CancellationToken ct,
+        int maxErrorBodyBytes = OneDriveResilienceOptions.DefaultMaxErrorBodyBytes)
     {
         using var response = await client
             .SendAsync(build, replayable, HttpCompletionOption.ResponseContentRead, ct)
@@ -548,17 +554,17 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
 
         if (!response.IsSuccessStatusCode)
         {
-            throw await OneDriveErrors.FromResponseAsync(response, operation, ct).ConfigureAwait(false);
+            throw await OneDriveErrors.FromResponseAsync(response, operation, ct, client.Time, maxErrorBodyBytes).ConfigureAwait(false);
         }
 
         return await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
     }
 
     private Task<string> SendAsync(Func<HttpRequestMessage> build, bool replayable, string operation, CancellationToken ct) =>
-        SendAsync(_client, build, replayable, operation, ct);
+        SendAsync(_client, build, replayable, operation, ct, _maxErrorBodyBytes);
 
     private Task<string> RequestAsync(Func<HttpRequestMessage> build, bool retry, string operation, CancellationToken ct) =>
-        RequestAsync(_client, _pipeline, build, retry, operation, ct);
+        RequestAsync(_client, _pipeline, build, retry, operation, ct, _maxErrorBodyBytes);
 
     private Task<string> PatchAsync(string url, JsonObject payload, string operation, CancellationToken ct) =>
         RequestAsync(() => GraphRequests.Json(HttpMethod.Patch, url, payload), retry: true, operation, ct);
@@ -592,7 +598,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
             var last = responses[^1];
             if (!last.IsSuccessStatusCode)
             {
-                throw await OneDriveErrors.FromResponseAsync(last, "open object", ct).ConfigureAwait(false);
+                throw await OneDriveErrors.FromResponseAsync(last, "open object", ct, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
             }
 
             return responses;
@@ -717,7 +723,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    throw await OneDriveErrors.FromResponseAsync(response, "copy object", token).ConfigureAwait(false);
+                    throw await OneDriveErrors.FromResponseAsync(response, "copy object", token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
                 }
 
                 return response.Headers.Location
@@ -735,11 +741,16 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
     /// know whether the object exists.</summary>
     private async Task<string> AwaitCopyAsync(Uri monitor, CancellationToken ct)
     {
+        // The wait before the NEXT poll. Ordinarily the limits' own cadence; a poll that failed with a
+        // Retry-After overrides it for one iteration — Graph's own number beats a guess, exactly as it does
+        // for the retry ladder (DS §7.4) — and the ordinary cadence resumes once a poll succeeds.
+        var wait = _limits.CopyPollInterval;
+
         for (var attempt = 0; attempt < _limits.CopyPollAttempts; attempt++)
         {
-            if (attempt > 0 && _limits.CopyPollInterval > TimeSpan.Zero)
+            if (attempt > 0 && wait > TimeSpan.Zero)
             {
-                await Task.Delay(_limits.CopyPollInterval, _time, ct).ConfigureAwait(false);
+                await Task.Delay(wait, _time, ct).ConfigureAwait(false);
             }
 
             GraphCopyStatus status;
@@ -755,7 +766,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
 
                         if (!response.IsSuccessStatusCode)
                         {
-                            throw await OneDriveErrors.FromResponseAsync(response, "copy object", token).ConfigureAwait(false);
+                            throw await OneDriveErrors.FromResponseAsync(response, "copy object", token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
                         }
 
                         return await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
@@ -769,8 +780,11 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
             catch (Exception ex) when (ex is StorageRateLimitedException or StorageUnavailableException)
             {
                 _logger.LogDebug(ex, "A OneDrive copy monitor poll failed; the copy itself may still be running.");
+                wait = OneDriveErrors.RetryAfter(ex) ?? _limits.CopyPollInterval;
                 continue;
             }
+
+            wait = _limits.CopyPollInterval;
 
             switch (status.Status)
             {

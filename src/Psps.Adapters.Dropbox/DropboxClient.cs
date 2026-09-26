@@ -43,15 +43,24 @@ internal sealed class DropboxClient : IDisposable
 
     private readonly HttpClient _http;
     private readonly RefreshTokenSource _tokens;
+    private readonly TimeProvider _time;
     private readonly TimeSpan _attemptTimeout;
     private readonly TimeSpan _completeAttemptTimeout;
+    private readonly TimeSpan _responseWaitTimeout;
     private bool _disposed;
 
+    /// <param name="timeProvider">What the attempt timeout, the response-wait timer and a <c>Retry-After</c>
+    /// HTTP-date are measured against; defaults to <see cref="TimeProvider.System"/>. A caller that also
+    /// builds a <see cref="DropboxPipeline"/> or the owning adapter should hand all three the SAME instance,
+    /// or a fake clock in a test would move only part of the machinery.</param>
     /// <param name="attemptTimeout">What bounds one attempt (see <see cref="SendAsync"/>); defaults to
     /// <see cref="DropboxResilienceOptions.DefaultAttemptTimeout"/>.</param>
-    /// <param name="completeAttemptTimeout">What bounds one attempt at an upload session's finish (see
-    /// <see cref="SendCompletionAsync"/>); defaults to
-    /// <see cref="DropboxResilienceOptions.DefaultCompleteAttemptTimeout"/>.</param>
+    /// <param name="completeAttemptTimeout">What bounds the wait for a RESPONSE, once the finish request's
+    /// (empty) body has gone out, at an upload session's finish (see <see cref="SendCompletionAsync"/>);
+    /// defaults to <see cref="DropboxResilienceOptions.DefaultCompleteAttemptTimeout"/>.</param>
+    /// <param name="responseWaitTimeout">What bounds the wait for a RESPONSE once a caller's body — a
+    /// <c>files/upload</c>, an <c>upload_session/append_v2</c> — has gone out completely (DS §7.5); defaults
+    /// to <see cref="DropboxResilienceOptions.DefaultResponseWaitTimeout"/>.</param>
     /// <param name="onRotatedRefreshToken">Handed a rotated refresh token (DS §9.1, ADR-0026); the factory
     /// wires it to <c>PartitionConfig.PersistSecret("refreshToken", …)</c> so the stored config keeps up.</param>
     public DropboxClient(
@@ -60,15 +69,19 @@ internal sealed class DropboxClient : IDisposable
         IClock clock,
         TimeSpan? attemptTimeout = null,
         TimeSpan? completeAttemptTimeout = null,
-        Func<string, CancellationToken, Task>? onRotatedRefreshToken = null)
+        Func<string, CancellationToken, Task>? onRotatedRefreshToken = null,
+        TimeProvider? timeProvider = null,
+        TimeSpan? responseWaitTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(clock);
 
         _http = http;
+        _time = timeProvider ?? TimeProvider.System;
         _attemptTimeout = attemptTimeout ?? DropboxResilienceOptions.DefaultAttemptTimeout;
         _completeAttemptTimeout = completeAttemptTimeout ?? DropboxResilienceOptions.DefaultCompleteAttemptTimeout;
+        _responseWaitTimeout = responseWaitTimeout ?? DropboxResilienceOptions.DefaultResponseWaitTimeout;
         _tokens = new RefreshTokenSource(
             http,
             DropboxConfig.TokenEndpoint,
@@ -80,6 +93,11 @@ internal sealed class DropboxClient : IDisposable
             clock,
             onRotatedRefreshToken);
     }
+
+    /// <summary>The clock the attempt timeout, the response-wait timer and this client's own
+    /// <c>Retry-After</c> date arithmetic run on — the same instance <see cref="DropboxErrors"/> should be
+    /// handed so a fake clock in a test moves the whole call, not just the send.</summary>
+    internal TimeProvider Time => _time;
 
     public static Uri Rpc(string endpoint)
     {
@@ -169,29 +187,31 @@ internal sealed class DropboxClient : IDisposable
         bool replayable,
         HttpCompletionOption completion,
         CancellationToken ct) =>
-        SendCoreAsync(build, replayable, completion, _attemptTimeout, ct);
+        SendCoreAsync(build, replayable, bounded: replayable, completion, _responseWaitTimeout, ct);
 
-    /// <summary>The request that COMPLETES an upload session (<c>upload_session/finish</c>): replayable, but
-    /// under the longer <see cref="DropboxResilienceOptions.CompleteAttemptTimeout"/>, because Dropbox
-    /// assembles the whole object before it answers — minutes, for a multi-gigabyte session — and a finish
-    /// cut off early is retried into a session Dropbox has already closed.</summary>
+    /// <summary>The request that COMPLETES an upload session (<c>upload_session/finish</c>): replayable, and
+    /// — once its (empty) body has gone out — waited on under the longer
+    /// <see cref="DropboxResilienceOptions.CompleteAttemptTimeout"/> rather than the ordinary response-wait
+    /// timeout, because Dropbox assembles the whole object before it answers — minutes, for a multi-gigabyte
+    /// session — and a finish cut off early is retried into a session Dropbox has already closed.</summary>
     public Task<HttpResponseMessage> SendCompletionAsync(
         Func<HttpRequestMessage> build,
         HttpCompletionOption completion,
         CancellationToken ct) =>
-        SendCoreAsync(build, replayable: true, completion, _completeAttemptTimeout, ct);
+        SendCoreAsync(build, replayable: true, bounded: false, completion, _completeAttemptTimeout, ct);
 
     private async Task<HttpResponseMessage> SendCoreAsync(
         Func<HttpRequestMessage> build,
         bool replayable,
+        bool bounded,
         HttpCompletionOption completion,
-        TimeSpan attemptTimeout,
+        TimeSpan responseWaitTimeout,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(build);
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        var response = await SendOnceAsync(build, bounded: replayable, completion, attemptTimeout, ct).ConfigureAwait(false);
+        var response = await SendOnceAsync(build, bounded, completion, responseWaitTimeout, ct).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.Unauthorized || !replayable)
         {
             return response;
@@ -200,7 +220,7 @@ internal sealed class DropboxClient : IDisposable
         // A second 401 is a real credential problem, and a loop would spend the refresh token on it.
         response.Dispose();
         _tokens.Invalidate();
-        return await SendOnceAsync(build, bounded: replayable, completion, attemptTimeout, ct).ConfigureAwait(false);
+        return await SendOnceAsync(build, bounded, completion, responseWaitTimeout, ct).ConfigureAwait(false);
     }
 
     public void Dispose()
@@ -215,21 +235,58 @@ internal sealed class DropboxClient : IDisposable
         _http.Dispose();
     }
 
+    /// <summary>One send. The token fetch is always bounded by the ordinary attempt timeout. What bounds the
+    /// send itself then splits: <paramref name="bounded"/> reuses that same gate for the whole send — right
+    /// for a request with no caller body, or a small rebuildable JSON one — while an unbounded send is
+    /// unbounded only until <see cref="ResponseWaitContent"/> reports the body fully written, from which point
+    /// <paramref name="responseWaitTimeout"/> governs the wait for a response (DS §7.5).</summary>
     private async Task<HttpResponseMessage> SendOnceAsync(
         Func<HttpRequestMessage> build,
         bool bounded,
         HttpCompletionOption completion,
-        TimeSpan attemptTimeout,
+        TimeSpan responseWaitTimeout,
         CancellationToken ct)
     {
         // Disposed when this returns: the timer stops, and nothing handed back is tied to it.
-        using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        attempt.CancelAfter(attemptTimeout);
+        using var attempt = Attempt(ct, _attemptTimeout);
 
         var token = await _tokens.GetAccessTokenAsync(attempt.Token).ConfigureAwait(false);
 
         using var request = build();
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        return await _http.SendAsync(request, completion, bounded ? attempt.Token : ct).ConfigureAwait(false);
+
+        if (bounded)
+        {
+            return await _http.SendAsync(request, completion, attempt.Token).ConfigureAwait(false);
+        }
+
+        return await SendWithResponseWaitAsync(request, completion, responseWaitTimeout, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Sends a request whose content — if any — is the caller's own body: the send is bounded only
+    /// by <paramref name="ct"/> while the body streams, and by <paramref name="responseWaitTimeout"/>, on
+    /// <see cref="_time"/>, once <see cref="ResponseWaitContent"/> reports every byte of it written.</summary>
+    private async Task<HttpResponseMessage> SendWithResponseWaitAsync(
+        HttpRequestMessage request,
+        HttpCompletionOption completion,
+        TimeSpan responseWaitTimeout,
+        CancellationToken ct)
+    {
+        if (request.Content is null)
+        {
+            return await _http.SendAsync(request, completion, ct).ConfigureAwait(false);
+        }
+
+        using var gate = new TimedGate(ct, _time, responseWaitTimeout);
+        request.Content = new ResponseWaitContent(request.Content, gate.Arm);
+
+        return await _http.SendAsync(request, completion, gate.Token).ConfigureAwait(false);
+    }
+
+    private TimedGate Attempt(CancellationToken ct, TimeSpan timeout)
+    {
+        var gate = new TimedGate(ct, _time, timeout);
+        gate.Arm();
+        return gate;
     }
 }

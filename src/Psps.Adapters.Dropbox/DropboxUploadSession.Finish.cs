@@ -103,7 +103,7 @@ internal sealed partial class DropboxUploadSession
                     if (!response.IsSuccessStatusCode)
                     {
                         throw DropboxErrors.ForSession(
-                            await DropboxErrors.FromResponseAsync(response, CompleteOperation, token).ConfigureAwait(false),
+                            await DropboxErrors.FromResponseAsync(response, CompleteOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false),
                             CompleteOperation);
                     }
 
@@ -157,7 +157,7 @@ internal sealed partial class DropboxUploadSession
                 }
 
                 var mapped = DropboxErrors.ForSession(
-                    await DropboxErrors.FromResponseAsync(response, ProbeOperation, token).ConfigureAwait(false),
+                    await DropboxErrors.FromResponseAsync(response, ProbeOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false),
                     ProbeOperation);
 
                 if (DropboxErrors.HasSummary(mapped, "incorrect_offset") && DropboxErrors.CorrectOffsetOf(mapped) is { } correct)
@@ -211,7 +211,7 @@ internal sealed partial class DropboxUploadSession
 
                     if (!response.IsSuccessStatusCode)
                     {
-                        throw await DropboxErrors.FromResponseAsync(response, CompleteOperation, token).ConfigureAwait(false);
+                        throw await DropboxErrors.FromResponseAsync(response, CompleteOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
                     }
 
                     return DropboxJson.ReadMetadata(await response.Content.ReadAsStringAsync(token).ConfigureAwait(false), CompleteOperation);

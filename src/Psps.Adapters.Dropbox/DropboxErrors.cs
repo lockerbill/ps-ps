@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Polly.CircuitBreaker;
@@ -161,22 +162,59 @@ internal static partial class DropboxErrors
     }
 
     /// <summary>Turns a failed raw response into the adapter's exception, reading the body and the
-    /// <c>Retry-After</c> header first. Does NOT dispose the response — the caller owns it.</summary>
-    public static async Task<StorageException> FromResponseAsync(HttpResponseMessage response, string operation, CancellationToken ct)
+    /// <c>Retry-After</c> header first. Does NOT dispose the response — the caller owns it.
+    ///
+    /// <para><paramref name="timeProvider"/> is what an HTTP-date <c>Retry-After</c> is measured against —
+    /// pass the same clock the owning <see cref="DropboxClient"/> uses, or a fake clock in a test would move
+    /// only part of the call. <paramref name="maxErrorBodyBytes"/> caps how much of the body is read: an
+    /// error body is never the caller's own content, but a misbehaving proxy or gateway can still answer with
+    /// megabytes of HTML, and mapping a failure must not buffer all of it (DS §7.5).</para></summary>
+    public static async Task<StorageException> FromResponseAsync(
+        HttpResponseMessage response,
+        string operation,
+        CancellationToken ct,
+        TimeProvider? timeProvider = null,
+        int maxErrorBodyBytes = DropboxResilienceOptions.DefaultMaxErrorBodyBytes)
     {
         ArgumentNullException.ThrowIfNull(response);
 
         string? body = null;
         try
         {
-            body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            body = await ReadBoundedStringAsync(response.Content, maxErrorBodyBytes, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
             // A body we cannot read tells us nothing; the status still does.
         }
 
-        return MapResponse(response.StatusCode, body, operation, RetryAfterOf(response));
+        return MapResponse(response.StatusCode, body, operation, RetryAfterOf(response, timeProvider ?? TimeProvider.System));
+    }
+
+    /// <summary>Reads at most <paramref name="maxBytes"/> of a response's content as UTF-8 text (DS §7.5) —
+    /// the identical helper OneDrive's errors class carries, kept as its own copy rather than shared across
+    /// assemblies.</summary>
+    internal static async Task<string> ReadBoundedStringAsync(HttpContent content, int maxBytes, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
+
+        using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var buffer = new byte[maxBytes];
+        var read = 0;
+
+        while (read < buffer.Length)
+        {
+            var got = await stream.ReadAsync(buffer.AsMemory(read, buffer.Length - read), ct).ConfigureAwait(false);
+            if (got == 0)
+            {
+                break;
+            }
+
+            read += got;
+        }
+
+        return Encoding.UTF8.GetString(buffer, 0, read);
     }
 
     /// <summary>Whether the pipeline may retry a failure. Only ever applied to requests without a body: the
@@ -472,8 +510,10 @@ internal static partial class DropboxErrors
     }
 
     /// <summary>Dropbox spells <c>Retry-After</c> as a number of seconds; an HTTP date is read too, in case
-    /// something in front of Dropbox rewrites it. A wait in the past means nothing to wait for.</summary>
-    private static TimeSpan? RetryAfterOf(HttpResponseMessage response)
+    /// something in front of Dropbox rewrites it. A wait in the past means nothing to wait for.
+    /// <paramref name="time"/> is what a date is measured against, so a fake clock in a test moves this the
+    /// same as everything else the owning <see cref="DropboxClient"/> does.</summary>
+    private static TimeSpan? RetryAfterOf(HttpResponseMessage response, TimeProvider time)
     {
         var header = response.Headers.RetryAfter;
         if (header is null)
@@ -488,7 +528,7 @@ internal static partial class DropboxErrors
 
         if (header.Date is { } date)
         {
-            var wait = date - DateTimeOffset.UtcNow;
+            var wait = date - time.GetUtcNow();
             return wait > TimeSpan.Zero ? wait : null;
         }
 

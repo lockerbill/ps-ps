@@ -63,8 +63,9 @@ internal static class OneDriveSession
         ScriptedHandler handler,
         OneDriveResilienceOptions? resilience = null,
         string driveType = "business",
-        OneDriveLimits? limits = null) =>
-        OneDriveTestClient.Adapter(handler, driveType, resilience, limits ?? Limits);
+        OneDriveLimits? limits = null,
+        TimeProvider? clientTimeProvider = null) =>
+        OneDriveTestClient.Adapter(handler, driveType, resilience, limits ?? Limits, clientTimeProvider: clientTimeProvider);
 
     /// <summary>Answers the <c>createUploadSession</c> POST with <see cref="UploadUrl"/>.</summary>
     public static ScriptedHandler WithUploadSession(this ScriptedHandler handler, string url = UploadUrl, int times = 1)

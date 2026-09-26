@@ -104,7 +104,9 @@ public sealed partial class OneDriveAdapterFactory(IPspsSettings settings, ILogg
             new SystemClock(),
             OneDriveResilienceOptions.Default.EffectiveAttemptTimeout,
             OneDriveResilienceOptions.Default.EffectiveCompleteAttemptTimeout,
-            RotationWriteBack(config));
+            RotationWriteBack(config),
+            timeProvider: null,
+            responseWaitTimeout: OneDriveResilienceOptions.Default.EffectiveResponseWaitTimeout);
 
         try
         {

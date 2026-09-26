@@ -66,7 +66,9 @@ internal static class OneDriveTestClient
         string? driveId = null,
         string? driveType = null,
         TimeSpan? attemptTimeout = null,
-        TimeSpan? completeAttemptTimeout = null)
+        TimeSpan? completeAttemptTimeout = null,
+        TimeProvider? timeProvider = null,
+        TimeSpan? responseWaitTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(handler);
         return new OneDriveClient(
@@ -74,26 +76,40 @@ internal static class OneDriveTestClient
             new HttpClient(handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan },
             new SystemClock(),
             attemptTimeout,
-            completeAttemptTimeout);
+            completeAttemptTimeout,
+            onRotatedRefreshToken: null,
+            timeProvider,
+            responseWaitTimeout);
     }
 
     /// <summary>The adapter, already told which drive type it is on — the probe
     /// <see cref="OneDriveAdapterFactory"/> runs is a factory concern, and most tests are about something
-    /// else.</summary>
+    /// else.
+    ///
+    /// <para><paramref name="timeProvider"/> goes to the PIPELINE (backoff, the breaker) and the adapter's
+    /// own copy-poll delay — what the existing resilience suite already fakes. It is deliberately NOT handed
+    /// to the client's own attempt timeout and response-wait timer as well: <see cref="RecordingTimeProvider"/>
+    /// grants every wait it is asked for immediately, which is exactly right for a backoff delay a test does
+    /// not want to sit through, but would make the client's OWN timers fire instantly too and cut off a call
+    /// a resilience test expects to succeed. A test of the client's timers passes
+    /// <paramref name="clientTimeProvider"/> instead, and everything else stays on the wall clock.</para></summary>
     public static OneDriveAdapter Adapter(
         ScriptedHandler handler,
         string driveType = "business",
         OneDriveResilienceOptions? resilience = null,
         OneDriveLimits? limits = null,
         string? driveId = null,
-        TimeProvider? timeProvider = null) =>
+        TimeProvider? timeProvider = null,
+        TimeProvider? clientTimeProvider = null) =>
         new(
             Client(
                 handler,
                 driveId,
                 driveType,
                 (resilience ?? NoResilience).EffectiveAttemptTimeout,
-                (resilience ?? NoResilience).EffectiveCompleteAttemptTimeout),
+                (resilience ?? NoResilience).EffectiveCompleteAttemptTimeout,
+                clientTimeProvider,
+                (resilience ?? NoResilience).EffectiveResponseWaitTimeout),
             RootName,
             driveType,
             limits ?? FastLimits,

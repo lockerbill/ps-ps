@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
 using FluentAssertions;
 using Polly.CircuitBreaker;
@@ -264,5 +265,60 @@ public sealed class DropboxErrorMappingTests
 
         mapped.Should().BeOfType<StorageUnavailableException>();
         mapped.ProviderMessage.Should().Contain("gateway timeout");
+    }
+
+    // ---- bounded error bodies (DS §7.5) -------------------------------------
+
+    private const int Cap = 64 * 1024;
+
+    /// <summary>A misbehaving proxy or gateway can answer with megabytes of body; mapping the failure must not
+    /// buffer all of it. Here the real JSON closes well inside the cap and the rest is padding, so the read
+    /// stops at the cap — proven on the STREAM itself — and the <c>error_summary</c> tag Dropbox named is
+    /// still read correctly.</summary>
+    [Fact]
+    public async Task A_huge_error_body_is_read_only_up_to_the_cap_and_still_maps_its_tag()
+    {
+        var json = "{\"error_summary\":\"path/too_many_write_operations/..\",\"error\":{}}";
+        var padded = json + new string(' ', (10 * 1024 * 1024) - json.Length);
+        var counting = new CountingStream(new MemoryStream(Encoding.UTF8.GetBytes(padded)));
+        using var response = new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StreamContent(counting) };
+
+        var mapped = await DropboxErrors.FromResponseAsync(response, "list objects", CancellationToken.None, maxErrorBodyBytes: Cap);
+
+        mapped.Should().BeOfType<StorageRateLimitedException>("the tag, not just the 409 status, decided this");
+        counting.BytesRead.Should().BeLessThanOrEqualTo(Cap, "the reader must never drain the whole 10 MiB body");
+    }
+
+    /// <summary>The same shape, but the closing brace falls PAST the cap: the bytes handed out are cut mid
+    /// document, <c>JsonDocument.Parse</c> refuses the fragment, no tags are read, and the failure falls back
+    /// to the status alone — a plain <see cref="StorageException"/> for an untagged 409, not the
+    /// <see cref="StorageRateLimitedException"/> the tag alone would have named.</summary>
+    [Fact]
+    public async Task A_truncated_error_body_maps_by_status_alone()
+    {
+        var longMessage = new string('x', 200 * 1024);
+        var json = "{\"error_summary\":\"path/too_many_write_operations/..\",\"error\":{\"message\":\"" + longMessage + "\"}}";
+        var counting = new CountingStream(new MemoryStream(Encoding.UTF8.GetBytes(json)));
+        using var response = new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StreamContent(counting) };
+
+        var mapped = await DropboxErrors.FromResponseAsync(response, "list objects", CancellationToken.None, maxErrorBodyBytes: Cap);
+
+        mapped.GetType().Should().Be(typeof(StorageException), "the tag never came through; only the 409 status did");
+        counting.BytesRead.Should().Be(Cap);
+    }
+
+    /// <summary>A <c>Retry-After</c> HTTP-date is computed against the INJECTED clock, not the wall clock: a
+    /// "now" nowhere near the real one still produces a positive wait when the date is far enough past
+    /// it.</summary>
+    [Fact]
+    public async Task A_retry_after_date_is_computed_against_the_injected_clock()
+    {
+        var fakeNow = new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        using var response = DropboxTestClient.DropboxError(HttpStatusCode.TooManyRequests, "too_many_requests");
+        response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(fakeNow.AddSeconds(30));
+
+        var mapped = await DropboxErrors.FromResponseAsync(response, "list objects", CancellationToken.None, new FixedTimeProvider(fakeNow));
+
+        mapped.Data[DropboxErrors.RetryAfterKey].Should().Be(TimeSpan.FromSeconds(30));
     }
 }

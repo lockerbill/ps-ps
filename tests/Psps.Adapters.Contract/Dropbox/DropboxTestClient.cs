@@ -53,7 +53,12 @@ internal static class DropboxTestClient
 
     public static DropboxConfig Config() => new(AppKey, AppSecret, RefreshToken, "someone@example.com");
 
-    public static DropboxClient Client(ScriptedHandler handler, TimeSpan? attemptTimeout = null, TimeSpan? completeAttemptTimeout = null)
+    public static DropboxClient Client(
+        ScriptedHandler handler,
+        TimeSpan? attemptTimeout = null,
+        TimeSpan? completeAttemptTimeout = null,
+        TimeProvider? timeProvider = null,
+        TimeSpan? responseWaitTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(handler);
         return new DropboxClient(
@@ -61,17 +66,34 @@ internal static class DropboxTestClient
             new HttpClient(handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan },
             new SystemClock(),
             attemptTimeout,
-            completeAttemptTimeout);
+            completeAttemptTimeout,
+            onRotatedRefreshToken: null,
+            timeProvider,
+            responseWaitTimeout);
     }
 
+    /// <summary><paramref name="timeProvider"/> goes to the PIPELINE (backoff, the breaker) and the
+    /// adapter's own finish-lookup delay — what the existing resilience suite already fakes. It is
+    /// deliberately NOT handed to the client's own attempt timeout and response-wait timer as well:
+    /// <see cref="RecordingTimeProvider"/> grants every wait it is asked for immediately, which is right for
+    /// a backoff delay a test does not want to sit through, but would make the client's OWN timers fire
+    /// instantly too and cut off a call a resilience test expects to succeed. A test of the client's timers
+    /// passes <paramref name="clientTimeProvider"/> instead, and everything else stays on the wall
+    /// clock.</summary>
     public static DropboxAdapter Adapter(
         ScriptedHandler handler,
         DropboxResilienceOptions? resilience = null,
         DropboxLimits? limits = null,
         TimeProvider? timeProvider = null,
-        string root = RootName) =>
+        string root = RootName,
+        TimeProvider? clientTimeProvider = null) =>
         new(
-            Client(handler, (resilience ?? NoResilience).EffectiveAttemptTimeout, (resilience ?? NoResilience).EffectiveCompleteAttemptTimeout),
+            Client(
+                handler,
+                (resilience ?? NoResilience).EffectiveAttemptTimeout,
+                (resilience ?? NoResilience).EffectiveCompleteAttemptTimeout,
+                clientTimeProvider,
+                (resilience ?? NoResilience).EffectiveResponseWaitTimeout),
             root,
             limits ?? DropboxLimits.Default,
             resilience ?? NoResilience,

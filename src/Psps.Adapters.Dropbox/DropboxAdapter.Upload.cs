@@ -27,7 +27,7 @@ internal sealed partial class DropboxAdapter
         }
 
         return await DropboxUploadSession
-            .BeginAsync(_client, _pipeline, _limits, _time, Api(path), totalLength, options, hasher: null, ct)
+            .BeginAsync(_client, _pipeline, _limits, _time, Api(path), totalLength, options, hasher: null, ct, _maxErrorBodyBytes)
             .ConfigureAwait(false);
     }
 
@@ -37,7 +37,8 @@ internal sealed partial class DropboxAdapter
     {
         ct.ThrowIfCancellationRequested();
 
-        return Task.FromResult<IUploadSession>(DropboxUploadSession.Resume(_client, _pipeline, _limits, _time, _root, serializedState));
+        return Task.FromResult<IUploadSession>(
+            DropboxUploadSession.Resume(_client, _pipeline, _limits, _time, _root, serializedState, _maxErrorBodyBytes));
     }
 
     /// <summary>A put above <see cref="DropboxLimits.SingleShotMax"/>: one session, the caller's whole stream
@@ -52,7 +53,7 @@ internal sealed partial class DropboxAdapter
         var hasher = new DropboxContentHash();
 
         var session = await DropboxUploadSession
-            .BeginAsync(_client, _pipeline, _limits, _time, Api(path), length, options, hasher, ct)
+            .BeginAsync(_client, _pipeline, _limits, _time, Api(path), length, options, hasher, ct, _maxErrorBodyBytes)
             .ConfigureAwait(false);
 
         await using (session.ConfigureAwait(false))

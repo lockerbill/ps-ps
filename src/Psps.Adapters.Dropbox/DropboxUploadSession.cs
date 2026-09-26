@@ -42,6 +42,7 @@ internal sealed partial class DropboxUploadSession : IUploadSession
     private readonly DropboxPipeline _pipeline;
     private readonly DropboxLimits _limits;
     private readonly TimeProvider _time;
+    private readonly int _maxErrorBodyBytes;
     private readonly string _sessionId;
 
     /// <summary>The Dropbox API path the commit writes to — validated on resume to lie inside this partition's
@@ -65,6 +66,7 @@ internal sealed partial class DropboxUploadSession : IUploadSession
         DropboxPipeline pipeline,
         DropboxLimits limits,
         TimeProvider time,
+        int maxErrorBodyBytes,
         SessionState state,
         DropboxContentHash? hasher)
     {
@@ -72,6 +74,7 @@ internal sealed partial class DropboxUploadSession : IUploadSession
         _pipeline = pipeline;
         _limits = limits;
         _time = time;
+        _maxErrorBodyBytes = maxErrorBodyBytes;
         _sessionId = state.SessionId!;
         _path = state.Path!;
         _mtime = state.Mtime;
@@ -107,7 +110,8 @@ internal sealed partial class DropboxUploadSession : IUploadSession
         long? totalLength,
         PutOptions options,
         DropboxContentHash? hasher,
-        CancellationToken ct)
+        CancellationToken ct,
+        int maxErrorBodyBytes = DropboxResilienceOptions.DefaultMaxErrorBodyBytes)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(pipeline);
@@ -129,7 +133,7 @@ internal sealed partial class DropboxUploadSession : IUploadSession
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    throw await DropboxErrors.FromResponseAsync(response, BeginOperation, token).ConfigureAwait(false);
+                    throw await DropboxErrors.FromResponseAsync(response, BeginOperation, token, client.Time, maxErrorBodyBytes).ConfigureAwait(false);
                 }
 
                 return ReadSessionId(await response.Content.ReadAsStringAsync(token).ConfigureAwait(false));
@@ -148,7 +152,7 @@ internal sealed partial class DropboxUploadSession : IUploadSession
             NextPart: 1,
             Skip: 0);
 
-        return new DropboxUploadSession(client, pipeline, limits, time, state, hasher);
+        return new DropboxUploadSession(client, pipeline, limits, time, maxErrorBodyBytes, state, hasher);
     }
 
     /// <summary>Rehydrates a session from <c>uploads.provider_session_json</c>, validating it strictly and
@@ -160,12 +164,13 @@ internal sealed partial class DropboxUploadSession : IUploadSession
         DropboxLimits limits,
         TimeProvider time,
         string root,
-        string serializedState)
+        string serializedState,
+        int maxErrorBodyBytes = DropboxResilienceOptions.DefaultMaxErrorBodyBytes)
     {
         ArgumentNullException.ThrowIfNull(root);
 
         var state = ParseState(serializedState, root);
-        return new DropboxUploadSession(client, pipeline, limits, time, state, hasher: null);
+        return new DropboxUploadSession(client, pipeline, limits, time, maxErrorBodyBytes, state, hasher: null);
     }
 
     /// <summary>Forwards one part as sequential appends of at most <see cref="DropboxLimits.AppendMax"/>, each
@@ -350,7 +355,7 @@ internal sealed partial class DropboxUploadSession : IUploadSession
                 if (!response.IsSuccessStatusCode)
                 {
                     throw DropboxErrors.ForSession(
-                        await DropboxErrors.FromResponseAsync(response, WriteOperation, token).ConfigureAwait(false),
+                        await DropboxErrors.FromResponseAsync(response, WriteOperation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false),
                         WriteOperation);
                 }
 

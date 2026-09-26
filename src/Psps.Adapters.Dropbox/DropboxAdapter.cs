@@ -36,6 +36,7 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
     private readonly DropboxPipeline _pipeline;
     private readonly ILogger _logger;
     private readonly TimeProvider _time;
+    private readonly int _maxErrorBodyBytes;
     private readonly string _root;
 
     /// <summary>Dropbox API paths of the folders this adapter has already created (or found), and a lock per
@@ -63,6 +64,7 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
         _limits = limits;
         _logger = logger;
         _time = timeProvider ?? TimeProvider.System;
+        _maxErrorBodyBytes = resilience.EffectiveMaxErrorBodyBytes;
         _pipeline = new DropboxPipeline(resilience, timeProvider);
     }
 
@@ -146,7 +148,7 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
                 {
                     if (!sent.IsSuccessStatusCode)
                     {
-                        throw await DropboxErrors.FromResponseAsync(sent, "open object", token).ConfigureAwait(false);
+                        throw await DropboxErrors.FromResponseAsync(sent, "open object", token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
                     }
 
                     // A server may ignore Range and answer 200 with the whole object; handing that to a caller
@@ -236,7 +238,7 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
 
                     if (!response.IsSuccessStatusCode)
                     {
-                        throw await DropboxErrors.FromResponseAsync(response, "put object", token).ConfigureAwait(false);
+                        throw await DropboxErrors.FromResponseAsync(response, "put object", token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
                     }
 
                     return DropboxJson.ReadMetadata(
@@ -416,7 +418,7 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    throw await DropboxErrors.FromResponseAsync(response, operation, token).ConfigureAwait(false);
+                    throw await DropboxErrors.FromResponseAsync(response, operation, token, _client.Time, _maxErrorBodyBytes).ConfigureAwait(false);
                 }
 
                 return read(await response.Content.ReadAsStringAsync(token).ConfigureAwait(false), operation);

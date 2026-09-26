@@ -35,15 +35,25 @@ internal sealed class OneDriveClient : IDisposable
     private readonly OneDriveConfig _config;
     private readonly HttpClient _http;
     private readonly RefreshTokenSource _tokens;
+    private readonly TimeProvider _time;
     private readonly TimeSpan _attemptTimeout;
     private readonly TimeSpan _completeAttemptTimeout;
+    private readonly TimeSpan _responseWaitTimeout;
     private bool _disposed;
 
+    /// <param name="timeProvider">What the attempt timeout, the response-wait timer and a <c>Retry-After</c>
+    /// HTTP-date are measured against; defaults to <see cref="TimeProvider.System"/>. A caller that also
+    /// builds an <see cref="OneDrivePipeline"/> or the owning adapter should hand all three the SAME instance,
+    /// or a fake clock in a test would move only part of the machinery.</param>
     /// <param name="attemptTimeout">What bounds one attempt (see <see cref="SendAsync"/>); defaults to
     /// <see cref="OneDriveResilienceOptions.DefaultAttemptTimeout"/>.</param>
-    /// <param name="completeAttemptTimeout">What bounds one attempt at the PUT that completes an upload
-    /// session (see <see cref="SendRawCompletionAsync"/>); defaults to
+    /// <param name="completeAttemptTimeout">What bounds the wait for a RESPONSE, once the completing PUT's
+    /// tail has gone out, at the request that completes an upload session (see
+    /// <see cref="SendRawCompletionAsync"/>); defaults to
     /// <see cref="OneDriveResilienceOptions.DefaultCompleteAttemptTimeout"/>.</param>
+    /// <param name="responseWaitTimeout">What bounds the wait for a RESPONSE once a caller's body — a simple
+    /// put, an upload fragment — has gone out completely (DS §7.4); defaults to
+    /// <see cref="OneDriveResilienceOptions.DefaultResponseWaitTimeout"/>.</param>
     /// <param name="onRotatedRefreshToken">Handed a rotated refresh token (DS §9.1, ADR-0026); the factory
     /// wires it to <c>PartitionConfig.PersistSecret("refreshToken", …)</c> so the stored config keeps up.</param>
     public OneDriveClient(
@@ -52,7 +62,9 @@ internal sealed class OneDriveClient : IDisposable
         IClock clock,
         TimeSpan? attemptTimeout = null,
         TimeSpan? completeAttemptTimeout = null,
-        Func<string, CancellationToken, Task>? onRotatedRefreshToken = null)
+        Func<string, CancellationToken, Task>? onRotatedRefreshToken = null,
+        TimeProvider? timeProvider = null,
+        TimeSpan? responseWaitTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(http);
@@ -60,8 +72,10 @@ internal sealed class OneDriveClient : IDisposable
 
         _config = config;
         _http = http;
+        _time = timeProvider ?? TimeProvider.System;
         _attemptTimeout = attemptTimeout ?? OneDriveResilienceOptions.DefaultAttemptTimeout;
         _completeAttemptTimeout = completeAttemptTimeout ?? OneDriveResilienceOptions.DefaultCompleteAttemptTimeout;
+        _responseWaitTimeout = responseWaitTimeout ?? OneDriveResilienceOptions.DefaultResponseWaitTimeout;
         _tokens = new RefreshTokenSource(
             http,
             config.TokenEndpoint,
@@ -129,6 +143,11 @@ internal sealed class OneDriveClient : IDisposable
 
     public string? DriveId => _config.DriveId;
 
+    /// <summary>The clock the attempt timeout, the response-wait timer and this client's own
+    /// <c>Retry-After</c> date arithmetic run on — the same instance <see cref="OneDriveErrors"/> should be
+    /// handed so a fake clock in a test moves the whole call, not just the send.</summary>
+    internal TimeProvider Time => _time;
+
     /// <summary>Sends an authenticated Graph request. <paramref name="build"/> is a factory rather than a
     /// message because a <see cref="HttpRequestMessage"/> cannot be sent twice and this may send two: a
     /// <c>401</c> on a <paramref name="replayable"/> request invalidates the cached access token and tries
@@ -169,7 +188,9 @@ internal sealed class OneDriveClient : IDisposable
     /// <summary>A request over the raw client — no bearer token — for the pre-authenticated URLs Graph hands
     /// out (a download redirect, a copy monitor, an upload session). <paramref name="bounded"/> puts the send
     /// under the same attempt timeout as <see cref="SendAsync"/>; it is false only for an upload fragment,
-    /// whose body is the caller's stream and may take as long as the line needs.</summary>
+    /// whose body is the caller's stream — bounded only by the caller's own token while it streams, and by
+    /// <see cref="OneDriveResilienceOptions.ResponseWaitTimeout"/> from the moment every byte of it is on the
+    /// wire (DS §7.4).</summary>
     public async Task<HttpResponseMessage> SendRawAsync(
         HttpRequestMessage request,
         HttpCompletionOption completion,
@@ -181,16 +202,18 @@ internal sealed class OneDriveClient : IDisposable
 
         if (!bounded)
         {
-            return await _http.SendAsync(request, completion, ct).ConfigureAwait(false);
+            return await SendWithResponseWaitAsync(request, completion, _responseWaitTimeout, ct).ConfigureAwait(false);
         }
 
         using var attempt = Attempt(ct, _attemptTimeout);
         return await _http.SendAsync(request, completion, attempt.Token).ConfigureAwait(false);
     }
 
-    /// <summary>The PUT that COMPLETES an upload session, over the raw client and under the longer
-    /// <see cref="OneDriveResilienceOptions.CompleteAttemptTimeout"/>: Graph assembles the whole object before
-    /// it answers, which for a multi-gigabyte upload can take minutes.</summary>
+    /// <summary>The PUT that COMPLETES an upload session, over the raw client. Its tail body is bounded only
+    /// by the caller's own token while it streams; once every byte of it is on the wire the wait for a
+    /// RESPONSE is bounded by the longer <see cref="OneDriveResilienceOptions.CompleteAttemptTimeout"/>, because
+    /// Graph assembles the whole object before it answers, which for a multi-gigabyte upload can take
+    /// minutes.</summary>
     public async Task<HttpResponseMessage> SendRawCompletionAsync(
         HttpRequestMessage request,
         HttpCompletionOption completion,
@@ -199,8 +222,7 @@ internal sealed class OneDriveClient : IDisposable
         ArgumentNullException.ThrowIfNull(request);
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        using var attempt = Attempt(ct, _completeAttemptTimeout);
-        return await _http.SendAsync(request, completion, attempt.Token).ConfigureAwait(false);
+        return await SendWithResponseWaitAsync(request, completion, _completeAttemptTimeout, ct).ConfigureAwait(false);
     }
 
     public void Dispose()
@@ -251,13 +273,44 @@ internal sealed class OneDriveClient : IDisposable
 
         using var request = build();
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        return await _http.SendAsync(request, completion, bounded ? attempt.Token : ct).ConfigureAwait(false);
+
+        if (bounded)
+        {
+            return await _http.SendAsync(request, completion, attempt.Token).ConfigureAwait(false);
+        }
+
+        // A body-carrying request (a simple put): unbounded while it streams, and bounded by the
+        // response-wait timeout from the moment every byte of it is on the wire (DS §7.4).
+        return await SendWithResponseWaitAsync(request, completion, _responseWaitTimeout, ct).ConfigureAwait(false);
     }
 
-    private static CancellationTokenSource Attempt(CancellationToken ct, TimeSpan timeout)
+    /// <summary>Sends a request whose content — if any — is the caller's own body: the send is bounded only
+    /// by <paramref name="ct"/> while the body streams, and by <paramref name="responseWaitTimeout"/>, on
+    /// <see cref="_time"/>, once <see cref="ResponseWaitContent"/> reports every byte of it written. A
+    /// bodiless request (the completing PUT's zero-byte tail included has a body, so this only matters for a
+    /// download's bodiless follow, which never calls this method) is sent under <paramref name="ct"/>
+    /// alone.</summary>
+    private async Task<HttpResponseMessage> SendWithResponseWaitAsync(
+        HttpRequestMessage request,
+        HttpCompletionOption completion,
+        TimeSpan responseWaitTimeout,
+        CancellationToken ct)
     {
-        var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        attempt.CancelAfter(timeout);
-        return attempt;
+        if (request.Content is null)
+        {
+            return await _http.SendAsync(request, completion, ct).ConfigureAwait(false);
+        }
+
+        using var gate = new TimedGate(ct, _time, responseWaitTimeout);
+        request.Content = new ResponseWaitContent(request.Content, gate.Arm);
+
+        return await _http.SendAsync(request, completion, gate.Token).ConfigureAwait(false);
+    }
+
+    private TimedGate Attempt(CancellationToken ct, TimeSpan timeout)
+    {
+        var gate = new TimedGate(ct, _time, timeout);
+        gate.Arm();
+        return gate;
     }
 }

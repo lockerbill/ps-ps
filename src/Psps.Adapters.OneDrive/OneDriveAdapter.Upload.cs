@@ -28,7 +28,7 @@ internal sealed partial class OneDriveAdapter
         }
 
         return await OneDriveUploadSession
-            .BeginAsync(_client, _pipeline, _limits, _hashKind, path, Full(path), totalLength, options, hasher: null, ct)
+            .BeginAsync(_client, _pipeline, _limits, _hashKind, path, Full(path), totalLength, options, hasher: null, ct, _maxErrorBodyBytes)
             .ConfigureAwait(false);
     }
 
@@ -39,7 +39,7 @@ internal sealed partial class OneDriveAdapter
         ct.ThrowIfCancellationRequested();
 
         return Task.FromResult<IUploadSession>(
-            OneDriveUploadSession.Resume(_client, _pipeline, _limits, _hashKind, serializedState));
+            OneDriveUploadSession.Resume(_client, _pipeline, _limits, _hashKind, serializedState, _maxErrorBodyBytes));
     }
 
     /// <summary>A put above <see cref="OneDriveLimits.SimpleMax"/>, driven through the upload-session
@@ -54,7 +54,7 @@ internal sealed partial class OneDriveAdapter
         var hasher = OneDriveHasher.For(_hashKind);
 
         var session = await OneDriveUploadSession
-            .BeginAsync(_client, _pipeline, _limits, _hashKind, path, Full(path), length, options, hasher, ct)
+            .BeginAsync(_client, _pipeline, _limits, _hashKind, path, Full(path), length, options, hasher, ct, _maxErrorBodyBytes)
             .ConfigureAwait(false);
 
         PutResult result;
