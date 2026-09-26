@@ -35,8 +35,13 @@ two `localfs` volumes pre-registered via `PSPS_SEED_PARTITIONS`". Building it ra
 3. **MinIO from `pgsty/minio` and `pgsty/mc`**, the community build of the same server and client, pinned to
    release tags and overridable with `PSPS_DEV_MINIO_IMAGE` / `PSPS_DEV_MC_IMAGE`.
 4. **Dynamic addresses confined to the upper half of `psps-net`** (`ip_range 172.30.0.128/25`), Caddy fixed
-   at `172.30.0.2` in the lower half. Subnet, range, proxy address and Caddy's host ports are all
-   overridable from `.env`.
+   at `172.30.0.2` in the lower half; the same for IPv6 (fix round 1): `psps-net` is dual stack with the ULA
+   `fd7e:5d1a:9c3b::/64`, dynamic addresses in `fd7e:5d1a:9c3b:0:8000::/65`, Caddy fixed at
+   `fd7e:5d1a:9c3b::2` and listed as `server.trustedProxies[1]`. Without IPv6 on the network, Docker hands
+   inbound IPv6 on the published ports to Caddy from the gateway, so every IPv6 client shared one per-IP
+   share budget. This sets the floor at Docker Engine 27.0 (ip6tables NAT by default); lines marked
+   `# IPv6` drop out for hosts that cannot create IPv6 networks. Subnets, ranges, proxy addresses and
+   Caddy's host ports are all overridable from `.env`.
 
 The two LocalFs partitions are directories inside the dev data volume (`/data/local-a`, `/data/local-b`)
 rather than volumes of their own: they are dev fixtures, and one volume is one `down -v`.

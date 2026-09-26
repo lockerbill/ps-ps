@@ -46,6 +46,11 @@
 # 		max_size 0
 # 	}
 # 	header Strict-Transport-Security "max-age=31536000"
+# 	@metrics {
+# 		path /metrics /metrics/*
+# 		expression `{env.PSPS_EXPOSE_METRICS} == ""`
+# 	}
+# 	respond @metrics 404
 # 	reverse_proxy psps:8080 {
 # 		flush_interval -1
 # 	}

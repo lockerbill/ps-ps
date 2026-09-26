@@ -18,8 +18,11 @@ The files in this directory:
 
 - A VPS with a public IPv4 (and optionally IPv6) address, 1 GB of RAM or more, and ports **80** and **443**
   open to the internet. Caddy needs both to obtain its certificate.
-- Docker Engine with the Compose plugin (`docker compose version` prints v2 or later). On Debian or Ubuntu:
-  `curl -fsSL https://get.docker.com | sh`.
+- Docker Engine **27.0 or later** with the Compose plugin (`docker version` and `docker compose version`).
+  27.0 is the floor because the Compose file gives the Caddy network IPv6, and 27.0 is the first engine that
+  NATs IPv6 through ip6tables by default, which is what lets Caddy see an IPv6 client's real address. On
+  Debian or Ubuntu: `curl -fsSL https://get.docker.com | sh`. (No IPv6, or an older engine: see
+  [Hosts without IPv6](#hosts-without-ipv6).)
 - A domain name you control, for example `psps.example.com`.
 - On your own machine: the `psps` CLI from the release page (or `dotnet run --project src/Psps.Cli --` from a
   checkout), and optionally rclone.
@@ -27,8 +30,9 @@ The files in this directory:
 ## 2. DNS (1 min, plus propagation)
 
 Create an `A` record for `psps.example.com` pointing at the VPS's IPv4 address, and an `AAAA` record for
-its IPv6 address if it has one. Check it before going on, because Caddy's first certificate request fails
-if the name does not resolve to this host yet:
+its IPv6 address if it has one and Docker can create IPv6 networks (step 5 tells you; if it cannot, follow
+[Hosts without IPv6](#hosts-without-ipv6) and publish no `AAAA`). Check the record before going on, because
+Caddy's first certificate request fails if the name does not resolve to this host yet:
 
 ```
 dig +short psps.example.com
@@ -79,7 +83,9 @@ docker compose up -d
 docker compose ps
 ```
 
-Both `psps` and `caddy` should reach `healthy` within a minute. The first start pulls the image, creates
+Both `psps` and `caddy` should reach `healthy` within a minute. If `up` fails while creating
+`psps_psps-net` with an IPv6 error (no IPv6 in the kernel, an engine older than 27.0, or no free IPv6 pool),
+follow [Hosts without IPv6](#hosts-without-ipv6). The first start pulls the image, creates
 `master.key` and the index in the `psps-data` volume, and creates your admin key. Caddy requests the
 certificate as soon as it starts; `docker compose logs caddy` shows the outcome.
 
@@ -149,9 +155,15 @@ Your files themselves are not in any volume: they are on the providers, stored a
 ## Back up `master.key` (do this now)
 
 Every provider credential in the index (S3 secrets, OAuth refresh tokens) is encrypted with `master.key`
-(DS §9.1). **Losing it loses the ability to talk to every provider**: you would have to re-add each
-partition with fresh credentials, and re-create every S3 credential, before ps-ps can read your files again.
-The namespace itself survives.
+(DS §9.1), and the index records the key's fingerprint. **Without the original key, the server will not
+start**: with the file gone it generates a new key, the fingerprint no longer matches, and startup fails with
+`master key does not match the index`. There is no way to re-key an existing index, so the index is lost
+with the key: every partition, API key, S3 credential, share, trash entry and job in it.
+
+What survives is your files, because they are stored as-is on the providers under `ps-ps/`. Recovering
+without the key means starting over: move the old `psps.db` (with its `-wal` and `-shm` files) out of the data volume, start with an empty
+index, re-add every partition with its credentials (a partition whose root already holds files is imported
+by a rescan, FS §4.4), and create new keys, S3 credentials and shares.
 
 Copy it off the host, into your password manager or an offline location:
 
@@ -165,9 +177,8 @@ To run with a key you already have (a restore on a new host), set `PSPS_MASTER_K
 see FS §18.
 
 Index snapshots are **not** a substitute. ps-ps writes daily `index snapshot`s to a partition (FS §11,
-`psps index list`), and they are what you restore the namespace from, but they hold the secrets
-**encrypted with this key**. A snapshot without `master.key` restores a tree whose partitions cannot be
-reached.
+`psps index list`), and they are what you restore the namespace from, but they carry the same fingerprint and
+the secrets **encrypted with this key**: a restore under any other key is refused.
 
 ## Upgrades
 
@@ -193,6 +204,24 @@ the AWS CLI and most SDKs use when told to. If a client insists on virtual-hoste
    token into the container.
 3. Uncomment the wildcard block at the end of `Caddyfile`.
 4. Set `PSPS_S3_VIRTUAL_HOST_BASE=psps.example.com` in `.env`, then `docker compose up -d`.
+
+## Hosts without IPv6
+
+`psps-net` is dual stack so that an IPv6 client reaches Caddy as itself. If the host cannot create an IPv6
+Docker network (no IPv6 in the kernel, Docker Engine older than 27.0, or no free IPv6 address pool), run
+IPv4 only:
+
+1. Delete the `AAAA` record for `PSPS_PUBLIC_HOST` (and for the wildcard, if you added one).
+2. Delete every line of `docker-compose.yml` marked `# IPv6`: `enable_ipv6`, the IPv6 `subnet`/`ip_range`
+   pair, Caddy's `ipv6_address` and `PSPS_SERVER__TRUSTEDPROXIES__1`.
+   (`grep -v '# IPv6' docker-compose.yml > docker-compose.v4.yml` and `-f docker-compose.v4.yml` does the
+   same without editing the file.)
+3. `docker compose up -d`.
+
+Clients then reach ps-ps over IPv4 only, which costs nothing else. **Do not keep the `AAAA` record with an
+IPv4-only network**: Docker still accepts IPv6 on the published ports, but hands those connections to Caddy
+from the network's gateway address, so every IPv6 client looks like one address to ps-ps and they all share a
+single share rate-limit budget (`share.rateLimitPerMinute`, FS §10), where one of them can lock out the rest.
 
 ## Metrics
 
