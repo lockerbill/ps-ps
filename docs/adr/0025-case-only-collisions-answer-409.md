@@ -38,6 +38,16 @@ occupant's own spelling with the destination's and refuses a case-only occupant 
 2. **The node being moved never counts.** `/x/a.txt` → `/x/A.txt` is a rename of the object itself and stays
    allowed. A copy excludes nothing: it keeps its source, so the source spelled differently would share one
    provider name with the copy.
+2a. **A case-only rename of a FOLDER is refused when it has content on a case-insensitive partition.**
+   `/vol/a` → `/vol/A` (same parent, names equal after NFC under `OrdinalIgnoreCase`) answers `409 Conflict`
+   before anything changes when any file in the subtree lives on a partition whose adapter does not set
+   `CaseSensitive`. The reason: the adapter contract has no folder move. A folder move moves its files one by
+   one, and a case-insensitive provider resolves `vol/A` to the existing `vol/a`, so the provider folder would
+   keep its old spelling while the index says `/vol/A`. Every later upload into it would then be refused by
+   the segment guard (point 6), and on Drive the job itself would stop on point 7's refusal after the index
+   subtree had already been rewritten. An empty folder, or one whose content lives only on case-sensitive
+   partitions, may be renamed. A user who wants the new spelling renames through a temporary name
+   (`/vol/a` → `/vol/tmp` → `/vol/A`); each step is an ordinary move.
 3. **A sibling on a different partition is not a conflict.** It lives in a different provider namespace.
 4. **The index is the only input.** There is no adapter `StatAsync` fallback. What the index does not know (an
    object put on the provider behind ps-ps' back) is caught by the adapters' own refusal, which is the
@@ -61,8 +71,12 @@ occupant's own spelling with the destination's and refuses a case-only occupant 
 
 ## Consequences and the cost if this is wrong
 
-- A case-only collision is a clean `409` that changes nothing, on every surface, instead of a `502` after a
-  provider round trip. `/x/a.txt` → `/x/A.txt` still works.
+- A case-only collision is a clean `409` on every surface, instead of a `502` after a provider round trip. A
+  refused move, copy or folder move changes nothing. `/x/a.txt` → `/x/A.txt` still works; `/vol/a` →
+  `/vol/A` with content on a case-insensitive partition does not (point 2a) and needs two moves.
+- A plain folder creation (`mkdir`) is index-only and is not checked: an empty folder lives on no partition,
+  so there is nothing on any provider for it to collide with. "Folder creation" in FS §15 means the
+  provider-side folder creation performed during a write (`EnsureFolderAsync`), which point 7 covers.
 - The move/copy guard reads the parent's children once per target segment, through `ListChildrenAsync` in
   pages of 5000. A move into a folder with very many children costs that listing. Moves are rare next to
   uploads, and uploads do not pay it: they stat the provider instead, which is O(depth) calls, and on a
@@ -76,7 +90,8 @@ occupant's own spelling with the destination's and refuses a case-only occupant 
   where `EnsureFolderAsync` or the destination clearing refuses it. That answer is the backstop's `409`, not
   a silent merge.
 - An upload refused this way has already created its parent folder rows in the index (the order
-  `UploadService` has always had), so an empty `/vol/Docs` row can be left beside `/vol/docs`. It holds no
-  content and occupies no partition, and any later write under it meets the same guard.
+  `UploadService` has always had), so an empty `/vol/Docs` row can be left beside `/vol/docs`: a refused
+  upload changes nothing on any provider, but it is not "nothing at all", and FS §15 says so. The row holds
+  no content and occupies no partition, and any later write under it meets the same guard.
 - Whether Drive's `files.list q="name = '…'"` matches case-insensitively is still a live-account question
   (DS §7.3). If it matches exactly, the Drive half of point 7 never fires and costs nothing.

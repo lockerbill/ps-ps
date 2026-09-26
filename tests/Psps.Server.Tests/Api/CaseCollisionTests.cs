@@ -78,6 +78,22 @@ public sealed class CaseCollisionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_REST_case_only_rename_of_a_folder_with_content_answers_409_and_uploads_into_it_keep_working()
+    {
+        using var client = _factory.CreateClient();
+        using (await client.PutContentAsync("/vol/dir/f.txt", TestData.RandomBytes(8, seed: 9), ct: Ct)) { }
+
+        using var response = await client.PostAsJsonAsync("/v1/files/move", new { from = "/vol/dir", to = "/vol/Dir" }, Ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await Envelope.ReadAsync(response, Ct)).Code.Should().Be("Conflict");
+        (await client.GetBytesAsync("/vol/dir/f.txt", Ct)).Should().HaveCount(8);
+
+        using var put = await client.PutContentAsync("/vol/dir/new.txt", TestData.RandomBytes(4, seed: 10), ct: Ct);
+        put.StatusCode.Should().Be(HttpStatusCode.Created);
+    }
+
+    [Fact]
     public async Task An_adapter_StorageConflictException_answers_409_Conflict_on_REST_and_is_logged_at_Warning()
     {
         using var client = _factory.CreateClient();

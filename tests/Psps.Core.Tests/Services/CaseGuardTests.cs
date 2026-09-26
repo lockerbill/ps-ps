@@ -73,17 +73,76 @@ public sealed class CaseGuardTests
         harness.AdapterFor(partition).Objects.Keys.Should().Contain("docs/A.txt").And.NotContain("docs/a.txt");
     }
 
+    /// <summary>The adapter contract has no folder move: a folder move moves its files one by one, and a
+    /// case-insensitive provider resolves <c>vol/A</c> to the existing <c>vol/a</c>, so the provider folder
+    /// would keep its old spelling while the index says <c>/vol/A</c> — and every later upload into it would
+    /// then be refused by the segment guard. So a case-only rename of a FOLDER with content on a
+    /// case-insensitive partition is refused before anything changes (ADR-0025).</summary>
     [Fact]
-    public async Task A_case_only_rename_of_a_folder_itself_is_allowed()
+    public async Task A_case_only_rename_of_a_folder_with_content_on_a_case_insensitive_partition_is_refused()
+    {
+        using var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/a/f.txt", "f"u8.ToArray());
+        var adapter = harness.AdapterFor(partition);
+        var callsBefore = adapter.Calls.Count;
+
+        var act = () => harness.Namespace.MoveAsync(P("/vol/a"), P("/vol/A"), overwrite: false, Ct);
+
+        await act.Should().ThrowAsync<ConflictException>();
+        adapter.Calls.Should().HaveCount(callsBefore);
+        harness.Index.Jobs.Should().BeEmpty("no folder-move job is enqueued");
+        harness.Index.Nodes.Values.Should().Contain(n => n.Path == "/vol/a/f.txt" && n.State == Domain.NodeState.Live);
+        harness.Index.Nodes.Values.Should().NotContain(n => n.Path.StartsWith("/vol/A", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_case_only_rename_of_an_empty_folder_is_allowed()
     {
         using var harness = new ServiceTestHarness();
         harness.AddPartition("p1");
+        await harness.Namespace.EnsureFolderAsync(P("/vol/a/sub"), Ct);
+
+        var moved = await harness.MoveAndRunAsync("/vol/a", "/vol/A", overwrite: false, Ct);
+
+        moved.Node.Path.Should().Be("/vol/A");
+        (await harness.Namespace.StatAsync(P("/vol/A/sub"), Ct)).Node.Path.Should().Be("/vol/A/sub");
+    }
+
+    [Fact]
+    public async Task A_case_only_rename_of_a_folder_whose_content_is_only_on_case_sensitive_partitions_is_allowed()
+    {
+        using var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        harness.AdapterFor(partition).Capabilities |= AdapterCapabilities.CaseSensitive;
         await TestSupport.UploadAsync(harness, "/vol/a/f.txt", "f"u8.ToArray());
 
         var moved = await harness.MoveAndRunAsync("/vol/a", "/vol/A", overwrite: false, Ct);
 
         moved.Node.Path.Should().Be("/vol/A");
         (await harness.Namespace.StatAsync(P("/vol/A/f.txt"), Ct)).Node.Path.Should().Be("/vol/A/f.txt");
+        harness.AdapterFor(partition).Objects.Keys.Should().Contain("vol/A/f.txt");
+    }
+
+    /// <summary>The regression the refusal exists to prevent, on a fake that really matches names
+    /// case-insensitively: the rename is refused, and uploads into the folder under its original spelling
+    /// keep working.</summary>
+    [Fact]
+    public async Task After_a_refused_case_only_folder_rename_uploads_into_the_original_folder_keep_working()
+    {
+        using var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var adapter = harness.AdapterFor(partition);
+        adapter.MatchesNamesCaseInsensitively = true;
+        await TestSupport.UploadAsync(harness, "/vol/a/f.txt", "f"u8.ToArray());
+
+        var rename = () => harness.Namespace.MoveAsync(P("/vol/a"), P("/vol/A"), overwrite: false, Ct);
+        await rename.Should().ThrowAsync<ConflictException>();
+
+        var put = await TestSupport.UploadAsync(harness, "/vol/a/new.txt", "n"u8.ToArray());
+
+        put.Node.Node.Path.Should().Be("/vol/a/new.txt");
+        adapter.Objects.Keys.Should().Contain(["vol/a/f.txt", "vol/a/new.txt"]);
     }
 
     [Fact]

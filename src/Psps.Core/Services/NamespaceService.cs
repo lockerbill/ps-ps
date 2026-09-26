@@ -189,7 +189,13 @@ public sealed partial class NamespaceService(
         }
 
         // ADR-0025: before anything is created, trashed or asked of a provider. The node being moved is
-        // excluded, so a case-only rename of the node itself (/x/a.txt -> /x/A.txt) is still a rename.
+        // excluded, so a case-only rename of a FILE (/x/a.txt -> /x/A.txt) is still a rename; a case-only
+        // rename of a FOLDER with content on a case-insensitive partition is not (see the method).
+        if (source.Kind == NodeKind.Folder)
+        {
+            await EnsureNotACaseOnlyFolderRenameAsync(from, to, ct).ConfigureAwait(false);
+        }
+
         await EnsureNoCaseSiblingOnPartitionsOfAsync(source, from, to, excludingNodeId: source.Id, ct).ConfigureAwait(false);
 
         if (!to.Parent.IsRoot)
@@ -635,6 +641,34 @@ public sealed partial class NamespaceService(
         }
 
         return partition;
+    }
+
+    /// <summary>ADR-0025: a case-only rename of a folder (<c>/vol/a</c> -> <c>/vol/A</c>: same parent, names
+    /// equal after NFC under <see cref="StringComparison.OrdinalIgnoreCase"/>) is refused with a
+    /// <see cref="ConflictException"/> when any file in the folder's subtree lives on a partition whose adapter
+    /// does not set <see cref="AdapterCapabilities.CaseSensitive"/>. The adapter contract has no folder move: a
+    /// folder move moves its files one by one, and such a provider resolves <c>vol/A</c> to the existing
+    /// <c>vol/a</c>, so the provider folder would keep its old spelling while the index says <c>/vol/A</c> —
+    /// and the upload guard would then refuse every write into it. An empty folder, or one whose content lives
+    /// only on case-sensitive partitions, has no such problem and may be renamed. A user who wants the new
+    /// spelling renames through a temporary name (<c>/vol/a</c> -> <c>/vol/tmp</c> -> <c>/vol/A</c>).</summary>
+    private async Task EnsureNotACaseOnlyFolderRenameAsync(VirtualPath from, VirtualPath to, CancellationToken ct)
+    {
+        if (!from.Parent.Equals(to.Parent) ||
+            !string.Equals(Nfc.Of(from.Name), Nfc.Of(to.Name), StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        foreach (var partitionId in await nodes.ListPartitionIdsUnderAsync(from, ct).ConfigureAwait(false))
+        {
+            var partition = await partitions.GetByIdAsync(partitionId, ct).ConfigureAwait(false);
+            if (partition is not null && !await IsCaseSensitiveAsync(partition, ct).ConfigureAwait(false))
+            {
+                throw new ConflictException(
+                    $"'{from}' cannot be renamed to '{to}': the names differ only by letter case, and content under it lives on partition '{partition.Name}', whose provider matches names case-insensitively and cannot rename a folder in place. Rename it through a temporary name instead.");
+            }
+        }
     }
 
     /// <summary>ADR-0025 for a move or copy of <paramref name="source"/>: runs <see cref="EnsureNoCaseSiblingAsync"/>
