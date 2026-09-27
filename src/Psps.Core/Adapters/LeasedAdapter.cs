@@ -1,6 +1,8 @@
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Paths;
 
@@ -32,13 +34,28 @@ namespace Psps.Core.Adapters;
 /// own chain). <see cref="DeleteFolderIfEmptyAsync"/> takes the folder exclusively, waiting at most
 /// <see cref="FolderDeleteWait"/>; a wait that runs out answers as "not empty" without calling the adapter.
 /// The lease is per instance and in-process, which is exactly the scope of the race: one process
-/// (ADR-0004), one adapter instance per partition at a time.</para></summary>
-internal sealed class LeasedAdapter(IStorageAdapter inner, TimeSpan? folderDeleteWait = null) : IStorageAdapter
+/// (ADR-0004), one adapter instance per partition at a time.</para>
+///
+/// <para>An adapter that advertises <see cref="AdapterCapabilities.AtomicEmptyFolderDelete"/> (S3, whose
+/// delete removes one marker and nothing else) takes no folder lease at all: none of the calls above waits
+/// or holds anything, and its sessions serialise the adapter's own state unwrapped. The partition root is
+/// never a lease key and never deleted: <see cref="DeleteFolderIfEmptyAsync"/> on it returns at once.</para></summary>
+internal sealed class LeasedAdapter(
+    IStorageAdapter inner,
+    TimeSpan? folderDeleteWait = null,
+    ILogger? log = null,
+    string? partitionName = null) : IStorageAdapter
 {
     /// <summary>How long an empty-folder delete waits for the writers inside the folder to leave.</summary>
     internal static readonly TimeSpan DefaultFolderDeleteWait = TimeSpan.FromSeconds(5);
 
     private readonly FolderLeases _folders = new();
+    private readonly ILogger _log = log ?? NullLogger.Instance;
+    private readonly string? _partitionName = partitionName;
+
+    /// <summary>False for an adapter whose empty-folder delete cannot lose content
+    /// (<see cref="AdapterCapabilities.AtomicEmptyFolderDelete"/>): then no call takes a folder lease.</summary>
+    private readonly bool _leasesFolders = !inner.Capabilities.HasFlag(AdapterCapabilities.AtomicEmptyFolderDelete);
 
     private int _leases;
     private int _retired;
@@ -53,6 +70,9 @@ internal sealed class LeasedAdapter(IStorageAdapter inner, TimeSpan? folderDelet
     internal TimeSpan FolderDeleteWait { get; } = folderDeleteWait ?? DefaultFolderDeleteWait;
 
     public AdapterCapabilities Capabilities => Inner.Capabilities;
+
+    /// <summary>How many folders the instance's folder lease currently tracks. For tests.</summary>
+    internal int FolderLeaseCount => _folders.Count;
 
     /// <summary>Whether <see cref="Retire"/> has been called — the instance has been superseded (a config edit,
     /// a reauth) or dropped (the partition was removed). What <see cref="AdapterRegistry"/> checks before it
@@ -160,7 +180,7 @@ internal sealed class LeasedAdapter(IStorageAdapter inner, TimeSpan? folderDelet
         Enter();
         try
         {
-            using (await _folders.AcquireSharedAsync(path.Parent, ct).ConfigureAwait(false))
+            using (await AcquireWriterAsync(path.Parent, ct).ConfigureAwait(false))
             {
                 return await Inner.PutAsync(path, content, length, options, ct).ConfigureAwait(false);
             }
@@ -179,9 +199,9 @@ internal sealed class LeasedAdapter(IStorageAdapter inner, TimeSpan? folderDelet
         IDisposable? folderLease = null;
         try
         {
-            folderLease = await _folders.AcquireSharedAsync(path.Parent, ct).ConfigureAwait(false);
+            folderLease = await AcquireWriterAsync(path.Parent, ct).ConfigureAwait(false);
             var session = await Inner.BeginUploadAsync(path, totalLength, options, ct).ConfigureAwait(false);
-            return new LeasedSession(session, this, folderLease, path);
+            return new LeasedSession(session, this, folderLease, _leasesFolders ? path : null);
         }
         catch
         {
@@ -195,7 +215,9 @@ internal sealed class LeasedAdapter(IStorageAdapter inner, TimeSpan? folderDelet
     /// state a <see cref="LeasedSession"/> serialises carries its target beside the adapter's own
     /// (<see cref="SessionState"/>); that is where this reads the folder lease's target from, handing the
     /// adapter back exactly the state it wrote. A state with no target around it (a row written before
-    /// ADR-0024) is passed through unchanged, and its session takes no folder lease.</summary>
+    /// ADR-0024) is passed through unchanged, and its session takes no folder lease. On an adapter that takes
+    /// no folder lease an envelope is still unwrapped (a row an earlier build wrote for it), and the session
+    /// serialises unwrapped from then on.</summary>
     public async Task<IUploadSession> ResumeUploadAsync(string serializedState, CancellationToken ct)
     {
         var (target, adapterState) = SessionState.Unwrap(serializedState);
@@ -204,13 +226,14 @@ internal sealed class LeasedAdapter(IStorageAdapter inner, TimeSpan? folderDelet
         IDisposable? folderLease = null;
         try
         {
-            if (target is { } path)
+            var leaseTarget = _leasesFolders ? target : null;
+            if (leaseTarget is { } path)
             {
                 folderLease = await _folders.AcquireSharedAsync(path.Parent, ct).ConfigureAwait(false);
             }
 
             var session = await Inner.ResumeUploadAsync(adapterState, ct).ConfigureAwait(false);
-            return new LeasedSession(session, this, folderLease, target);
+            return new LeasedSession(session, this, folderLease, leaseTarget);
         }
         catch
         {
@@ -228,7 +251,7 @@ internal sealed class LeasedAdapter(IStorageAdapter inner, TimeSpan? folderDelet
         Enter();
         try
         {
-            using (await _folders.AcquireSharedAsync(to.Parent, ct).ConfigureAwait(false))
+            using (await AcquireWriterAsync(to.Parent, ct).ConfigureAwait(false))
             {
                 return await Inner.MoveAsync(@ref, to, ct).ConfigureAwait(false);
             }
@@ -244,7 +267,7 @@ internal sealed class LeasedAdapter(IStorageAdapter inner, TimeSpan? folderDelet
         Enter();
         try
         {
-            using (await _folders.AcquireSharedAsync(to.Parent, ct).ConfigureAwait(false))
+            using (await AcquireWriterAsync(to.Parent, ct).ConfigureAwait(false))
             {
                 return await Inner.CopyAsync(@ref, to, ct).ConfigureAwait(false);
             }
@@ -273,7 +296,7 @@ internal sealed class LeasedAdapter(IStorageAdapter inner, TimeSpan? folderDelet
         Enter();
         try
         {
-            using (await _folders.AcquireSharedAsync(folder, ct).ConfigureAwait(false))
+            using (await AcquireWriterAsync(folder, ct).ConfigureAwait(false))
             {
                 await Inner.EnsureFolderAsync(folder, ct).ConfigureAwait(false);
             }
@@ -287,15 +310,35 @@ internal sealed class LeasedAdapter(IStorageAdapter inner, TimeSpan? folderDelet
     /// <summary>Runs the adapter's list-then-delete under an exclusive lease on <paramref name="folder"/>, so
     /// nothing can land in it between the two. A wait longer than <see cref="FolderDeleteWait"/> gives up and
     /// returns without calling the adapter — the same answer as a folder that is not empty, which every
-    /// caller already treats as best effort (DS §5.2).</summary>
+    /// caller already treats as best effort (DS §5.2).
+    ///
+    /// <para>The partition root is never deleted and never a lease key, so it returns at once. An adapter
+    /// with <see cref="AdapterCapabilities.AtomicEmptyFolderDelete"/> is called straight away: its delete
+    /// cannot take anything that lands meanwhile, so it neither waits for writers nor holds them back.</para></summary>
     public async Task DeleteFolderIfEmptyAsync(ProviderPath folder, CancellationToken ct)
     {
+        if (folder.IsRoot)
+        {
+            return;
+        }
+
         Enter();
         try
         {
+            if (!_leasesFolders)
+            {
+                await Inner.DeleteFolderIfEmptyAsync(folder, ct).ConfigureAwait(false);
+                return;
+            }
+
             using var exclusive = await _folders.TryAcquireExclusiveAsync(folder, FolderDeleteWait, ct).ConfigureAwait(false);
             if (exclusive is null)
             {
+                _log.LogDebug(
+                    "Empty-folder delete of {Path} on partition {Partition} gave up after waiting {WaitMs} ms for writers in the folder; leaving it",
+                    folder.Value,
+                    _partitionName,
+                    (long)FolderDeleteWait.TotalMilliseconds);
                 return;
             }
 
@@ -306,6 +349,11 @@ internal sealed class LeasedAdapter(IStorageAdapter inner, TimeSpan? folderDelet
             await ExitAsync().ConfigureAwait(false);
         }
     }
+
+    /// <summary>A writer's shared lease on <paramref name="folder"/>'s chain, or a lease on nothing for an
+    /// adapter that takes no folder lease.</summary>
+    private Task<IDisposable> AcquireWriterAsync(ProviderPath folder, CancellationToken ct) =>
+        _leasesFolders ? _folders.AcquireSharedAsync(folder, ct) : Task.FromResult<IDisposable>(NoLease.Instance);
 
     private void Enter() => Interlocked.Increment(ref _leases);
 
@@ -322,6 +370,16 @@ internal sealed class LeasedAdapter(IStorageAdapter inner, TimeSpan? folderDelet
 
     private ValueTask DisposeInnerOnceAsync() =>
         Interlocked.Exchange(ref _disposed, 1) == 0 ? Inner.DisposeAsync() : ValueTask.CompletedTask;
+
+    /// <summary>The lease an adapter without folder leases hands its writers: nothing to release.</summary>
+    private sealed class NoLease : IDisposable
+    {
+        public static NoLease Instance { get; } = new();
+
+        public void Dispose()
+        {
+        }
+    }
 
     /// <summary>Holds its adapter's lease for as long as the download is open, and releases it exactly once
     /// when the caller closes the stream (synchronously or asynchronously).</summary>

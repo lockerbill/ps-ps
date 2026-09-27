@@ -88,6 +88,16 @@ public sealed class LocalFsPathAndQuotaTests : IDisposable
             .Which.Message.Should().Contain("escapes the partition root");
     }
 
+    /// <summary>LocalFs' directory delete never takes content with it, but without the folder lease a put that
+    /// has just created its parent directory can find it removed before it opens the file (ADR-0024).</summary>
+    [Fact]
+    public async Task Does_not_advertise_an_atomic_empty_folder_delete()
+    {
+        await using var adapter = await CreateAdapterAsync();
+
+        adapter.Capabilities.Should().NotHaveFlag(AdapterCapabilities.AtomicEmptyFolderDelete);
+    }
+
     [Fact]
     public async Task Used_bytes_are_cached_for_the_configured_ttl()
     {

@@ -1,6 +1,6 @@
 # ADR-0024: A folder-scoped lease closes the empty-folder delete race
 
-Date: 2026-09-27 · Status: Accepted (M11)
+Date: 2026-09-27 · Status: Accepted (M11; decision 6 added by the M11 final-review fix wave)
 
 ## Context
 
@@ -44,13 +44,24 @@ there since M7. M10's final review carried it into M11.
 5. **The wait is bounded: 5 s.** A wait that runs out returns without calling the adapter. That is the same
    answer as "the folder is not empty", which every caller already treats as best effort (DS §5.2). A
    folder left behind is untidy. It is never a reason to fail a delete or a purge that has already committed.
-6. **A resumed session needs its target.** `ResumeUploadAsync(serializedState)` gets no path, and an
+6. **An adapter whose empty-folder delete is already atomic takes no lease.** It advertises
+   `AdapterCapabilities.AtomicEmptyFolderDelete`, and `LeasedAdapter` then skips both the writers' shared
+   leases and the delete's exclusive one. Only S3 sets it: its delete removes one marker object and leaves
+   every other key under the prefix alone, so nothing that lands meanwhile can be lost, and the lease would
+   only make deletes and writes wait for each other. LocalFs does not set it. Its non-recursive directory
+   delete cannot lose content either, but without the lease a `PutAsync` that has just created its parent
+   directory can find it removed before it opens the file and fail with directory-not-found; the lease
+   closes that window.
+7. **A resumed session needs its target.** `ResumeUploadAsync(serializedState)` gets no path, and an
    adapter's state names no path Core can read. So `LeasedSession.Serialize()` wraps the adapter's state as
    `{"folderLeaseTarget": "<provider path>", "adapterState": "<the adapter's own string>"}`. That is what
    goes into `uploads.provider_session_json`. `ResumeUploadAsync` unwraps it, leases the target's parent
    chain, and hands the adapter back exactly the string it wrote. A state without the envelope (a row
    written before this ADR, or JSON that is anything other than exactly those two string properties) is
-   passed through unchanged, and its session takes no folder lease.
+   passed through unchanged, and its session takes no folder lease. An adapter with
+   `AtomicEmptyFolderDelete` gets no envelope, because it takes no lease; an envelope already persisted for
+   one (by the M11 build before that capability existed) is still unwrapped on resume and the adapter is
+   handed its own state.
 
 ## Why per adapter instance and in-process only
 
@@ -67,7 +78,15 @@ request is writing into, and it is no worse than before this ADR.
 ## Consequences and the cost if this is wrong
 
 - A write into a folder that is being emptied waits for that delete's two provider calls. A delete waits at
-  most 5 s for the writers in its folder. Writes elsewhere never wait.
+  most 5 s for the writers in its folder (and says so at Debug when it gives up).
+- **A waiting delete stalls new writes on its whole subtree.** A queued exclusive refuses new shared leases,
+  and a writer leases every ancestor of its folder. So while a delete of `a` waits behind one slow writer in
+  `a/b/c`, every NEW write anywhere under `a` waits too, for up to the 5 s bound. Writes outside `a` never
+  wait. On S3 this would have made a `DELETE` of a file directly under a bucket (whose parent, the bucket
+  folder, `NamespaceService` then offers) queue behind any in-flight `PUT` into that bucket and hold every
+  new write into it for up to 5 s, for a delete that cannot lose content anyway. That is why S3 sets
+  `AtomicEmptyFolderDelete` and takes no lease (decision 6). On LocalFs, Drive, OneDrive and Dropbox the
+  stall is the price of the guarantee.
 - A delete that times out leaves an empty folder on the provider. Nothing sweeps it later. It is harmless,
   and the next time that folder empties, the delete is offered again.
 - **A leaked session holds its folders.** A session that is never completed, aborted or disposed keeps its

@@ -46,13 +46,15 @@ jobs:
       - uses: actions/checkout@v4
       # The container runs as root over a checkout the runner user owns, so git would refuse the repository
       # as "dubious ownership" — and Semgrep asks git which files to scan. The GIT_CONFIG_* variables mark it
-      # safe at command-line scope, one of the scopes git reads safe.directory from.
+      # safe at command-line scope, one of the scopes git reads safe.directory from. The image is pinned so a
+      # new Semgrep release cannot change the verdict on an unchanged commit, and --metrics=off keeps the scan
+      # from reporting usage to semgrep.dev.
       - name: Semgrep (p/csharp, p/secrets)
         run: >-
           docker run --rm -v "$PWD:/src" -w /src
           -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src
-          semgrep/semgrep
-          semgrep scan --config p/csharp --config p/secrets --error
+          semgrep/semgrep:1.160.0
+          semgrep scan --config p/csharp --config p/secrets --error --metrics=off
       - uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json

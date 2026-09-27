@@ -29,8 +29,8 @@ API and an S3-compatible API.
 ### Docker Compose
 
 The `dev` profile builds the image from this checkout and starts it behind Caddy on `https://localhost`
-(and plain `http://localhost:8080`), with MinIO and three partitions already created (`local-a`, `local-b`,
-`minio`) and an admin key minted for you:
+(and plain `http://localhost:8080`, loopback only), with MinIO and three partitions already created
+(`local-a`, `local-b`, `minio`). It has no admin key until you mint one, which the last command does:
 
 ```
 docker compose -f deploy/docker-compose.yml --profile dev up -d --build --wait
@@ -39,10 +39,11 @@ docker compose -f deploy/docker-compose.yml --profile dev exec psps-dev \
   dotnet psps.dll auth key create --name dev --scope admin --data-dir /data
 ```
 
-Take the printed key and:
+Take the printed key and talk to the server on its plain-HTTP loopback port (the CLI does not trust the
+certificate Caddy's internal CA issues for `https://localhost`):
 
 ```
-dotnet run --project src/Psps.Cli -- --server https://localhost --key psps_... status
+dotnet run --project src/Psps.Cli -- --server http://localhost:8080 --key psps_... status
 ```
 
 To deploy for real, on a VPS with a real certificate, follow [`deploy/README.md`](deploy/README.md).
@@ -84,6 +85,9 @@ Invoke-WebRequest https://github.com/lockerbill/ps-ps/releases/latest/download/p
 Expand-Archive psps.zip
 .\psps\psps.exe --version
 ```
+
+On macOS the binary is unsigned: if the archive came through a browser, run `xattr -d com.apple.quarantine
+psps` before the first run, or Gatekeeper refuses to open it.
 
 `SHA256SUMS` on the same release verifies every archive. Point the binary at a running server with
 `--server`/`--key` (or `psps profile add`, `docs/providers/README.md`'s per-provider setup docs).

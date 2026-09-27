@@ -60,8 +60,9 @@ public static class S3CopySource
     /// <paramref name="size"/> bytes; null (the whole object) when the header is absent. Only that one form
     /// exists for a copy — an open end, a suffix, several ranges or <c>last &lt; first</c> is
     /// <c>InvalidArgument</c>, never read as "the rest of the object". A well-formed range that reaches past
-    /// the source is <c>416 InvalidRange</c>: unlike a <c>GET</c>, a copy range is never clamped, because a
-    /// part silently shorter than the client asked for would be assembled into the wrong object.</summary>
+    /// the source is <c>InvalidArgument</c> too — AWS and MinIO answer it that way, not with a <c>GET</c>'s
+    /// <c>416 InvalidRange</c> (ruling R15) — and it is never clamped, because a part silently shorter than
+    /// the client asked for would be assembled into the wrong object.</summary>
     public static ByteRange? Range(HttpRequest request, long size, string resource)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -86,14 +87,10 @@ public static class S3CopySource
         if (last >= size)
         {
             throw new S3Exception(
-                416,
-                "InvalidRange",
-                "The requested range is not satisfiable",
-                resource,
-                new Dictionary<string, string>(StringComparer.Ordinal)
-                {
-                    ["ActualObjectSize"] = size.ToString(CultureInfo.InvariantCulture),
-                });
+                400,
+                "InvalidArgument",
+                "Range specified is not valid for source object of size: " + size.ToString(CultureInfo.InvariantCulture),
+                resource);
         }
 
         return new ByteRange(first, last);

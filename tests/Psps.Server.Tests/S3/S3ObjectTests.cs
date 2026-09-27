@@ -650,6 +650,29 @@ public sealed class S3ObjectTests : IAsyncLifetime
         error.ErrorCode.Should().Be("PreconditionFailed");
     }
 
+    /// <summary>There is no versioning (FS §14.3), so a copy source may name no version but <c>null</c>:
+    /// copying the current bytes for any other id would silently copy the wrong thing.</summary>
+    [Fact]
+    public async Task CopyObject_of_a_source_version_other_than_null_is_InvalidArgument()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync("version-src.bin", RandomBytes(64));
+
+        var error = await Assert.ThrowsAsync<AmazonS3Exception>(() => _s3.CopyObjectAsync(
+            new CopyObjectRequest
+            {
+                SourceBucket = Bucket,
+                SourceKey = "version-src.bin",
+                SourceVersionId = "3HL4kqtJlcpXroDTDmJ",
+                DestinationBucket = Bucket,
+                DestinationKey = "version-dst.bin",
+            },
+            ct));
+
+        error.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        error.ErrorCode.Should().Be("InvalidArgument");
+    }
+
     [Fact]
     public async Task Copying_an_object_onto_itself_without_REPLACE_is_InvalidRequest()
     {

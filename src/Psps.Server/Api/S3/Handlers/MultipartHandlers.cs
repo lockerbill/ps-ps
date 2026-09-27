@@ -113,9 +113,9 @@ public sealed class MultipartHandlers(
             outcome = await sessions.WritePartAsync(status.UploadId, partNumber, ctx.Body, length, ctx.Ct)
                 .ConfigureAwait(false);
         }
-        catch (ValidationException ex) when (SizeError(ex, ctx) is not null)
+        catch (ValidationException ex) when (SizeError(ex, ctx) is { } sizeError)
         {
-            throw SizeError(ex, ctx)!;
+            throw sizeError;
         }
 
         ctx.Response.StatusCode = StatusCodes.Status200OK;
@@ -183,9 +183,9 @@ public sealed class MultipartHandlers(
                 },
                 ctx.Ct).ConfigureAwait(false);
         }
-        catch (ValidationException ex) when (SizeError(ex, ctx) is not null)
+        catch (ValidationException ex) when (SizeError(ex, ctx) is { } sizeError)
         {
-            throw SizeError(ex, ctx)!;
+            throw sizeError;
         }
 
         var lastModified = Iso8601(clock.UtcNow);
@@ -346,9 +346,9 @@ public sealed class MultipartHandlers(
             // it means a part the client claims to have sent never landed, and S3 calls that InvalidPart.
             throw new S3Exception(400, "InvalidPart", ex.Message, ctx.Resource);
         }
-        catch (ValidationException ex) when (SizeError(ex, ctx) is not null)
+        catch (ValidationException ex) when (SizeError(ex, ctx) is { } sizeError)
         {
-            throw SizeError(ex, ctx)!;
+            throw sizeError;
         }
         catch (ConflictException ex)
         {

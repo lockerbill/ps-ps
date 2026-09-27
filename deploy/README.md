@@ -12,7 +12,6 @@ The files in this directory:
 | `docker-compose.yml` | The `psps` server and `caddy`, plus a `dev` profile (MinIO and seeded partitions) |
 | `Caddyfile` | TLS, streaming reverse proxy to `psps:8080`, `/metrics` closed, optional wildcard S3 block |
 | `.env.example` | Every setting the Compose file reads; copy it to `.env` |
-| `Dockerfile` | The image (`ghcr.io/lockerbill/psps`); Compose can also build it from a checkout |
 
 ## 1. Prerequisites (2 min)
 
@@ -55,6 +54,7 @@ that directory. Either way the server image is pulled from `ghcr.io`; nothing is
 
 ```
 cp .env.example .env
+chmod 600 .env
 ```
 
 Edit `.env` and set:
@@ -74,7 +74,8 @@ Edit `.env` and set:
 Leave `COMPOSE_PROFILES=prod`: it is what makes a plain `docker compose up` run the production server
 service. The other settings are optional and explained in the file.
 
-`.env` holds your admin key. It is in `.gitignore`; do not commit it.
+`.env` holds your admin key, which is why `chmod 600` leaves it readable by your user alone. It is in
+`.gitignore`; do not commit it.
 
 ## 5. Start (2 min)
 

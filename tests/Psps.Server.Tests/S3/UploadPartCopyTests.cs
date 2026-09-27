@@ -229,8 +229,10 @@ public sealed class UploadPartCopyTests : IAsyncLifetime
 
     // ---------------------------------------------------------------- refusals
 
+    /// <summary>A well-formed range that reaches past the source is <c>400 InvalidArgument</c>, as AWS and
+    /// MinIO answer it (ruling R15), not a <c>GET</c>'s <c>416 InvalidRange</c>.</summary>
     [Fact]
-    public async Task A_range_beyond_the_source_is_InvalidRange()
+    public async Task A_range_beyond_the_source_is_InvalidArgument()
     {
         var ct = TestContext.Current.CancellationToken;
         var created = await _s3.InitiateMultipartUploadAsync(
@@ -238,13 +240,13 @@ public sealed class UploadPartCopyTests : IAsyncLifetime
 
         await ShouldFailAsync(
             () => CopyPartAsync(_s3, created.UploadId, "beyond.bin", 1, 0, _source.Length, ct),
-            HttpStatusCode.RequestedRangeNotSatisfiable,
-            "InvalidRange");
+            HttpStatusCode.BadRequest,
+            "InvalidArgument");
 
         await ShouldFailAsync(
             () => CopyPartAsync(_s3, created.UploadId, "beyond.bin", 1, _source.Length, _source.Length + 10, ct),
-            HttpStatusCode.RequestedRangeNotSatisfiable,
-            "InvalidRange");
+            HttpStatusCode.BadRequest,
+            "InvalidArgument");
     }
 
     /// <summary>Only <c>bytes=first-last</c> is a copy range: an open-ended, suffix, multi-range or reversed

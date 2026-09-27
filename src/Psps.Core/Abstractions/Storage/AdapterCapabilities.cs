@@ -21,4 +21,16 @@ public enum AdapterCapabilities
     /// (FS §5.5), so a partition with this flag is filtered out of placement — a skip, not a failure — for
     /// any upload whose <c>size</c> is unknown (FS §5.4 step 4a).</summary>
     RequiresUploadLength = 1 << 11,
+
+    /// <summary>The adapter's <c>DeleteFolderIfEmptyAsync</c> cannot take content with it, whatever lands in
+    /// the folder while it runs: S3 deletes one marker object and leaves the rest of the prefix alone
+    /// (ADR-0018). The registry's wrapper then takes no folder lease for this adapter at all — neither the
+    /// writers' shared leases nor the delete's exclusive one (ADR-0024, DS §5.2) — so a delete never waits
+    /// behind a write and never holds writes back.
+    ///
+    /// <para>Absent (the default) means the delete is list-then-delete and may lose what lands in between:
+    /// Drive, OneDrive and Dropbox delete recursively. LocalFs leaves it off too, although its non-recursive
+    /// directory delete never loses content: without the lease a <c>PutAsync</c> that has created the parent
+    /// directory can find it removed before it opens the file, and fail with directory-not-found.</para></summary>
+    AtomicEmptyFolderDelete = 1 << 12,
 }

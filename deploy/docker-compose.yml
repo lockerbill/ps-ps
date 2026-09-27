@@ -13,14 +13,13 @@
 #
 # The two server services are the same image with different settings. Exactly one runs: `psps` in the `prod`
 # profile, `psps-dev` in the `dev` profile. Both answer to the name `psps` on psps-net, so the Caddyfile does
-# not care which. They keep separate data volumes, so a dev stack never opens a production index.
+# not care which. They keep separate data volumes, so a dev stack never opens a production index. Only
+# `psps-dev` can build the image (from a checkout); `psps` always pulls it, so from the release bundle a
+# failed pull is reported as the pull error it is rather than as a missing Dockerfile.
 
 name: psps
 
 x-psps-server: &psps-server
-  build:
-    context: ..
-    dockerfile: deploy/Dockerfile
   image: ghcr.io/${PSPS_IMAGE_OWNER:-lockerbill}/psps:${PSPS_VERSION:-latest}
   restart: unless-stopped
   # The image's own HEALTHCHECK polls every 30 s; start_interval makes the first answer (and so
@@ -130,6 +129,9 @@ services:
   psps-dev:
     <<: *psps-server
     profiles: ["dev"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
     depends_on:
       minio-init:
         condition: service_completed_successfully

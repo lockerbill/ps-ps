@@ -67,7 +67,8 @@ internal sealed partial class S3Adapter : IStorageAdapter
         | AdapterCapabilities.ServerSideCopy
         | AdapterCapabilities.RangeRead
         | AdapterCapabilities.ProviderMd5
-        | AdapterCapabilities.CaseSensitive;
+        | AdapterCapabilities.CaseSensitive
+        | AdapterCapabilities.AtomicEmptyFolderDelete;
 
     /// <summary>One <c>ListObjectsV2</c> under the root prefix (plan ruling): it proves credentials,
     /// endpoint, bucket and the list permission the adapter needs anyway, and unlike <c>HeadBucket</c> it

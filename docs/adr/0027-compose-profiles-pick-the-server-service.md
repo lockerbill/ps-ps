@@ -25,8 +25,10 @@ two `localfs` volumes pre-registered via `PSPS_SEED_PARTITIONS`". Building it ra
 1. **Two server services, one per profile.** `psps` (profile `prod`: volume `psps-data`, no published port)
    and `psps-dev` (profile `dev`: its own volume `psps-dev-data`, the seed, `depends_on: minio-init`, and a
    loopback-only `127.0.0.1:8080` with `server.allowInsecure=true` for host tooling). Both share one YAML
-   anchor for image, build and healthcheck, and both carry the network alias `psps`, so the Caddyfile has
-   one upstream. `deploy/.env.example` sets `COMPOSE_PROFILES=prod`, so the runbook's plain
+   anchor for image and healthcheck, and both carry the network alias `psps`, so the Caddyfile has one
+   upstream. Only `psps-dev` carries `build:` (amended in the M11 final-review fix wave): with it on the
+   shared anchor, a failed image pull from the release bundle, which ships no Dockerfile, fell back to a
+   build and surfaced as "failed to read dockerfile". `deploy/.env.example` sets `COMPOSE_PROFILES=prod`, so the runbook's plain
    `docker compose up -d` starts production; `--profile dev` on the command line overrides it (verified).
    Separate data volumes mean a dev stack never opens a production index.
 2. **Seeding creates and never edits.** On every start, each seed whose `name` is not already a partition is

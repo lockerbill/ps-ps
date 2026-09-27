@@ -76,6 +76,16 @@ public sealed class S3ContractTests(MinioFixture fixture) : StorageAdapterContra
         }
     }
 
+    /// <summary>S3's empty-folder delete removes one marker object and leaves the rest of the prefix alone, so
+    /// it cannot lose content and the registry's wrapper takes no folder lease for it (ADR-0024).</summary>
+    [Fact]
+    public async Task Advertises_an_atomic_empty_folder_delete()
+    {
+        await using var adapter = await CreateAdapterAsync();
+
+        adapter.Capabilities.Should().HaveFlag(AdapterCapabilities.AtomicEmptyFolderDelete);
+    }
+
     /// <summary>Ruling (i): a single-request <c>CopyObject</c> writes the destination afresh, so the copy
     /// reports the ETag its OWN response carried — no second HEAD — and Core records it. Here the source is
     /// already single-part, so the value simply matches; the multipart case in

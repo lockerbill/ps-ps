@@ -127,9 +127,10 @@ public sealed class AdapterRegistry : IAdapterRegistry
 
         var partitionConfig = new PartitionConfig(partition.Id, partition.Name, partition.Root, config, persist);
         var adapter = await factory.CreateAsync(partitionConfig, CancellationToken.None).ConfigureAwait(false);
-        built = new LeasedAdapter(_metrics is null
-            ? adapter
-            : new MeteredAdapter(adapter, _metrics, partition.Provider, partition.Name));
+        built = new LeasedAdapter(
+            _metrics is null ? adapter : new MeteredAdapter(adapter, _metrics, partition.Provider, partition.Name),
+            log: _log,
+            partitionName: partition.Name);
         return built;
     }
 

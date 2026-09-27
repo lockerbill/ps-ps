@@ -97,6 +97,16 @@ row that says *"gap: no OneDrive account available"* is.
 
   prints exactly `X.Y.Z`. For a clean (non-pre-release) tag, also confirm `ghcr.io/<owner>/psps:latest` now
   points at the same digest.
+- [ ] **Image is public**: from a machine with no GitHub login (no `docker login ghcr.io`, or after
+  `docker logout ghcr.io`), run an anonymous
+
+  ```
+  docker pull ghcr.io/<owner>/psps:X.Y.Z
+  ```
+
+  GHCR creates a package private the first time it is published, and a VPS following `deploy/README.md`
+  pulls anonymously. If the pull answers `denied` or `403`, set the package's visibility to public in its
+  GitHub package settings and pull again.
 
 ## Log
 

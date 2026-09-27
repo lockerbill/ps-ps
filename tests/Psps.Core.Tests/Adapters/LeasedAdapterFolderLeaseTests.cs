@@ -1,7 +1,9 @@
 using FluentAssertions;
+using Microsoft.Extensions.Logging;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Adapters;
 using Psps.Core.Paths;
+using Psps.Core.Tests.Fakes;
 
 namespace Psps.Core.Tests.Adapters;
 
@@ -219,6 +221,119 @@ public sealed class LeasedAdapterFolderLeaseTests
         fake.Exists("dst/f.txt").Should().BeTrue();
     }
 
+    [Fact]
+    public async Task An_atomic_adapters_empty_folder_delete_does_not_wait_behind_an_in_flight_put_in_the_same_folder()
+    {
+        var fake = new RecursiveFolderAdapter(AdapterCapabilities.AtomicEmptyFolderDelete);
+        fake.HoldWrites();
+        var leased = new LeasedAdapter(fake);
+
+        var put = leased.PutAsync(P("a/f.txt"), Stream.Null, 0, new PutOptions(), Ct);
+        await fake.WriteStarted.WaitAsync(HangGuard, Ct);
+
+        var delete = leased.DeleteFolderIfEmptyAsync(P("a"), Ct);
+
+        delete.IsCompleted.Should().BeTrue("an adapter whose empty-folder delete cannot lose content takes no folder lease");
+        fake.Log.Should().Contain("delete-list a");
+
+        fake.ReleaseWrites();
+        await put.WaitAsync(HangGuard, Ct);
+    }
+
+    [Fact]
+    public async Task A_non_atomic_adapters_empty_folder_delete_still_waits_behind_an_in_flight_put_in_the_same_folder()
+    {
+        var fake = new RecursiveFolderAdapter();
+        fake.HoldWrites();
+        var leased = new LeasedAdapter(fake);
+
+        var put = leased.PutAsync(P("a/f.txt"), Stream.Null, 0, new PutOptions(), Ct);
+        await fake.WriteStarted.WaitAsync(HangGuard, Ct);
+
+        var delete = leased.DeleteFolderIfEmptyAsync(P("a"), Ct);
+
+        delete.IsCompleted.Should().BeFalse("a list-then-delete adapter must not list while a write into the folder is in flight");
+        fake.Log.Should().NotContain("delete-list a");
+
+        fake.ReleaseWrites();
+        await put.WaitAsync(HangGuard, Ct);
+        await delete.WaitAsync(HangGuard, Ct);
+        fake.Log.Should().Equal("put a/f.txt", "delete-list a", "delete-skip a");
+    }
+
+    [Fact]
+    public async Task An_atomic_adapters_writes_are_never_held_back_by_an_empty_folder_delete_on_their_chain()
+    {
+        var fake = new RecursiveFolderAdapter(AdapterCapabilities.AtomicEmptyFolderDelete);
+        fake.HoldDeletes();
+        var leased = new LeasedAdapter(fake);
+
+        var delete = leased.DeleteFolderIfEmptyAsync(P("bucket"), Ct);
+        await fake.DeleteListed.WaitAsync(HangGuard, Ct);
+
+        await leased.PutAsync(P("bucket/f.txt"), Stream.Null, 0, new PutOptions(), Ct).WaitAsync(HangGuard, Ct);
+        await leased.PutAsync(P("bucket/deep/f.txt"), Stream.Null, 0, new PutOptions(), Ct).WaitAsync(HangGuard, Ct);
+
+        fake.ReleaseDeletes();
+        await delete.WaitAsync(HangGuard, Ct);
+    }
+
+    [Fact]
+    public async Task An_atomic_adapters_session_state_is_not_wrapped_and_an_envelope_written_earlier_still_resumes()
+    {
+        var fake = new RecursiveFolderAdapter(AdapterCapabilities.AtomicEmptyFolderDelete);
+        var leased = new LeasedAdapter(fake, folderDeleteWait: TimeSpan.Zero);
+
+        var begun = await leased.BeginUploadAsync(P("a/big.bin"), null, new PutOptions(), Ct);
+        await using (begun.ConfigureAwait(false))
+        {
+            begun.Serialize().Should().Be("fake:a/big.bin", "the envelope only exists to feed a folder lease this adapter never takes");
+
+            await leased.DeleteFolderIfEmptyAsync(P("a"), Ct).WaitAsync(HangGuard, Ct);
+            fake.Log.Should().Contain("delete-list a", "an open session holds no folder on an atomic adapter");
+        }
+
+        // A row an earlier build persisted for this adapter, envelope and all: unwrapped, handed back verbatim.
+        var persisted = LeasedAdapter.SessionState.Wrap(P("a/old.bin"), "fake:a/old.bin");
+        var resumed = await leased.ResumeUploadAsync(persisted, Ct);
+        await using (resumed.ConfigureAwait(false))
+        {
+            fake.Log.Should().Contain("resume fake:a/old.bin");
+            resumed.Serialize().Should().Be("fake:a/old.bin");
+
+            await leased.DeleteFolderIfEmptyAsync(P("a"), Ct).WaitAsync(HangGuard, Ct);
+            fake.Log.Where(entry => entry == "delete-list a").Should().HaveCount(2);
+        }
+    }
+
+    [Fact]
+    public async Task An_empty_folder_delete_of_the_root_never_reaches_the_adapter()
+    {
+        var fake = new RecursiveFolderAdapter();
+        var leased = new LeasedAdapter(fake);
+
+        await leased.DeleteFolderIfEmptyAsync(ProviderPath.Root, Ct).WaitAsync(HangGuard, Ct);
+
+        fake.Log.Should().BeEmpty("the partition root is never deleted, and never a lease key (ADR-0024)");
+        leased.FolderLeaseCount.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task A_delete_that_times_out_logs_it_at_debug()
+    {
+        var fake = new RecursiveFolderAdapter();
+        var log = new CapturingLogger<LeasedAdapterFolderLeaseTests>();
+        var leased = new LeasedAdapter(fake, folderDeleteWait: TimeSpan.FromMilliseconds(20), log: log, partitionName: "drive-1");
+
+        var session = await leased.BeginUploadAsync(P("a/x.bin"), null, new PutOptions(), Ct);
+        await using (session.ConfigureAwait(false))
+        {
+            await leased.DeleteFolderIfEmptyAsync(P("a"), Ct).WaitAsync(HangGuard, Ct);
+        }
+
+        log.Entries.Should().ContainSingle(entry => entry.Level == LogLevel.Debug && entry.Message.Contains("drive-1", StringComparison.Ordinal));
+    }
+
     private static Task Write(LeasedAdapter leased, string operation, ProviderPath target) => operation switch
     {
         "put" => leased.PutAsync(target, Stream.Null, 0, new PutOptions(), Ct),
@@ -232,7 +347,7 @@ public sealed class LeasedAdapterFolderLeaseTests
     /// folder, parks on <see cref="HoldDeletes"/>' gate, and then — if the listing was empty — removes
     /// everything under the folder, including whatever arrived in between. Writes (put, move, copy, ensure)
     /// record themselves on entry and can be parked on <see cref="HoldWrites"/>' gate before they land.</summary>
-    private sealed class RecursiveFolderAdapter : IStorageAdapter
+    private sealed class RecursiveFolderAdapter(AdapterCapabilities capabilities = AdapterCapabilities.None) : IStorageAdapter
     {
         private readonly Lock _gate = new();
         private readonly HashSet<string> _entries = new(StringComparer.Ordinal);
@@ -259,7 +374,7 @@ public sealed class LeasedAdapterFolderLeaseTests
             }
         }
 
-        public AdapterCapabilities Capabilities => AdapterCapabilities.None;
+        public AdapterCapabilities Capabilities => capabilities;
 
         public void HoldDeletes() => _deleteGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
 

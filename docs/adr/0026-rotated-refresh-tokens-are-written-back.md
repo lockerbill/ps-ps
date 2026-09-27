@@ -41,7 +41,11 @@ already in place:
 4. **A retired adapter does not write back.** If the registry has already retired the instance that obtained
    the token (superseded by a PATCH or a reauth, or its partition removed), the write is skipped with a
    Warning. A reauth's fresh grant must not be overwritten by a token from the grant it replaced, which an
-   in-flight request on the old adapter could otherwise still rotate.
+   in-flight request on the old adapter could otherwise still rotate. This narrows that race; it does not
+   close it. `CompleteReauthAsync` commits the new config first, and the old instance is retired only when
+   the registry is next asked for the partition and sees the new `updated_at` (normally the health probe
+   the reauth runs straight after). A rotation on the old instance inside that window is still written back
+   and overwrites the new grant's token.
 5. **A rotation during the add's pre-flight is kept.** `PartitionService.AddAsync` builds a throwaway
    adapter before the row exists. Its `PersistSecret` records the newest value per secret field, and the
    row is created with that value instead of the submitted one.
@@ -67,7 +71,10 @@ writes.
   that revokes on rotation, a restart before the next successful write-back would need a `reauth`.
 - **If "the live adapter already holds it" turns out false** (a second adapter instance for the same
   partition, built from the stored config while the first is still rotating), the two instances each follow
-  their own token chain and the index holds whichever wrote last. Point 4 closes this for reauth. A PATCH in
+  their own token chain and the index holds whichever wrote last. Point 4 narrows this for reauth to the
+  window between the reauth's commit and the old instance's retirement (point 4); a rotation that lands in
+  it leaves the old grant's token stored, and the next restart would then need another reauth on a
+  strict-rotation provider (on Entra the old token stays valid, so nothing breaks). A PATCH in
   the same window remains exposed: it rebuilds from the config it read, and a strict-rotation provider would
   then see one chain's token refused. No shipping provider behaves that way, since Entra does not revoke on
   rotation and Dropbox and Drive do not rotate. If one ever does, the fix is a compare-and-swap write-back

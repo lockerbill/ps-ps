@@ -183,7 +183,7 @@ source object is the part.
 |---|---|
 | The source does not exist, or names a folder | `404 NoSuchKey` |
 | The range is not written `bytes=first-last` (an open end, a suffix, several ranges, `last` before `first`) | `400 InvalidArgument` |
-| The range goes past the end of the source | `416 InvalidRange` — it is never shortened to fit |
+| The range goes past the end of the source | `400 InvalidArgument`, as AWS and MinIO answer it — it is never shortened to fit |
 | `x-amz-copy-source-if-match`, `-if-none-match`, `-if-modified-since` or `-if-unmodified-since` does not hold | `412 PreconditionFailed` |
 | `x-amz-copy-source` carries a `versionId` other than `null` | `400 InvalidArgument` — there are no versions |
 | The key is read-only (`ro`) | `403 AccessDenied` |
@@ -193,6 +193,10 @@ uploaded one (a part sent ahead of a gap is held in the same buffer, or answered
 `ETag` in the `<CopyPartResult>` is the part's MD5 — the value `CompleteMultipartUpload` expects back. An
 object assembled from copied parts is byte-for-byte, ETag-for-ETag the object you would get by uploading
 the same bytes as parts. `CopyObject` uses the same `x-amz-copy-source` rules, `versionId` included.
+
+A long `UploadPartCopy` sends nothing back until the whole range has moved from one provider to the other,
+so the client sees a silent connection for that long. rclone copies an object above `--s3-copy-cutoff` in
+parts of that size (default 4.6 GiB), so raise its `--timeout` (default 5 min) to cover moving one such part.
 
 Tolerated no-ops, so that tools which call them do not fail:
 
