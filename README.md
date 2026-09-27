@@ -53,7 +53,7 @@ The server never creates an admin key unless one is asked for on its first start
 FS §18):
 
 ```
-export PSPS_BOOTSTRAP_ADMIN_KEY="psps_devlocal_$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 43)"
+export PSPS_BOOTSTRAP_ADMIN_KEY="psps_devlocal_$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
 dotnet run --project src/Psps.Cli -- serve --data-dir ./.data --listen http://localhost:8080 &
 curl http://localhost:8080/healthz
 dotnet run --project src/Psps.Cli -- --server http://localhost:8080 --key "$PSPS_BOOTSTRAP_ADMIN_KEY" status

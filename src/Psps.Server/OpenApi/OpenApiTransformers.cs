@@ -14,11 +14,24 @@ namespace Psps.Server.OpenApi;
 /// them into a hash-based set as it walks the registered endpoints; enumerating that set is what decides the
 /// order the <c>"tags"</c> JSON array comes out in, and nothing about a hash-based set's enumeration order is
 /// guaranteed to repeat between two runs of the same process — the one place the generated document was
-/// observed to vary run over run. Sorting here, once, is cheaper than trying to make the drift test tolerant
-/// of an array whose order does not mean anything.</para></summary>
+/// observed to vary run over run. The replacement is a <see cref="SortedSet{T}"/> rather than a fresh
+/// <see cref="HashSet{T}"/> built from a sorted sequence: <c>document.Tags</c>'s declared type is
+/// <c>ISet&lt;OpenApiTag&gt;</c>, which a <c>SortedSet&lt;OpenApiTag&gt;</c> satisfies just as well, and its
+/// enumeration order (an in-order tree walk under <see cref="TagNameComparer"/>) is a documented contract of
+/// the type, not an incidental detail of how one particular <c>HashSet&lt;T&gt;</c> implementation happens to
+/// lay out its entries array.</para></summary>
 public sealed class PspsOpenApiDocumentTransformer : IOpenApiDocumentTransformer
 {
     public const string BearerSchemeId = "bearer";
+
+    /// <summary><see cref="OpenApiTag"/> has no natural ordering of its own, so <see cref="SortedSet{T}"/>
+    /// needs this to sort by <see cref="OpenApiTag.Name"/>.</summary>
+    private sealed class TagNameComparer : IComparer<OpenApiTag>
+    {
+        public static readonly TagNameComparer Instance = new();
+
+        public int Compare(OpenApiTag? x, OpenApiTag? y) => string.CompareOrdinal(x?.Name, y?.Name);
+    }
 
     public Task TransformAsync(OpenApiDocument document, OpenApiDocumentTransformerContext context, CancellationToken cancellationToken)
     {
@@ -42,7 +55,7 @@ public sealed class PspsOpenApiDocumentTransformer : IOpenApiDocumentTransformer
 
         if (document.Tags is { Count: > 1 })
         {
-            document.Tags = document.Tags.OrderBy(tag => tag.Name, StringComparer.Ordinal).ToHashSet();
+            document.Tags = new SortedSet<OpenApiTag>(document.Tags, TagNameComparer.Instance);
         }
 
         return Task.CompletedTask;
