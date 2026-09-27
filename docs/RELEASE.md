@@ -104,4 +104,56 @@ One row per release. "Gap" in any column means the check was not run in this env
 
 | Version | Date | Gate | Conformance | Perf (peak working set) | Live: S3/R2 | Live: Drive | Live: OneDrive | Live: Dropbox | Manual rclone/s3cmd | VPS walk | Vulnerable packages | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| | | | | | | | | | | | | |
+| untagged (M11 close-out, `main` at M11.11) | 2026-09-27 | Green: 3703 total / 3539 passed / 0 failed / 164 skipped; `Category=Release` 1/1 | Green: 6/6 (`PSPS_REQUIRE_DOCKER=1`) | 163.4 MiB (1 GiB round trip, whole test process; growth 91.6 MiB); TransferUtility 200 MiB: 194 MiB | Gap: no account | Gap: no account (contract suite and 2 GiB restart-resume) | Gap: no account | Gap: no account | Gap: no VPS; no WinFsp or s3cmd here | Gap: no VPS | None (16 projects); Semgrep 0 findings after one fix | Not a release: no tag, no remote. Details in the Release log entry below. |
+
+## Release log
+
+One filled copy of the checklist per run, newest first. A row in the table above summarises each entry.
+
+### 2026-09-27: M11 close-out (untagged; `main` at M11.11)
+
+This is not a release. There is no tag, and the repository has no remote, so nothing under "Tag" or "After
+the workflow finishes" could happen. It is the checklist run as far as the environment that built M11
+allows: Windows 11, .NET 10 SDK, Docker 29.7.2, Compose v5.4.0, no provider accounts, no VPS.
+
+**Before tagging**
+
+- [x] **Gate green.** `dotnet build -warnaserror`: 0 warnings. `dotnet test -- --filter-not-trait
+  "Category=Conformance" --filter-not-trait "Category=Perf" --filter-not-trait "Category=Release"`: 3703
+  total, 3539 passed, 0 failed, 164 skipped (the Live- and platform-gated skips). `Psps.Server.Tests` took
+  5 min 31 s. The `Category=Release` fact (`VersionTests.The_informational_version_is_overridable_at_build_time`):
+  1/1 passed.
+- [x] **Conformance green.** `PSPS_REQUIRE_DOCKER=1`, `Psps.S3Conformance --filter-trait "Category=Conformance"`:
+  6/6 passed in 2 min 29 s. rclone: mirror plus second sync plus check, then delete subtree and purge. aws-cli:
+  100 MiB composite ETag, sync/list/remove bucket, and upload-part-copy. TransferUtility: 200 MiB, four
+  concurrent parts.
+- [x] **Perf smoke green, numbers recorded.** `Psps.Server.Tests --filter-trait "Category=Perf"`: 3/3 passed
+  in 1 min 29 s (the 1 GiB transfer, 1 GiB kill-at-40 %-and-resume, and 5 000 files deleted through a
+  restart). `LargeTransferTests`, re-run alone for its output: the peak working set of the whole test process
+  was **163.4 MiB** (71.8 MiB before the server started, so 91.6 MiB of growth). Upload ran at 9.33 s
+  (109.8 MiB/s) and download at 2.70 s (379.5 MiB/s). TransferUtility's 200 MiB round trip peaked at
+  **194 MiB**. Both are under the 300 MiB target.
+- [ ] **Live suites.** *Gap: no account for any provider exists in this environment.* Each suite skips
+  cleanly without its variable. Not run: S3/R2 (`PSPS_LIVE_S3_CONFIG`), Drive (`PSPS_LIVE_GDRIVE_CONFIG`,
+  plus the 2 GiB restart-resume via `--filter-trait "Category=Live"`), OneDrive (`PSPS_LIVE_ONEDRIVE_CONFIG`),
+  Dropbox (`PSPS_LIVE_DROPBOX_CONFIG`). No provider's "Live verification" table was updated.
+- [ ] **Manual `rclone mount` and `s3cmd` checks.** *Gap: no VPS, and neither WinFsp (FUSE on Windows) nor
+  `s3cmd` is installed on this host.* The automated rclone and aws-cli passes above are green.
+- [ ] **`deploy/README.md` walked on a fresh VPS.** *Gap: no VPS.* The timing table is still unfilled. What
+  ran instead was the dev profile, locally, with Caddy on 8081/8443 because port 80 is reserved here:
+  `docker compose -f deploy/docker-compose.yml --profile dev up -d --build --wait` took 33 s, including a
+  rebuild of the changed source. Then the `compose-smoke` job's checks: health through Caddy, the three
+  seeded partitions `active`, a 3 MB PUT/GET through `minio` compared equal, `/metrics` 404, and after a
+  restart the same partition ids. All passed; 44 s from the start. `down -v` took 2 s and left no container
+  or volume.
+- [x] **No vulnerable NuGet packages.** `dotnet list package --vulnerable --include-transitive`: none in any
+  of the 16 projects. Also run, as ci.yml's `security` job would: the Semgrep command (`semgrep/semgrep`,
+  `p/csharp` + `p/secrets`, `--error`). The first run found 1 blocking finding, a test constant matching the
+  telegram-token rule, suppressed with a reasoned `nosemgrep` in M11.11. The re-run found 0 findings in
+  908 files. `dependency-review-action` needs a pull request and did not run.
+- [x] **OpenAPI regenerated.** `PSPS_UPDATE_OPENAPI=1 … --filter-class
+  "Psps.Server.Tests.Docs.OpenApiDocumentTests"` passed, and `git diff -- docs/openapi/v1.json` was empty.
+
+**Tag**: not done; this is not a release.
+
+**After the workflow finishes**: not applicable. `release.yml` has never run.

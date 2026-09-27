@@ -138,6 +138,7 @@ public sealed partial class SecretsNeverLoggedTests : IAsyncLifetime
     public async Task An_undecryptable_s3_credential_is_named_by_its_ids_in_the_warning_and_its_secret_is_not()
     {
         var (accessKeyId, secret) = await _factory.CreateS3CredentialAsync(ApiScope.Rw, name: "canary-undecryptable");
+        // nosemgrep: generic.secrets.security.detected-telegram-bot-api-key.detected-telegram-bot-api-key -- a deliberately undecryptable ciphertext of 'A's; the "1:" of the enc:v1: prefix is what the rule's digits-colon-35-chars pattern matches.
         const string Garbage = "enc:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
         string credentialId;

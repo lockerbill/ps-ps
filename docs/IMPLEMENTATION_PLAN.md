@@ -358,6 +358,189 @@ Steps:
 
 Acceptance: a fresh VPS with Docker reaches a working HTTPS proxy in under 15 minutes following `deploy/README.md`; the release checklist (live tests, conformance, perf smoke) is green.
 
+**Done, with recorded gaps** (the VPS walk and every live suite; see **Gap** below). The Acceptance table in
+`docs/superpowers/plans/2026-09-26-m11-deployment-hardening-release.md` gives the evidence, criterion by
+criterion. The work is eleven plan tasks, from `15475b7` (after the plan commit `1d25f44`) to this record's commit,
+and every task review ended clean. Evidence, step by step:
+
+1. **Compose, Caddy, seeding, runbook** (Task 5, `5bfea56`/`dec4cdd`, ADR-0027). `deploy/docker-compose.yml`
+   has a `prod` profile (`psps` behind Caddy, no published port) and a `dev` profile (MinIO, `minio-init`,
+   and `psps-dev` seeded with `local-a`, `local-b` and `minio`). A Compose profile cannot vary one service's
+   environment, so `psps` and `psps-dev` are two services with one network alias. `psps-net` is dual stack
+   with Caddy at fixed addresses, and those addresses are the trusted proxies. `deploy/Caddyfile` does
+   automatic TLS and HSTS and hides `/metrics`. `deploy/README.md` is the VPS runbook: DNS (with an
+   IPv4-only fallback), `.env`, volumes, the `master.key` backup (the server refuses to start without the
+   original key), an empty timing table, and scraping metrics. `PSPS_SEED_PARTITIONS` creates missing names
+   on every start, never changes existing ones, stores secrets encrypted, and fails startup on a bad seed.
+   CI's `compose-smoke` job brings the dev stack up and checks it. It was replayed locally for this record
+   (the M11 plan's Acceptance table has the numbers).
+2. **Hardening** (Tasks 6 and 7, `8d96110`, `c80e16f`/`34d5b12`, ADR-0028). `GET /metrics` exposes exactly
+   DS §13's seven families from a per-host registry. `route` is a route template or an S3 operation name,
+   never a path, key or query. The endpoint needs an `ro` key unless `metrics.allowAnonymous` is set. Core
+   meters through `IPspsMetrics` and a `MeteredAdapter` decorator, and stays metrics-free.
+   `SecurityHeadersMiddleware` sets `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`
+   on every answer. HSTS is Caddy's job. Log redaction now walks nested properties, with facts that secrets never
+   reach a log line while the identifiers an operator needs survive. Forwarded headers are trusted only from
+   configured proxies: the framework's default loopback network is cleared and IPv4-mapped peers are
+   folded. CI's `security` job runs Semgrep (`p/csharp`, `p/secrets`, `--error`), the vulnerable-package
+   check and dependency review. Semgrep's first pass found one real SQL-string build (`VACUUM INTO`, now a
+   bound parameter). Task 7 also moved the MinIO test image to `pgsty/minio`, because `minio/minio` is gone
+   from Docker Hub, which would have made the MinIO contract tests skip silently on a fresh runner.
+3. **Release** (Task 8, `56566a5`/`0991b0d`, ADR-0029). `.github/workflows/release.yml` runs on a `v*` tag.
+   It runs the gate, then CLI self-contained single-file binaries for `win-x64`, `osx-arm64` and
+   `linux-x64`, then the `linux/amd64`+`linux/arm64` image on ghcr.io, then a GitHub release with
+   `SHA256SUMS`, `openapi-v1.json` and a deploy bundle. A pre-release tag never moves `:latest`. Binaries
+   report exactly `X.Y.Z` (`VersionTests`, `Category=Release`). `.github/workflows/live.yml` is a manual
+   dispatch with one secret per provider.
+4. **Docs** (Task 9, `cfb10ab`/`565645c`). `docs/openapi/v1.json` is committed and guarded by a drift test.
+   `info.version` is `v1`, so the file changes only when the API does. The `README.md` quick start's
+   admin-key generator always yields a valid key. `docs/ACCEPTANCE.md` maps every FS §20 scenario to its
+   test or its manual procedure, and a test guards that mapping. `docs/RELEASE.md` is the checklist, and its
+   log holds this run.
+5. **Stretch** (Task 10, `f320e11`). S3 `UploadPartCopy` is implemented through the same ordered part
+   pipeline as `UploadPart`. `aws s3 cp` between keys now copies large objects server-side. A non-`null`
+   `versionId` on `x-amz-copy-source` is now refused for `CopyObject` too; it used to be silently ignored.
+   **Box and folder shares are post-v1** (the plan's ruling; DS §15).
+
+This task's own runs: `Scenario5TrashTests` 20/20 with no teardown lock, so `PspsFactory` is unchanged; the
+gate; `Category=Release` 1/1; `Category=Perf` 3/3 (the 1 GiB transfer's test process peaked at 163.4 MiB and
+TransferUtility's at 194 MiB, both under DS §14's 300 MiB); `Category=Conformance` 6/6 with
+`PSPS_REQUIRE_DOCKER=1`; `dotnet list package --vulnerable --include-transitive` clean on all 16 projects;
+the ci.yml Semgrep command; an OpenAPI regeneration with an empty diff; and the dev Compose profile up with
+the smoke checks green and then `down -v`.
+
+Semgrep's first run found one blocking finding. The telegram-token rule matched the deliberately
+undecryptable `enc:v1:AAAA…` constant in `tests/Psps.Server.Tests/Logging/SecretsNeverLoggedTests.cs`, which
+`34d5b12` added after Task 7's clean scan, so CI's `security` job would have failed on it. It is suppressed
+with a reasoned `nosemgrep` line in this commit, and the re-run found 0 findings in 908 files.
+
+**Carried in from M10, ticked** (the plan's "Carried into M11" list):
+
+1. Persist rotated refresh tokens: **closed**, Task 1 (`15475b7`, ADR-0026). A targeted single-field update
+   leaves `partitions.updated_at` alone, so the live adapter is kept. A retired adapter never writes back.
+2. `DeleteFolderIfEmptyAsync` list-then-delete race: **closed**, Task 3 (`e728113`, ADR-0024). The fix is an
+   in-process folder lease in `LeasedAdapter`.
+3. Upload response timer and bounded error bodies: **closed**, Task 4 (`f5883d6`/`8d47854`).
+4. Core case guard for move, copy and folder move, plus the `EnsureFolderAsync` merge, the segment-wise
+   upload guard and `StorageConflictException` → `409`: **closed**, Task 2 (`1b01932`/`f222314`, ADR-0025).
+   A case-only rename of a folder that holds content on a case-insensitive partition is refused with `409`.
+5. Drive `CopyAsync` self-name refusal and one Core `Nfc` helper: **closed**, Task 2.
+6. Clocks and `Retry-After`: **closed**, Task 4.
+7. OneDrive copy-retry non-idempotence: **closed as documented behaviour** (DS §7.4), Task 4.
+8. OneDrive `PutAsync` failing when the follow-up mtime `PATCH` fails: **still a live question**. It needs a
+   real tenant to see how often the `PATCH` fails and whether it sticks on SharePoint (listed below).
+9. LocalFs `StatAsync` O(entries) on case-insensitive hosts (DS §7.1) and the CI skip of the case-spelling
+   contract fact (DS §5): **closed**, Task 4.
+10. Test and CLI quality (one `BuildAddOAuth`, a `StartFlowOrDiscard` fact, the Dropbox hint naming
+    `clientId` and `appKey`, the live Dropbox teardown tolerating 404, the 320 MiB live fact streaming):
+    **closed**, Task 1.
+11. Drive session-URI absolute-HTTPS check and `OAuthClientFields` provider aliases: **closed**, Task 1.
+12. Watch items: **closed**. `OneDriveListingTests.An_empty_folder_yields_nothing` passed 50/50 (Task 4).
+    `Scenario5TrashTests` passed 20/20 (this task). Neither needed a code change.
+
+**Rulings of note.** ADR-0024 (the folder lease), ADR-0025 (case-only collisions answer `409`), ADR-0026
+(rotated refresh tokens are written back), ADR-0027 (Compose profiles pick the server service), ADR-0028
+(metrics endpoint authentication) and ADR-0029 (the CLI ships self-contained single-file, not AOT). The
+plan's text numbered metrics auth 0027 and the CLI ADR 0028. Task 5 took 0027, so those two became 0028 and
+0029 (ledger ruling R8), and every cross-reference was updated. Other execution rulings that change
+behaviour: seeding fails fast and is idempotent by name; HSTS belongs to Caddy; the Core case guard reads
+the index, not the provider, with the adapter refusal as the backstop; and `/metrics` is hidden at Caddy by
+default.
+
+**Gap.** The environment M11 was built in has no provider account and no VPS, and the repository has no
+remote. These stay unrun and are recorded, not faked, exactly as in M7 and M10:
+
+- the S3/R2 live contract suite (`PSPS_LIVE_S3_CONFIG`);
+- the Drive live contract suite and the 2 GiB restart-resume (`PSPS_LIVE_GDRIVE_CONFIG`; the latter is
+  `Psps.Server.Tests --filter-trait Category=Live`);
+- the OneDrive live contract suite (`PSPS_LIVE_ONEDRIVE_CONFIG`);
+- the Dropbox live contract suite (`PSPS_LIVE_DROPBOX_CONFIG`);
+- the manual mixed-deployment runbook and throughput table (`docs/providers/README.md`), and the manual
+  `rclone mount`/`s3cmd` checks;
+- the `deploy/README.md` VPS walk: its "Timing" table holds targets only, so the headline "under 15
+  minutes" criterion is unmeasured;
+- every GitHub Actions workflow (`ci.yml` including `security`, `compose-smoke` and dependency review;
+  `release.yml`; `live.yml`). Their steps were replayed locally where possible and checked with actionlint,
+  but none has run on GitHub. The osx-arm64 binary has never been built.
+
+`docs/RELEASE.md` says each of these must run before a real tag. Its first log row records this run. The M7
+gap is unchanged: `psps index restore` is implemented for `localfs` and `s3` only.
+
+**Carries after M11 / post-v1.** A final whole-branch review of M11 follows this record and will triage the
+minors below.
+
+- **Post-v1 features:** the Box adapter (DS §7.7), and folder shares (FS §10 shares one file; DS §15).
+- **Open ruling for the final fix wave:** an out-of-range `x-amz-copy-source-range` should answer `400
+  InvalidArgument` like AWS and MinIO, not `416 InvalidRange`. This means code, FS §14.3 and `docs/s3-api.md`
+  (ledger R15).
+- **Recommended fix before close (Task 3's review):** the folder lease is also taken on S3 and LocalFs,
+  where `DeleteFolderIfEmptyAsync` is already atomic. A delete in a bucket root can wait up to 5 s behind any
+  write in that bucket and hold new writes back meanwhile, and ADR-0024's consequences understate this.
+  Consider a capability that skips the lease for atomic adapters.
+- **Refresh-token write-back:** the write-back should compare-and-swap on the `updated_at` the adapter was
+  built from, which would also close the PATCH roll-back race; ADR-0026 and DS §9.1 say "closes" where the
+  retired-adapter guard only narrows. The real OneDrive/Dropbox factory `PersistSecret` wiring is untested,
+  and there are two duplicated `RotationWriteBack` helpers. `DropboxAdapterFactory.ConfigSchema` hard-codes
+  `appKey`/`appSecret` instead of using `OAuthClientFields.For("dropbox")`. There is a wrong comment at
+  `PartitionRepository.cs:148`. The delete-race fact checks only rendered messages. The identifier rule is
+  duplicated in `InMemoryIndex`.
+- **Case guard:** a dedup reference copy is refused (safe, but ADR-0025's rationale is wrong).
+  `OccupiesPartitionAsync` assumes the node name equals the provider name (false positives only). The guard
+  walks every ancestor × partition. `IsCaseSensitiveAsync` logs an adapter-build failure at Debug. The
+  OneDrive and Dropbox `EnsureExactSpelling` are written differently. Drive `StatAsync` lacks the
+  exact-over-older preference, so Drive duplicates can give a false `409`. `NfcTests` relies on a decomposed
+  literal and `Nfc.Of`'s doc overclaims. `StorageConflictException` → `409` hard-codes `retryable:false`,
+  though a OneDrive `423` lock is often transient. Trash restore-to-path and rescan/migrate are guarded only
+  by the adapter backstop.
+- **Folder lease:** the between-request gap of a multi-request upload (one in-flight upload may fail at
+  completion; live content is never lost) should be stated in ADR-0024/DS §5.2, and closing it needs callers
+  to consult the `uploads` table. A timed-out empty-folder delete leaves no log trace. There is no
+  `SessionState` envelope test with a JSON adapter state. The fast path grants a lease with an
+  already-cancelled token.
+- **OneDrive/Dropbox HTTP:** `TimedGate` `Arm`/`Dispose` is unsynchronised, and `Arm` in `finally` arms on a
+  failed serialisation. Some facts wait on real 200–300 ms delays rather than fake time. Slow-body facts
+  cover fragment/append only, and the upload-session paths lack end-to-end bounded-body facts.
+  `TimedGate.Armed` and `OneDriveUploadSession.Send` do not take `CancellationToken` last. There are stale
+  comments (`SendWithResponseWaitAsync`, `UploadSession.Send`, `SendAsync`, a DS §7.4 double colon). The
+  drive-probe error cap is the default. `Directory.Packages.props` has whitespace nits.
+- **Deploy:** the `pgsty/*` images are pinned by tag, not digest, and are not named in the runbook's dev
+  section. The runbook's files table lists a Dockerfile the bundle does not ship. FS §18 should say seeds
+  are for dev or throwaway credentials (`docker inspect` shows the environment). The dev profile sends HSTS
+  on `localhost`. The dev seed interpolates the MinIO credentials into JSON unescaped. `psps.excalidraw` is
+  named in `Dockerfile.dockerignore`. Suggest `chmod 600 .env`. `TRUSTEDPROXIES__1` is inert with the
+  `0.0.0.0` listener, but the Compose comment reads as if it acts today. `compose-smoke` with `enable_ipv6`
+  on `ubuntu-latest` is unverified.
+- **Metrics:** `MeteredAdapter.OutcomeOf` counts every `OperationCanceledException` as a caller cancel, so a
+  provider timeout surfacing as a cancellation drops out. `MetricsAccessHandler` re-implements the scope
+  check. `StateGaugesCollector` uses `TimeProvider`, not `IClock`. There is no HEAD-counts-0-bytes fact, and
+  gauge single-flight is untested. A `ListAsync` consumer exception is recorded as `ok`. A renamed or removed
+  partition keeps its counter series until restart. A part can be counted twice in the part-buffer gauge for
+  a moment.
+- **Hardening:** Semgrep only partly parses primary constructors (worth a note in `docs/SECURITY.md`). The CI
+  Semgrep image is unpinned and should add `--metrics=off`. `An_s3_add_refused_by_the_health_check_logs_no_secret`
+  lacks an empty-log guard. A Compose IPv6 comment is stale.
+- **Release:** the `v*` tag trigger is too broad. The release gate omits the `security` job and an image
+  smoke run. The Release fact ignores the publish exit code. A csproj comment says single-file applies to the
+  Docker image. Referenced projects' pdbs are not embedded. The README has libicu, Gatekeeper and latest-URL
+  gaps. Actions are pinned by tag, not SHA. The deploy tarball has no top-level folder. The owner step and
+  `matrix.rid` are still interpolated into `run:` (not attacker-controlled).
+- **Docs:** the OpenAPI `SortedSet` tag order would collapse two tags with the same name (cannot occur
+  today). A `PSPS_UPDATE_OPENAPI=1` regenerate on Windows writes CRLF (Git normalises it; the diff is empty).
+- **UploadPartCopy:** `DownloadService.OpenAsync`'s "re-check" re-reads nothing, so a source purged while
+  the part waits on the upload lock answers a provider NotFound, not `NoSuchKey`. A long copied part sends
+  no bytes until it is done (note rclone's `--timeout` in `docs/s3-api.md` §11). FS §14.3 should state the
+  `versionId` refusal for `CopyObject` too. The Core XML doc overclaims. There are no zero-byte-source or
+  mid-copy-failure retry facts. A missing source bucket answers `NoSuchKey`, for parity with `CopyObject`.
+- **Live-only open questions:** the M10 list, still unanswered. Does Graph answer `nameAlreadyExists` to a
+  `conflictBehavior: fail` move and copy? Does it accept a case-only rename, and does `move_v2`? Does a `503`
+  always carry `Retry-After`? What is the `parentReference` shape on an explicit SharePoint `driveId`? Does
+  a `fileSystemInfo.lastModifiedDateTime` PATCH stick on SharePoint (carry item 8)? Plus zero-byte OneDrive
+  session completion, the `202` `nextExpectedRanges` start check, and the Dropbox 320 MiB round trip. New
+  in M11: whether the rotated-token write-back holds across a real Entra rotation and restart; whether
+  Drive's `name = '…'` query matches case-insensitively (DS §7.3); whether the loopback redirect URIs match
+  real Entra and Dropbox registrations; whether a real IPv6 client address reaches ps-ps through Caddy on a
+  Linux Docker Engine 27+ host; and the `macos-14` runner's architecture for the osx-arm64 binary.
+
 ---
 
 ## Milestone dependency graph
