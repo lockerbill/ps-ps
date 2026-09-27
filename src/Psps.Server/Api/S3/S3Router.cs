@@ -46,7 +46,8 @@ public enum S3Operation
     UploadPart,
 
     /// <summary>A <c>?partNumber</c> <c>PUT</c> carrying <c>x-amz-copy-source</c>: same request line as
-    /// <see cref="UploadPart"/>, and post-v1 (FS §14.2), so it is named only to be refused precisely.</summary>
+    /// <see cref="UploadPart"/>, but the part's bytes are a range of an existing object and no body is
+    /// read (FS §14.2). Needs <c>rw</c>, like every write.</summary>
     UploadPartCopy,
     ListParts,
     CompleteMultipartUpload,
@@ -454,11 +455,11 @@ public sealed class S3Router(
         S3Operation.DeleteObjects => objects.DeleteObjectsAsync(ctx),
         S3Operation.CreateMultipartUpload => multipart.CreateMultipartUploadAsync(ctx),
         S3Operation.UploadPart => multipart.UploadPartAsync(ctx),
+        S3Operation.UploadPartCopy => multipart.UploadPartCopyAsync(ctx),
         S3Operation.ListParts => multipart.ListPartsAsync(ctx),
         S3Operation.ListMultipartUploads => multipart.ListMultipartUploadsAsync(ctx),
         S3Operation.CompleteMultipartUpload => multipart.CompleteMultipartUploadAsync(ctx),
         S3Operation.AbortMultipartUpload => multipart.AbortMultipartUploadAsync(ctx),
-        S3Operation.UploadPartCopy => misc.UploadPartCopyAsync(ctx),
         S3Operation.GetBucketVersioning => misc.GetBucketVersioningAsync(ctx),
         S3Operation.PutBucketVersioning => misc.PutBucketVersioningAsync(ctx),
         S3Operation.GetBucketAcl or S3Operation.GetObjectAcl => misc.GetAclAsync(ctx),

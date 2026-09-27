@@ -691,6 +691,42 @@ public sealed class S3ObjectTests : IAsyncLifetime
         (await rest.GetBytesAsync("/objects/self-replace.bin", ct)).Should().Equal(body);
     }
 
+    /// <summary>There is no versioning, so a copy source may name no version but <c>null</c>; any other id
+    /// asks for content psps does not hold, and copying the current bytes instead would copy the wrong
+    /// thing. The same parser serves <c>UploadPartCopy</c>.</summary>
+    [Fact]
+    public async Task A_copy_source_version_other_than_null_is_InvalidArgument()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync("versioned-src.bin", RandomBytes(64));
+
+        var error = await Assert.ThrowsAsync<AmazonS3Exception>(() => _s3.CopyObjectAsync(
+            new CopyObjectRequest
+            {
+                SourceBucket = Bucket,
+                SourceKey = "versioned-src.bin",
+                SourceVersionId = "3HL4kqtJlcpXroDTDmJ",
+                DestinationBucket = Bucket,
+                DestinationKey = "versioned-dst.bin",
+            },
+            ct));
+
+        error.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        error.ErrorCode.Should().Be("InvalidArgument");
+
+        var copied = await _s3.CopyObjectAsync(
+            new CopyObjectRequest
+            {
+                SourceBucket = Bucket,
+                SourceKey = "versioned-src.bin",
+                SourceVersionId = "null",
+                DestinationBucket = Bucket,
+                DestinationKey = "versioned-dst.bin",
+            },
+            ct);
+        copied.HttpStatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
     [Fact]
     public async Task Copying_from_a_key_that_is_not_there_is_NoSuchKey()
     {

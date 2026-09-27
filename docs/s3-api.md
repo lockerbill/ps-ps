@@ -169,8 +169,30 @@ Listing: `ListObjectsV2` and the v1 `ListObjects`, with `prefix`, `delimiter`, `
 Objects: `GetObject` (with `Range` and the conditional headers), `HeadObject`, `PutObject`, `CopyObject`
 (same or cross bucket, with `x-amz-metadata-directive`), `DeleteObject`, `DeleteObjects`.
 
-Multipart: `CreateMultipartUpload`, `UploadPart`, `ListParts`, `ListMultipartUploads`,
+Multipart: `CreateMultipartUpload`, `UploadPart`, `UploadPartCopy`, `ListParts`, `ListMultipartUploads`,
 `CompleteMultipartUpload`, `AbortMultipartUpload`.
+
+`UploadPartCopy` makes a part out of an object that is already stored, so a large object can be copied in
+parts without passing through your machine (rclone does this for server-side copies above
+`--s3-copy-cutoff`; `aws s3api upload-part-copy` does it by hand). Name the source with `x-amz-copy-source`
+(`/bucket/key` or `bucket/key`, URL-encoded) and, optionally, a range with
+`x-amz-copy-source-range: bytes=first-last` — both ends included, counted from 0. Without a range the whole
+source object is the part.
+
+| Situation | Answer |
+|---|---|
+| The source does not exist, or names a folder | `404 NoSuchKey` |
+| The range is not written `bytes=first-last` (an open end, a suffix, several ranges, `last` before `first`) | `400 InvalidArgument` |
+| The range goes past the end of the source | `416 InvalidRange` — it is never shortened to fit |
+| `x-amz-copy-source-if-match`, `-if-none-match`, `-if-modified-since` or `-if-unmodified-since` does not hold | `412 PreconditionFailed` |
+| `x-amz-copy-source` carries a `versionId` other than `null` | `400 InvalidArgument` — there are no versions |
+| The key is read-only (`ro`) | `403 AccessDenied` |
+
+A copied part is an ordinary part from then on: it follows the same ordering and part-size rules as an
+uploaded one (a part sent ahead of a gap is held in the same buffer, or answered `SlowDown`), and the
+`ETag` in the `<CopyPartResult>` is the part's MD5 — the value `CompleteMultipartUpload` expects back. An
+object assembled from copied parts is byte-for-byte, ETag-for-ETag the object you would get by uploading
+the same bytes as parts. `CopyObject` uses the same `x-amz-copy-source` rules, `versionId` included.
 
 Tolerated no-ops, so that tools which call them do not fail:
 
@@ -220,7 +242,7 @@ Cyberduck expect.
 
 Anything not listed above answers **`501 NotImplemented`** with a normal S3 XML error body. That includes
 lifecycle rules, CORS configuration, bucket policies, replication, transfer acceleration, object lock,
-`?versions`, `?torrent`, `UploadPartCopy`, and any subresource the server does not recognise at all. Writing
+`?versions`, `?torrent`, and any subresource the server does not recognise at all. Writing
 one of the "tolerated" configurations above (`PUT ?logging`, say) is also `501`: accepting a configuration
 and then never applying it would be worse than refusing it.
 
@@ -344,7 +366,5 @@ space back.
 - **`rclone mount` and `s3cmd`** are listed as conformance targets in FS §14.4 but are **not covered by the
   automated test suite** — they are checked by hand. If something is off with either, it is a bug worth
   reporting rather than an intentional limitation.
-- `UploadPartCopy` is not implemented, so a server-side copy of a very large object cannot be done in parts.
-  Use `CopyObject`, which has no size limit here.
 - There is no versioning, so `x-amz-delete-marker` is never set and `?versions` is `501`. Deleted
   content is recoverable through the trash (§10) rather than through versions.

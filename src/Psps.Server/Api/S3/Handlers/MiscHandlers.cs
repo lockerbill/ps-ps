@@ -247,20 +247,6 @@ public sealed class MiscHandlers(NamespaceService names)
         throw NotImplemented(ctx, S3Subresource.Find(ctx.Request.Query));
     }
 
-    /// <summary><c>UploadPartCopy</c> — a <c>?partNumber</c> PUT carrying <c>x-amz-copy-source</c>. It is
-    /// post-v1 (FS §14.2): the part pipeline forwards and hashes the bytes the client sends, strictly in
-    /// order (DS §6.2), and there is nowhere in it for bytes that arrive from a provider instead.</summary>
-    public Task UploadPartCopyAsync(S3Context ctx)
-    {
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        throw new S3Exception(
-            501,
-            "NotImplemented",
-            "UploadPartCopy is not implemented; copy the object with CopyObject instead.",
-            ctx.Resource);
-    }
-
     private static S3Exception NotImplemented(S3Context ctx, string? subresource) =>
         new(
             501,

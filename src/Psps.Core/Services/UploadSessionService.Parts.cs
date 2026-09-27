@@ -22,12 +22,52 @@ public sealed partial class UploadSessionService
     {
         ArgumentNullException.ThrowIfNull(content);
 
+        // The caller owns the request body; it is read here and never disposed.
         using var handle = await locks.AcquireAsync(uploadId, ct).ConfigureAwait(false);
+        var row = await LoadValidatedAsync(uploadId, partNumber, length, ct).ConfigureAwait(false);
+        return await WritePartUnderLockAsync(row, partNumber, content, length, ct).ConfigureAwait(false);
+    }
 
+    /// <summary>S3 <c>UploadPartCopy</c> (FS §14.2): a part whose content is <paramref name="length"/> bytes
+    /// the caller opens — a <c>DownloadService</c> range of an existing object — rather than a request body.
+    /// It is the SAME part write as the overload above, under the same per-upload lock: the forward / buffer /
+    /// idempotent-resend decision, the ordered forwarding through the hash state and the bounded part buffer
+    /// are all unchanged, so a copied part can never be hashed any other way (DS §6.2).
+    ///
+    /// <para><paramref name="openContent"/> is called only once the lock is held and the session and part
+    /// have been validated: a refused part costs no provider read, and a source stream is never left open
+    /// while this request waits behind another part of the same upload. The stream it returns is disposed
+    /// here.</para></summary>
+    public async Task<PartOutcome> WritePartAsync(
+        string uploadId,
+        int partNumber,
+        long length,
+        Func<CancellationToken, Task<Stream>> openContent,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(openContent);
+
+        using var handle = await locks.AcquireAsync(uploadId, ct).ConfigureAwait(false);
+        var row = await LoadValidatedAsync(uploadId, partNumber, length, ct).ConfigureAwait(false);
+
+        var content = await openContent(ct).ConfigureAwait(false);
+        await using (content.ConfigureAwait(false))
+        {
+            return await WritePartUnderLockAsync(row, partNumber, content, length, ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<Upload> LoadValidatedAsync(string uploadId, int partNumber, long length, CancellationToken ct)
+    {
         var row = await LoadAsync(uploadId, ct).ConfigureAwait(false);
         EnsureNotExpired(row);
         ValidatePartRequest(row, partNumber, length);
+        return row;
+    }
 
+    /// <summary>The body of both <c>WritePartAsync</c> overloads; the caller holds the per-upload lock.</summary>
+    private async Task<PartOutcome> WritePartUnderLockAsync(Upload row, int partNumber, Stream content, long length, CancellationToken ct)
+    {
         if (partNumber == row.NextPart)
         {
             var md5 = await ForwardAsync(row, partNumber, content, length, ct).ConfigureAwait(false);

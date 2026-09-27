@@ -145,7 +145,7 @@ public sealed class ObjectHandlers(
         await RequireBucketAsync(ctx).ConfigureAwait(false);
 
         var to = KeyPath(ctx);
-        var (from, fromIsMarkerKey) = CopySourcePath(ctx);
+        var (from, fromIsMarkerKey) = S3CopySource.Path(ctx.Request, ctx.Resource);
         var replace = MetadataDirective(ctx);
 
         NodeInfo source;
@@ -666,40 +666,6 @@ public sealed class ObjectHandlers(
         }
 
         return (keys, quiet);
-    }
-
-    /// <summary>The <c>x-amz-copy-source</c> path, as <c>/bucket/key</c> or <c>bucket/key</c>, percent-decoded
-    /// and with any <c>?versionId=</c> dropped (there is no versioning, so the only id that can be asked for
-    /// is <c>null</c>). The flag says whether the source key was written in the folder-marker spelling, which
-    /// the path itself cannot record: <see cref="VirtualPath.TryParse"/> drops the trailing empty
-    /// segment.</summary>
-    private static (VirtualPath Path, bool IsMarkerKey) CopySourcePath(S3Context ctx)
-    {
-        var raw = ctx.Request.Headers["x-amz-copy-source"].ToString();
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            throw new S3Exception(400, "InvalidArgument", "x-amz-copy-source is required.", ctx.Resource);
-        }
-
-        var mark = raw.IndexOf('?', StringComparison.Ordinal);
-        if (mark >= 0)
-        {
-            raw = raw[..mark];
-        }
-
-        var decoded = Uri.UnescapeDataString(raw);
-        if (!decoded.StartsWith('/'))
-        {
-            decoded = "/" + decoded;
-        }
-
-        if (!VirtualPath.TryParse(decoded, out var path, out _) || path.Depth < 2)
-        {
-            throw new S3Exception(
-                400, "InvalidArgument", "The x-amz-copy-source you specified is not valid.", ctx.Resource);
-        }
-
-        return (path, decoded.EndsWith('/'));
     }
 
     /// <summary>True for <c>REPLACE</c>, false for <c>COPY</c> or an absent header. Anything else is refused

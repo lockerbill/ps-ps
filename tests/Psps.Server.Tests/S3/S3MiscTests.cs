@@ -635,23 +635,6 @@ public sealed class S3MiscTests : IAsyncLifetime
         error!.Element("Code")!.Value.Should().Be("NotImplemented");
     }
 
-    [Fact]
-    public async Task UploadPartCopy_is_501_NotImplemented()
-    {
-        var ct = TestContext.Current.CancellationToken;
-        using var raw = _factory.CreateClient(token: "");
-
-        using var request = S3TestClient.Signed(
-            _factory, HttpMethod.Put, "/photos/a.txt?partNumber=1&uploadId=u_1", _accessKeyId, _secret);
-        request.Headers.TryAddWithoutValidation("x-amz-copy-source", "/photos/b.txt");
-
-        using var response = await raw.SendAsync(request, ct);
-
-        response.StatusCode.Should().Be(HttpStatusCode.NotImplemented);
-        var error = XDocument.Parse(await response.Content.ReadAsStringAsync(ct)).Root!;
-        error.Element("Code")!.Value.Should().Be("NotImplemented");
-    }
-
     /// <summary>The "not configured" answers. A client probing these — <c>aws s3 ls</c> and Cyberduck both
     /// do — must get the code it special-cases, not a 501 it reports as a broken endpoint.</summary>
     [Theory]

@@ -4,6 +4,7 @@ using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Paths;
 using Psps.Core.Services;
+using Psps.Core.Time;
 
 namespace Psps.Server.Api.S3.Handlers;
 
@@ -19,7 +20,11 @@ namespace Psps.Server.Api.S3.Handlers;
 ///
 /// <para>Nothing here buffers a body. A part is streamed straight from <see cref="S3Context.Body"/> into the
 /// session; the only documents read into memory are the bounded XML ones.</para></summary>
-public sealed class MultipartHandlers(NamespaceService names, UploadSessionService sessions)
+public sealed class MultipartHandlers(
+    NamespaceService names,
+    UploadSessionService sessions,
+    DownloadService downloads,
+    IClock clock)
 {
     /// <summary>S3's own ceiling, and what <see cref="UploadSessionService"/> enforces per part.</summary>
     private const int MaxParts = UploadSessionService.S3MaxPartNumber;
@@ -117,6 +122,88 @@ public sealed class MultipartHandlers(NamespaceService names, UploadSessionServi
         ctx.Response.Headers.ETag = $"\"{outcome.Md5}\"";
         ctx.Response.ContentLength = 0;
     }
+
+    /// <summary><c>PUT /{bucket}/{key}?partNumber=n&amp;uploadId=…</c> carrying <c>x-amz-copy-source</c>:
+    /// the part is a byte range of an existing object instead of the request body (FS §14.2). The source is
+    /// resolved, its <c>x-amz-copy-source-if-*</c> conditions checked (412, exactly as for <c>CopyObject</c>)
+    /// and its range validated against the index before anything is read; then the range is streamed from
+    /// its partition through <see cref="DownloadService"/> into the SAME
+    /// <see cref="UploadSessionService.WritePartAsync(string, int, long, Func{CancellationToken, Task{Stream}}, CancellationToken)"/>
+    /// an uploaded part goes through — forwarded in order and hashed, buffered behind a gap, or refused with
+    /// <c>SlowDown</c> when the buffer cannot take it (DS §6.2–6.3). Nothing is buffered here, and no second
+    /// hash of the bytes is ever taken.
+    ///
+    /// <para>The request's own body is ignored, as S3 ignores it. The conditions, the range and the bytes all
+    /// refer to the one blob the stat resolved, so an object overwritten in between cannot have its new size
+    /// checked and its old bytes copied, or the other way round.</para></summary>
+    public async Task UploadPartCopyAsync(S3Context ctx)
+    {
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        var status = await LookupAsync(ctx).ConfigureAwait(false);
+        var partNumber = PartNumber(ctx);
+
+        var (from, fromIsMarkerKey) = S3CopySource.Path(ctx.Request, ctx.Resource);
+
+        NodeInfo source;
+        try
+        {
+            source = await names.StatAsync(from, ctx.Ct).ConfigureAwait(false);
+        }
+        catch (NotFoundException)
+        {
+            throw NoSuchSourceKey(from);
+        }
+
+        // FS §14.1's two-way rule, exactly as CopyObject applies it: a folder is never a copy source under
+        // either spelling, and "<file>/" names no object.
+        if (source.Node.Kind != NodeKind.File || source.Blob is not { } blob || fromIsMarkerKey)
+        {
+            throw NoSuchSourceKey(from);
+        }
+
+        S3Conditional.CheckCopySource(ctx.Request, blob.ETag, source.Node.Mtime, ctx.Resource);
+
+        var range = S3CopySource.Range(ctx.Request, blob.Size, ctx.Resource);
+        var length = range is { } r ? r.End!.Value - r.Start + 1 : blob.Size;
+
+        PartOutcome outcome;
+        try
+        {
+            outcome = await sessions.WritePartAsync(
+                status.UploadId,
+                partNumber,
+                length,
+                async ct =>
+                {
+                    // Opened by the session only once it holds the upload's lock and has accepted the part.
+                    // The DownloadResult's only resource is its Content stream, which the session disposes.
+                    var download = await downloads.OpenAsync(source, range, ct).ConfigureAwait(false);
+                    return download.Content;
+                },
+                ctx.Ct).ConfigureAwait(false);
+        }
+        catch (ValidationException ex) when (SizeError(ex, ctx) is not null)
+        {
+            throw SizeError(ex, ctx)!;
+        }
+
+        var lastModified = Iso8601(clock.UtcNow);
+
+        await S3Xml.WriteAsync(
+            ctx.Response,
+            writer =>
+            {
+                writer.WriteStartElement("CopyPartResult", S3Xml.Ns);
+                S3Xml.Element(writer, "ETag", $"\"{outcome.Md5}\"");
+                S3Xml.Element(writer, "LastModified", lastModified);
+                writer.WriteEndElement();
+            },
+            ct: ctx.Ct).ConfigureAwait(false);
+    }
+
+    private static S3Exception NoSuchSourceKey(VirtualPath from) =>
+        new(404, "NoSuchKey", "The specified key does not exist.", "/" + from.Value.TrimStart('/'));
 
     /// <summary><c>GET /{bucket}/{key}?uploadId=…</c>. Buffered parts are reported alongside forwarded ones:
     /// both have been received, both carry the ETag the client can verify, and the difference is ours to

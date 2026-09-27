@@ -4,7 +4,7 @@ using Microsoft.Extensions.Primitives;
 namespace Psps.Server.Api.S3;
 
 /// <summary>The conditional headers on <c>GetObject</c>/<c>HeadObject</c> and their
-/// <c>x-amz-copy-source-if-*</c> counterparts on <c>CopyObject</c> (FS §14.2).
+/// <c>x-amz-copy-source-if-*</c> counterparts on <c>CopyObject</c> and <c>UploadPartCopy</c> (FS §14.2).
 ///
 /// <para>Precedence follows RFC 7232 §6: an entity-tag condition is evaluated and the date condition beside
 /// it is ignored, so <c>If-Match</c> beats <c>If-Unmodified-Since</c> and <c>If-None-Match</c> beats
