@@ -466,20 +466,27 @@ remote. These stay unrun and are recorded, not faked, exactly as in M7 and M10:
 `docs/RELEASE.md` says each of these must run before a real tag. Its first log row records this run. The M7
 gap is unchanged: `psps index restore` is implemented for `localfs` and `s3` only.
 
-**Carries after M11 / post-v1.** A final whole-branch review of M11 follows this record and will triage the
-minors below.
+**Final-review fix wave** (M11.12, `ce71809`). The whole-branch review returned "Ready with fixes", and
+one commit closed them. The folder lease is skipped for an adapter advertising the new
+`AdapterCapabilities.AtomicEmptyFolderDelete`, which only S3 sets, so an S3 delete no longer waits behind
+writes in its bucket or holds them back; LocalFs keeps the lease, S3 sessions persist their state unwrapped
+and still resume an earlier envelope, the root is never a lease key, and a timed-out wait logs at Debug
+(ADR-0024 decision 6, DS §5.1/§5.2). An out-of-range `x-amz-copy-source-range` answers `400 InvalidArgument`
+(R15), and FS §14.3 states the `versionId` refusal for `CopyObject` too, now with a fact. The README quick
+start talks to the dev profile on `http://localhost:8080`, and a macOS quarantine note was added. Only
+`psps-dev` carries `build:`, so a failed prod pull from the bundle reports the pull error (ADR-0027); the
+runbook drops its Dockerfile row and adds `chmod 600 .env`. The CI Semgrep image is pinned to 1.160.0 with
+`--metrics=off`. ADR-0026 and DS §9.1 say the retired-adapter guard narrows the reauth race and name the
+window. `docs/s3-api.md` notes rclone's `--timeout` for long copied parts, `RELEASE.md` adds an anonymous
+GHCR pull, and `MultipartHandlers` binds its size error once. The items below are what the review left.
+
+**Carries after M11 / post-v1.** The final whole-branch review triaged these minors; what it fixed is in the
+paragraph above.
 
 - **Post-v1 features:** the Box adapter (DS §7.7), and folder shares (FS §10 shares one file; DS §15).
-- **Open ruling for the final fix wave:** an out-of-range `x-amz-copy-source-range` should answer `400
-  InvalidArgument` like AWS and MinIO, not `416 InvalidRange`. This means code, FS §14.3 and `docs/s3-api.md`
-  (ledger R15).
-- **Recommended fix before close (Task 3's review):** the folder lease is also taken on S3 and LocalFs,
-  where `DeleteFolderIfEmptyAsync` is already atomic. A delete in a bucket root can wait up to 5 s behind any
-  write in that bucket and hold new writes back meanwhile, and ADR-0024's consequences understate this.
-  Consider a capability that skips the lease for atomic adapters.
 - **Refresh-token write-back:** the write-back should compare-and-swap on the `updated_at` the adapter was
-  built from, which would also close the PATCH roll-back race; ADR-0026 and DS §9.1 say "closes" where the
-  retired-adapter guard only narrows. The real OneDrive/Dropbox factory `PersistSecret` wiring is untested,
+  built from, which would also close the PATCH roll-back race and the reauth window the retired-adapter guard
+  only narrows (ADR-0026 point 4). The real OneDrive/Dropbox factory `PersistSecret` wiring is untested,
   and there are two duplicated `RotationWriteBack` helpers. `DropboxAdapterFactory.ConfigSchema` hard-codes
   `appKey`/`appSecret` instead of using `OAuthClientFields.For("dropbox")`. There is a wrong comment at
   `PartitionRepository.cs:148`. The delete-race fact checks only rendered messages. The identifier rule is
@@ -494,8 +501,7 @@ minors below.
   by the adapter backstop.
 - **Folder lease:** the between-request gap of a multi-request upload (one in-flight upload may fail at
   completion; live content is never lost) should be stated in ADR-0024/DS §5.2, and closing it needs callers
-  to consult the `uploads` table. A timed-out empty-folder delete leaves no log trace. There is no
-  `SessionState` envelope test with a JSON adapter state. The fast path grants a lease with an
+  to consult the `uploads` table. There is no `SessionState` envelope test with a JSON adapter state. The fast path grants a lease with an
   already-cancelled token.
 - **OneDrive/Dropbox HTTP:** `TimedGate` `Arm`/`Dispose` is unsynchronised, and `Arm` in `finally` arms on a
   failed serialisation. Some facts wait on real 200–300 ms delays rather than fake time. Slow-body facts
@@ -504,10 +510,10 @@ minors below.
   comments (`SendWithResponseWaitAsync`, `UploadSession.Send`, `SendAsync`, a DS §7.4 double colon). The
   drive-probe error cap is the default. `Directory.Packages.props` has whitespace nits.
 - **Deploy:** the `pgsty/*` images are pinned by tag, not digest, and are not named in the runbook's dev
-  section. The runbook's files table lists a Dockerfile the bundle does not ship. FS §18 should say seeds
+  section. FS §18 should say seeds
   are for dev or throwaway credentials (`docker inspect` shows the environment). The dev profile sends HSTS
   on `localhost`. The dev seed interpolates the MinIO credentials into JSON unescaped. `psps.excalidraw` is
-  named in `Dockerfile.dockerignore`. Suggest `chmod 600 .env`. `TRUSTEDPROXIES__1` is inert with the
+  named in `Dockerfile.dockerignore`. `TRUSTEDPROXIES__1` is inert with the
   `0.0.0.0` listener, but the Compose comment reads as if it acts today. `compose-smoke` with `enable_ipv6`
   on `ubuntu-latest` is unverified.
 - **Metrics:** `MeteredAdapter.OutcomeOf` counts every `OperationCanceledException` as a caller cancel, so a
@@ -516,20 +522,18 @@ minors below.
   gauge single-flight is untested. A `ListAsync` consumer exception is recorded as `ok`. A renamed or removed
   partition keeps its counter series until restart. A part can be counted twice in the part-buffer gauge for
   a moment.
-- **Hardening:** Semgrep only partly parses primary constructors (worth a note in `docs/SECURITY.md`). The CI
-  Semgrep image is unpinned and should add `--metrics=off`. `An_s3_add_refused_by_the_health_check_logs_no_secret`
+- **Hardening:** Semgrep only partly parses primary constructors (worth a note in `docs/SECURITY.md`).
+  `An_s3_add_refused_by_the_health_check_logs_no_secret`
   lacks an empty-log guard. A Compose IPv6 comment is stale.
 - **Release:** the `v*` tag trigger is too broad. The release gate omits the `security` job and an image
   smoke run. The Release fact ignores the publish exit code. A csproj comment says single-file applies to the
-  Docker image. Referenced projects' pdbs are not embedded. The README has libicu, Gatekeeper and latest-URL
-  gaps. Actions are pinned by tag, not SHA. The deploy tarball has no top-level folder. The owner step and
+  Docker image. Referenced projects' pdbs are not embedded. The README has libicu and latest-URL gaps. Actions are pinned by tag, not SHA. The deploy tarball has no top-level folder. The owner step and
   `matrix.rid` are still interpolated into `run:` (not attacker-controlled).
 - **Docs:** the OpenAPI `SortedSet` tag order would collapse two tags with the same name (cannot occur
   today). A `PSPS_UPDATE_OPENAPI=1` regenerate on Windows writes CRLF (Git normalises it; the diff is empty).
 - **UploadPartCopy:** `DownloadService.OpenAsync`'s "re-check" re-reads nothing, so a source purged while
-  the part waits on the upload lock answers a provider NotFound, not `NoSuchKey`. A long copied part sends
-  no bytes until it is done (note rclone's `--timeout` in `docs/s3-api.md` §11). FS §14.3 should state the
-  `versionId` refusal for `CopyObject` too. The Core XML doc overclaims. There are no zero-byte-source or
+  the part waits on the upload lock answers a provider NotFound, not `NoSuchKey`. The Core XML doc
+  overclaims. There are no zero-byte-source or
   mid-copy-failure retry facts. A missing source bucket answers `NoSuchKey`, for parity with `CopyObject`.
 - **Live-only open questions:** the M10 list, still unanswered. Does Graph answer `nameAlreadyExists` to a
   `conflictBehavior: fail` move and copy? Does it accept a case-only rename, and does `move_v2`? Does a `503`
