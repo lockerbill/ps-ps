@@ -25,8 +25,11 @@ public static class S3TestClient
     /// <paramref name="trailers"/> false (default) pins <c>WHEN_REQUIRED</c> checksums, which is what the
     /// bucket and object tasks assert against; true leaves the SDK defaults in place, so it sends
     /// <c>STREAMING-UNSIGNED-PAYLOAD-TRAILER</c> with a CRC-32 trailer and the aws-chunked decoder is
-    /// exercised end to end.</summary>
-    public static AmazonS3Client Create(PspsFactory factory, string accessKeyId, string secret, bool trailers = false)
+    /// exercised end to end.
+    ///
+    /// <para><paramref name="maxErrorRetry"/> is 0 by default, so every 5xx reaches the test; a fact about an
+    /// outcome rather than about one response may let the SDK retry the way real clients do.</para></summary>
+    public static AmazonS3Client Create(PspsFactory factory, string accessKeyId, string secret, bool trailers = false, int maxErrorRetry = 0)
     {
         ArgumentNullException.ThrowIfNull(factory);
 
@@ -36,7 +39,7 @@ public static class S3TestClient
             ForcePathStyle = true,
             AuthenticationRegion = "us-east-1",
             UseHttp = true,
-            MaxErrorRetry = 0,
+            MaxErrorRetry = maxErrorRetry,
         };
 
         if (!trailers)

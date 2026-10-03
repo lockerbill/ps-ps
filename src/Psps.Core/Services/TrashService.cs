@@ -95,8 +95,8 @@ public sealed class TrashService(
             throw new ConflictException($"'{fileNode.Path}' is not live.");
         }
 
-        // A blob id only ever changes to null (DS §8.4: a force-removed partition), so this loop runs at most
-        // twice; it follows the node rather than trusting the id it was handed.
+        // Lock the blob the node references NOW: the loop follows the node rather than trusting the id it was
+        // handed (a force-removed partition clears it, DS §8.4).
         while (fileNode.BlobId is { } blobId)
         {
             using (await blobService.LockBlobAsync(blobId, ct).ConfigureAwait(false))
@@ -240,7 +240,12 @@ public sealed class TrashService(
     ///
     /// <para>A destination that differs only by letter case from a live sibling on the blob's partition, when
     /// that partition matches names case-insensitively, is a <see cref="ConflictException"/> before anything
-    /// is trashed or moved (ADR-0031).</para></summary>
+    /// is trashed or moved (ADR-0031).</para>
+    ///
+    /// <para>(c) or (d) is chosen, and committed, under the blob's <see cref="BlobLocks"/> entry from fresh
+    /// reads (DS §8.3), so a purge of this entry, a trash of the live holder or a second restore cannot slip
+    /// in between the decision and the commit. An entry that left the trash meanwhile is a
+    /// <see cref="NotFoundException"/>.</para></summary>
     public async Task<NodeInfo> RestoreAsync(RestoreRequest request, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -281,14 +286,32 @@ public sealed class TrashService(
                 throw new ConflictException($"'{destination}' already exists.");
             }
 
+            // BEFORE the blob lock below: the occupant may reference this very blob, and the lock is not
+            // re-entrant.
             await TrashFileAsync(existing, TrashReasons.Overwrite, ct).ConfigureAwait(false);
-
-            // Trashing the destination can have re-homed the very blob being restored (it may have been a
-            // reference to it), so the snapshot taken above is no longer trustworthy.
-            node = await RequireTrashedAsync(request.TrashNodeId, ct).ConfigureAwait(false);
-            (blob, partition) = await RequireReachableContentAsync(node, ct).ConfigureAwait(false);
         }
 
+        // Which of (c)/(d) applies is decided under the blob's lock from fresh reads, and the commit happens
+        // under it too: trashing the destination may have re-homed this very blob, and a purge of this entry,
+        // a trash of the live holder or another restore may have committed since the reads above.
+        using (await blobService.LockBlobAsync(blob.Id, ct).ConfigureAwait(false))
+        {
+            node = await RequireTrashedAsync(request.TrashNodeId, ct).ConfigureAwait(false);
+            var lockedBlobId = blob.Id;
+            (blob, partition) = await RequireReachableContentAsync(node, ct).ConfigureAwait(false);
+            if (!string.Equals(blob.Id, lockedBlobId, StringComparison.Ordinal))
+            {
+                throw new ConflictException($"The content of '{node.TrashOriginalPath ?? node.Path}' changed while it was being restored; retry.");
+            }
+
+            return await RestoreLockedAsync(node, destination, blob, partition, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>DS §8.3 (c)/(d) for <see cref="RestoreAsync"/>, holding the blob's lock and the rows it just
+    /// re-read.</summary>
+    private async Task<NodeInfo> RestoreLockedAsync(Node node, VirtualPath destination, Blob blob, Partition partition, CancellationToken ct)
+    {
         var now = clock.UtcNow;
         var holder = await nodes.GetByIdAsync(blob.HolderNodeId, ct).ConfigureAwait(false);
         var holdsItsOwnObject = holder is not null && string.Equals(holder.Id, node.Id, StringComparison.Ordinal);

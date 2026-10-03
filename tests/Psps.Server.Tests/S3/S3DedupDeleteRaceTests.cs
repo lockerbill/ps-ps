@@ -30,7 +30,10 @@ public sealed class S3DedupDeleteRaceTests : IAsyncLifetime
     {
         _factory = await PspsFactory.CreateAsync(o => o.UseKestrel = true);
         var (accessKeyId, secret) = await _factory.CreateS3CredentialAsync(ApiScope.Rw);
-        _s3 = S3TestClient.Create(_factory, accessKeyId, secret);
+        // Retries on, as the aws CLI has them: sixteen requests at once on one SQLite index can draw a
+        // transient 500 "database is locked" that predates this fact (seen at ae2d0e0 with no dedup at all).
+        // What this fact is about — BucketNotEmpty — is a 409 and is never retried, so it still fails it.
+        _s3 = S3TestClient.Create(_factory, accessKeyId, secret, maxErrorRetry: 3);
     }
 
     public async ValueTask DisposeAsync()

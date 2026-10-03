@@ -287,7 +287,8 @@ public static class PspsServer
         // own: the repository behind it is scoped, and Psps.Core must not reference the DI container.
         builder.Services.AddSingleton<UploadLocks>();
 
-        // DS §8.3: the holder decision of a trash or a reference removal is serialised per blob, process-wide.
+        // DS §8.3: the holder decision of a trash, a reference removal, a restore or a new dedup reference is
+        // serialised per blob, process-wide.
         builder.Services.AddSingleton<BlobLocks>();
         builder.Services.AddSingleton(sp => new PartBufferService(
             dataDir,

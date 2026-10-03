@@ -74,12 +74,124 @@ public sealed class BlobService(
     ///
     /// <para>The parent folder must already exist: every caller runs
     /// <see cref="NamespaceService.EnsureFolderAsync"/> first, outside this transaction, because creating it
-    /// here would widen the transaction for no benefit.</para></summary>
+    /// here would widen the transaction for no benefit.</para>
+    ///
+    /// <para>The caller found <paramref name="blob"/> reusable because a LIVE node held it, but that holder
+    /// can be trashed before this runs. So the decision is taken again under the blob's
+    /// <see cref="BlobLocks"/> entry, from a fresh read: while the holder is live the new node is a plain
+    /// reference as above; once it is trashed the new node is the only live one and becomes the holder — the
+    /// object comes out of the old holder's trash slot onto <paramref name="path"/> exactly as a restore
+    /// would bring it back (DS §8.3 (d)), and the old holder stays trashed without an object of its own. A
+    /// blob that is gone altogether (its last reference purged meanwhile) is a
+    /// <see cref="ConflictException"/>: there is nothing left to reference.</para></summary>
     public async Task<Node> AddReferenceAsync(Blob blob, VirtualPath path, NodeMeta meta, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(blob);
         ArgumentNullException.ThrowIfNull(meta);
 
+        Node node;
+        using (await blobLocks.AcquireAsync(blob.Id, ct).ConfigureAwait(false))
+        {
+            var current = await blobs.GetByIdAsync(blob.Id, ct).ConfigureAwait(false)
+                ?? throw new ConflictException($"The content '{path}' was to reference has been deleted; retry the operation.");
+            var holder = await nodes.GetByIdAsync(current.HolderNodeId, ct).ConfigureAwait(false);
+
+            node = holder is { State: NodeState.Live }
+                ? await AddPlainReferenceAsync(current, path, meta, ct).ConfigureAwait(false)
+                : await AddRevivingReferenceAsync(current, holder, path, meta, ct).ConfigureAwait(false);
+
+            blob.RefCount = current.RefCount;
+            blob.ProviderRef = current.ProviderRef;
+            blob.ProviderHash = current.ProviderHash;
+            blob.ProviderHashKind = current.ProviderHashKind;
+            blob.HolderNodeId = current.HolderNodeId;
+        }
+
+        log.LogInformation(
+            "Added a reference to blob {BlobId} at {Path}; reference count is now {RefCount}",
+            blob.Id,
+            path,
+            blob.RefCount);
+
+        return node;
+    }
+
+    private async Task<Node> AddPlainReferenceAsync(Blob blob, VirtualPath path, NodeMeta meta, CancellationToken ct)
+    {
+        var node = await NewReferenceNodeAsync(blob, path, meta, canonical: false, ct).ConfigureAwait(false);
+
+        await uow.RunInTransactionAsync(
+            async innerCt =>
+            {
+                await nodes.AddAsync(node, innerCt).ConfigureAwait(false);
+                await blobs.AdjustRefCountAsync(blob.Id, 1, innerCt).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+
+        await RefreshRefCountAsync(blob, ct).ConfigureAwait(false);
+        return node;
+    }
+
+    /// <summary>The trashed-holder half of <see cref="AddReferenceAsync"/>: DS §8.3 (d) with a brand-new node
+    /// as the restored one. Move first (the parent folder is ensured on the provider, as a restore does),
+    /// then one transaction adds the node as canonical, repoints the blob and strips the old holder of its
+    /// object; the old holder's sidecar goes last, best effort.</summary>
+    private async Task<Node> AddRevivingReferenceAsync(Blob blob, Node? oldHolder, VirtualPath path, NodeMeta meta, CancellationToken ct)
+    {
+        var partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
+        if (oldHolder is null || partition is null || partition.State is not (PartitionState.Active or PartitionState.ReadOnly))
+        {
+            throw new PartitionUnavailableException(
+                partition?.Name ?? "(removed)",
+                $"The content '{path}' was to reference is in the trash on a partition that cannot be read right now.");
+        }
+
+        var node = await NewReferenceNodeAsync(blob, path, meta, canonical: true, ct).ConfigureAwait(false);
+        var adapter = await adapters.GetAsync(partition, ct).ConfigureAwait(false);
+        await adapter.EnsureFolderAsync(path.Parent.ToProviderPath(), ct).ConfigureAwait(false);
+
+        var oldHolderHadSidecar = oldHolder.TrashProviderRef is not null;
+
+        await MoveHolderAsync(
+            blob,
+            partition,
+            LocationOf(oldHolder),
+            path.ToProviderPath(),
+            path,
+            node.Id,
+            afterMove: null,
+            async innerCt =>
+            {
+                // FK-safe order: the node the blob is about to name as holder exists first.
+                await nodes.AddAsync(node, innerCt).ConfigureAwait(false);
+                await blobs.UpdateAsync(blob, innerCt).ConfigureAwait(false);
+                await blobs.AdjustRefCountAsync(blob.Id, 1, innerCt).ConfigureAwait(false);
+
+                oldHolder.IsCanonical = false;
+                oldHolder.TrashProviderRef = null;
+                oldHolder.UpdatedAt = node.CreatedAt;
+                await nodes.UpdateAsync(oldHolder, innerCt).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+
+        if (oldHolderHadSidecar)
+        {
+            await DeleteSidecarBestEffortAsync(adapter, oldHolder.Id).ConfigureAwait(false);
+        }
+
+        await RefreshRefCountAsync(blob, ct).ConfigureAwait(false);
+
+        log.LogInformation(
+            "Blob {BlobId}'s holder {OldHolderId} was trashed before a new reference committed; the object moved out of its trash slot and {NodeId} holds it",
+            blob.Id,
+            oldHolder.Id,
+            node.Id);
+
+        return node;
+    }
+
+    private async Task<Node> NewReferenceNodeAsync(Blob blob, VirtualPath path, NodeMeta meta, bool canonical, CancellationToken ct)
+    {
         var parent = path.Parent.IsRoot ? null : await nodes.GetLiveByPathAsync(path.Parent, ct).ConfigureAwait(false);
         if (parent is null && !path.Parent.IsRoot)
         {
@@ -87,7 +199,7 @@ public sealed class BlobService(
         }
 
         var now = clock.UtcNow;
-        var node = new Node
+        return new Node
         {
             Id = Id.New(Id.Node),
             ParentId = parent?.Id,
@@ -101,27 +213,9 @@ public sealed class BlobService(
             CreatedAt = now,
             UpdatedAt = now,
             BlobId = blob.Id,
-            IsCanonical = false,
+            IsCanonical = canonical,
             UserMetaJson = meta.UserMeta is null ? null : JsonSerializer.Serialize(meta.UserMeta),
         };
-
-        await uow.RunInTransactionAsync(
-            async innerCt =>
-            {
-                await nodes.AddAsync(node, innerCt).ConfigureAwait(false);
-                await blobs.AdjustRefCountAsync(blob.Id, 1, innerCt).ConfigureAwait(false);
-            },
-            ct).ConfigureAwait(false);
-
-        await RefreshRefCountAsync(blob, ct).ConfigureAwait(false);
-
-        log.LogInformation(
-            "Added a reference to blob {BlobId} at {Path}; reference count is now {RefCount}",
-            blob.Id,
-            path,
-            blob.RefCount);
-
-        return node;
     }
 
     /// <summary>Drops one node's reference to <paramref name="blob"/> for good — the PURGE half of DS §8.3/§8.4
@@ -146,8 +240,10 @@ public sealed class BlobService(
     /// <para>A failed move is compensated by moving the object back and rethrows.</para>
     ///
     /// <para>The whole decision runs under the blob's <see cref="BlobLocks"/> entry, from fresh reads of the
-    /// node and the blob: a trash of another node on the same blob may have committed since the caller read
-    /// them. A node whose row has gone in the meantime has nothing left to remove.</para></summary>
+    /// node and the blob: a trash, restore or purge of a node on the same blob may have committed since the
+    /// caller read them. A node whose row has gone in the meantime has nothing left to remove; one that is no
+    /// longer in the state the caller saw (or no longer on this blob) is a <see cref="NotFoundException"/>,
+    /// never a removal decided from the new state.</para></summary>
     public async Task RemoveReferenceAsync(Blob blob, Node node, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(blob);
@@ -162,10 +258,21 @@ public sealed class BlobService(
                 return;
             }
 
+            // The caller decided from a node in this state (a purge: trashed; `permanent: true`: live). A
+            // restore or a trash may have moved it on since, and acting on the new state would be a different
+            // operation — a purge that found the node restored would delete a LIVE file's object (FS §7).
+            if (currentNode.State != node.State)
+            {
+                throw new NotFoundException(
+                    $"'{node.TrashOriginalPath ?? node.Path}' is no longer {(node.State == NodeState.Trashed ? "in the trash" : "live")}.");
+            }
+
+            // A node that stopped referencing this blob (its partition was force-removed, FS §4.2) has nothing
+            // of it left to drop. NotFound, not Conflict, so a purge sweep skips it like any vanished entry.
             var currentBlob = await blobs.GetByIdAsync(blob.Id, ct).ConfigureAwait(false);
             if (currentBlob is null || !string.Equals(currentNode.BlobId, blob.Id, StringComparison.Ordinal))
             {
-                throw new ConflictException($"'{currentNode.Path}' no longer references the content it was asked to drop.");
+                throw new NotFoundException($"'{currentNode.Path}' no longer references the content it was asked to drop.");
             }
 
             await RemoveLockedReferenceAsync(currentBlob, currentNode, ct).ConfigureAwait(false);

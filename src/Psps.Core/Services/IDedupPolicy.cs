@@ -20,7 +20,9 @@ public interface IDedupPolicy
     Task<Blob?> FindReusableAsync(string sha256, long size, CancellationToken ct);
 
     /// <summary>Creates a node at <paramref name="path"/> referencing <paramref name="blob"/>
-    /// (<c>is_canonical = false</c>) and increments the blob's reference count.</summary>
+    /// (<c>is_canonical = false</c>) and increments the blob's reference count — or, when the blob's holder
+    /// was trashed after the caller found it, makes the new node the holder (see
+    /// <see cref="BlobService.AddReferenceAsync"/>).</summary>
     Task<Node> AddReferenceAsync(Blob blob, VirtualPath path, NodeMeta meta, CancellationToken ct);
 }
 

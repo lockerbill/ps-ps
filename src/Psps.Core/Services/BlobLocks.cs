@@ -3,8 +3,10 @@ using Psps.Core.Uploads;
 namespace Psps.Core.Services;
 
 /// <summary>Per-blob mutual exclusion for the operations that decide who holds a shared blob's object
-/// (DS §8.3): trashing a node (<see cref="TrashService.TrashFileAsync"/>) and dropping a reference for good
-/// (<see cref="BlobService.RemoveReferenceAsync"/>). Each reads the blob's nodes, picks a holder, moves the
+/// (DS §8.3): trashing a node (<see cref="TrashService.TrashFileAsync"/>), dropping a reference for good
+/// (<see cref="BlobService.RemoveReferenceAsync"/>), restoring a trashed node
+/// (<see cref="TrashService.RestoreAsync"/>) and adding a dedup reference
+/// (<see cref="BlobService.AddReferenceAsync"/>). Each reads the blob's nodes, picks a holder, moves the
 /// object and commits; two of them on the same blob at once — the canonical holder and a reference deleted
 /// together — would each act on what the other was about to change, and the promotion could write a
 /// reference it had read as live back over that reference's own trash. Under this lock each re-reads its node
