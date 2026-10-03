@@ -296,4 +296,31 @@ public sealed class RebalanceJobTests
         ResultOf(finished).Moved.Should().Be(4, "the two the first attempt finished are counted once, not again");
         (await ((IPartitionRepository)harness.Index).CountBlobsAsync(a.Id, Ct)).Should().Be(0);
     }
+
+    /// <summary>M12 (ADR-0031): a move whose holder would land beside a case sibling on a case-insensitive
+    /// target is refused by the migrator before any byte moves, and the plan skips it.</summary>
+    [Fact]
+    public async Task A_move_onto_a_case_sibling_is_skipped()
+    {
+        using var harness = NewHarness();
+        var a = harness.AddPartition("A", provider: AProvider, capacityBytes: 16 * MiB);
+        var b = harness.AddPartition("B", provider: BProvider, capacityBytes: 16 * MiB);
+        await TestSupport.UploadAsync(harness, "/vol/x/Report.txt", Payload(700, 80), partitionOverride: "B");
+        var colliding = (await TestSupport.UploadAsync(harness, "/vol/x/report.txt", Payload(800, 81), partitionOverride: "A")).Node.Blob!;
+        var other = (await TestSupport.UploadAsync(harness, "/vol/x/other.bin", Payload(900, 82), partitionOverride: "A")).Node.Blob!;
+
+        var job = await ApplyAsync(
+            harness,
+            new RebalanceMove(colliding.Id, a.Id, b.Id, colliding.Size),
+            new RebalanceMove(other.Id, a.Id, b.Id, other.Size));
+
+        var finished = await harness.RunJobToCompletionAsync(job.Id, Ct);
+
+        finished.Status.Should().Be(JobStatus.Succeeded, finished.Error);
+        ResultOf(finished).Should().Be(new RebalanceResult(1, 1, other.Size));
+        harness.Index.Blobs[colliding.Id].PartitionId.Should().Be(a.Id);
+        harness.AdapterFor(b).Objects.Should().NotContainKey("vol/x/report.txt");
+        harness.RebalanceLog.Entries
+            .Should().Contain(e => e.Level == LogLevel.Warning && e.Message.Contains(colliding.Id, StringComparison.Ordinal));
+    }
 }

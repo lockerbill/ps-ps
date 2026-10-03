@@ -561,4 +561,25 @@ public sealed class BlobMigratorTests
     {
         public void Report(long value) => sink.Add(value);
     }
+
+    /// <summary>M12 (ADR-0031): only a LIVE holder's mirrored path is case guarded on the target. A trashed
+    /// holder lands in its own <c>.psps-trash/&lt;nodeId&gt;/</c> slot, a name unique to that node, so a live
+    /// case sibling of its original path on the target is no obstacle.</summary>
+    [Fact]
+    public async Task A_trashed_holder_is_not_case_guarded()
+    {
+        using var harness = NewHarness();
+        var source = AddSource(harness);
+        var target = AddTarget(harness);
+        var content = Payload(1024, 30);
+
+        var (blob, holder) = await SeedAsync(harness, "/vol/gone.bin", content, source);
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/gone.bin"), false, false, Ct);
+        await SeedAsync(harness, "/vol/Gone.bin", Payload(512, 31), target);
+
+        var outcome = await harness.Migrator.MigrateAsync((await BlobAsync(harness, blob.Id))!, target, "j_test", null, Ct);
+
+        outcome.ToPartitionId.Should().Be(target.Id);
+        harness.AdapterFor(target).Objects.Should().ContainKey($".psps-trash/{holder.Id}/gone.bin");
+    }
 }

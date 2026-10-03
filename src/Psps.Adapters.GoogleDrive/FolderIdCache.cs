@@ -61,13 +61,20 @@ internal sealed class FolderIdCache(GoogleDriveClient client, GoogleDrivePipelin
     }
 
     /// <summary>The single file or folder called <paramref name="name"/> in <paramref name="parentId"/>, or
-    /// null. Duplicates resolve to the oldest.</summary>
+    /// null. Drive's by-name lookup may match regardless of case, so the oldest match spelled EXACTLY as asked
+    /// (ordinal, NFC) wins, as in <see cref="ResolveSegmentAsync"/>. With no exact match the oldest of all
+    /// is returned: the caller reports its own spelling, which is how a case-only difference is seen
+    /// (ADR-0025, ADR-0031).</summary>
     public async Task<DriveFile?> FindChildAsync(string parentId, string name, CancellationToken ct)
     {
         var matches = await ListAsync(GoogleDriveQueries.ChildNamed(parentId, name), pageSize: DuplicateProbe, pageToken: null, "stat object", ct)
             .ConfigureAwait(false);
 
-        return Oldest(matches.Files);
+        var files = matches.Files ?? [];
+        var wanted = Nfc.Of(name);
+
+        return Oldest(files.Where(f => string.Equals(Nfc.Of(f.Name ?? string.Empty), wanted, StringComparison.Ordinal)).ToList())
+            ?? Oldest(files);
     }
 
     /// <summary>One page of a <c>files.list</c>. Every listing in the adapter goes through here, so the

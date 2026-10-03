@@ -1,6 +1,6 @@
 # ADR-0025: Case-only collisions answer `409` from Core, before any provider call
 
-Date: 2026-09-26 · Status: Accepted (M11)
+Date: 2026-09-26 · Status: Accepted (M11) · Amended by ADR-0031 (M12)
 
 ## Context
 

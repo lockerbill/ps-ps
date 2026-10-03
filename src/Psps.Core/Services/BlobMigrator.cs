@@ -56,6 +56,8 @@ public sealed class BlobMigrator(
     IClock clock,
     ILogger<BlobMigrator> log)
 {
+    private readonly CaseGuard _caseGuard = new(nodes, blobs, partitions, adapters, log);
+
     /// <summary>Streams <paramref name="blob"/> from its partition to <paramref name="target"/> and commits it
     /// at the holder's location there.
     ///
@@ -63,6 +65,8 @@ public sealed class BlobMigrator(
     /// <see cref="PartitionUnavailableException"/> (the source cannot be read),
     /// <see cref="InsufficientStorageException"/> (the target refused the reservation),
     /// <see cref="JobConflictException"/> (another job holds the live holder's path),
+    /// <see cref="ConflictException"/> (the live holder's path differs only by letter case from a sibling on a
+    /// case-insensitive target, ADR-0031),
     /// <see cref="MigrationSupersededException"/> (the blob row changed under us — the caller skips and moves
     /// on) and <see cref="IntegrityException"/> (the bytes did not hash to <c>blobs.sha256</c>; the blob is
     /// marked <c>hash-mismatch</c> and the source is untouched).</para>
@@ -111,7 +115,14 @@ public sealed class BlobMigrator(
         // A trash slot is never locked by anything, so a trashed holder needs no check.
         if (holder.State != NodeState.Trashed)
         {
-            await jobs.EnsureNotLockedAsync(VirtualPath.Parse(holder.Path), ct).ConfigureAwait(false);
+            var holderPath = VirtualPath.Parse(holder.Path);
+            await jobs.EnsureNotLockedAsync(holderPath, ct).ConfigureAwait(false);
+
+            // ADR-0031: the mirrored path must be one the target can hold. On a case-insensitive target a live
+            // sibling spelled the same but for letter case would share one provider name with it, so the
+            // migration is refused before anything is reserved or copied; a drain or rebalance skips the
+            // blob and names it. A trash slot is a name unique to its node and needs no guard.
+            await _caseGuard.EnsureNoCaseSiblingAsync([target], holderPath, excludingNodeId: holder.Id, ct).ConfigureAwait(false);
         }
 
         var reservation = await reservations

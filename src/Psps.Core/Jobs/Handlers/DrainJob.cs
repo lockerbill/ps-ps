@@ -205,7 +205,10 @@ public sealed class DrainJob(
     /// under the copy, bytes that do not hash to what the index records, and two shapes of damaged row that
     /// only this blob has — a holder node (or partition row) that is no longer there
     /// (<see cref="NotFoundException"/>), and a holder whose recorded path will not parse, which the trash
-    /// slot's own name is derived from (<see cref="InvalidPathException"/>). None of those is a reason to
+    /// slot's own name is derived from (<see cref="InvalidPathException"/>). A holder whose path differs only
+    /// by letter case from a sibling already on a case-insensitive target is one more
+    /// (<see cref="ConflictException"/>, ADR-0031): no target choice of the drain's makes it go away, it is the
+    /// operator's to resolve, and the failed pass names it. None of those is a reason to
     /// abandon the thousands of blobs that are fine. Everything else — a validation error in the target this
     /// job chose, above all — is a bug in the drain and must fail the job rather than be counted and
     /// forgotten.</summary>
@@ -213,6 +216,7 @@ public sealed class DrainJob(
         ex is InsufficientStorageException
             or PartitionUnavailableException
             or JobConflictException
+            or ConflictException
             or MigrationSupersededException
             or IntegrityException
             or NotFoundException

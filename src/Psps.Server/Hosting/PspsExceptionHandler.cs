@@ -106,7 +106,9 @@ public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IE
         // FS §15 / ADR-0025: a provider refusing a name — most often one that differs only by letter case
         // from an existing object on a case-insensitive provider — is a conflict, the same answer Core's own
         // case guard gives. The adapters word these messages themselves and keep paths and tokens out of them.
-        StorageConflictException e => (StatusCodes.Status409Conflict, "Conflict", e.Message, ProviderDetails(e, retryable: false)),
+        // A provider lock (OneDrive's 423: a checked-out item) is a conflict too, but a transient one: the
+        // same request can succeed once the lock is released, so it is retryable (ADR-0031).
+        StorageConflictException e => (StatusCodes.Status409Conflict, "Conflict", e.Message, ProviderDetails(e, retryable: e.ProviderStatus == 423)),
         // Deliberately NOT e.Message: a base StorageException's message is the provider's/BCL's own text and
         // can contain absolute paths or keys. Everything the client can act on is in details; the full
         // message is logged against the same request id (see TryHandleAsync).

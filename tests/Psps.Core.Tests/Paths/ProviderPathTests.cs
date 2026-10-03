@@ -78,4 +78,21 @@ public sealed class ProviderPathTests
     {
         ProviderPath.Parse("a/b").ToString().Should().Be("a/b");
     }
+
+    [Fact]
+    public void Prefix_takes_the_first_n_segments()
+    {
+        var path = ProviderPath.Parse("a/b/c");
+
+        path.Prefix(0).Should().Be(ProviderPath.Root);
+        path.Prefix(1).Value.Should().Be("a");
+        path.Prefix(2).Value.Should().Be("a/b");
+        path.Prefix(3).Should().Be(path);
+        ProviderPath.Root.Prefix(0).Should().Be(ProviderPath.Root);
+
+        var act = () => path.Prefix(4);
+        act.Should().Throw<ArgumentOutOfRangeException>();
+        var negative = () => path.Prefix(-1);
+        negative.Should().Throw<ArgumentOutOfRangeException>();
+    }
 }

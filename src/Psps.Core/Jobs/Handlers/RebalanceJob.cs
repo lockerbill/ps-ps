@@ -132,11 +132,15 @@ public sealed class RebalanceJob(
     /// <summary>The reasons ONE move may be impossible while the rest of the plan is fine — the drain's list
     /// (DS §8.6) plus <see cref="ValidationException"/>. A drain chooses its own targets, so a validation
     /// error there is a bug; a rebalance executes targets chosen up to an hour earlier, so "that partition is
-    /// read-only now" is the operator having changed their mind, which is exactly a skip.</summary>
+    /// read-only now" is the operator having changed their mind, which is exactly a skip. A
+    /// <see cref="ConflictException"/> (the holder's path differs only by letter case from a sibling on a
+    /// case-insensitive target, ADR-0031) is skipped for the drain's reason: that one blob cannot go to that
+    /// target, and the rest of the plan can.</summary>
     private static bool IsSkippable(PspsException ex) =>
         ex is InsufficientStorageException
             or PartitionUnavailableException
             or JobConflictException
+            or ConflictException
             or MigrationSupersededException
             or IntegrityException
             or ValidationException

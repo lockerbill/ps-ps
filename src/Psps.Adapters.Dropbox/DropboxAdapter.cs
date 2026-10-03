@@ -303,29 +303,28 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
     {
         var levels = Levels(folder).ToList();
         var firstFolderLevel = levels.Count - folder.Segments.Length;
+        var index = 0;
 
-        for (var index = 0; index < levels.Count; index++)
+        foreach (var level in levels)
         {
-            var level = levels[index];
-            if (_knownFolders.ContainsKey(level))
+            if (!_knownFolders.ContainsKey(level))
             {
-                continue;
-            }
-
-            using (await _folderLock.AcquireAsync(level, ct).ConfigureAwait(false))
-            {
-                if (!_knownFolders.ContainsKey(level))
+                using (await _folderLock.AcquireAsync(level, ct).ConfigureAwait(false))
                 {
-                    var created = await CreateFolderAsync(level, ct).ConfigureAwait(false);
-                    if (!created && index >= firstFolderLevel)
+                    if (!_knownFolders.ContainsKey(level))
                     {
-                        await EnsureExactSpellingAsync(
-                            ProviderPath.Parse(string.Join('/', folder.Segments.Take(index - firstFolderLevel + 1))), ct).ConfigureAwait(false);
-                    }
+                        var created = await CreateFolderAsync(level, ct).ConfigureAwait(false);
+                        if (!created && index >= firstFolderLevel)
+                        {
+                            await EnsureExactSpellingAsync(folder.Prefix(index - firstFolderLevel + 1), ct).ConfigureAwait(false);
+                        }
 
-                    _knownFolders[level] = true;
+                        _knownFolders[level] = true;
+                    }
                 }
             }
+
+            index++;
         }
     }
 

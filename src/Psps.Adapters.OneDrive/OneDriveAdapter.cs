@@ -446,8 +446,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
                         var created = await CreateFolderAsync(parent, NameOf(level), ct).ConfigureAwait(false);
                         if (!created && index >= firstFolderLevel)
                         {
-                            await EnsureExactSpellingAsync(ProviderPath.Parse(string.Join('/', folder.Segments.Take(index - firstFolderLevel + 1))), ct)
-                                .ConfigureAwait(false);
+                            await EnsureExactSpellingAsync(folder.Prefix(index - firstFolderLevel + 1), ct).ConfigureAwait(false);
                         }
 
                         _knownFolders[level] = true;

@@ -66,6 +66,17 @@ public readonly record struct ProviderPath(string Value)
         return new ProviderPath(string.Join('/', segments));
     }
 
+    /// <summary>The path made of the first <paramref name="segmentCount"/> segments: 0 is
+    /// <see cref="Root"/>, and the segment count is the path itself.</summary>
+    public ProviderPath Prefix(int segmentCount)
+    {
+        var segments = Segments;
+        ArgumentOutOfRangeException.ThrowIfNegative(segmentCount);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(segmentCount, segments.Length);
+
+        return segmentCount == segments.Length ? this : new ProviderPath(string.Join('/', segments.Take(segmentCount)));
+    }
+
     public ProviderPath Combine(string name)
     {
         ArgumentException.ThrowIfNullOrEmpty(name);

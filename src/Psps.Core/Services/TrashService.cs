@@ -40,6 +40,8 @@ public sealed class TrashService(
     IPspsSettings settings,
     ILogger<TrashService> log)
 {
+    private readonly CaseGuard _caseGuard = new(nodes, blobs, partitions, adapters, log);
+
     private const int PurgeBatchSize = 500;
 
     /// <summary>Where a trashed node's object sits, relative to the partition root.</summary>
@@ -198,7 +200,11 @@ public sealed class TrashService(
     /// <para>Whether anything physical moves depends on where the object is: while a LIVE node holds it the
     /// restored node simply becomes a reference (c); otherwise it comes out of the holder's trash slot onto
     /// the restored path and the restored node becomes canonical (d) — and if the holder was a DIFFERENT
-    /// trashed node, that node stays trashed, now without an object of its own.</para></summary>
+    /// trashed node, that node stays trashed, now without an object of its own.</para>
+    ///
+    /// <para>A destination that differs only by letter case from a live sibling on the blob's partition, when
+    /// that partition matches names case-insensitively, is a <see cref="ConflictException"/> before anything
+    /// is trashed or moved (ADR-0031).</para></summary>
     public async Task<NodeInfo> RestoreAsync(RestoreRequest request, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -219,6 +225,12 @@ public sealed class TrashService(
         // `overwrite` the next block trashes whatever live file is in the way, and refusing only afterwards
         // would answer 503 AND cost the caller the file that was already there.
         var (blob, partition) = await RequireReachableContentAsync(node, ct).ConfigureAwait(false);
+
+        // ADR-0031, also before the overwrite below: the restored node lands on the blob's partition, either
+        // as the object's new home (d) or as a reference that promotion may later move the object onto (c),
+        // so the destination must not differ only by letter case from a sibling there. The node being
+        // restored is trashed and is no live sibling of anything, so nothing is excluded.
+        await _caseGuard.EnsureNoCaseSiblingAsync([partition], destination, excludingNodeId: null, ct).ConfigureAwait(false);
 
         var existing = await nodes.GetLiveByPathAsync(destination, ct).ConfigureAwait(false);
         if (existing is not null)

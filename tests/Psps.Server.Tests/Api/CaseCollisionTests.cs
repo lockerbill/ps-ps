@@ -120,6 +120,59 @@ public sealed class CaseCollisionTests : IAsyncLifetime
         }
     }
 
+    /// <summary>OneDrive answers <c>423 Locked</c> for an item somebody else holds (a checked-out SharePoint
+    /// file). It surfaces as a <see cref="StorageConflictException"/> like a name conflict, but it is
+    /// transient: the same request can succeed once the lock is released, so it is <c>retryable: true</c>
+    /// (ADR-0031).</summary>
+    [Fact]
+    public async Task A_provider_lock_answers_409_with_retryable_true()
+    {
+        using var client = _factory.CreateClient();
+        FaultyAdapterControl.For(Partition).FaultInjector = (op, _) =>
+            op == FaultyAdapter.OpEnsureFolder
+                ? new StorageConflictException("localfs-faulty", "create folder failed: locked.", providerStatus: 423)
+                : null;
+
+        try
+        {
+            using var response = await client.PutContentAsync("/stub/locked.bin", TestData.RandomBytes(8, seed: 5), ct: Ct);
+
+            response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+            var envelope = await Envelope.ReadAsync(response, Ct);
+            envelope.Code.Should().Be("Conflict");
+            envelope.Details!.Value.GetProperty("providerStatus").GetInt32().Should().Be(423);
+            envelope.Details!.Value.GetProperty("retryable").GetBoolean().Should().BeTrue("a lock is released; a name conflict is not");
+        }
+        finally
+        {
+            FaultyAdapterControl.For(Partition).FaultInjector = null;
+        }
+    }
+
+    [Fact]
+    public async Task A_provider_name_conflict_still_answers_retryable_false()
+    {
+        using var client = _factory.CreateClient();
+        FaultyAdapterControl.For(Partition).FaultInjector = (op, _) =>
+            op == FaultyAdapter.OpEnsureFolder
+                ? new StorageConflictException("localfs-faulty", "create folder failed: nameAlreadyExists.", providerStatus: 409)
+                : null;
+
+        try
+        {
+            using var response = await client.PutContentAsync("/stub/named.bin", TestData.RandomBytes(8, seed: 6), ct: Ct);
+
+            response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+            var envelope = await Envelope.ReadAsync(response, Ct);
+            envelope.Details!.Value.GetProperty("providerStatus").GetInt32().Should().Be(409);
+            envelope.Details!.Value.GetProperty("retryable").GetBoolean().Should().BeFalse();
+        }
+        finally
+        {
+            FaultyAdapterControl.For(Partition).FaultInjector = null;
+        }
+    }
+
     [Fact]
     public async Task An_adapter_StorageConflictException_answers_409_OperationAborted_on_S3()
     {

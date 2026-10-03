@@ -97,6 +97,52 @@ public sealed class GoogleDriveOperationsTests
         handler.RequestsMatching(GoogleDriveTestClient.WasCreate).Should().BeEmpty("a stat never creates a folder");
     }
 
+    /// <summary>Drive's by-name lookup may match regardless of case, so a stat of <c>Report.txt</c> can list
+    /// an older <c>report.txt</c> too. The object at this path is the one spelled EXACTLY as asked (ordinal,
+    /// NFC), as <c>ResolveSegmentAsync</c> already does for folders (ADR-0031).</summary>
+    [Fact]
+    public async Task StatAsync_prefers_the_exact_spelling_over_an_older_case_variant()
+    {
+        var handler = new ScriptedHandler().WithToken().WithRoot();
+        handler.On(
+            GoogleDriveTestClient.ListNamedIn(RootId, "Report.txt"),
+            _ => Scripted.Json(GoogleDriveTestClient.FileListJson(
+            [
+                GoogleDriveTestClient.FileJson("id-lower", "report.txt", size: 1, created: Modified),
+                GoogleDriveTestClient.FileJson("id-exact", "Report.txt", size: 2, created: Modified.AddDays(1)),
+            ])));
+
+        await using var adapter = GoogleDriveTestClient.Adapter(handler);
+
+        var info = await adapter.StatAsync(ProviderPath.Parse("Report.txt"), CancellationToken.None);
+
+        info!.Path.Value.Should().Be("Report.txt");
+        GoogleDriveRefs.FromRef(info.Ref).Should().Be("id-exact");
+        info.Size.Should().Be(2);
+    }
+
+    /// <summary>With no exact spelling among the matches the stat still answers, with the oldest of all, and
+    /// reports the provider's own spelling: that is what lets the upload guard see the case difference.</summary>
+    [Fact]
+    public async Task StatAsync_falls_back_to_the_oldest_match_when_none_is_exact()
+    {
+        var handler = new ScriptedHandler().WithToken().WithRoot();
+        handler.On(
+            GoogleDriveTestClient.ListNamedIn(RootId, "REPORT.txt"),
+            _ => Scripted.Json(GoogleDriveTestClient.FileListJson(
+            [
+                GoogleDriveTestClient.FileJson("id-newer", "Report.txt", size: 2, created: Modified.AddDays(1)),
+                GoogleDriveTestClient.FileJson("id-older", "report.txt", size: 1, created: Modified),
+            ])));
+
+        await using var adapter = GoogleDriveTestClient.Adapter(handler);
+
+        var info = await adapter.StatAsync(ProviderPath.Parse("REPORT.txt"), CancellationToken.None);
+
+        info!.Path.Value.Should().Be("report.txt");
+        GoogleDriveRefs.FromRef(info.Ref).Should().Be("id-older");
+    }
+
     [Fact]
     public async Task StatAsync_of_the_partition_root_reports_a_folder()
     {

@@ -533,4 +533,33 @@ public sealed class DrainJobTests
         harness.Index.Partitions[a.Id].Drained.Should().BeFalse();
         (await ((IPartitionRepository)harness.Index).CountBlobsAsync(a.Id, Ct)).Should().Be(2);
     }
+
+    /// <summary>M12 (ADR-0031): the migrator refuses to land a live holder beside a case sibling on a
+    /// case-insensitive target, before any byte moves. For a drain that is one unmovable blob, not a reason to
+    /// abandon the rest: it is skipped and named, and an operator resolves it.</summary>
+    [Fact]
+    public async Task A_blob_whose_target_holds_a_case_sibling_is_skipped_and_copies_nothing()
+    {
+        using var harness = NewHarness();
+        var a = harness.AddPartition("A", provider: SourceProvider, capacityBytes: 16 * MiB);
+        var b = harness.AddPartition("B", provider: BProvider, capacityBytes: 16 * MiB);
+
+        await TestSupport.UploadAsync(harness, "/vol/x/Report.txt", Payload(700, 120), partitionOverride: "B");
+        var colliding = (await TestSupport.UploadAsync(harness, "/vol/x/report.txt", Payload(800, 121), partitionOverride: "A")).Node.Blob!;
+        await TestSupport.UploadAsync(harness, "/vol/x/other.bin", Payload(900, 122), partitionOverride: "A");
+        var target = harness.AdapterFor(b);
+        var callsBefore = target.Calls.Count;
+
+        var job = await StartDrainAsync(harness);
+        var finished = await harness.RunJobToCompletionAsync(job.Id, Ct);
+
+        finished.Status.Should().Be(JobStatus.Failed, "the colliding blob is still on the partition after a pass that could not move it");
+        finished.Error.Should().Contain("1 blob(s) could not be migrated off 'A'").And.Contain($"blob {colliding.Id}:");
+        target.Calls.Skip(callsBefore)
+            .Should().NotContain(c => c.StartsWith("put ", StringComparison.Ordinal) && c.EndsWith("report.txt", StringComparison.Ordinal),
+                "the refusal comes before any byte is copied");
+        target.Objects.Should().ContainKey("vol/x/other.bin", "the other blob still moved");
+        target.Objects.Should().NotContainKey("vol/x/report.txt");
+        harness.Index.Blobs[colliding.Id].PartitionId.Should().Be(a.Id);
+    }
 }

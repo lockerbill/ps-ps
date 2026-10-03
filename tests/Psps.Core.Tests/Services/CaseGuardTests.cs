@@ -1,5 +1,9 @@
 using FluentAssertions;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Psps.Core.Abstractions.Index;
 using Psps.Core.Abstractions.Storage;
+using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Paths;
 using Psps.Core.Services;
@@ -359,5 +363,208 @@ public sealed class CaseGuardTests
         await TestSupport.UploadAsync(harness, "/vol/Docs/new.txt", "n"u8.ToArray());
 
         adapter.Objects.Keys.Should().Contain("vol/Docs/new.txt");
+    }
+
+    // ------------------------------------------------------------ restore (M12, ADR-0031)
+
+    [Fact]
+    public async Task A_restore_to_a_path_beside_a_case_sibling_is_a_conflict_and_moves_nothing()
+    {
+        using var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var trashed = (await TestSupport.UploadAsync(harness, "/docs/old.txt", "o"u8.ToArray())).Node.Node;
+        await harness.Namespace.DeleteAsync(P("/docs/old.txt"), false, false, Ct);
+        await TestSupport.UploadAsync(harness, "/docs/Report.txt", "R"u8.ToArray());
+        var adapter = harness.AdapterFor(partition);
+        var callsBefore = adapter.Calls.Count;
+
+        var act = () => harness.Trash.RestoreAsync(new RestoreRequest(trashed.Id, P("/docs/report.txt")), Ct);
+
+        await act.Should().ThrowAsync<ConflictException>();
+        adapter.Calls.Should().HaveCount(callsBefore, "the guard answers from the index, before any provider call");
+        harness.Index.Nodes[trashed.Id].State.Should().Be(NodeState.Trashed, "the entry stays in the trash");
+        harness.Index.Nodes.Values.Should().NotContain(n => n.Path == "/docs/report.txt" && n.State == NodeState.Live);
+    }
+
+    [Fact]
+    public async Task A_restore_with_overwrite_onto_a_case_sibling_trashes_nothing()
+    {
+        using var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        var trashed = (await TestSupport.UploadAsync(harness, "/docs/old.txt", "o"u8.ToArray())).Node.Node;
+        await harness.Namespace.DeleteAsync(P("/docs/old.txt"), false, false, Ct);
+        await TestSupport.UploadAsync(harness, "/docs/Report.txt", "R"u8.ToArray());
+        await TestSupport.UploadAsync(harness, "/docs/report.txt", "r"u8.ToArray());
+        var adapter = harness.AdapterFor(partition);
+        var callsBefore = adapter.Calls.Count;
+
+        var act = () => harness.Trash.RestoreAsync(new RestoreRequest(trashed.Id, P("/docs/report.txt"), Overwrite: true), Ct);
+
+        await act.Should().ThrowAsync<ConflictException>();
+        adapter.Calls.Should().HaveCount(callsBefore);
+        harness.Index.Nodes.Values.Where(n => n.State == NodeState.Trashed).Select(n => n.Id)
+            .Should().Equal([trashed.Id], "the guard runs before the overwrite would trash the file in the way");
+        (await harness.Namespace.StatAsync(P("/docs/report.txt"), Ct)).Node.Path.Should().Be("/docs/report.txt");
+    }
+
+    // ------------------------------------------------------------ one walk (M12, ADR-0031)
+
+    /// <summary>The guard walks the target's segments ONCE for every partition the operation writes on, not
+    /// once per partition: a folder move whose files live on three partitions lists each target level once.</summary>
+    [Fact]
+    public async Task A_folder_move_over_three_partitions_lists_each_target_level_once()
+    {
+        using var harness = new ServiceTestHarness(
+            new FakeAdapterFactory("fake1"), new FakeAdapterFactory("fake2"), new FakeAdapterFactory("fake3"));
+        harness.AddPartition("p1", provider: "fake1");
+        harness.AddPartition("p2", provider: "fake2");
+        harness.AddPartition("p3", provider: "fake3");
+        await TestSupport.UploadAsync(harness, "/vol/a/f1.txt", "1"u8.ToArray(), partitionOverride: "p1");
+        await TestSupport.UploadAsync(harness, "/vol/a/f2.txt", "2"u8.ToArray(), partitionOverride: "p2");
+        await TestSupport.UploadAsync(harness, "/vol/a/f3.txt", "3"u8.ToArray(), partitionOverride: "p3");
+        await harness.Namespace.EnsureFolderAsync(P("/vol/b/c"), Ct);
+
+        var counting = new CountingNodeRepository(harness.Index);
+        var service = new NamespaceService(
+            counting, harness.Index, harness.Index, harness.Registry, harness.Index, harness.Clock, harness.Blobs,
+            NoDedupPolicy.Instance, harness.Trash, harness.Jobs, harness.Settings, NullLogger<NamespaceService>.Instance);
+
+        await service.MoveAsync(P("/vol/a"), P("/vol/b/c/a"), overwrite: false, Ct);
+
+        counting.ChildListings.Should().Be(4, "/vol/b/c/a is four levels deep, and each is listed once whatever the partition count");
+    }
+
+    /// <summary>The guard reads only the index, so an adapter that cannot be built right now is treated as
+    /// case-INSENSITIVE (the safe default): the worst it costs is a refusal. It is no longer silent, though:
+    /// an operator whose moves are refused this way can see why.</summary>
+    [Fact]
+    public async Task An_adapter_that_cannot_be_built_counts_as_case_insensitive_and_logs_a_warning()
+    {
+        using var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p-unbuildable");
+        harness.AdapterFor(partition).Capabilities |= AdapterCapabilities.CaseSensitive;
+        await TestSupport.UploadAsync(harness, "/docs/Report.txt", "R"u8.ToArray());
+
+        // A new updated_at is a new registry key, so the next lookup builds afresh, and that build fails.
+        partition.UpdatedAt = partition.UpdatedAt.AddSeconds(1);
+        harness.Factories[0].ThrowQueue.Enqueue(new InvalidOperationException("provider unreachable"));
+        var log = new CapturingLogger<CaseGuard>();
+        var guard = new CaseGuard(harness.Index, harness.Index, harness.Index, harness.Registry, log);
+
+        var act = () => guard.EnsureNoCaseSiblingAsync([partition], P("/docs/report.txt"), excludingNodeId: null, Ct);
+
+        await act.Should().ThrowAsync<ConflictException>("a partition whose adapter cannot be built counts as case-insensitive");
+        log.Entries.Where(e => e.Level == LogLevel.Warning).Should().ContainSingle()
+            .Which.Message.Should().Contain("p-unbuildable");
+    }
+
+    // ------------------------------------------------------------ dedup references (M12, ADR-0031)
+
+    /// <summary>A reference copy writes nothing on the provider today, but when the canonical holder goes,
+    /// <c>BlobService.PromoteAsync</c> moves the object onto the reference's path on the blob's partition. So
+    /// the reference's path must be placeable there, and a copy beside a case sibling is refused even when it
+    /// would only be a reference.</summary>
+    [Fact]
+    public async Task A_reference_copy_beside_a_case_sibling_is_refused_because_promotion_would_move_it_there()
+    {
+        using var harness = new ServiceTestHarness();
+        harness.EnableDedup();
+        var partition = harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/docs/Report.txt", "R"u8.ToArray());
+        await TestSupport.UploadAsync(harness, "/docs/notes.txt", "n"u8.ToArray());
+        var adapter = harness.AdapterFor(partition);
+        var callsBefore = adapter.Calls.Count;
+
+        var act = () => harness.Namespace.CopyAsync(P("/docs/notes.txt"), P("/docs/report.txt"), overwrite: false, Ct);
+
+        await act.Should().ThrowAsync<ConflictException>();
+        adapter.Calls.Should().HaveCount(callsBefore);
+        harness.Index.Nodes.Values.Should().NotContain(n => n.Path == "/docs/report.txt");
+    }
+
+    /// <summary>The guard compares node names, and a dedup reference counts as occupying its own path on its
+    /// blob's partition even though its object sits at the holder's path: promotion may move it there. The
+    /// choice errs toward a refusal, never toward a silent merge.</summary>
+    [Fact]
+    public async Task A_dedup_reference_counts_as_occupying_its_own_path()
+    {
+        using var harness = new ServiceTestHarness();
+        harness.EnableDedup();
+        var partition = harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/docs/holder.txt", "same"u8.ToArray());
+        await TestSupport.UploadAsync(harness, "/docs/Report.txt", "same"u8.ToArray());
+        await TestSupport.UploadAsync(harness, "/docs/notes.txt", "n"u8.ToArray());
+        var reference = harness.Index.Nodes.Values.Single(n => n.Path == "/docs/Report.txt");
+        reference.IsCanonical.Should().BeFalse("the fact only means something if Report.txt is a reference");
+        harness.AdapterFor(partition).Objects.Keys.Should().NotContain("docs/Report.txt");
+
+        var act = () => harness.Namespace.MoveAsync(P("/docs/notes.txt"), P("/docs/report.txt"), overwrite: false, Ct);
+
+        await act.Should().ThrowAsync<ConflictException>();
+    }
+
+    /// <summary>Counts the index listings the guard makes; everything else passes through.</summary>
+    private sealed class CountingNodeRepository(INodeRepository inner) : INodeRepository
+    {
+        public int ChildListings { get; private set; }
+
+        public Task<Page<Node>> ListChildrenAsync(string? parentId, string? cursor, int limit, CancellationToken ct)
+        {
+            ChildListings++;
+            return inner.ListChildrenAsync(parentId, cursor, limit, ct);
+        }
+
+        public Task<Node?> GetByIdAsync(string id, CancellationToken ct) => inner.GetByIdAsync(id, ct);
+
+        public Task<IReadOnlyList<Node>> GetByIdsAsync(IReadOnlyCollection<string> ids, CancellationToken ct) =>
+            inner.GetByIdsAsync(ids, ct);
+
+        public Task<Node?> GetLiveByPathAsync(VirtualPath path, CancellationToken ct) => inner.GetLiveByPathAsync(path, ct);
+
+        public Task<IReadOnlyList<Node>> GetLiveByPathsAsync(IReadOnlyCollection<VirtualPath> paths, CancellationToken ct) =>
+            inner.GetLiveByPathsAsync(paths, ct);
+
+        public Task<Page<Node>> ListSubtreeAsync(VirtualPath root, string? cursor, int limit, CancellationToken ct) =>
+            inner.ListSubtreeAsync(root, cursor, limit, ct);
+
+        public Task<IReadOnlyList<Node>> ListLiveByPathRangeAsync(
+            NodeKind kind, string fromInclusive, string? toExclusive, int limit, CancellationToken ct) =>
+            inner.ListLiveByPathRangeAsync(kind, fromInclusive, toExclusive, limit, ct);
+
+        public Task<int> CountLiveFilesUnderAsync(VirtualPath root, CancellationToken ct) =>
+            inner.CountLiveFilesUnderAsync(root, ct);
+
+        public Task<long> SumLiveFileBytesUnderAsync(VirtualPath root, CancellationToken ct) =>
+            inner.SumLiveFileBytesUnderAsync(root, ct);
+
+        public Task<IReadOnlyList<string>> ListPartitionIdsUnderAsync(VirtualPath root, CancellationToken ct) =>
+            inner.ListPartitionIdsUnderAsync(root, ct);
+
+        public Task<bool> HasLiveChildrenAsync(string nodeId, CancellationToken ct) => inner.HasLiveChildrenAsync(nodeId, ct);
+
+        public Task<IReadOnlyList<Node>> ListLiveByBlobAsync(string blobId, CancellationToken ct) =>
+            inner.ListLiveByBlobAsync(blobId, ct);
+
+        public Task<IReadOnlyList<Node>> ListByBlobAsync(string blobId, CancellationToken ct) => inner.ListByBlobAsync(blobId, ct);
+
+        public Task<Page<Node>> ListTrashedAsync(string? cursor, int limit, string? pathPrefix, CancellationToken ct) =>
+            inner.ListTrashedAsync(cursor, limit, pathPrefix, ct);
+
+        public Task<IReadOnlyList<Node>> ListTrashedOlderThanAsync(DateTimeOffset cutoff, int limit, CancellationToken ct) =>
+            inner.ListTrashedOlderThanAsync(cutoff, limit, ct);
+
+        public Task<Node?> GetTrashedByIdAsync(string id, CancellationToken ct) => inner.GetTrashedByIdAsync(id, ct);
+
+        public Task AddAsync(Node node, CancellationToken ct) => inner.AddAsync(node, ct);
+
+        public Task UpdateAsync(Node node, CancellationToken ct) => inner.UpdateAsync(node, ct);
+
+        public Task DeleteAsync(string id, CancellationToken ct) => inner.DeleteAsync(id, ct);
+
+        public Task RewriteSubtreePathsAsync(VirtualPath oldRoot, VirtualPath newRoot, CancellationToken ct) =>
+            inner.RewriteSubtreePathsAsync(oldRoot, newRoot, ct);
+
+        public IAsyncEnumerable<Node> StreamLiveFilesUnderAsync(VirtualPath root, string? afterPath, CancellationToken ct) =>
+            inner.StreamLiveFilesUnderAsync(root, afterPath, ct);
     }
 }
