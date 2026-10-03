@@ -1,6 +1,6 @@
 # ADR-0026: Rotated refresh tokens are written back without moving `updated_at`
 
-Date: 2026-09-26 · Status: Accepted (M11)
+Date: 2026-09-26 · Status: Accepted (M11) · Amended by ADR-0030 (M12)
 
 ## Context
 

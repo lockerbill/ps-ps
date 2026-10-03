@@ -147,8 +147,8 @@ public sealed class RotatingTokenEndpoint : HttpMessageHandler
 /// <summary>An OAuth-shaped provider over a LocalFs directory whose adapter spends a
 /// <see cref="RefreshTokenSource"/> — the real Core class the OneDrive and Dropbox clients use — before every
 /// provider call, against a <see cref="RotatingTokenEndpoint"/>. The source's <c>onRotated</c> is wired to
-/// <see cref="PartitionConfig.PersistSecret"/> exactly the way <c>OneDriveAdapterFactory</c> and
-/// <c>DropboxAdapterFactory</c> wire theirs, so what the tests pin is the production write-back path from the
+/// <see cref="PartitionConfig.WriteBackOf"/><c>("refreshToken")</c> exactly the way <c>OneDriveAdapterFactory</c>
+/// and <c>DropboxAdapterFactory</c> wire theirs, so what the tests pin is the production write-back path from the
 /// token source down to <c>partitions.config_json</c>.</summary>
 public sealed class RotatingOAuthAdapterFactory(RotatingTokenEndpoint endpoint) : IStorageAdapterFactory
 {
@@ -191,7 +191,7 @@ public sealed class RotatingOAuthAdapterFactory(RotatingTokenEndpoint endpoint) 
             extraParameters: null,
             Map,
             new SystemClock(),
-            config.PersistSecret is { } persist ? (rotated, writeCt) => persist("refreshToken", rotated, writeCt) : null);
+            config.WriteBackOf("refreshToken"));
 
         var adapter = new TokenSpendingAdapter(inner, tokens);
         lock (Built)

@@ -26,7 +26,11 @@ public interface IPartitionRepository
     /// <see cref="RecordHealthAsync"/> / <see cref="ClearCapacityShrinkAsync"/>;</item>
     /// <item>the health outcome <see cref="Partition.HealthOk"/>, <see cref="Partition.HealthError"/>,
     /// <see cref="Partition.HealthCheckedAt"/> and <see cref="Partition.AuthFailure"/> — use
-    /// <see cref="RecordHealthAsync"/>.</item>
+    /// <see cref="RecordHealthAsync"/>;</item>
+    /// <item><see cref="Partition.ConfigJson"/> — a rotated token's write-back can land between a PATCH's
+    /// read and its save, and a stale copy written back whole would roll it back (ADR-0030). Reauth writes
+    /// the config through <see cref="ReplaceConfigAsync"/>, a write-back through
+    /// <see cref="UpdateConfigFieldAsync"/>.</item>
     /// </list>
     ///
     /// <para><see cref="Partition.State"/> and <see cref="Partition.PreviousState"/> ARE written here,
@@ -84,15 +88,25 @@ public interface IPartitionRepository
     Task ClearCapacityShrinkAsync(string id, CancellationToken ct);
 
     /// <summary>Sets ONE top-level field of <c>config_json</c> to <paramref name="encryptedValue"/> in a single
-    /// UPDATE — the rotated-refresh-token write-back (DS §9.1, ADR-0026). Every other config field, every other
-    /// column and deliberately <c>updated_at</c> are left alone: the adapter that rotated the token is live and
-    /// already holds it, and moving <c>updated_at</c> would re-key the adapter registry's cache and rebuild it
-    /// mid-request. Narrow for the same reason as <see cref="RecordHealthAsync"/>: it runs while other
-    /// requests are mid-flight on the partition. The caller encrypts; this stores what it is given.
-    /// <paramref name="field"/> must be a plain identifier (letters, digits, <c>_</c>), or
-    /// <see cref="ArgumentException"/>; a partition that no longer exists is a
+    /// UPDATE — the rotated-refresh-token write-back (DS §9.1, ADR-0026) — and only while <c>updated_at</c>
+    /// still equals <paramref name="expectedUpdatedAt"/>, compared in the stored form (unix milliseconds).
+    /// The caller passes the <c>updated_at</c> the adapter was built from, so a PATCH or reauth that has
+    /// committed since makes this a no-op answering <c>false</c> (ADR-0030); <c>true</c> means the field was
+    /// written. Every other config field, every other column and deliberately <c>updated_at</c> are left
+    /// alone: the adapter that rotated the token is live and already holds it, and moving <c>updated_at</c>
+    /// would re-key the adapter registry's cache and rebuild it mid-request. The caller encrypts; this stores
+    /// what it is given. <paramref name="field"/> must pass <see cref="ConfigFieldName.IsPlainIdentifier"/>,
+    /// or <see cref="ArgumentException"/>; a partition that no longer exists is a
     /// <see cref="Errors.NotFoundException"/>.</summary>
-    Task UpdateConfigFieldAsync(string partitionId, string field, string encryptedValue, CancellationToken ct);
+    Task<bool> UpdateConfigFieldAsync(string partitionId, string field, string encryptedValue, DateTimeOffset expectedUpdatedAt, CancellationToken ct);
+
+    /// <summary>Reauth's write: <c>config_json</c> and <c>updated_at</c> in one UPDATE, and no other column, so
+    /// the reauth's copy of the health, quota and usage figures is never written back over newer ones.
+    /// Moving <c>updated_at</c> is the point: it re-keys the adapter registry (the next caller gets an adapter
+    /// built from the new grant) and it makes any write-back from an adapter built before it a no-op
+    /// (<see cref="UpdateConfigFieldAsync"/>). A partition that no longer exists is a
+    /// <see cref="Errors.NotFoundException"/>.</summary>
+    Task ReplaceConfigAsync(string partitionId, string configJson, DateTimeOffset updatedAt, CancellationToken ct);
 
     Task<int> CountBlobsAsync(string partitionId, CancellationToken ct);
 }

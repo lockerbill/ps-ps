@@ -92,6 +92,21 @@ public sealed class DropboxConfigTests
         Factory().ConfigSchema.SecretFieldNames.Should().Equal("appSecret", "refreshToken");
     }
 
+    /// <summary>Dropbox's own names for the OAuth client (<c>appKey</c>/<c>appSecret</c>) live in ONE place,
+    /// <see cref="OAuthClientFields"/>, which the reauth path reads back with; the schema and the
+    /// "required" problem are built from it rather than spelling the names again.</summary>
+    [Fact]
+    public void The_schema_names_its_client_fields_through_OAuthClientFields()
+    {
+        var factory = Factory();
+        var (idField, secretField) = OAuthClientFields.For(factory.ProviderKind);
+
+        factory.ConfigSchema.Fields.Should().ContainSingle(f => f.Name == idField).Which.Secret.Should().BeFalse();
+        factory.ConfigSchema.Fields.Should().ContainSingle(f => f.Name == secretField).Which.Secret.Should().BeTrue();
+        factory.ValidateConfig(new JsonObject { ["refreshToken"] = DropboxTestClient.RefreshToken })
+            .Should().ContainSingle().Which.Should().StartWith($"'{idField}' is required");
+    }
+
     [Fact]
     public void The_schema_requires_only_the_refresh_token()
     {

@@ -140,8 +140,8 @@ without moving `updated_at`, so the adapter that received it keeps running (DS �
 rotation during `add`'s own pre-flight is what the partition is created with. A restart therefore starts
 from the newest token, however long the server has been up; only a grant that is revoked, or left unused for
 90 days, needs `psps partition reauth`. A write-back that cannot land (the index busy, the partition removed
-at that moment) is logged as a Warning naming the partition — never the token — and the running adapter
-carries on with the new token regardless. Dropbox refresh tokens do not rotate, so the write-back never fires
+at that moment, or edited or re-authorised since the adapter was built, ADR-0030) is logged as a Warning
+naming the partition — never the token — and the running adapter carries on with the new token regardless. Dropbox refresh tokens do not rotate, so the write-back never fires
 there.
 
 ## Health check

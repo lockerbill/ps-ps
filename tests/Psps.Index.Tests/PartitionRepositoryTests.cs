@@ -425,11 +425,12 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
         after.ProviderUsedBytes.Should().BeNull();
     }
 
-    /// <summary>The rotated-refresh-token write-back (ADR-0026): ONE field of <c>config_json</c> and nothing
-    /// else — not the other config fields, not any other column and above all not <c>updated_at</c>, which
-    /// would re-key the adapter registry's cache and rebuild the very adapter that just rotated the token.</summary>
+    /// <summary>The rotated-refresh-token write-back (ADR-0026, ADR-0030): ONE field of <c>config_json</c> and
+    /// nothing else — not the other config fields, not any other column and above all not <c>updated_at</c>,
+    /// which would re-key the adapter registry's cache and rebuild the very adapter that just rotated the
+    /// token.</summary>
     [Fact]
-    public async Task UpdateConfigFieldAsync_rewrites_one_config_field_and_leaves_updated_at_alone()
+    public async Task UpdateConfigFieldAsync_with_the_current_updated_at_writes_the_field()
     {
         var id = Id.New(Id.Partition);
         var partition = NewPartition(id, $"config-field-{id}");
@@ -439,9 +440,10 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
         var before = await ReadAsync(id);
 
         using var scope = fixture.CreateScope();
-        await scope.ServiceProvider.GetRequiredService<IPartitionRepository>()
-            .UpdateConfigFieldAsync(id, "refreshToken", "enc:v1:new", CancellationToken.None);
+        var written = await scope.ServiceProvider.GetRequiredService<IPartitionRepository>()
+            .UpdateConfigFieldAsync(id, "refreshToken", "enc:v1:new", before.UpdatedAt, CancellationToken.None);
 
+        written.Should().BeTrue();
         var after = await ReadAsync(id);
         var config = System.Text.Json.Nodes.JsonNode.Parse(after.ConfigJson)!.AsObject();
         config["refreshToken"]!.GetValue<string>().Should().Be("enc:v1:new");
@@ -453,6 +455,49 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
         after.UpdatedAt.Should().Be(before.UpdatedAt, "a token write-back is not a configuration change and must not re-key the adapter registry");
     }
 
+    /// <summary>The compare half (ADR-0030): a PATCH or reauth committed since the adapter was built moved
+    /// <c>updated_at</c>, so the adapter's write-back is refused, and says so, rather than overwrite the
+    /// newer config.</summary>
+    [Fact]
+    public async Task UpdateConfigFieldAsync_with_a_stale_updated_at_changes_nothing_and_answers_false()
+    {
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"config-field-stale-{id}");
+        partition.ConfigJson = """{"refreshToken":"enc:v1:reauth","path":"/x"}""";
+        await AddAsync(partition);
+        var before = await ReadAsync(id);
+
+        using var scope = fixture.CreateScope();
+        var written = await scope.ServiceProvider.GetRequiredService<IPartitionRepository>()
+            .UpdateConfigFieldAsync(id, "refreshToken", "enc:v1:older-grant", before.UpdatedAt.AddMilliseconds(-1), CancellationToken.None);
+
+        written.Should().BeFalse();
+        var after = await ReadAsync(id);
+        after.ConfigJson.Should().Be(before.ConfigJson);
+        after.UpdatedAt.Should().Be(before.UpdatedAt);
+    }
+
+    /// <summary><c>updated_at</c> is stored as unix milliseconds, while the adapter registry may have been
+    /// handed an in-memory partition whose <see cref="Partition.UpdatedAt"/> still carries sub-millisecond
+    /// ticks (a PATCH's own copy). The compare is made in the stored form.</summary>
+    [Fact]
+    public async Task UpdateConfigFieldAsync_matches_updated_at_at_millisecond_precision()
+    {
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"config-field-ms-{id}");
+        partition.UpdatedAt = DateTimeOffset.FromUnixTimeMilliseconds(1_790_000_000_123).AddTicks(4_567);
+        partition.ConfigJson = """{"refreshToken":"enc:v1:old"}""";
+        await AddAsync(partition);
+
+        using var scope = fixture.CreateScope();
+        var written = await scope.ServiceProvider.GetRequiredService<IPartitionRepository>()
+            .UpdateConfigFieldAsync(id, "refreshToken", "enc:v1:new", partition.UpdatedAt, CancellationToken.None);
+
+        written.Should().BeTrue();
+        var config = System.Text.Json.Nodes.JsonNode.Parse((await ReadAsync(id)).ConfigJson)!.AsObject();
+        config["refreshToken"]!.GetValue<string>().Should().Be("enc:v1:new");
+    }
+
     [Fact]
     public async Task UpdateConfigFieldAsync_adds_a_field_the_config_does_not_have_yet()
     {
@@ -460,10 +505,12 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
         var partition = NewPartition(id, $"config-field-add-{id}");
         partition.ConfigJson = """{"path":"/x"}""";
         await AddAsync(partition);
+        var before = await ReadAsync(id);
 
         using var scope = fixture.CreateScope();
-        await scope.ServiceProvider.GetRequiredService<IPartitionRepository>()
-            .UpdateConfigFieldAsync(id, "refreshToken", "enc:v1:new", CancellationToken.None);
+        (await scope.ServiceProvider.GetRequiredService<IPartitionRepository>()
+            .UpdateConfigFieldAsync(id, "refreshToken", "enc:v1:new", before.UpdatedAt, CancellationToken.None))
+            .Should().BeTrue();
 
         var config = System.Text.Json.Nodes.JsonNode.Parse((await ReadAsync(id)).ConfigJson)!.AsObject();
         config["refreshToken"]!.GetValue<string>().Should().Be("enc:v1:new");
@@ -471,14 +518,15 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
     }
 
     /// <summary>A partition removed while its adapter was still refreshing: nothing to write, and the caller
-    /// has to be told so it can log the lost write-back rather than believe it landed.</summary>
+    /// has to be told so it can log the lost write-back rather than believe it landed. Distinct from
+    /// <c>false</c>, which means the row is there and has moved on.</summary>
     [Fact]
     public async Task UpdateConfigFieldAsync_on_a_missing_partition_throws_NotFoundException()
     {
         using var scope = fixture.CreateScope();
         var repo = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
 
-        var act = () => repo.UpdateConfigFieldAsync(Id.New(Id.Partition), "refreshToken", "enc:v1:x", CancellationToken.None);
+        var act = () => repo.UpdateConfigFieldAsync(Id.New(Id.Partition), "refreshToken", "enc:v1:x", DateTimeOffset.UtcNow, CancellationToken.None);
 
         await act.Should().ThrowAsync<NotFoundException>();
     }
@@ -495,14 +543,100 @@ public sealed class PartitionRepositoryTests(SqliteFixture fixture) : IClassFixt
     {
         var id = Id.New(Id.Partition);
         await AddAsync(NewPartition(id, $"config-field-bad-{id}"));
+        var before = await ReadAsync(id);
 
         using var scope = fixture.CreateScope();
         var repo = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
 
-        var act = () => repo.UpdateConfigFieldAsync(id, field, "enc:v1:x", CancellationToken.None);
+        var act = () => repo.UpdateConfigFieldAsync(id, field, "enc:v1:x", before.UpdatedAt, CancellationToken.None);
 
         await act.Should().ThrowAsync<ArgumentException>();
         (await ReadAsync(id)).ConfigJson.Should().Be("{}");
+    }
+
+    /// <summary>Reauth's write (ADR-0030): the whole <c>config_json</c> and a new <c>updated_at</c>, and no
+    /// other column. The health, quota and usage figures the reauth's own copy may be behind on are left as
+    /// the store has them.</summary>
+    [Fact]
+    public async Task ReplaceConfigAsync_writes_config_json_and_updated_at_only()
+    {
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"replace-config-{id}");
+        partition.ConfigJson = """{"refreshToken":"enc:v1:old","path":"/x"}""";
+        partition.Priority = 4;
+        await AddAsync(partition);
+        await AdjustUsedAsync(id, 300);
+        using (var scope = fixture.CreateScope())
+        {
+            var repo = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+            await repo.RecordQuotaAsync(id, 9000, 800, CancellationToken.None);
+            await repo.RecordHealthAsync(id, ok: false, "token refused", DateTimeOffset.UtcNow, shrinkCapacityToUsed: false, authFailure: true, CancellationToken.None);
+        }
+
+        var before = await ReadAsync(id);
+        var reauthAt = before.UpdatedAt.AddSeconds(5);
+
+        using (var scope = fixture.CreateScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<IPartitionRepository>()
+                .ReplaceConfigAsync(id, """{"refreshToken":"enc:v1:reauth","path":"/x"}""", reauthAt, CancellationToken.None);
+        }
+
+        var after = await ReadAsync(id);
+        after.ConfigJson.Should().Be("""{"refreshToken":"enc:v1:reauth","path":"/x"}""");
+        after.UpdatedAt.Should().Be(reauthAt);
+        after.UsedBytes.Should().Be(300);
+        after.CapacityBytes.Should().Be(9000);
+        after.ProviderUsedBytes.Should().Be(800);
+        after.HealthOk.Should().BeFalse();
+        after.HealthError.Should().Be("token refused");
+        after.AuthFailure.Should().BeTrue();
+        after.HealthCheckedAt.Should().Be(before.HealthCheckedAt);
+        after.Priority.Should().Be(4);
+    }
+
+    [Fact]
+    public async Task ReplaceConfigAsync_on_a_missing_partition_throws_NotFoundException()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IPartitionRepository>();
+
+        var act = () => repo.ReplaceConfigAsync(Id.New(Id.Partition), "{}", DateTimeOffset.UtcNow, CancellationToken.None);
+
+        await act.Should().ThrowAsync<NotFoundException>();
+    }
+
+    /// <summary>The PATCH half of ADR-0030: a PATCH reads the row detached, and a write-back can land before
+    /// it saves. The save writes the columns a user's edit owns and never <c>config_json</c>, so the token the
+    /// write-back stored survives the stale copy.</summary>
+    [Fact]
+    public async Task UpdateAsync_from_a_stale_read_never_rolls_back_a_written_back_secret()
+    {
+        var id = Id.New(Id.Partition);
+        var partition = NewPartition(id, $"stale-patch-{id}");
+        partition.ConfigJson = """{"refreshToken":"enc:v1:old","path":"/x"}""";
+        partition.Priority = 1;
+        await AddAsync(partition);
+        var stale = await ReadAsync(id);
+
+        using (var scope = fixture.CreateScope())
+        {
+            (await scope.ServiceProvider.GetRequiredService<IPartitionRepository>()
+                .UpdateConfigFieldAsync(id, "refreshToken", "enc:v1:new", stale.UpdatedAt, CancellationToken.None))
+                .Should().BeTrue();
+        }
+
+        stale.Priority = 9;
+        stale.UpdatedAt = DateTimeOffset.UtcNow.AddSeconds(1);
+        using (var scope = fixture.CreateScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<IPartitionRepository>().UpdateAsync(stale, CancellationToken.None);
+        }
+
+        var after = await ReadAsync(id);
+        var config = System.Text.Json.Nodes.JsonNode.Parse(after.ConfigJson)!.AsObject();
+        config["refreshToken"]!.GetValue<string>().Should().Be("enc:v1:new", "a PATCH never writes config_json");
+        after.Priority.Should().Be(9);
     }
 
     private static Reservation NewReservation(string partitionId, long bytes) => new()

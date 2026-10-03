@@ -12,20 +12,34 @@ namespace Psps.Server.Hosting;
 ///
 /// <para>Best-effort, as the interface requires: ANY failure — the index busy, the partition removed
 /// meanwhile, the host shutting down under it — is logged at Warning with the partition id and the field
-/// NAME only, and swallowed. The value itself never reaches a log line, and a failed write-back never fails
-/// the provider call that obtained the token (ADR-0026).</para></summary>
+/// NAME only, and swallowed. So is a write-back the database refused because a PATCH or reauth committed
+/// after the adapter was built (ADR-0030). The value itself never reaches a log line, and a failed
+/// write-back never fails the provider call that obtained the token (ADR-0026).</para></summary>
 internal sealed class ScopedPartitionSecretWriter(
     IServiceScopeFactory scopeFactory,
     ILogger<ScopedPartitionSecretWriter> log) : IPartitionSecretWriter
 {
-    public async Task PersistSecretAsync(string partitionId, string field, string value, CancellationToken ct)
+    public async Task PersistSecretAsync(
+        string partitionId,
+        DateTimeOffset builtFromUpdatedAt,
+        string field,
+        string value,
+        CancellationToken ct)
     {
         try
         {
             await using var scope = scopeFactory.CreateAsyncScope();
-            await scope.ServiceProvider.GetRequiredService<PartitionService>()
-                .PersistSecretAsync(partitionId, field, value, ct)
+            var written = await scope.ServiceProvider.GetRequiredService<PartitionService>()
+                .PersistSecretAsync(partitionId, builtFromUpdatedAt, field, value, ct)
                 .ConfigureAwait(false);
+
+            if (!written)
+            {
+                log.LogWarning(
+                    "A rotated {ConfigField} for partition {PartitionId} was not written back: superseded by a configuration change; the stored grant is newer",
+                    field,
+                    partitionId);
+            }
         }
         catch (Exception ex)
         {

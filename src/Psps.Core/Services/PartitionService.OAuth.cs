@@ -107,9 +107,11 @@ public sealed partial class PartitionService
             stored[name] = value?.DeepClone();
         }
 
+        // Config and updated_at only (ADR-0030): the new updated_at re-keys the adapter registry, and it turns
+        // any write-back from an adapter built on the old grant into a no-op.
         partition.ConfigJson = stored.ToJsonString();
         partition.UpdatedAt = clock.UtcNow;
-        await partitions.UpdateAsync(partition, ct).ConfigureAwait(false);
+        await partitions.ReplaceConfigAsync(partition.Id, partition.ConfigJson, partition.UpdatedAt, ct).ConfigureAwait(false);
 
         return await healthProbe.CheckAsync(partition.Id, ct).ConfigureAwait(false);
     }

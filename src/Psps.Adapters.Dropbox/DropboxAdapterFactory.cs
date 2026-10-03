@@ -24,7 +24,13 @@ public sealed class DropboxAdapterFactory(IPspsSettings settings, ILoggerFactory
     /// <summary>The named <see cref="IHttpClientFactory"/> client this factory asks for.</summary>
     public const string HttpClientName = "psps.dropbox";
 
-    public string ProviderKind => "dropbox";
+    private const string Kind = "dropbox";
+
+    /// <summary>Where this provider's OAuth client id and secret are stored (<c>appKey</c>/<c>appSecret</c>):
+    /// named once, in <see cref="OAuthClientFields"/>, which the reauth path reads back with too.</summary>
+    private static readonly (string IdField, string SecretField) Client = OAuthClientFields.For(Kind);
+
+    public string ProviderKind => Kind;
 
     /// <summary><c>appKey</c> is optional because the usual setup has one scoped app of the user's own in
     /// <c>providers.dropbox.appKey</c> and many accounts on it. <c>appSecret</c> is optional because ps-ps
@@ -33,8 +39,8 @@ public sealed class DropboxAdapterFactory(IPspsSettings settings, ILoggerFactory
     /// without.</summary>
     public ConfigSchema ConfigSchema { get; } = new(
     [
-        new ConfigField("appKey", "string", Required: false, Secret: false, Description: "Dropbox app key; falls back to providers.dropbox.appKey."),
-        new ConfigField("appSecret", "string", Required: false, Secret: true, Description: "App secret, for a confidential app; a PKCE install has none."),
+        new ConfigField(Client.IdField, "string", Required: false, Secret: false, Description: "Dropbox app key; falls back to providers.dropbox.appKey."),
+        new ConfigField(Client.SecretField, "string", Required: false, Secret: true, Description: "App secret, for a confidential app; a PKCE install has none."),
         new ConfigField("refreshToken", "string", Required: true, Secret: true, Description: "Refresh token from the Dropbox OAuth flow."),
         new ConfigField("accountEmail", "string", Required: false, Secret: false, Description: "Account the refresh token belongs to; shown in partition listings."),
     ]);
@@ -50,9 +56,9 @@ public sealed class DropboxAdapterFactory(IPspsSettings settings, ILoggerFactory
 
         var problems = new List<string>();
 
-        if (!HasString(config, "appKey") && string.IsNullOrEmpty(settings.Current.Providers.Dropbox.AppKey))
+        if (!HasString(config, Client.IdField) && string.IsNullOrEmpty(settings.Current.Providers.Dropbox.AppKey))
         {
-            problems.Add("'appKey' is required: set it on the partition or as providers.dropbox.appKey.");
+            problems.Add($"'{Client.IdField}' is required: set it on the partition or as providers.dropbox.appKey.");
         }
 
         return problems;
@@ -72,7 +78,7 @@ public sealed class DropboxAdapterFactory(IPspsSettings settings, ILoggerFactory
             new SystemClock(),
             DropboxResilienceOptions.Default.EffectiveAttemptTimeout,
             DropboxResilienceOptions.Default.EffectiveCompleteAttemptTimeout,
-            RotationWriteBack(config),
+            config.WriteBackOf("refreshToken"),
             timeProvider: null,
             responseWaitTimeout: DropboxResilienceOptions.Default.EffectiveResponseWaitTimeout);
 
@@ -83,11 +89,6 @@ public sealed class DropboxAdapterFactory(IPspsSettings settings, ILoggerFactory
             DropboxResilienceOptions.Default,
             loggers.CreateLogger<DropboxAdapterFactory>()));
     }
-
-    /// <summary>Where a rotated refresh token goes: the registry's write-back into the partition's encrypted
-    /// config (ADR-0026), or nowhere when the caller supplied none.</summary>
-    private static Func<string, CancellationToken, Task>? RotationWriteBack(PartitionConfig config) =>
-        config.PersistSecret is { } persist ? (token, ct) => persist("refreshToken", token, ct) : null;
 
     /// <summary>The partition's root folder, relative to the account root. It may be nested
     /// (<c>team/ps-ps</c>) but must be a legal provider path AND a name Dropbox would accept — refused here,

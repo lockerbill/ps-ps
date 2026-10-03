@@ -24,11 +24,13 @@ namespace Psps.Core.Adapters;
 /// length of one operation is safe.</para>
 ///
 /// <para>Every adapter it builds gets a <see cref="PartitionConfig.PersistSecret"/> bound to its partition,
-/// forwarding to the <see cref="IPartitionSecretWriter"/> — how a rotated refresh token reaches the stored
-/// config (ADR-0026). That write never moves <c>updated_at</c>, so it never re-keys this cache: the adapter
-/// that rotated the token stays the live one. An instance that has already been retired does not write
-/// back at all: it has been superseded (by a config edit or a reauth, whose token must not be overwritten
-/// by an older grant's) or its partition is gone.</para>
+/// forwarding to the <see cref="IPartitionSecretWriter"/> together with the <c>updated_at</c> the adapter was
+/// built from — how a rotated refresh token reaches the stored config (ADR-0026). That write never moves
+/// <c>updated_at</c>, so it never re-keys this cache: the adapter that rotated the token stays the live one.
+/// It is also a compare-and-swap on that <c>updated_at</c> (ADR-0030): once a PATCH or reauth has committed,
+/// the database refuses a write from an adapter built before it, whether or not this registry has retired
+/// that adapter yet. A retired instance is skipped here first, without a database round trip: it has been
+/// superseded or its partition is gone.</para>
 ///
 /// <para>Given an <see cref="IPspsMetrics"/>, it also puts a <see cref="MeteredAdapter"/> between the lease
 /// and the built instance, so every call the partition answers is counted under the partition's name and
@@ -122,7 +124,7 @@ public sealed class AdapterRegistry : IAdapterRegistry
         // the drive) sees null, which is "not retired" — the instance about to go live.
         LeasedAdapter? built = null;
         Func<string, string, CancellationToken, Task>? persist = _secrets is { } secrets
-            ? (field, value, ct) => PersistSecretAsync(secrets, partition.Id, built, field, value, ct)
+            ? (field, value, ct) => PersistSecretAsync(secrets, partition.Id, partition.UpdatedAt, built, field, value, ct)
             : null;
 
         var partitionConfig = new PartitionConfig(partition.Id, partition.Name, partition.Root, config, persist);
@@ -136,11 +138,13 @@ public sealed class AdapterRegistry : IAdapterRegistry
 
     /// <summary>The <see cref="PartitionConfig.PersistSecret"/> every built adapter gets. Skips (with a
     /// Warning naming the partition and field, never the value) when the instance that learned the value has
-    /// been retired; otherwise hands it to the writer, which encrypts it, writes the one field and logs its
-    /// own failure.</summary>
+    /// been retired: the cheap first check. Otherwise hands it to the writer with
+    /// <paramref name="builtFromUpdatedAt"/>, and the writer encrypts it, writes the one field only while the
+    /// row still has that <c>updated_at</c>, and logs a refusal or its own failure.</summary>
     private async Task PersistSecretAsync(
         IPartitionSecretWriter secrets,
         string partitionId,
+        DateTimeOffset builtFromUpdatedAt,
         LeasedAdapter? adapter,
         string field,
         string value,
@@ -155,7 +159,7 @@ public sealed class AdapterRegistry : IAdapterRegistry
             return;
         }
 
-        await secrets.PersistSecretAsync(partitionId, field, value, ct).ConfigureAwait(false);
+        await secrets.PersistSecretAsync(partitionId, builtFromUpdatedAt, field, value, ct).ConfigureAwait(false);
     }
 
     private JsonObject DecryptConfig(string configJson, ConfigSchema schema)

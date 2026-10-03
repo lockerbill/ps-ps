@@ -215,12 +215,19 @@ public sealed partial class PartitionService(
     /// <summary>Writes a secret an adapter learned at run time — a rotated OAuth refresh token — into the
     /// partition's stored config (DS §9.1, ADR-0026): encrypted through <see cref="ISecretProtector"/>, ONE
     /// field, one UPDATE, and <c>updated_at</c> untouched so the adapter registry keeps the adapter that
-    /// already holds the new value. Only a field the provider's schema marks secret (<c>x-secret</c>) may be
-    /// written this way; any other name is an <see cref="ArgumentException"/> — this is a write-back channel
-    /// for credentials, not a back door around <c>PATCH</c>. Strict: a missing partition is a
-    /// <see cref="NotFoundException"/>. The best-effort, log-don't-throw wrapper is the host's
-    /// <see cref="IPartitionSecretWriter"/>.</summary>
-    public async Task PersistSecretAsync(string partitionId, string field, string value, CancellationToken ct)
+    /// already holds the new value. The write is a compare-and-swap on <paramref name="expectedUpdatedAt"/>,
+    /// the <c>updated_at</c> the adapter was built from: <c>false</c> means a PATCH or reauth has committed
+    /// since, the stored config is newer than the adapter's, and nothing was written (ADR-0030). Only a field
+    /// the provider's schema marks secret (<c>x-secret</c>) may be written this way; any other name is an
+    /// <see cref="ArgumentException"/> — this is a write-back channel for credentials, not a back door around
+    /// <c>PATCH</c>. Strict: a missing partition is a <see cref="NotFoundException"/>. The best-effort,
+    /// log-don't-throw wrapper is the host's <see cref="IPartitionSecretWriter"/>.</summary>
+    public async Task<bool> PersistSecretAsync(
+        string partitionId,
+        DateTimeOffset expectedUpdatedAt,
+        string field,
+        string value,
+        CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrEmpty(partitionId);
         ArgumentException.ThrowIfNullOrEmpty(field);
@@ -237,7 +244,9 @@ public sealed partial class PartitionService(
                 nameof(field));
         }
 
-        await partitions.UpdateConfigFieldAsync(partition.Id, field, protector.Protect(value), ct).ConfigureAwait(false);
+        return await partitions
+            .UpdateConfigFieldAsync(partition.Id, field, protector.Protect(value), expectedUpdatedAt, ct)
+            .ConfigureAwait(false);
     }
 
     /// <summary>Whether the partition root holds anything at all — ONE non-recursive listing, stopped at its
@@ -325,7 +334,9 @@ public sealed partial class PartitionService(
     ///
     /// <para><see cref="Partition.UpdatedAt"/> always moves, which re-keys the adapter registry's cache entry
     /// for this partition (a fresh adapter is built on the next call). That is wasteful for, say, a priority
-    /// change, but it is the one honest signal that the row changed, and rebuilding an adapter is cheap.</para></summary>
+    /// change, but it is the one honest signal that the row changed, and rebuilding an adapter is cheap. It
+    /// also makes a token write-back from an adapter built before this PATCH a no-op, and the save never
+    /// writes <c>config_json</c>, so a write-back that landed after the read is kept (ADR-0030).</para></summary>
     public async Task<PartitionUpdate> UpdateAsync(string idOrName, PartitionPatch patch, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(patch);
