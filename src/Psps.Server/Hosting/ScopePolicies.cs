@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Psps.Core.Domain;
 
@@ -51,6 +52,20 @@ public static class ScopeText
 public sealed class ScopeRequirement(ApiScope minimumScope) : IAuthorizationRequirement
 {
     public ApiScope MinimumScope { get; } = minimumScope;
+
+    /// <summary>THE scope check: <paramref name="user"/> is authenticated and its <c>scope</c> claim names a
+    /// scope (<see cref="ScopeText.TryParse"/>) of at least <paramref name="minimum"/>. Every handler that
+    /// asks "does this caller hold scope X" asks this — <see cref="ScopeAuthorizationHandler"/> and the
+    /// <c>/metrics</c> policy's <c>MetricsAccessHandler</c> — so they cannot drift apart. A claim that names
+    /// no scope, or one on an identity no authentication scheme vouched for, satisfies nothing.</summary>
+    public static bool IsSatisfiedBy(ClaimsPrincipal user, ApiScope minimum)
+    {
+        ArgumentNullException.ThrowIfNull(user);
+
+        return user.Identity?.IsAuthenticated == true
+            && ScopeText.TryParse(user.FindFirst(PspsClaimTypes.Scope)?.Value, out var scope)
+            && scope >= minimum;
+    }
 }
 
 public sealed class ScopeAuthorizationHandler : AuthorizationHandler<ScopeRequirement>
@@ -60,8 +75,7 @@ public sealed class ScopeAuthorizationHandler : AuthorizationHandler<ScopeRequir
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(requirement);
 
-        var claim = context.User.FindFirst(PspsClaimTypes.Scope)?.Value;
-        if (claim is not null && ScopeText.TryParse(claim, out var scope) && scope >= requirement.MinimumScope)
+        if (ScopeRequirement.IsSatisfiedBy(context.User, requirement.MinimumScope))
         {
             context.Succeed(requirement);
         }

@@ -13,8 +13,9 @@ namespace Psps.Core.Adapters;
 ///
 /// <para>One call is one request, however many HTTP round trips the adapter's own retry pipeline spent on
 /// it: this is what the partition answered Core, not a wire trace. The outcome is read off the exception
-/// type (<see cref="OutcomeOf"/>). A listing is one request whose outcome is known when the enumeration
-/// ends; a download is the <see cref="OpenReadAsync"/> call that opened it; an upload session's
+/// type and the caller's token (<see cref="OutcomeOf"/>). A listing is one request whose outcome is known
+/// when the enumeration ends — one <c>ok</c> when its consumer stops early, since the provider answered every
+/// page it was asked for; a download is the <see cref="OpenReadAsync"/> call that opened it; an upload session's
 /// <c>WritePartAsync</c>, <c>CompleteAsync</c> and <c>AbortAsync</c> each count.</para>
 ///
 /// <para>The labels are the partition's provider KIND and its NAME — both operator-chosen, both bounded —
@@ -25,23 +26,27 @@ internal sealed class MeteredAdapter(IStorageAdapter inner, IPspsMetrics metrics
 
     /// <summary>The <see cref="PspsMetricValues"/> outcome of a call that ended with <paramref name="error"/>
     /// (null when it returned), or null when the call must not be counted at all. A not-found is an answer,
-    /// not a failure — Core asks "is it there?" all the time. A cancelled call was abandoned by the caller,
-    /// and the provider never answered it.</summary>
-    internal static string? OutcomeOf(Exception? error) => error switch
+    /// not a failure — Core asks "is it there?" all the time. A cancellation is uncounted only when the
+    /// caller asked for it (<paramref name="callerCancelled"/>): the caller gave up and the provider never
+    /// answered. Any other cancellation is the adapter's own timeout — an <c>HttpClient</c> timeout surfaces
+    /// as a <see cref="TaskCanceledException"/> while the caller's token is live — and a provider that does
+    /// not answer in time is <c>unavailable</c> (ADR-0033).</summary>
+    internal static string? OutcomeOf(Exception? error, bool callerCancelled) => error switch
     {
         null => PspsMetricValues.Ok,
-        OperationCanceledException => null,
+        OperationCanceledException when callerCancelled => null,
+        OperationCanceledException => PspsMetricValues.Unavailable,
         StorageNotFoundException => PspsMetricValues.Ok,
         StorageRateLimitedException => PspsMetricValues.Throttled,
         StorageUnavailableException => PspsMetricValues.Unavailable,
         _ => PspsMetricValues.Error,
     };
 
-    public Task<HealthResult> CheckHealthAsync(CancellationToken ct) => MeterAsync(() => inner.CheckHealthAsync(ct));
+    public Task<HealthResult> CheckHealthAsync(CancellationToken ct) => MeterAsync(() => inner.CheckHealthAsync(ct), ct);
 
-    public Task<QuotaInfo> GetQuotaAsync(CancellationToken ct) => MeterAsync(() => inner.GetQuotaAsync(ct));
+    public Task<QuotaInfo> GetQuotaAsync(CancellationToken ct) => MeterAsync(() => inner.GetQuotaAsync(ct), ct);
 
-    public Task<ObjectInfo?> StatAsync(ProviderPath path, CancellationToken ct) => MeterAsync(() => inner.StatAsync(path, ct));
+    public Task<ObjectInfo?> StatAsync(ProviderPath path, CancellationToken ct) => MeterAsync(() => inner.StatAsync(path, ct), ct);
 
     public async IAsyncEnumerable<ObjectInfo> ListAsync(
         ProviderPath prefix,
@@ -76,69 +81,71 @@ internal sealed class MeteredAdapter(IStorageAdapter inner, IPspsMetrics metrics
         finally
         {
             await enumerator.DisposeAsync().ConfigureAwait(false);
-            Record(failure);
+            Record(failure, ct);
         }
     }
 
     public Task<Stream> OpenReadAsync(ProviderRef @ref, ByteRange? range, CancellationToken ct) =>
-        MeterAsync(() => inner.OpenReadAsync(@ref, range, ct));
+        MeterAsync(() => inner.OpenReadAsync(@ref, range, ct), ct);
 
     public Task<PutResult> PutAsync(ProviderPath path, Stream content, long length, PutOptions options, CancellationToken ct) =>
-        MeterAsync(() => inner.PutAsync(path, content, length, options, ct));
+        MeterAsync(() => inner.PutAsync(path, content, length, options, ct), ct);
 
     public async Task<IUploadSession> BeginUploadAsync(ProviderPath path, long? totalLength, PutOptions options, CancellationToken ct) =>
-        new MeteredSession(await MeterAsync(() => inner.BeginUploadAsync(path, totalLength, options, ct)).ConfigureAwait(false), this);
+        new MeteredSession(await MeterAsync(() => inner.BeginUploadAsync(path, totalLength, options, ct), ct).ConfigureAwait(false), this);
 
     public async Task<IUploadSession> ResumeUploadAsync(string serializedState, CancellationToken ct) =>
-        new MeteredSession(await MeterAsync(() => inner.ResumeUploadAsync(serializedState, ct)).ConfigureAwait(false), this);
+        new MeteredSession(await MeterAsync(() => inner.ResumeUploadAsync(serializedState, ct), ct).ConfigureAwait(false), this);
 
     public Task<TransferResult> MoveAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct) =>
-        MeterAsync(() => inner.MoveAsync(@ref, to, ct));
+        MeterAsync(() => inner.MoveAsync(@ref, to, ct), ct);
 
     public Task<TransferResult> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct) =>
-        MeterAsync(() => inner.CopyAsync(@ref, to, ct));
+        MeterAsync(() => inner.CopyAsync(@ref, to, ct), ct);
 
-    public Task DeleteAsync(ProviderRef @ref, CancellationToken ct) => MeterAsync(() => inner.DeleteAsync(@ref, ct));
+    public Task DeleteAsync(ProviderRef @ref, CancellationToken ct) => MeterAsync(() => inner.DeleteAsync(@ref, ct), ct);
 
-    public Task EnsureFolderAsync(ProviderPath folder, CancellationToken ct) => MeterAsync(() => inner.EnsureFolderAsync(folder, ct));
+    public Task EnsureFolderAsync(ProviderPath folder, CancellationToken ct) => MeterAsync(() => inner.EnsureFolderAsync(folder, ct), ct);
 
     public Task DeleteFolderIfEmptyAsync(ProviderPath folder, CancellationToken ct) =>
-        MeterAsync(() => inner.DeleteFolderIfEmptyAsync(folder, ct));
+        MeterAsync(() => inner.DeleteFolderIfEmptyAsync(folder, ct), ct);
 
     public ValueTask DisposeAsync() => inner.DisposeAsync();
 
-    private async Task<T> MeterAsync<T>(Func<Task<T>> call)
+    /// <summary>Counts <paramref name="call"/> once it ends. <paramref name="ct"/> is the CALLER's token,
+    /// the one <paramref name="call"/> was given: it decides whether a cancellation was asked for.</summary>
+    private async Task<T> MeterAsync<T>(Func<Task<T>> call, CancellationToken ct)
     {
         try
         {
             var result = await call().ConfigureAwait(false);
-            Record(null);
+            Record(null, ct);
             return result;
         }
         catch (Exception ex)
         {
-            Record(ex);
+            Record(ex, ct);
             throw;
         }
     }
 
-    private async Task MeterAsync(Func<Task> call)
+    private async Task MeterAsync(Func<Task> call, CancellationToken ct)
     {
         try
         {
             await call().ConfigureAwait(false);
-            Record(null);
+            Record(null, ct);
         }
         catch (Exception ex)
         {
-            Record(ex);
+            Record(ex, ct);
             throw;
         }
     }
 
-    private void Record(Exception? error)
+    private void Record(Exception? error, CancellationToken ct)
     {
-        if (OutcomeOf(error) is { } outcome)
+        if (OutcomeOf(error, ct.IsCancellationRequested) is { } outcome)
         {
             metrics.ProviderRequest(provider, partition, outcome);
         }
@@ -155,7 +162,7 @@ internal sealed class MeteredAdapter(IStorageAdapter inner, IPspsMetrics metrics
         public bool SupportsUnorderedParts => inner.SupportsUnorderedParts;
 
         public Task<PartResult> WritePartAsync(int partNumber, Stream content, long length, CancellationToken ct) =>
-            owner.MeterAsync(() => inner.WritePartAsync(partNumber, content, length, ct));
+            owner.MeterAsync(() => inner.WritePartAsync(partNumber, content, length, ct), ct);
 
         public Task RewindAsync(long bytesAccepted, int nextPartNumber, CancellationToken ct) =>
             inner.RewindAsync(bytesAccepted, nextPartNumber, ct);
@@ -163,9 +170,9 @@ internal sealed class MeteredAdapter(IStorageAdapter inner, IPspsMetrics metrics
         public string Serialize() => inner.Serialize();
 
         public Task<PutResult> CompleteAsync(CompleteOptions options, CancellationToken ct) =>
-            owner.MeterAsync(() => inner.CompleteAsync(options, ct));
+            owner.MeterAsync(() => inner.CompleteAsync(options, ct), ct);
 
-        public Task AbortAsync(CancellationToken ct) => owner.MeterAsync(() => inner.AbortAsync(ct));
+        public Task AbortAsync(CancellationToken ct) => owner.MeterAsync(() => inner.AbortAsync(ct), ct);
 
         public ValueTask DisposeAsync() => inner.DisposeAsync();
     }

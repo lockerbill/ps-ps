@@ -34,3 +34,4 @@ Decisions from the design interview of 2026-09-03. Add new ADRs with the next nu
 - [ADR-0030: The refresh-token write-back compares `updated_at`; PATCH no longer writes `config_json`](0030-refresh-token-write-back-compares-updated-at.md)
 - [ADR-0031: The case guard covers restore and migration; a provider lock is retryable](0031-case-guard-covers-restore-and-migration.md)
 - [ADR-0032: The empty-folder delete consults open uploads](0032-folder-lease-consults-open-uploads.md)
+- [ADR-0033: A provider timeout counts `unavailable`; a gone partition's series are removed](0033-metrics-outcome-and-series-lifetime.md)

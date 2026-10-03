@@ -72,6 +72,58 @@ public sealed class PartBufferServiceTests : IDisposable
         (await NewService().TryReserveAsync(101, TestContext.Current.CancellationToken)).Should().BeFalse();
     }
 
+    /// <summary>The <c>psps_part_buffer_bytes</c> gauge reads persisted + in-flight. Recording a part moves it
+    /// from one to the other: the row is written, then the reservation released. A reader between the two
+    /// would see the part twice, so the record and the release run under the budget gate and
+    /// <see cref="PartBufferService.CurrentBytesAsync"/> reads under the same gate.</summary>
+    [Fact]
+    public async Task A_recorded_part_is_never_counted_twice()
+    {
+        _settings.Current.Upload.PartBufferBytes = 100;
+        var service = NewService();
+        var ct = TestContext.Current.CancellationToken;
+        (await service.TryReserveAsync(40, ct)).Should().BeTrue();
+        (await service.TryReserveAsync(10, ct)).Should().BeTrue("a second part still being written");
+
+        var written = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var proceed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recording = service.RecordBufferedAsync(
+            40,
+            async token =>
+            {
+                await SeedBufferedPartAsync("u_1", 2, 40);
+                written.SetResult();
+                await proceed.Task.WaitAsync(token);
+            },
+            ct);
+
+        await written.Task.WaitAsync(ct);
+        var current = service.CurrentBytesAsync(ct);
+        await Task.Delay(50, ct);
+        current.IsCompleted.Should().BeFalse("the read waits for the record and its release to finish together");
+
+        proceed.SetResult();
+        await recording;
+
+        (await current).Should().Be(50, "40 persisted + 10 in flight; the recorded part is not also counted in flight");
+        service.InflightBytes.Should().Be(10);
+    }
+
+    [Fact]
+    public async Task A_failed_record_still_releases_its_reservation()
+    {
+        _settings.Current.Upload.PartBufferBytes = 100;
+        var service = NewService();
+        var ct = TestContext.Current.CancellationToken;
+        (await service.TryReserveAsync(40, ct)).Should().BeTrue();
+
+        var act = () => service.RecordBufferedAsync(40, _ => throw new IOException("disk full"), ct);
+
+        await act.Should().ThrowAsync<IOException>();
+        service.InflightBytes.Should().Be(0);
+        (await service.CurrentBytesAsync(ct)).Should().Be(0);
+    }
+
     [Fact]
     public async Task DeleteUploadFilesAsync_removes_one_uploads_directory_and_leaves_the_others()
     {

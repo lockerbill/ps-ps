@@ -58,8 +58,9 @@ public sealed class PartBufferService
     public long InflightBytes => Interlocked.Read(ref _inflightBytes);
 
     /// <summary>Claims <paramref name="bytes"/> of the buffer budget, or returns false when it would not
-    /// fit. The caller MUST <see cref="Release"/> the same amount once the part is either recorded as
-    /// <c>buffered</c> (the persisted sum takes over) or abandoned.</summary>
+    /// fit. The caller MUST hand the same amount to <see cref="RecordBufferedAsync"/> when it records the part
+    /// as <c>buffered</c> (the persisted sum takes over), or <see cref="Release"/> it when the part is
+    /// abandoned before that.</summary>
     public async Task<bool> TryReserveAsync(long bytes, CancellationToken ct)
     {
         var budget = _settings.Current.Upload.PartBufferBytes;
@@ -86,6 +87,9 @@ public sealed class PartBufferService
         }
     }
 
+    /// <summary>Gives back <paramref name="bytes"/> of a reservation whose part was abandoned before it was
+    /// recorded. A part that IS recorded hands its reservation to <see cref="RecordBufferedAsync"/>
+    /// instead.</summary>
     public void Release(long bytes)
     {
         if (bytes <= 0)
@@ -94,6 +98,54 @@ public sealed class PartBufferService
         }
 
         Interlocked.Add(ref _inflightBytes, -bytes);
+    }
+
+    /// <summary>Runs <paramref name="record"/> (the <c>upload_parts</c> upsert that persists the part as
+    /// <c>buffered</c>, and the session row update) and releases <paramref name="reservedBytes"/> under the
+    /// budget gate, so no reader (<see cref="CurrentBytesAsync"/>, <see cref="TryReserveAsync"/>) ever sees
+    /// the part both persisted and in flight. From this call on the reservation is this method's: it is
+    /// released whether <paramref name="record"/> succeeds, fails, or the wait for the gate is
+    /// cancelled.</summary>
+    public async Task RecordBufferedAsync(long reservedBytes, Func<CancellationToken, Task> record, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+
+        try
+        {
+            await _budgetGate.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            Release(reservedBytes);
+            throw;
+        }
+
+        try
+        {
+            await record(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            Release(reservedBytes);
+            _budgetGate.Release();
+        }
+    }
+
+    /// <summary>The bytes the buffer holds now — the persisted <c>buffered</c> sum plus the in-flight
+    /// reservations — read under the budget gate, so a part being recorded is counted exactly once
+    /// (<c>psps_part_buffer_bytes</c>, DS §13).</summary>
+    public async Task<long> CurrentBytesAsync(CancellationToken ct)
+    {
+        await _budgetGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var persisted = await _sumBufferedBytesAsync(ct).ConfigureAwait(false);
+            return persisted + Interlocked.Read(ref _inflightBytes);
+        }
+        finally
+        {
+            _budgetGate.Release();
+        }
     }
 
     public string PathFor(string uploadId, int partNumber)

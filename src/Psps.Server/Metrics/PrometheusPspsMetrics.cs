@@ -21,6 +21,10 @@ public sealed class PrometheusPspsMetrics : IPspsMetrics
     /// <summary>What <c>GET /metrics</c> answers with: the Prometheus text exposition format, version 0.0.4.</summary>
     public const string ContentType = "text/plain; version=0.0.4; charset=utf-8";
 
+    // Where `partition` sits in each counter's label names (the constructor below).
+    private const int TransferPartitionLabel = 1;
+    private const int ProviderPartitionLabel = 1;
+
     private readonly Counter _requests;
     private readonly Counter _transferBytes;
     private readonly Counter _providerRequests;
@@ -81,4 +85,29 @@ public sealed class PrometheusPspsMetrics : IPspsMetrics
 
     public void RecordRequest(string api, string route, int status) =>
         _requests.WithLabels(api, route, status.ToString(CultureInfo.InvariantCulture)).Inc();
+
+    /// <summary>Removes every <c>psps_transfer_bytes_total</c> and <c>psps_provider_requests_total</c> series
+    /// whose <c>partition</c> label is not one of <paramref name="partitionNames"/>: a partition that was
+    /// removed or renamed (ADR-0033). <see cref="StateGaugesCollector"/> calls it on each gauge refresh with
+    /// the index's current names. A call still in flight under an old name can re-create its series; the
+    /// next refresh removes it again.</summary>
+    public void RemovePartitionSeriesExcept(IReadOnlySet<string> partitionNames)
+    {
+        ArgumentNullException.ThrowIfNull(partitionNames);
+
+        RemoveStale(_transferBytes, TransferPartitionLabel, partitionNames);
+        RemoveStale(_providerRequests, ProviderPartitionLabel, partitionNames);
+    }
+
+    private static void RemoveStale(Counter counter, int partitionLabel, IReadOnlySet<string> partitionNames)
+    {
+        // Materialised first: label sets are removed while the list of them is being walked.
+        foreach (var labels in counter.GetAllLabelValues().ToList())
+        {
+            if (!partitionNames.Contains(labels[partitionLabel]))
+            {
+                counter.RemoveLabelled(labels);
+            }
+        }
+    }
 }

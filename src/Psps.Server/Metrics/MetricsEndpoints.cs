@@ -55,7 +55,8 @@ public static class MetricsEndpoints
     }
 }
 
-/// <summary>Satisfied by any API key of <c>ro</c> scope or above, or by anyone at all when
+/// <summary>Satisfied by any API key of <c>ro</c> scope or above — the same
+/// <see cref="ScopeRequirement.IsSatisfiedBy"/> check the <c>ro</c> policy makes — or by anyone at all when
 /// <c>metrics.allowAnonymous</c> is set (FS §18). Deliberately not <c>RequireAuthenticatedUser</c>: with
 /// anonymous access on, a request without a key must pass, and without it an anonymous caller fails here and
 /// is answered 401 by <see cref="ForbiddenResultHandler"/> like every other unauthenticated request.</summary>
@@ -68,9 +69,7 @@ public sealed class MetricsAccessHandler(IOptionsMonitor<PspsOptions> options) :
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(requirement);
 
-        var scope = context.User.FindFirst(PspsClaimTypes.Scope)?.Value;
-        if (options.CurrentValue.Metrics.AllowAnonymous ||
-            (ScopeText.TryParse(scope, out var parsed) && parsed >= ApiScope.Ro))
+        if (options.CurrentValue.Metrics.AllowAnonymous || ScopeRequirement.IsSatisfiedBy(context.User, ApiScope.Ro))
         {
             context.Succeed(requirement);
         }

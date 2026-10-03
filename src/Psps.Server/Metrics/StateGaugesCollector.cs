@@ -1,5 +1,6 @@
 using Psps.Core.Abstractions.Index;
 using Psps.Core.Services;
+using Psps.Core.Time;
 using Psps.Server.Api.Rest;
 
 namespace Psps.Server.Metrics;
@@ -7,8 +8,9 @@ namespace Psps.Server.Metrics;
 /// <summary>Sets the four DS §13 gauges — <c>psps_partition_free_bytes</c>, <c>psps_jobs</c>,
 /// <c>psps_upload_sessions_active</c>, <c>psps_part_buffer_bytes</c> — from the index, on scrape. Nothing on
 /// the request path pays for them: they are read when <c>GET /metrics</c> asks, with one query each
-/// (partitions, a jobs <c>GROUP BY</c>, a sessions count, the buffered-bytes sum) plus the part buffer's
-/// in-memory in-flight counter.
+/// (partitions, a jobs <c>GROUP BY</c>, a sessions count, and <see cref="PartBufferService.CurrentBytesAsync"/>:
+/// the buffered-bytes sum plus the in-flight reservations, read under the buffer's own gate so a part being
+/// recorded is never counted twice).
 ///
 /// <para>A refresh is good for <see cref="CacheFor"/>: a scrape inside that window serves the gauges as the
 /// last refresh left them, so a scraper polling every second costs the index one round of queries per five
@@ -17,17 +19,18 @@ namespace Psps.Server.Metrics;
 ///
 /// <para>Label sets that disappear are removed rather than left at their last value: a partition that was
 /// removed, or whose capacity became unknown, has no free-bytes series; a (kind, status) pair with no jobs
-/// left reads 0.</para></summary>
+/// left reads 0. The same refresh removes the COUNTER series of every partition name the index no longer has
+/// (removed or renamed, ADR-0033), so an old name leaves the scrape at most <see cref="CacheFor"/> after the
+/// change.</para></summary>
 public sealed class StateGaugesCollector(
     IServiceScopeFactory scopes,
     PartBufferService partBuffer,
     PrometheusPspsMetrics metrics,
     ILogger<StateGaugesCollector> log,
-    TimeProvider? time = null)
+    IClock clock)
 {
     public static readonly TimeSpan CacheFor = TimeSpan.FromSeconds(5);
 
-    private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly HashSet<string> _partitions = new(StringComparer.Ordinal);
     private readonly HashSet<(string Kind, string Status)> _jobs = [];
@@ -38,7 +41,7 @@ public sealed class StateGaugesCollector(
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var now = _time.GetUtcNow();
+            var now = clock.UtcNow;
             if (_refreshedAt is { } last && now - last < CacheFor)
             {
                 return;
@@ -69,14 +72,14 @@ public sealed class StateGaugesCollector(
 
         var partitions = await services.GetRequiredService<IPartitionRepository>().GetAllAsync(ct).ConfigureAwait(false);
         var jobs = await services.GetRequiredService<IJobRepository>().CountByKindAndStatusAsync(ct).ConfigureAwait(false);
-        var uploads = services.GetRequiredService<IUploadRepository>();
-        var sessions = await uploads.CountActiveAsync(now, ct).ConfigureAwait(false);
-        var buffered = await uploads.SumBufferedBytesAsync(ct).ConfigureAwait(false);
+        var sessions = await services.GetRequiredService<IUploadRepository>().CountActiveAsync(now, ct).ConfigureAwait(false);
+        var buffered = await partBuffer.CurrentBytesAsync(ct).ConfigureAwait(false);
 
         SetPartitionFreeBytes(partitions);
+        metrics.RemovePartitionSeriesExcept(partitions.Select(p => p.Name).ToHashSet(StringComparer.Ordinal));
         SetJobs(jobs);
         metrics.UploadSessionsActive.Set(sessions);
-        metrics.PartBufferBytes.Set(buffered + partBuffer.InflightBytes);
+        metrics.PartBufferBytes.Set(buffered);
     }
 
     private void SetPartitionFreeBytes(IReadOnlyList<Core.Domain.Partition> partitions)

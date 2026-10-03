@@ -109,15 +109,19 @@ public sealed class TransferMeteringTests
             .Which.Should().Be(("fake", "p1", outcome));
     }
 
+    /// <summary>Only a cancellation the caller asked for goes uncounted; one the caller did not ask for (a
+    /// provider timeout) is <c>unavailable</c> (ADR-0033, <c>MeteredAdapterTests</c>).</summary>
     [Fact]
     public async Task A_cancelled_call_is_not_counted_as_a_provider_answer()
     {
         using var harness = new ServiceTestHarness();
         var partition = harness.AddPartition("p1");
-        harness.AdapterFor(partition).ThrowOn = (op, _) => op == "stat" ? new OperationCanceledException() : null;
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        harness.AdapterFor(partition).ThrowOn = (op, _) => op == "stat" ? new OperationCanceledException(cts.Token) : null;
         var adapter = await harness.Registry.GetAsync(partition, TestContext.Current.CancellationToken);
+        await cts.CancelAsync();
 
-        var act = () => adapter.StatAsync(ProviderPath.Parse("vol/x"), TestContext.Current.CancellationToken);
+        var act = () => adapter.StatAsync(ProviderPath.Parse("vol/x"), cts.Token);
 
         await act.Should().ThrowAsync<OperationCanceledException>();
         harness.Metrics.ProviderRequests.Should().BeEmpty("the caller gave up; the provider never answered");

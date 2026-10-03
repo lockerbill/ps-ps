@@ -239,6 +239,9 @@ public sealed partial class UploadSessionService
         long written = 0;
         string md5Hex;
 
+        // Until the part is handed to RecordBufferedAsync the reservation is ours to give back; from then on
+        // that call releases it, on success and failure alike.
+        var handedOver = false;
         try
         {
             // Inside the try: creating the directory can fail (a full or read-only disk), and the reserved
@@ -263,22 +266,33 @@ public sealed partial class UploadSessionService
             }
 
             md5Hex = Convert.ToHexStringLower(md5.Finish());
-            var now = clock.UtcNow;
-            await uploads.UpsertPartAsync(
-                new UploadPart
+
+            // The row write and the release happen together under the part buffer's budget gate, so the
+            // persisted `upload_parts` sum takes over from the in-memory reservation with no moment in which
+            // a reader (the psps_part_buffer_bytes gauge, a concurrent reservation) counts the part twice.
+            handedOver = true;
+            await partBuffer.RecordBufferedAsync(
+                length,
+                async token =>
                 {
-                    UploadId = row.Id,
-                    PartNumber = partNumber,
-                    Size = written,
-                    Md5 = md5Hex,
-                    Status = StatusBuffered,
-                    BufferFile = file,
+                    var now = clock.UtcNow;
+                    await uploads.UpsertPartAsync(
+                        new UploadPart
+                        {
+                            UploadId = row.Id,
+                            PartNumber = partNumber,
+                            Size = written,
+                            Md5 = md5Hex,
+                            Status = StatusBuffered,
+                            BufferFile = file,
+                        },
+                        token).ConfigureAwait(false);
+
+                    row.LastActivityAt = now;
+                    row.ExpiresAt = now + settings.Current.Upload.SessionTtl;
+                    await uploads.UpdateAsync(row, token).ConfigureAwait(false);
                 },
                 ct).ConfigureAwait(false);
-
-            row.LastActivityAt = now;
-            row.ExpiresAt = now + settings.Current.Upload.SessionTtl;
-            await uploads.UpdateAsync(row, ct).ConfigureAwait(false);
         }
         catch
         {
@@ -287,9 +301,11 @@ public sealed partial class UploadSessionService
         }
         finally
         {
-            // The persisted `upload_parts` sum takes over from the in-memory reservation the moment the row
-            // is written (and on failure there is nothing left on disk to account for).
-            partBuffer.Release(length);
+            // On a failure before the hand-over there is nothing left on disk to account for.
+            if (!handedOver)
+            {
+                partBuffer.Release(length);
+            }
         }
 
         log.LogDebug("Buffered out-of-order part {PartNumber} of upload {UploadId} ({Bytes} bytes)", partNumber, row.Id, written);

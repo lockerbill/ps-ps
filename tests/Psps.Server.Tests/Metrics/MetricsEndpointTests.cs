@@ -7,7 +7,6 @@ using Amazon.S3.Model;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Time.Testing;
 using Psps.Adapters.Contract.Fakes;
 using Psps.Core.Domain;
 using Psps.Core.Jobs;
@@ -24,8 +23,8 @@ namespace Psps.Server.Tests.Metrics;
 /// <summary><c>GET /metrics</c> (DS §13, FS §13, M11.6): the Prometheus text exposition of the seven DS §13
 /// families, behind an <c>ro</c> key by default (ADR-0028). One Kestrel factory for the class — the S3 SDK
 /// needs a real socket — so counters are shared between the facts here and every fact asserts on a DELTA
-/// between two scrapes. The gauge cache runs on a <see cref="FakeTimeProvider"/> the test advances, so a
-/// scrape that has to see fresh gauges can, and the cache itself is observable.</summary>
+/// between two scrapes. The gauge cache runs on a <see cref="FakeClock"/> the test advances, so a scrape that
+/// has to see fresh gauges can, and the cache itself is observable.</summary>
 public sealed class MetricsEndpointTests : IAsyncLifetime
 {
     private const string P1 = "p1";
@@ -33,7 +32,7 @@ public sealed class MetricsEndpointTests : IAsyncLifetime
     private const string Bucket = "metrics-objects";
     private const int PartSize = 1024;
 
-    private readonly FakeTimeProvider _time = new(DateTimeOffset.UtcNow);
+    private readonly FakeClock _clock = new();
     private readonly TestJobHandler _jobs = new(TestJobHandler.TestKind);
 
     private PspsFactory _factory = null!;
@@ -57,7 +56,7 @@ public sealed class MetricsEndpointTests : IAsyncLifetime
                     sp.GetRequiredService<PartBufferService>(),
                     sp.GetRequiredService<PrometheusPspsMetrics>(),
                     sp.GetRequiredService<ILogger<StateGaugesCollector>>(),
-                    _time));
+                    _clock));
                 services.AddSingleton<IJobHandler>(_jobs);
             };
         });
@@ -317,6 +316,89 @@ public sealed class MetricsEndpointTests : IAsyncLifetime
         after.Value(MetricsScrape.Provider("localfs-faulty", Faulty, "ok")).Should().BeGreaterThan(0, "the upload before it succeeded");
     }
 
+    /// <summary>A HEAD is answered from the index alone: no body leaves the server, so nothing counts
+    /// <c>out</c>. A GET of a known size after the two HEADs is the fence: once its bytes are counted, so is
+    /// anything the HEADs could have counted.</summary>
+    [Fact]
+    public async Task A_HEAD_request_counts_no_out_bytes()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var admin = _factory.CreateClient();
+        using var s3 = await S3ClientAsync();
+        using (await admin.PutContentAsync("/metrics-head/h.bin", TestData.RandomBytes(500, seed: 609), r => r.Headers.Add("X-Psps-Partition", P1), ct))
+        {
+        }
+
+        await s3.PutObjectAsync(new PutObjectRequest { BucketName = Bucket, Key = "head/h.bin", InputStream = new MemoryStream(TestData.RandomBytes(400, seed: 610)) }, ct);
+        var before = await ScrapeAsync(ct);
+
+        using (var head = new HttpRequestMessage(HttpMethod.Head, HttpExtensions.ContentUri("/metrics-head/h.bin")))
+        using (var response = await admin.SendAsync(head, ct))
+        {
+            response.StatusCode.Should().Be(HttpStatusCode.OK);
+            response.Content.Headers.ContentLength.Should().Be(500);
+        }
+
+        (await s3.GetObjectMetadataAsync(Bucket, "head/h.bin", ct)).ContentLength.Should().Be(400);
+        (await admin.GetBytesAsync("/metrics-head/h.bin", ct)).Should().HaveCount(500);
+
+        var after = await WaitForAsync(before, MetricsScrape.Transfer("out", P1), 500, ct);
+        after.Delta(before, MetricsScrape.Transfer("out", P1)).Should().Be(500, "only the GET served a body");
+        after.Delta(before, MetricsScrape.Requests("rest", "/v1/files/content", 200)).Should().Be(2);
+        after.Delta(before, MetricsScrape.Requests("s3", "HeadObject", 200)).Should().Be(1);
+    }
+
+    /// <summary>A partition that is removed takes its counter series with it at the next gauge refresh: the
+    /// name is operator data (ADR-0028), and a series nothing will ever move again is noise in every scrape
+    /// until a restart (ADR-0033).</summary>
+    [Fact]
+    public async Task A_removed_partition_leaves_no_counter_series()
+    {
+        const string Gone = "gone-part";
+        var ct = TestContext.Current.CancellationToken;
+        using var admin = _factory.CreateClient();
+        await _factory.AddLocalFsPartitionAsync(Gone, capacityBytes: 1024L * 1024 * 1024);
+        await TrafficAsync(admin, Gone, "/metrics-removed/g.bin", ct);
+        await TrafficAsync(admin, P1, "/metrics-removed/kept.bin", ct);
+
+        var during = await ScrapeAsync(ct);
+        during.Body.Should().Contain($"partition=\"{Gone}\"", "the traffic was counted under the partition's name");
+
+        using (var deleted = await admin.DeleteAsync($"/v1/partitions/{Gone}?force=true", ct))
+        {
+            deleted.IsSuccessStatusCode.Should().BeTrue();
+        }
+
+        var after = await ScrapeAsync(ct);
+        after.Body.Split('\n').Should().NotContain(line => line.Contains(Gone, StringComparison.Ordinal));
+        after.Value(MetricsScrape.Transfer("in", P1)).Should().Be(200, "a partition that still exists keeps its series");
+        after.Value(MetricsScrape.Provider("localfs", P1, "ok")).Should().BeGreaterThan(0);
+    }
+
+    [Fact]
+    public async Task A_renamed_partition_leaves_no_series_under_its_old_name()
+    {
+        const string Old = "old-name";
+        const string New = "fresh-name";
+        var ct = TestContext.Current.CancellationToken;
+        using var admin = _factory.CreateClient();
+        await _factory.AddLocalFsPartitionAsync(Old, capacityBytes: 1024L * 1024 * 1024);
+        await TrafficAsync(admin, Old, "/metrics-renamed/r.bin", ct);
+        (await ScrapeAsync(ct)).Body.Should().Contain($"partition=\"{Old}\"");
+
+        using (var renamed = await admin.PatchAsJsonAsync($"/v1/partitions/{Old}", new { name = New }, PspsJsonOptions.Web, ct))
+        {
+            renamed.StatusCode.Should().Be(HttpStatusCode.OK);
+        }
+
+        var renamedAt = await ScrapeAsync(ct);
+        (await admin.GetBytesAsync("/metrics-renamed/r.bin", ct)).Should().HaveCount(200);
+
+        var after = await WaitForAsync(renamedAt, MetricsScrape.Transfer("out", New), 200, ct);
+        after.Body.Split('\n').Should().NotContain(line => line.Contains(Old, StringComparison.Ordinal));
+        after.Value(MetricsScrape.Transfer("out", New)).Should().Be(200, "traffic after the rename is counted under the new name");
+    }
+
     // ---------------------------------------------------------------- gauges
 
     [Fact]
@@ -432,11 +514,11 @@ public sealed class MetricsEndpointTests : IAsyncLifetime
 
         try
         {
-            _time.Advance(TimeSpan.FromSeconds(4));
+            _clock.Advance(TimeSpan.FromSeconds(4));
             var cached = await ScrapeAsync(ct, advance: false);
             cached.Delta(first, "psps_upload_sessions_active").Should().Be(0, "four seconds is inside the cache window");
 
-            _time.Advance(TimeSpan.FromSeconds(2));
+            _clock.Advance(TimeSpan.FromSeconds(2));
             var fresh = await ScrapeAsync(ct, advance: false);
             fresh.Delta(first, "psps_upload_sessions_active").Should().Be(1);
         }
@@ -454,7 +536,7 @@ public sealed class MetricsEndpointTests : IAsyncLifetime
     {
         if (advance)
         {
-            _time.Advance(TimeSpan.FromSeconds(6));
+            _clock.Advance(TimeSpan.FromSeconds(6));
         }
 
         using var client = _factory.CreateClient(_roKey);
@@ -478,6 +560,18 @@ public sealed class MetricsEndpointTests : IAsyncLifetime
 
             await Task.Delay(25, ct);
         }
+    }
+
+    /// <summary>An upload to <paramref name="partition"/> and a download back: transfer bytes both ways and
+    /// provider requests, all labelled with the partition's name.</summary>
+    private static async Task TrafficAsync(HttpClient admin, string partition, string path, CancellationToken ct)
+    {
+        using (var put = await admin.PutContentAsync(path, TestData.RandomBytes(200, seed: 611), r => r.Headers.Add("X-Psps-Partition", partition), ct))
+        {
+            put.StatusCode.Should().Be(HttpStatusCode.Created);
+        }
+
+        (await admin.GetBytesAsync(path, ct)).Should().HaveCount(200);
     }
 
     private async Task<AmazonS3Client> S3ClientAsync()
