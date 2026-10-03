@@ -12,7 +12,7 @@ namespace Psps.Adapters.Contract.OneDrive;
 /// <summary>The Polly pipeline (DS §5.3, §7.4) against a <see cref="ScriptedHandler"/>: what gets retried,
 /// what never does, when the circuit opens, and that Graph's own <c>Retry-After</c> beats the jittered
 /// ladder. No network, and no wall-clock sleeps — the backoff runs on a
-/// <see cref="RecordingTimeProvider"/>.</summary>
+/// <see cref="RecordingTimeProvider"/>, the client's own timers on a <see cref="FakeTimeProvider"/>.</summary>
 public sealed class OneDriveResilienceTests
 {
     /// <summary>Three attempts and a breaker that cannot trip: retry under test. The base delay is
@@ -246,20 +246,24 @@ public sealed class OneDriveResilienceTests
     }
 
     // ---- response-wait timer (DS §7.4) --------------------------------------
+    //
+    // Every timer below runs on a FakeTimeProvider the test moves by hand; nothing waits on the wall clock.
+    // Each timeout is long enough that a fact which passes cannot have waited it out against its own 20 s
+    // hang guard. The response-wait timeout is set SHORTER than the attempt timeout (100 s by default), so a
+    // body-carrying send wrongly put under the attempt bound would not fire when the clock moves by the
+    // response wait alone.
 
-    /// <summary>The attempt timeout's own CTS now runs on the injected clock, same as the pipeline's backoff
-    /// always has. Proven against a ten-MINUTE attempt timeout with a <see cref="FakeTimeProvider"/> — added
-    /// for this task; nothing already in the suite offers a clock a test can advance by hand,
-    /// <see cref="RecordingTimeProvider"/> grants every wait immediately rather than on request, which would
-    /// race the token fetch the call needs to make first. Manually advancing past the ten minutes, rather
-    /// than waiting the real ten minutes out, is only possible if the timer is actually reading this
-    /// clock.</summary>
+    private static readonly TimeSpan ResponseWait = TimeSpan.FromMinutes(1);
+
+    /// <summary>The attempt timeout's own CTS runs on the injected clock, same as the pipeline's backoff
+    /// always has. Proven against a ten-MINUTE attempt timeout: moving the clock past it by hand, rather than
+    /// waiting the real ten minutes out, is only possible if the timer is actually reading this clock.</summary>
     [Fact(Timeout = 20_000)]
     public async Task The_attempt_timeout_fires_on_the_injected_clock_rather_than_the_wall_clock()
     {
         var fakeTime = new FakeTimeProvider();
         var handler = new ScriptedHandler().WithToken();
-        handler.Hang(Probe);
+        handler.Hang(Probe, out var hung);
 
         await using var adapter = OneDriveTestClient.Adapter(
             handler,
@@ -268,11 +272,8 @@ public sealed class OneDriveResilienceTests
 
         var pending = adapter.StatAsync(ProviderPath.Parse("probe.bin"), TestContext.Current.CancellationToken);
 
-        // A short REAL pause — not the timeout under test — for the call to reach the hang and register its
-        // timer before the clock is moved; the assertion below is what actually proves the fake clock, not
-        // this synchronisation.
-        await Task.Delay(TimeSpan.FromMilliseconds(200), TestContext.Current.CancellationToken);
-        fakeTime.Advance(TimeSpan.FromMinutes(10) + TimeSpan.FromSeconds(1));
+        await hung;
+        fakeTime.Advance(TimeSpan.FromMinutes(10));
 
         var act = async () => await pending;
         await act.Should().ThrowAsync<StorageUnavailableException>();
@@ -280,22 +281,25 @@ public sealed class OneDriveResilienceTests
 
     /// <summary>A simple put whose body Graph has fully received but never answers: the send is unbounded
     /// while the body streams, and bounded by <see cref="OneDriveResilienceOptions.ResponseWaitTimeout"/> only
-    /// from the moment the last byte is on the wire — a short REAL one here, the same style
-    /// <c>OneDriveAttemptTimeoutTests</c> uses for the attempt timeout, so the wait is deterministic without
-    /// needing the fake clock this class exercises elsewhere.</summary>
+    /// from the moment the last byte is on the wire.</summary>
     [Fact(Timeout = 20_000)]
     public async Task A_simple_put_whose_body_landed_but_was_never_answered_is_unavailable_after_the_response_wait_timeout()
     {
+        var time = new FakeTimeProvider();
         var payload = new byte[] { 9, 8, 7 };
         var handler = new ScriptedHandler().WithToken();
-        handler.Hang(OneDriveTestClient.IsGraph(HttpMethod.Put, "/ps-ps/x:/content"));
+        handler.Hang(OneDriveTestClient.IsGraph(HttpMethod.Put, "/ps-ps/x:/content"), out var hung);
 
         await using var adapter = OneDriveTestClient.Adapter(
-            handler, resilience: OneDriveTestClient.NoResilience with { ResponseWaitTimeout = TimeSpan.FromMilliseconds(300) });
+            handler, resilience: OneDriveTestClient.NoResilience with { ResponseWaitTimeout = ResponseWait }, clientTimeProvider: time);
 
-        var act = async () => await adapter.PutAsync(
+        var pending = adapter.PutAsync(
             ProviderPath.Parse("x"), new MemoryStream(payload), payload.Length, new PutOptions(), TestContext.Current.CancellationToken);
 
+        await hung;
+        time.Advance(ResponseWait);
+
+        var act = async () => await pending;
         await act.Should().ThrowAsync<StorageUnavailableException>();
     }
 
@@ -305,18 +309,23 @@ public sealed class OneDriveResilienceTests
     [Fact(Timeout = 20_000)]
     public async Task An_upload_fragment_whose_body_landed_but_was_never_answered_is_unavailable_after_the_response_wait_timeout()
     {
+        var time = new FakeTimeProvider();
         var handler = OneDriveSession.Script();
-        handler.Hang(OneDriveSession.IsUpload(HttpMethod.Put));
+        handler.Hang(OneDriveSession.IsUpload(HttpMethod.Put), out var hung);
 
         await using var adapter = OneDriveSession.Adapter(
-            handler, OneDriveTestClient.NoResilience with { ResponseWaitTimeout = TimeSpan.FromMilliseconds(300) });
+            handler, OneDriveTestClient.NoResilience with { ResponseWaitTimeout = ResponseWait }, clientTimeProvider: time);
 
         await using var live = await adapter.BeginUploadAsync(
             OneDriveSession.TargetPath, OneDriveSession.PartSize, new PutOptions("text/plain"), TestContext.Current.CancellationToken);
 
-        var act = async () => await live.WritePartAsync(
+        var pending = live.WritePartAsync(
             1, new MemoryStream(OneDriveSession.TestBytes(OneDriveSession.PartSize, seed: 5)), OneDriveSession.PartSize, TestContext.Current.CancellationToken);
 
+        await hung;
+        time.Advance(ResponseWait);
+
+        var act = async () => await pending;
         await act.Should().ThrowAsync<StorageUnavailableException>();
     }
 
@@ -324,50 +333,106 @@ public sealed class OneDriveResilienceTests
     /// total under one fragment alignment unit leaves the whole part as the carried tail, so
     /// <c>WritePartAsync</c> sends nothing over HTTP and <c>CompleteAsync</c> issues the one PUT this test
     /// hangs — bounded, once it lands, by <see cref="OneDriveResilienceOptions.CompleteAttemptTimeout"/>
-    /// rather than the ordinary response-wait timeout.</summary>
+    /// rather than the ordinary response-wait timeout. Set shorter than both other timeouts here, so moving
+    /// the clock by it alone fires only the right one.</summary>
     [Fact(Timeout = 20_000)]
     public async Task A_session_completion_whose_tail_landed_but_was_never_answered_is_unavailable_after_the_complete_attempt_timeout()
     {
-        var short_ = TimeSpan.FromMilliseconds(300);
+        var time = new FakeTimeProvider();
+        var completeAttempt = TimeSpan.FromSeconds(30);
         var payload = new byte[] { 1, 2, 3 };
 
         var handler = OneDriveSession.Script();
-        handler.Hang(OneDriveSession.IsUpload(HttpMethod.Put));
+        handler.Hang(OneDriveSession.IsUpload(HttpMethod.Put), out var hung);
 
-        await using var adapter = OneDriveSession.Adapter(handler, OneDriveTestClient.NoResilience with { CompleteAttemptTimeout = short_ });
+        await using var adapter = OneDriveSession.Adapter(
+            handler, OneDriveTestClient.NoResilience with { CompleteAttemptTimeout = completeAttempt }, clientTimeProvider: time);
 
         await using var live = await adapter.BeginUploadAsync(
             OneDriveSession.TargetPath, payload.Length, new PutOptions("text/plain"), TestContext.Current.CancellationToken);
 
         await live.WritePartAsync(1, new MemoryStream(payload), payload.Length, TestContext.Current.CancellationToken);
 
-        var act = async () => await live.CompleteAsync(new CompleteOptions(), TestContext.Current.CancellationToken);
+        var pending = live.CompleteAsync(new CompleteOptions(), TestContext.Current.CancellationToken);
 
+        await hung;
+        time.Advance(completeAttempt);
+
+        var act = async () => await pending;
         await act.Should().ThrowAsync<StorageUnavailableException>();
     }
 
     /// <summary>A slow but live upload fragment body must not be cut off by the response-wait timeout: the
     /// timer only starts once every byte of it is on the wire, so a body that takes longer than
-    /// <see cref="OneDriveResilienceOptions.ResponseWaitTimeout"/> to SEND still succeeds, exactly as a slow
-    /// simple put already does (<c>OneDriveAttemptTimeoutTests</c>). Small enough that the one fragment
-    /// finishes the object outright — the point is the SEND, not the resumable protocol's shape.</summary>
+    /// <see cref="OneDriveResilienceOptions.ResponseWaitTimeout"/> to SEND still succeeds. One alignment unit
+    /// of a two-unit object: a part smaller than that would be carried whole as the tail and never sent
+    /// here at all.</summary>
     [Fact(Timeout = 20_000)]
     public async Task A_fragment_whose_body_is_slow_to_send_is_not_cut_off_by_the_response_wait_timeout()
     {
-        var short_ = TimeSpan.FromMilliseconds(300);
-        var payload = new byte[] { 4, 5, 6 };
+        var time = new FakeTimeProvider();
+        var payload = OneDriveSession.TestBytes(OneDriveSession.Alignment, seed: 6);
+        var total = 2L * OneDriveSession.Alignment;
+
+        var handler = OneDriveSession.Script().AcceptFragments(0, OneDriveSession.Alignment, total);
+
+        await using var adapter = OneDriveSession.Adapter(
+            handler, OneDriveTestClient.NoResilience with { ResponseWaitTimeout = ResponseWait }, clientTimeProvider: time);
+
+        await using var live = await adapter.BeginUploadAsync(
+            OneDriveSession.TargetPath, total, new PutOptions("text/plain"), TestContext.Current.CancellationToken);
+
+        var result = await live.WritePartAsync(1, new SlowStream(payload, time, ResponseWait * 2), payload.Length, TestContext.Current.CancellationToken);
+
+        result.PartNumber.Should().Be(1);
+        handler.UploadPuts().Should().ContainSingle().Which.Body.Should().Equal(payload, "the fragment really went out");
+    }
+
+    /// <summary>The same for a simple put: a body that takes twice the response-wait timeout to send is not
+    /// cut off, because the timer starts only once its last byte is on the wire.</summary>
+    [Fact(Timeout = 20_000)]
+    public async Task A_simple_put_whose_body_is_slow_to_send_is_not_cut_off()
+    {
+        var time = new FakeTimeProvider();
+        var payload = new byte[] { 9, 8, 7 };
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            OneDriveTestClient.IsGraph(HttpMethod.Put, "/ps-ps/x:/content"),
+            _ => Scripted.Json(OneDriveTestClient.ItemJson("id-x", "x", size: payload.Length)));
+
+        await using var adapter = OneDriveTestClient.Adapter(
+            handler, resilience: OneDriveTestClient.NoResilience with { ResponseWaitTimeout = ResponseWait }, clientTimeProvider: time);
+
+        var result = await adapter.PutAsync(
+            ProviderPath.Parse("x"), new SlowStream(payload, time, ResponseWait * 2), payload.Length, new PutOptions(), TestContext.Current.CancellationToken);
+
+        result.Size.Should().Be(payload.Length);
+    }
+
+    /// <summary>The same for the completing PUT, whose tail the session already holds in memory: the wire
+    /// is what is slow here, taking twice <see cref="OneDriveResilienceOptions.CompleteAttemptTimeout"/> to
+    /// accept the body, and the wait for Graph's answer starts only after that.</summary>
+    [Fact(Timeout = 20_000)]
+    public async Task A_session_completion_whose_tail_is_slow_to_send_is_not_cut_off()
+    {
+        var time = new FakeTimeProvider();
+        var completeAttempt = TimeSpan.FromMinutes(1);
+        var payload = new byte[] { 1, 2, 3 };
 
         var handler = OneDriveSession.Script();
-        handler.On(OneDriveSession.IsUpload(HttpMethod.Put), _ => Scripted.Json(OneDriveTestClient.ItemJson("id-x", "big.bin", size: payload.Length)));
+        handler.SlowToSend(OneDriveSession.IsUpload(HttpMethod.Put), time, completeAttempt * 2);
+        handler.On(OneDriveSession.IsUpload(HttpMethod.Put), _ => Scripted.Json(OneDriveTestClient.ItemJson("01DONE", "big.bin", size: payload.Length)));
 
-        await using var adapter = OneDriveSession.Adapter(handler, OneDriveTestClient.NoResilience with { ResponseWaitTimeout = short_ });
+        await using var adapter = OneDriveSession.Adapter(
+            handler, OneDriveTestClient.NoResilience with { CompleteAttemptTimeout = completeAttempt }, clientTimeProvider: time);
 
         await using var live = await adapter.BeginUploadAsync(
             OneDriveSession.TargetPath, payload.Length, new PutOptions("text/plain"), TestContext.Current.CancellationToken);
+        await live.WritePartAsync(1, new MemoryStream(payload), payload.Length, TestContext.Current.CancellationToken);
 
-        var result = await live.WritePartAsync(1, new SlowStream(payload, short_ * 2), payload.Length, TestContext.Current.CancellationToken);
+        var result = await live.CompleteAsync(new CompleteOptions(), TestContext.Current.CancellationToken);
 
-        result.PartNumber.Should().Be(1);
+        OneDriveRefs.FromRef(result.Ref).Should().Be("01DONE");
     }
 
     /// <summary>The one endpoint every ladder test drives: a <c>StatAsync</c>. The health probe is the only

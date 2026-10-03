@@ -100,7 +100,7 @@ internal sealed partial class DropboxUploadSession
                         HttpCompletionOption.ResponseHeadersRead,
                         token).ConfigureAwait(false);
 
-                    using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+                    using var read = TimedGate.Armed(_client.Time, _client.AttemptTimeout, token);
 
                     if (!response.IsSuccessStatusCode)
                     {
@@ -158,7 +158,7 @@ internal sealed partial class DropboxUploadSession
                     return _offset;
                 }
 
-                using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+                using var read = TimedGate.Armed(_client.Time, _client.AttemptTimeout, token);
                 var mapped = DropboxErrors.ForSession(
                     await DropboxErrors.FromResponseAsync(response, ProbeOperation, _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false),
                     ProbeOperation);
@@ -212,7 +212,7 @@ internal sealed partial class DropboxUploadSession
                         HttpCompletionOption.ResponseHeadersRead,
                         token).ConfigureAwait(false);
 
-                    using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+                    using var read = TimedGate.Armed(_client.Time, _client.AttemptTimeout, token);
 
                     if (!response.IsSuccessStatusCode)
                     {

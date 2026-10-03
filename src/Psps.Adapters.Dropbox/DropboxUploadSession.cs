@@ -131,7 +131,7 @@ internal sealed partial class DropboxUploadSession : IUploadSession
                     HttpCompletionOption.ResponseHeadersRead,
                     token).ConfigureAwait(false);
 
-                using var read = TimedGate.Armed(token, client.Time, client.AttemptTimeout);
+                using var read = TimedGate.Armed(client.Time, client.AttemptTimeout, token);
 
                 if (!response.IsSuccessStatusCode)
                 {
@@ -356,7 +356,7 @@ internal sealed partial class DropboxUploadSession : IUploadSession
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+                    using var read = TimedGate.Armed(_client.Time, _client.AttemptTimeout, token);
                     throw DropboxErrors.ForSession(
                         await DropboxErrors.FromResponseAsync(response, WriteOperation, _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false),
                         WriteOperation);

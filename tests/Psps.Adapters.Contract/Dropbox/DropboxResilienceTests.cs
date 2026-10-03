@@ -12,7 +12,7 @@ namespace Psps.Adapters.Contract.Dropbox;
 /// <summary>The Polly pipeline (DS §5.3, §7.5) against a <see cref="ScriptedHandler"/>: what gets retried,
 /// what never does, when the circuit opens, and that Dropbox's own <c>Retry-After</c> beats the jittered
 /// ladder. No network and no wall-clock sleeps — the backoff runs on a
-/// <see cref="RecordingTimeProvider"/>.</summary>
+/// <see cref="RecordingTimeProvider"/>, the client's own timers on a <see cref="FakeTimeProvider"/>.</summary>
 public sealed class DropboxResilienceTests
 {
     /// <summary>Three attempts and a breaker that cannot trip. The base delay is enormous, so a delay of
@@ -265,20 +265,24 @@ public sealed class DropboxResilienceTests
     }
 
     // ---- response-wait timer (DS §7.5) --------------------------------------
+    //
+    // Every timer below runs on a FakeTimeProvider the test moves by hand; nothing waits on the wall clock.
+    // Each timeout is long enough that a fact which passes cannot have waited it out against its own 20 s
+    // hang guard. The response-wait timeout is set SHORTER than the attempt timeout (100 s by default), so a
+    // body-carrying send wrongly put under the attempt bound would not fire when the clock moves by the
+    // response wait alone.
 
-    /// <summary>The attempt timeout's own CTS now runs on the injected clock, same as the pipeline's backoff
-    /// always has. Proven against a ten-MINUTE attempt timeout with a <see cref="FakeTimeProvider"/> — added
-    /// for this task; nothing already in the suite offers a clock a test can advance by hand,
-    /// <see cref="RecordingTimeProvider"/> grants every wait immediately rather than on request, which would
-    /// race the token fetch the call needs to make first. Manually advancing past the ten minutes, rather
-    /// than waiting the real ten minutes out, is only possible if the timer is actually reading this
-    /// clock.</summary>
+    private static readonly TimeSpan ResponseWait = TimeSpan.FromMinutes(1);
+
+    /// <summary>The attempt timeout's own CTS runs on the injected clock, same as the pipeline's backoff
+    /// always has. Proven against a ten-MINUTE attempt timeout: moving the clock past it by hand, rather than
+    /// waiting the real ten minutes out, is only possible if the timer is actually reading this clock.</summary>
     [Fact(Timeout = 20_000)]
     public async Task The_attempt_timeout_fires_on_the_injected_clock_rather_than_the_wall_clock()
     {
         var fakeTime = new FakeTimeProvider();
         var handler = new ScriptedHandler().WithToken();
-        handler.Hang(Probe);
+        handler.Hang(Probe, out var hung);
 
         await using var adapter = DropboxTestClient.Adapter(
             handler,
@@ -287,8 +291,8 @@ public sealed class DropboxResilienceTests
 
         var pending = adapter.StatAsync(ProviderPath.Parse("probe.bin"), TestContext.Current.CancellationToken);
 
-        await Task.Delay(TimeSpan.FromMilliseconds(200), TestContext.Current.CancellationToken);
-        fakeTime.Advance(TimeSpan.FromMinutes(10) + TimeSpan.FromSeconds(1));
+        await hung;
+        fakeTime.Advance(TimeSpan.FromMinutes(10));
 
         var act = async () => await pending;
         await act.Should().ThrowAsync<StorageUnavailableException>();
@@ -296,22 +300,26 @@ public sealed class DropboxResilienceTests
 
     /// <summary>A <c>files/upload</c> whose body Dropbox has fully received but never answers: the send is
     /// unbounded while the body streams, and bounded by
-    /// <see cref="DropboxResilienceOptions.ResponseWaitTimeout"/> only once the last byte is on the wire — a
-    /// short REAL one here, the same style <c>DropboxAttemptTimeoutTests</c> uses for the attempt
-    /// timeout.</summary>
+    /// <see cref="DropboxResilienceOptions.ResponseWaitTimeout"/> only once the last byte is on the
+    /// wire.</summary>
     [Fact(Timeout = 20_000)]
     public async Task An_upload_whose_body_landed_but_was_never_answered_is_unavailable_after_the_response_wait_timeout()
     {
+        var time = new FakeTimeProvider();
         var payload = new byte[] { 9, 8, 7 };
         var handler = new ScriptedHandler().WithToken();
-        handler.Hang(DropboxTestClient.IsContent("files/upload"));
+        handler.Hang(DropboxTestClient.IsContent("files/upload"), out var hung);
 
         await using var adapter = DropboxTestClient.Adapter(
-            handler, resilience: DropboxTestClient.NoResilience with { ResponseWaitTimeout = TimeSpan.FromMilliseconds(300) });
+            handler, resilience: DropboxTestClient.NoResilience with { ResponseWaitTimeout = ResponseWait }, clientTimeProvider: time);
 
-        var act = async () => await adapter.PutAsync(
+        var pending = adapter.PutAsync(
             ProviderPath.Parse("x"), new MemoryStream(payload), payload.Length, new PutOptions(), TestContext.Current.CancellationToken);
 
+        await hung;
+        time.Advance(ResponseWait);
+
+        var act = async () => await pending;
         await act.Should().ThrowAsync<StorageUnavailableException>();
     }
 
@@ -320,40 +328,52 @@ public sealed class DropboxResilienceTests
     [Fact(Timeout = 20_000)]
     public async Task An_append_whose_body_landed_but_was_never_answered_is_unavailable_after_the_response_wait_timeout()
     {
+        var time = new FakeTimeProvider();
         var handler = DropboxSession.Script();
-        handler.Hang(DropboxSession.IsSession("append_v2"));
+        handler.Hang(DropboxSession.IsSession("append_v2"), out var hung);
 
         await using var adapter = DropboxSession.Adapter(
-            handler, DropboxTestClient.NoResilience with { ResponseWaitTimeout = TimeSpan.FromMilliseconds(300) });
+            handler, DropboxTestClient.NoResilience with { ResponseWaitTimeout = ResponseWait }, clientTimeProvider: time);
 
         await using var live = await adapter.BeginUploadAsync(
             DropboxSession.TargetPath, totalLength: null, new PutOptions(), TestContext.Current.CancellationToken);
 
-        var act = async () => await live.WritePartAsync(
+        var pending = live.WritePartAsync(
             1, new MemoryStream(DropboxSession.TestBytes(64, seed: 5)), 64, TestContext.Current.CancellationToken);
 
+        await hung;
+        time.Advance(ResponseWait);
+
+        var act = async () => await pending;
         await act.Should().ThrowAsync<StorageUnavailableException>();
     }
 
     /// <summary>The third body-carrying call the timer covers: <c>upload_session/finish</c>. Bounded, once
     /// its (empty) body lands, by <see cref="DropboxResilienceOptions.CompleteAttemptTimeout"/> rather than
-    /// the ordinary response-wait timeout — Dropbox assembles the whole object before answering.</summary>
+    /// the ordinary response-wait timeout — Dropbox assembles the whole object before answering. Set shorter
+    /// than both other timeouts here, so moving the clock by it alone fires only the right one.</summary>
     [Fact(Timeout = 20_000)]
     public async Task A_finish_whose_body_landed_but_was_never_answered_is_unavailable_after_the_complete_attempt_timeout()
     {
+        var time = new FakeTimeProvider();
+        var completeAttempt = TimeSpan.FromSeconds(30);
         var handler = DropboxSession.Script();
         handler.AcceptAppends(1);
-        handler.Hang(DropboxSession.IsSession("finish"));
+        handler.Hang(DropboxSession.IsSession("finish"), out var hung);
 
         await using var adapter = DropboxSession.Adapter(
-            handler, DropboxTestClient.NoResilience with { CompleteAttemptTimeout = TimeSpan.FromMilliseconds(300) });
+            handler, DropboxTestClient.NoResilience with { CompleteAttemptTimeout = completeAttempt }, clientTimeProvider: time);
 
         var payload = DropboxSession.TestBytes(64, seed: 7);
         await using var live = await adapter.BeginUploadAsync(DropboxSession.TargetPath, payload.Length, new PutOptions(), TestContext.Current.CancellationToken);
         await live.WritePartAsync(1, new MemoryStream(payload), payload.Length, TestContext.Current.CancellationToken);
 
-        var act = async () => await live.CompleteAsync(new CompleteOptions(), TestContext.Current.CancellationToken);
+        var pending = live.CompleteAsync(new CompleteOptions(), TestContext.Current.CancellationToken);
 
+        await hung;
+        time.Advance(completeAttempt);
+
+        var act = async () => await pending;
         await act.Should().ThrowAsync<StorageUnavailableException>();
     }
 
@@ -363,19 +383,64 @@ public sealed class DropboxResilienceTests
     [Fact(Timeout = 20_000)]
     public async Task An_append_whose_body_is_slow_to_send_is_not_cut_off_by_the_response_wait_timeout()
     {
-        var short_ = TimeSpan.FromMilliseconds(300);
+        var time = new FakeTimeProvider();
         var payload = new byte[] { 4, 5, 6 };
 
         var handler = DropboxSession.Script();
         handler.AcceptAppends(1);
 
-        await using var adapter = DropboxSession.Adapter(handler, DropboxTestClient.NoResilience with { ResponseWaitTimeout = short_ });
+        await using var adapter = DropboxSession.Adapter(
+            handler, DropboxTestClient.NoResilience with { ResponseWaitTimeout = ResponseWait }, clientTimeProvider: time);
 
         await using var live = await adapter.BeginUploadAsync(DropboxSession.TargetPath, totalLength: null, new PutOptions(), TestContext.Current.CancellationToken);
 
-        var result = await live.WritePartAsync(1, new SlowStream(payload, short_ * 2), payload.Length, TestContext.Current.CancellationToken);
+        var result = await live.WritePartAsync(1, new SlowStream(payload, time, ResponseWait * 2), payload.Length, TestContext.Current.CancellationToken);
 
         result.PartNumber.Should().Be(1);
+    }
+
+    /// <summary>The same for a simple <c>files/upload</c>: a body that takes twice the response-wait timeout
+    /// to send is not cut off, because the timer starts only once its last byte is on the wire.</summary>
+    [Fact(Timeout = 20_000)]
+    public async Task A_simple_upload_whose_body_is_slow_to_send_is_not_cut_off()
+    {
+        var time = new FakeTimeProvider();
+        var payload = new byte[] { 9, 8, 7 };
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(
+            DropboxTestClient.IsContent("files/upload"),
+            _ => Scripted.Json(DropboxTestClient.FileJson("id:X", "x", payload.Length, contentHash: DropboxSession.HashOf(payload))));
+
+        await using var adapter = DropboxTestClient.Adapter(
+            handler, resilience: DropboxTestClient.NoResilience with { ResponseWaitTimeout = ResponseWait }, clientTimeProvider: time);
+
+        var result = await adapter.PutAsync(
+            ProviderPath.Parse("x"), new SlowStream(payload, time, ResponseWait * 2), payload.Length, new PutOptions(), TestContext.Current.CancellationToken);
+
+        result.Size.Should().Be(payload.Length);
+    }
+
+    /// <summary>The same for <c>upload_session/finish</c>, whose (empty) body the session builds itself: the
+    /// wire is what is slow here, taking twice <see cref="DropboxResilienceOptions.CompleteAttemptTimeout"/>
+    /// to accept the request, and the wait for Dropbox's answer starts only after that.</summary>
+    [Fact(Timeout = 20_000)]
+    public async Task A_finish_whose_body_is_slow_to_send_is_not_cut_off()
+    {
+        var time = new FakeTimeProvider();
+        var completeAttempt = TimeSpan.FromMinutes(1);
+
+        var handler = DropboxSession.Script();
+        handler.SlowToSend(DropboxSession.IsSession("finish"), time, completeAttempt * 2);
+        handler.WithFinish(0, DropboxSession.HashOf([]), id: "id:SLOW");
+
+        await using var adapter = DropboxSession.Adapter(
+            handler, DropboxTestClient.NoResilience with { CompleteAttemptTimeout = completeAttempt }, clientTimeProvider: time);
+
+        await using var live = await adapter.BeginUploadAsync(DropboxSession.TargetPath, 0, new PutOptions(), TestContext.Current.CancellationToken);
+
+        var result = await live.CompleteAsync(new CompleteOptions(), TestContext.Current.CancellationToken);
+
+        result.Ref.Should().Be(DropboxRefs.ToRef("id:SLOW"));
     }
 
     private static readonly Func<HttpRequestMessage, bool> Probe =

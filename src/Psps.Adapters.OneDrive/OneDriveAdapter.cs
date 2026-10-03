@@ -561,7 +561,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
             .SendAsync(build, replayable, HttpCompletionOption.ResponseHeadersRead, ct)
             .ConfigureAwait(false);
 
-        using var read = TimedGate.Armed(ct, client.Time, client.AttemptTimeout);
+        using var read = TimedGate.Armed(client.Time, client.AttemptTimeout, ct);
 
         if (!response.IsSuccessStatusCode)
         {
@@ -609,7 +609,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
             var last = responses[^1];
             if (!last.IsSuccessStatusCode)
             {
-                using var read = TimedGate.Armed(ct, _client.Time, _client.AttemptTimeout);
+                using var read = TimedGate.Armed(_client.Time, _client.AttemptTimeout, ct);
                 throw await OneDriveErrors.FromResponseAsync(last, "open object", _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false);
             }
 
@@ -735,7 +735,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+                    using var read = TimedGate.Armed(_client.Time, _client.AttemptTimeout, token);
                     throw await OneDriveErrors.FromResponseAsync(response, "copy object", _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false);
                 }
 
@@ -777,7 +777,7 @@ internal sealed partial class OneDriveAdapter : IStorageAdapter
                             .SendRawAsync(request, HttpCompletionOption.ResponseHeadersRead, bounded: true, token)
                             .ConfigureAwait(false);
 
-                        using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+                        using var read = TimedGate.Armed(_client.Time, _client.AttemptTimeout, token);
 
                         if (!response.IsSuccessStatusCode)
                         {

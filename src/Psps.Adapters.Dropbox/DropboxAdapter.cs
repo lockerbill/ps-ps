@@ -148,7 +148,7 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
                 {
                     if (!sent.IsSuccessStatusCode)
                     {
-                        using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+                        using var read = TimedGate.Armed(_client.Time, _client.AttemptTimeout, token);
                         throw await DropboxErrors.FromResponseAsync(sent, "open object", _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false);
                     }
 
@@ -237,7 +237,7 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
                         HttpCompletionOption.ResponseHeadersRead,
                         token).ConfigureAwait(false);
 
-                    using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+                    using var read = TimedGate.Armed(_client.Time, _client.AttemptTimeout, token);
 
                     if (!response.IsSuccessStatusCode)
                     {
@@ -418,7 +418,7 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
                     HttpCompletionOption.ResponseHeadersRead,
                     token).ConfigureAwait(false);
 
-                using var readGate = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+                using var readGate = TimedGate.Armed(_client.Time, _client.AttemptTimeout, token);
 
                 if (!response.IsSuccessStatusCode)
                 {

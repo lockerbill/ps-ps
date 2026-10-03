@@ -114,6 +114,30 @@ public sealed class OneDriveOperationsTests
         await act.Should().ThrowAsync<StorageAuthException>();
     }
 
+    /// <summary>The factory's drive probe runs before any adapter exists, on its own pipeline, and reads a
+    /// failure body under the same cap the adapter will use (<see cref="OneDriveResilienceOptions.Default"/>):
+    /// a 10 MiB answer is read only up to it, and Graph's message, which closes well inside it, is still
+    /// read.</summary>
+    [Fact]
+    public async Task The_drive_probe_reads_at_most_the_configured_error_cap()
+    {
+        var cap = OneDriveResilienceOptions.Default.EffectiveMaxErrorBodyBytes;
+        var json = "{\"error\":{\"code\":\"invalidRequest\",\"message\":\"refused\"}}";
+        var padded = json + new string(' ', (10 * 1024 * 1024) - json.Length);
+        var counting = new CountingStream(new MemoryStream(Encoding.UTF8.GetBytes(padded)));
+
+        var handler = new ScriptedHandler().WithToken();
+        handler.On(OneDriveTestClient.IsDrive, _ => new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StreamContent(counting) });
+
+        var act = async () => await OneDriveTestClient.Factory(handler)
+            .CreateAsync(OneDriveTestClient.Partition(), CancellationToken.None);
+
+        (await act.Should().ThrowAsync<StorageException>()).Which.ProviderMessage.Should().Be("refused");
+        counting.BytesRead.Should().BeLessThanOrEqualTo(
+            cap + 128 * 1024,
+            "at most the cap, plus at most one read-buffer's worth the reader had already asked for");
+    }
+
     // ---- StatAsync ----------------------------------------------------------
 
     [Fact]

@@ -96,7 +96,7 @@ internal sealed partial class OneDriveUploadSession
                         .SendRawCompletionAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
                         .ConfigureAwait(false);
 
-                    using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+                    using var read = TimedGate.Armed(_client.Time, _client.AttemptTimeout, token);
 
                     return message.IsSuccessStatusCode
                         ? await message.Content.ReadAsStringAsync(read.Token).ConfigureAwait(false)
@@ -155,14 +155,14 @@ internal sealed partial class OneDriveUploadSession
                     async token =>
                     {
                         using var request = new HttpRequestMessage(HttpMethod.Delete, _url);
-                        using var message = await Send(request, token).ConfigureAwait(false);
+                        using var message = await Send(request, carriesCallerBody: false, token).ConfigureAwait(false);
 
                         if (message.IsSuccessStatusCode)
                         {
                             return true;
                         }
 
-                        using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+                        using var read = TimedGate.Armed(_client.Time, _client.AttemptTimeout, token);
                         throw await OneDriveErrors.FromSessionResponseAsync(message, AbortOperation, _client.Time, _maxErrorBodyBytes, read.Token).ConfigureAwait(false);
                     },
                     retry: true,
@@ -185,9 +185,9 @@ internal sealed partial class OneDriveUploadSession
             async token =>
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, _url);
-                using var message = await Send(request, token).ConfigureAwait(false);
+                using var message = await Send(request, carriesCallerBody: false, token).ConfigureAwait(false);
 
-                using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+                using var read = TimedGate.Armed(_client.Time, _client.AttemptTimeout, token);
 
                 if (!message.IsSuccessStatusCode)
                 {

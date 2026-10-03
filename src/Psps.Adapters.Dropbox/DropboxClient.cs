@@ -183,9 +183,16 @@ internal sealed class DropboxClient : IDisposable
     /// <paramref name="replayable"/> request, which carries no caller body — the send up to the response
     /// (its headers, for <see cref="HttpCompletionOption.ResponseHeadersRead"/>; the whole buffered body
     /// otherwise). The timer is gone once the response is handed back, so a download's stream is never tied
-    /// to it; an upload's body send is bounded only by the caller's token. When the timer fires first the
-    /// <see cref="OperationCanceledException"/> reaches the pipeline with the caller's token NOT cancelled,
-    /// which maps to a retryable <c>StorageUnavailableException</c> that the breaker counts.</para>
+    /// to it.</para>
+    ///
+    /// <para><b>The response wait.</b> A request that is not <paramref name="replayable"/> carries the
+    /// caller's body (a <c>files/upload</c>, an append): it is bounded only by the caller's token while that
+    /// body streams, and by <see cref="DropboxResilienceOptions.ResponseWaitTimeout"/> from the moment its
+    /// last byte is on the wire (DS §7.5). A body that faults part-way starts no wait at all.</para>
+    ///
+    /// <para>When either timer fires first the <see cref="OperationCanceledException"/> reaches the pipeline
+    /// with the caller's token NOT cancelled, which maps to a retryable <c>StorageUnavailableException</c>
+    /// that the breaker counts.</para>
     ///
     /// <para>The caller owns the returned response and must dispose it.</para></summary>
     public Task<HttpResponseMessage> SendAsync(
@@ -254,7 +261,7 @@ internal sealed class DropboxClient : IDisposable
         CancellationToken ct)
     {
         // Disposed when this returns: the timer stops, and nothing handed back is tied to it.
-        using var attempt = Attempt(ct, _attemptTimeout);
+        using var attempt = Attempt(_attemptTimeout, ct);
 
         var token = await _tokens.GetAccessTokenAsync(attempt.Token).ConfigureAwait(false);
 
@@ -283,11 +290,11 @@ internal sealed class DropboxClient : IDisposable
             return await _http.SendAsync(request, completion, ct).ConfigureAwait(false);
         }
 
-        using var gate = new TimedGate(ct, _time, responseWaitTimeout);
+        using var gate = new TimedGate(_time, responseWaitTimeout, ct);
         request.Content = new ResponseWaitContent(request.Content, gate.Arm);
 
         return await _http.SendAsync(request, completion, gate.Token).ConfigureAwait(false);
     }
 
-    private TimedGate Attempt(CancellationToken ct, TimeSpan timeout) => TimedGate.Armed(ct, _time, timeout);
+    private TimedGate Attempt(TimeSpan timeout, CancellationToken ct) => TimedGate.Armed(_time, timeout, ct);
 }

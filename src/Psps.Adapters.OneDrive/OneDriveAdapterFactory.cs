@@ -137,9 +137,12 @@ public sealed partial class OneDriveAdapterFactory(IPspsSettings settings, ILogg
     /// be ridden out rather than turned into a failed add.</summary>
     private static async Task<string?> ProbeDriveTypeAsync(OneDriveClient client, CancellationToken ct)
     {
-        using var pipeline = new OneDrivePipeline(OneDriveResilienceOptions.Default);
+        // One options instance for both the pipeline and the error cap, so the probe reads a failure body
+        // exactly as the adapter it is building will.
+        var resilience = OneDriveResilienceOptions.Default;
+        using var pipeline = new OneDrivePipeline(resilience);
         var drive = await OneDriveAdapter
-            .ReadDriveAsync(client, pipeline, "resolve the drive", retry: true, OneDriveResilienceOptions.DefaultMaxErrorBodyBytes, ct)
+            .ReadDriveAsync(client, pipeline, "resolve the drive", retry: true, resilience.EffectiveMaxErrorBodyBytes, ct)
             .ConfigureAwait(false);
 
         return drive.DriveType;

@@ -1,5 +1,7 @@
 using System.Net;
+using System.Text;
 using FluentAssertions;
+using Microsoft.Extensions.Time.Testing;
 using Psps.Adapters.Contract.Http;
 using Psps.Adapters.Dropbox;
 using Psps.Core.Abstractions.Storage;
@@ -216,19 +218,49 @@ public sealed class DropboxUploadSessionTests
     }
 
     /// <summary>An append's body is the caller's, so the attempt timeout does not cover it: a slow line
-    /// takes as long as it needs.</summary>
+    /// takes as long as it needs. On a fake clock: the body's first read moves it past twice the attempt
+    /// timeout.</summary>
     [Fact(Timeout = 20_000)]
     public async Task A_slow_append_body_is_not_cut_off()
     {
         var ct = TestContext.Current.CancellationToken;
+        var time = new FakeTimeProvider();
+        var attempt = TimeSpan.FromMinutes(1);
         var payload = TestBytes(10 * Kib, seed: 4);
         var handler = Script().AcceptAppends(1);
-        await using var adapter = Adapter(handler, resilience: DropboxTestClient.NoResilience with { AttemptTimeout = TimeSpan.FromMilliseconds(300) });
+        await using var adapter = Adapter(
+            handler, resilience: DropboxTestClient.NoResilience with { AttemptTimeout = attempt }, clientTimeProvider: time);
         await using var session = await adapter.BeginUploadAsync(TargetPath, null, new PutOptions(), ct);
 
-        await session.WritePartAsync(1, new SlowStream(payload, TimeSpan.FromMilliseconds(700), firstReadOnly: true), payload.Length, ct);
+        await session.WritePartAsync(1, new SlowStream(payload, time, attempt * 2, firstReadOnly: true), payload.Length, ct);
 
         handler.Appends().Single().Body.Should().Equal(payload);
+    }
+
+    /// <summary>End to end through the real <see cref="HttpClient"/>: an append refused with a 10 MiB body
+    /// (a misbehaving proxy, say) is read only up to the error cap — asserted on the bytes the scripted
+    /// stream actually handed out — and the <c>error_summary</c> tag, which closes well inside the cap, still
+    /// decides what the failure maps to.</summary>
+    [Fact]
+    public async Task An_append_error_with_a_10_MiB_body_reads_at_most_the_cap()
+    {
+        const int Cap = DropboxResilienceOptions.DefaultMaxErrorBodyBytes;
+        var json = "{\"error_summary\":\"too_many_write_operations/..\",\"error\":{}}";
+        var padded = json + new string(' ', (10 * 1024 * 1024) - json.Length);
+        var counting = new CountingStream(new MemoryStream(Encoding.UTF8.GetBytes(padded)));
+
+        var handler = Script();
+        handler.On(IsSession("append_v2"), _ => new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StreamContent(counting) });
+
+        await using var adapter = Adapter(handler);
+        await using var session = await adapter.BeginUploadAsync(TargetPath, null, new PutOptions(), Ct);
+
+        var act = async () => await session.WritePartAsync(1, new MemoryStream(new byte[10]), 10, Ct);
+
+        await act.Should().ThrowAsync<StorageRateLimitedException>("the tag, not just the 409, decided this");
+        counting.BytesRead.Should().BeLessThanOrEqualTo(
+            Cap + 128 * 1024,
+            "at most the cap, plus at most one read-buffer's worth the reader had already asked for");
     }
 
     // ---- rewind --------------------------------------------------------------
@@ -535,9 +567,10 @@ public sealed class DropboxUploadSessionTests
     public async Task A_finish_that_outlives_its_attempt_is_adopted_once_the_file_becomes_visible()
     {
         var ct = TestContext.Current.CancellationToken;
+        var time = new FakeTimeProvider();
         var payload = TestBytes(10 * Kib, seed: 15);
         var handler = Script().AcceptAppends(1);
-        handler.Hang(IsSession("finish"));
+        handler.Hang(IsSession("finish"), out var hung);
         handler.On(IsSession("finish"), _ => DropboxTestClient.Conflict("lookup_failed/closed"));
         handler.On(DropboxTestClient.IsRpc("files/get_metadata", "path", TargetApiPath), _ => DropboxTestClient.Conflict("path/not_found"));
         handler.On(
@@ -546,14 +579,19 @@ public sealed class DropboxUploadSessionTests
 
         var quick = Retrying with
         {
-            AttemptTimeout = TimeSpan.FromMilliseconds(300),
-            CompleteAttemptTimeout = TimeSpan.FromMilliseconds(300),
+            AttemptTimeout = TimeSpan.FromMinutes(1),
+            CompleteAttemptTimeout = TimeSpan.FromMinutes(1),
         };
-        await using var adapter = DropboxTestClient.Adapter(handler, resilience: quick, limits: Limits, timeProvider: new RecordingTimeProvider());
+        await using var adapter = DropboxTestClient.Adapter(
+            handler, resilience: quick, limits: Limits, timeProvider: new RecordingTimeProvider(), clientTimeProvider: time);
         await using var session = await adapter.BeginUploadAsync(TargetPath, null, new PutOptions(), ct);
         await session.WritePartAsync(1, new MemoryStream(payload), payload.Length, ct);
 
-        var result = await session.CompleteAsync(new CompleteOptions(), ct);
+        var pending = session.CompleteAsync(new CompleteOptions(), ct);
+        await hung;
+        time.Advance(quick.EffectiveCompleteAttemptTimeout);
+
+        var result = await pending;
 
         result.Ref.Should().Be(DropboxRefs.ToRef("id:LATE"));
         handler.RequestsMatching(DropboxTestClient.WasRpc("files/get_metadata")).Should().HaveCount(2);
@@ -576,23 +614,27 @@ public sealed class DropboxUploadSessionTests
     }
 
     /// <summary>Finish has its own, longer bound: a Dropbox still assembling the object past the ordinary
-    /// attempt timeout is waited for, not cut off.</summary>
+    /// attempt timeout is waited for, not cut off. On a fake clock: the answer comes twice the attempt
+    /// timeout after the request landed, well inside the completion bound.</summary>
     [Fact(Timeout = 20_000)]
     public async Task A_slow_finish_is_not_cut_off_at_the_ordinary_attempt_timeout()
     {
         var ct = TestContext.Current.CancellationToken;
+        var time = new FakeTimeProvider();
+        var bounded = DropboxTestClient.NoResilience with
+        {
+            AttemptTimeout = TimeSpan.FromMinutes(1),
+            CompleteAttemptTimeout = TimeSpan.FromMinutes(10),
+        };
+
         var handler = Script();
         handler.OnAfter(
             IsSession("finish"),
-            TimeSpan.FromMilliseconds(700),
+            time,
+            bounded.EffectiveAttemptTimeout * 2,
             _ => Scripted.Json(DropboxTestClient.FileJson("id:SLOW", "big.bin", 0, TargetApiPath, contentHash: HashOf([]))));
 
-        var bounded = DropboxTestClient.NoResilience with
-        {
-            AttemptTimeout = TimeSpan.FromMilliseconds(300),
-            CompleteAttemptTimeout = TimeSpan.FromSeconds(10),
-        };
-        await using var adapter = Adapter(handler, resilience: bounded);
+        await using var adapter = Adapter(handler, resilience: bounded, clientTimeProvider: time);
         await using var session = await adapter.BeginUploadAsync(TargetPath, 0, new PutOptions(), ct);
 
         var result = await session.CompleteAsync(new CompleteOptions(), ct);

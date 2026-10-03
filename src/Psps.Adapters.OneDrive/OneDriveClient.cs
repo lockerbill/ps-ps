@@ -164,9 +164,16 @@ internal sealed class OneDriveClient : IDisposable
     /// <paramref name="replayable"/> request, which carries no caller body — the send up to the response
     /// (its headers, for <see cref="HttpCompletionOption.ResponseHeadersRead"/>; the whole buffered body
     /// otherwise). The timer is gone once the response is handed back, so a download's stream is never tied
-    /// to it; a simple put's body send is bounded only by the caller's token. When the timer fires first the
-    /// <see cref="OperationCanceledException"/> reaches the pipeline with the caller's token NOT cancelled,
-    /// which maps to a retryable <c>StorageUnavailableException</c> that the breaker counts.</para>
+    /// to it.</para>
+    ///
+    /// <para><b>The response wait.</b> A request that is not <paramref name="replayable"/> carries the
+    /// caller's body (a simple put): it is bounded only by the caller's token while that body streams, and
+    /// by <see cref="OneDriveResilienceOptions.ResponseWaitTimeout"/> from the moment its last byte is on the
+    /// wire (DS §7.4). A body that faults part-way starts no wait at all.</para>
+    ///
+    /// <para>When either timer fires first the <see cref="OperationCanceledException"/> reaches the pipeline
+    /// with the caller's token NOT cancelled, which maps to a retryable <c>StorageUnavailableException</c>
+    /// that the breaker counts.</para>
     ///
     /// <para>The caller owns the returned response and must dispose it.</para></summary>
     public async Task<HttpResponseMessage> SendAsync(
@@ -211,7 +218,7 @@ internal sealed class OneDriveClient : IDisposable
             return await SendWithResponseWaitAsync(request, completion, _responseWaitTimeout, ct).ConfigureAwait(false);
         }
 
-        using var attempt = Attempt(ct, _attemptTimeout);
+        using var attempt = Attempt(_attemptTimeout, ct);
         return await _http.SendAsync(request, completion, attempt.Token).ConfigureAwait(false);
     }
 
@@ -273,7 +280,7 @@ internal sealed class OneDriveClient : IDisposable
         CancellationToken ct)
     {
         // Disposed when this returns: the timer stops, and nothing handed back is tied to it.
-        using var attempt = Attempt(ct, _attemptTimeout);
+        using var attempt = Attempt(_attemptTimeout, ct);
 
         var token = await _tokens.GetAccessTokenAsync(attempt.Token).ConfigureAwait(false);
 
@@ -290,12 +297,12 @@ internal sealed class OneDriveClient : IDisposable
         return await SendWithResponseWaitAsync(request, completion, _responseWaitTimeout, ct).ConfigureAwait(false);
     }
 
-    /// <summary>Sends a request whose content — if any — is the caller's own body: the send is bounded only
-    /// by <paramref name="ct"/> while the body streams, and by <paramref name="responseWaitTimeout"/>, on
-    /// <see cref="_time"/>, once <see cref="ResponseWaitContent"/> reports every byte of it written. A
-    /// bodiless request (the completing PUT's zero-byte tail included has a body, so this only matters for a
-    /// download's bodiless follow, which never calls this method) is sent under <paramref name="ct"/>
-    /// alone.</summary>
+    /// <summary>Sends a request whose content is the caller's own body (a simple put, an upload fragment) or
+    /// a completing PUT's tail: the send is bounded only by <paramref name="ct"/> while the body streams, and
+    /// by <paramref name="responseWaitTimeout"/>, on <see cref="_time"/>, once
+    /// <see cref="ResponseWaitContent"/> reports every byte of it written. Every caller sends a body — even
+    /// a zero-byte object's completing PUT carries an empty one — so the bodiless branch, sent under
+    /// <paramref name="ct"/> alone, is a guard rather than a path any caller takes.</summary>
     private async Task<HttpResponseMessage> SendWithResponseWaitAsync(
         HttpRequestMessage request,
         HttpCompletionOption completion,
@@ -307,11 +314,11 @@ internal sealed class OneDriveClient : IDisposable
             return await _http.SendAsync(request, completion, ct).ConfigureAwait(false);
         }
 
-        using var gate = new TimedGate(ct, _time, responseWaitTimeout);
+        using var gate = new TimedGate(_time, responseWaitTimeout, ct);
         request.Content = new ResponseWaitContent(request.Content, gate.Arm);
 
         return await _http.SendAsync(request, completion, gate.Token).ConfigureAwait(false);
     }
 
-    private TimedGate Attempt(CancellationToken ct, TimeSpan timeout) => TimedGate.Armed(ct, _time, timeout);
+    private TimedGate Attempt(TimeSpan timeout, CancellationToken ct) => TimedGate.Armed(_time, timeout, ct);
 }

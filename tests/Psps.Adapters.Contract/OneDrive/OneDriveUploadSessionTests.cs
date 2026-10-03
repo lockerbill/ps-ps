@@ -1,7 +1,9 @@
 using System.Globalization;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.Extensions.Time.Testing;
 using Psps.Adapters.Contract.Http;
 using Psps.Adapters.OneDrive;
 using Psps.Core.Abstractions.Storage;
@@ -131,22 +133,26 @@ public sealed class OneDriveUploadSessionTests
 
     /// <summary>A fragment's body is the caller's stream, so the attempt timeout must not cover it: a slow
     /// line takes as long as it needs. This fails if the fragment send is ever put under the timeout
-    /// (<c>carriesCallerBody</c> dropped).</summary>
+    /// (<c>carriesCallerBody</c> dropped). On a fake clock: the body's first read moves it past twice the
+    /// attempt timeout.</summary>
     [Fact(Timeout = 20_000)]
     public async Task A_slow_fragment_body_is_not_cut_off_by_the_attempt_timeout()
     {
         var ct = TestContext.Current.CancellationToken;
+        var time = new FakeTimeProvider();
+        var attempt = TimeSpan.FromMinutes(1);
         var payload = TestBytes(Alignment, seed: 91);
         var total = 2L * Alignment;
         var handler = Script().AcceptFragments(0, Alignment, total);
 
         await using var adapter = OneDriveTestClient.Adapter(
             handler,
-            resilience: OneDriveTestClient.NoResilience with { AttemptTimeout = TimeSpan.FromMilliseconds(300) },
-            limits: Limits);
+            resilience: OneDriveTestClient.NoResilience with { AttemptTimeout = attempt },
+            limits: Limits,
+            clientTimeProvider: time);
         await using var session = await adapter.BeginUploadAsync(TargetPath, total, new PutOptions(), ct);
 
-        await session.WritePartAsync(1, new SlowStream(payload, TimeSpan.FromMilliseconds(700), firstReadOnly: true), payload.Length, ct);
+        await session.WritePartAsync(1, new SlowStream(payload, time, attempt * 2, firstReadOnly: true), payload.Length, ct);
 
         handler.UploadPuts().Should().ContainSingle().Which.Body.Should().Equal(payload);
     }
@@ -300,6 +306,34 @@ public sealed class OneDriveUploadSessionTests
 
         (await act.Should().ThrowAsync<StorageException>()).Which.Message.Should().Contain("expects");
         session.BytesAccepted.Should().Be(0);
+    }
+
+    /// <summary>End to end through the real <see cref="HttpClient"/>: a fragment refused with a 10 MiB body
+    /// (a misbehaving proxy, say) is read only up to the error cap — asserted on the bytes the scripted
+    /// stream actually handed out — and Graph's code, which closes well inside the cap, still decides what
+    /// the failure maps to.</summary>
+    [Fact]
+    public async Task An_upload_session_fragment_error_with_a_10_MiB_body_reads_at_most_the_cap()
+    {
+        const int Cap = OneDriveResilienceOptions.DefaultMaxErrorBodyBytes;
+        var json = "{\"error\":{\"code\":\"activityLimitReached\",\"message\":\"refused\"}}";
+        var padded = json + new string(' ', (10 * 1024 * 1024) - json.Length);
+        var counting = new CountingStream(new MemoryStream(Encoding.UTF8.GetBytes(padded)));
+
+        var total = 2L * Alignment;
+        var handler = Script();
+        handler.On(IsUpload(HttpMethod.Put), _ => new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StreamContent(counting) });
+
+        await using var adapter = Adapter(handler);
+        await using var session = await adapter.BeginUploadAsync(TargetPath, total, new PutOptions(), Ct);
+
+        var act = async () => await session.WritePartAsync(1, new MemoryStream(TestBytes(Alignment, seed: 3)), Alignment, Ct);
+
+        (await act.Should().ThrowAsync<StorageRateLimitedException>("the code, not just the 400, decided this"))
+            .Which.ProviderMessage.Should().Be("refused");
+        counting.BytesRead.Should().BeLessThanOrEqualTo(
+            Cap + 128 * 1024,
+            "at most the cap, plus at most one read-buffer's worth the reader had already asked for");
     }
 
     // ---- adoption -----------------------------------------------------------
@@ -601,24 +635,28 @@ public sealed class OneDriveUploadSessionTests
     }
 
     /// <summary>The completing PUT has its own, longer bound: Graph assembling the object past the ordinary
-    /// attempt timeout is waited for, not cut off (review I1 of M10.8).</summary>
+    /// attempt timeout is waited for, not cut off (review I1 of M10.8). On a fake clock: the answer comes
+    /// twice the attempt timeout after the tail landed, well inside the completion bound.</summary>
     [Fact(Timeout = 20_000)]
     public async Task A_slow_completing_put_is_not_cut_off_at_the_ordinary_attempt_timeout()
     {
         var ct = TestContext.Current.CancellationToken;
+        var time = new FakeTimeProvider();
         var payload = TestBytes(PartSize, seed: 23);
+        var bounded = OneDriveTestClient.NoResilience with
+        {
+            AttemptTimeout = TimeSpan.FromMinutes(1),
+            CompleteAttemptTimeout = TimeSpan.FromMinutes(10),
+        };
+
         var handler = Script().AcceptFragments(0, Aligned, PartSize);
         handler.OnAfter(
             IsUpload(HttpMethod.Put),
-            TimeSpan.FromMilliseconds(700),
+            time,
+            bounded.EffectiveAttemptTimeout * 2,
             _ => Scripted.Json(OneDriveTestClient.ItemJson("01DONE", "big.bin", size: PartSize, quickXor: QuickXor)));
 
-        var bounded = OneDriveTestClient.NoResilience with
-        {
-            AttemptTimeout = TimeSpan.FromMilliseconds(300),
-            CompleteAttemptTimeout = TimeSpan.FromSeconds(10),
-        };
-        await using var adapter = OneDriveTestClient.Adapter(handler, resilience: bounded, limits: Limits);
+        await using var adapter = OneDriveTestClient.Adapter(handler, resilience: bounded, limits: Limits, clientTimeProvider: time);
         await using var session = await adapter.BeginUploadAsync(TargetPath, PartSize, new PutOptions(), ct);
         await session.WritePartAsync(1, new MemoryStream(payload), payload.Length, ct);
 

@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Extensions.Time.Testing;
 
 namespace Psps.Adapters.Contract.Http;
 
@@ -20,6 +21,7 @@ internal sealed class ScriptedHandler : HttpMessageHandler
 {
     private readonly List<Rule> _rules = [];
     private readonly List<RecordedRequest> _requests = [];
+    private readonly List<(Func<HttpRequestMessage, bool> Match, FakeTimeProvider Time, TimeSpan Delay)> _stalls = [];
     private readonly Lock _gate = new();
 
     public IReadOnlyList<RecordedRequest> Requests
@@ -68,27 +70,50 @@ internal sealed class ScriptedHandler : HttpMessageHandler
         return this;
     }
 
-    /// <summary>Adds a rule that answers only after <paramref name="delay"/>, honouring the request's token —
-    /// a provider that is slow but alive, which a request's attempt timeout must or must not cut off.</summary>
+    /// <summary>Adds a rule that answers only after <paramref name="delay"/> has passed on
+    /// <paramref name="time"/> — the clock is moved on inside the handler, then the request's token is
+    /// honoured. A provider that is slow but alive, which a timer on the same fake clock must or must not cut
+    /// off, without a real sleep.</summary>
     public ScriptedHandler OnAfter(
         Func<HttpRequestMessage, bool> match,
+        FakeTimeProvider time,
         TimeSpan delay,
         Func<HttpRequestMessage, HttpResponseMessage> respond,
         int times = 1)
     {
         ArgumentNullException.ThrowIfNull(match);
+        ArgumentNullException.ThrowIfNull(time);
         ArgumentNullException.ThrowIfNull(respond);
 
         lock (_gate)
         {
             _rules.Add(new Rule(
                 match,
-                async (request, token) =>
+                (request, token) =>
                 {
-                    await Task.Delay(delay, token).ConfigureAwait(false);
-                    return respond(request);
+                    time.Advance(delay);
+                    token.ThrowIfCancellationRequested();
+                    return Task.FromResult(respond(request));
                 },
                 times));
+        }
+
+        return this;
+    }
+
+    /// <summary>Makes a matching request's body slow to go out: <paramref name="time"/> moves on by
+    /// <paramref name="delay"/> before the handler takes the body, and the request's token is honoured. The
+    /// body has not finished sending at that point, so a response-wait timer that only starts once it has
+    /// must not fire; one that started with the send would. It is how a request whose body the adapter
+    /// builds itself — a completing PUT's tail, a finish's empty body — is made slow to send.</summary>
+    public ScriptedHandler SlowToSend(Func<HttpRequestMessage, bool> match, FakeTimeProvider time, TimeSpan delay)
+    {
+        ArgumentNullException.ThrowIfNull(match);
+        ArgumentNullException.ThrowIfNull(time);
+
+        lock (_gate)
+        {
+            _stalls.Add((match, time, delay));
         }
 
         return this;
@@ -116,6 +141,32 @@ internal sealed class ScriptedHandler : HttpMessageHandler
         return this;
     }
 
+    /// <summary>The same never-answering rule, and <paramref name="entered"/> completes once a request has
+    /// reached it — by which point every timer the send arms before waiting for an answer is already
+    /// counting, so a test on a fake clock knows when to move it.</summary>
+    public ScriptedHandler Hang(Func<HttpRequestMessage, bool> match, out Task entered, int times = 1)
+    {
+        ArgumentNullException.ThrowIfNull(match);
+
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        entered = reached.Task;
+
+        lock (_gate)
+        {
+            _rules.Add(new Rule(
+                match,
+                async (_, token) =>
+                {
+                    reached.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token).ConfigureAwait(false);
+                    throw new InvalidOperationException("unreachable");
+                },
+                times));
+        }
+
+        return this;
+    }
+
     public IReadOnlyList<RecordedRequest> RequestsMatching(Func<RecordedRequest, bool> predicate)
     {
         ArgumentNullException.ThrowIfNull(predicate);
@@ -131,6 +182,26 @@ internal sealed class ScriptedHandler : HttpMessageHandler
         byte[] body = [];
         if (request.Content is not null)
         {
+            (Func<HttpRequestMessage, bool> Match, FakeTimeProvider Time, TimeSpan Delay)? stall;
+            lock (_gate)
+            {
+                stall = null;
+                foreach (var candidate in _stalls)
+                {
+                    if (candidate.Match(request))
+                    {
+                        stall = candidate;
+                        break;
+                    }
+                }
+            }
+
+            if (stall is { } slow)
+            {
+                slow.Time.Advance(slow.Delay);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             using var buffer = new MemoryStream();
             await request.Content.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
             body = buffer.ToArray();

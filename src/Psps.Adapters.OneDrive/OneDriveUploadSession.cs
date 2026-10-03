@@ -169,7 +169,7 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
                     .SendAsync(() => GraphRequests.Json(HttpMethod.Post, endpoint, payload), replayable: true, HttpCompletionOption.ResponseHeadersRead, token)
                     .ConfigureAwait(false);
 
-                using var read = TimedGate.Armed(token, client.Time, client.AttemptTimeout);
+                using var read = TimedGate.Armed(client.Time, client.AttemptTimeout, token);
 
                 return response.IsSuccessStatusCode
                     ? await response.Content.ReadAsStringAsync(read.Token).ConfigureAwait(false)
@@ -430,11 +430,11 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
         return await _pipeline.ExecuteAsync(
             async token =>
             {
-                using var message = await Send(request, token, carriesCallerBody: true).ConfigureAwait(false);
+                using var message = await Send(request, carriesCallerBody: true, token).ConfigureAwait(false);
 
                 // The send's own gate (attempt-bound, or response-wait-bound for this body-carrying PUT) is
                 // gone the moment headers arrive; the read that follows opens a fresh one on the same clock.
-                using var read = TimedGate.Armed(token, _client.Time, _client.AttemptTimeout);
+                using var read = TimedGate.Armed(_client.Time, _client.AttemptTimeout, token);
 
                 if (message.StatusCode == HttpStatusCode.Accepted)
                 {
@@ -465,14 +465,17 @@ internal sealed partial class OneDriveUploadSession : IUploadSession
     /// <summary>One request to the upload URL, over the RAW client. The URL is pre-authenticated and IS the
     /// credential: Graph refuses a request to it that also carries a bearer token.
     ///
-    /// <para>Under the attempt timeout unless <paramref name="carriesCallerBody"/>: a fragment's body is the
-    /// caller's stream and may take as long as the line needs, while the probe, the completing PUT (a tail
-    /// under 320 KiB, already in memory) and the abort are bounded like any other bodiless call. Fetched
-    /// under <see cref="HttpCompletionOption.ResponseHeadersRead"/> in every case — never
+    /// <para><paramref name="carriesCallerBody"/> is true only for a fragment, whose body is the caller's
+    /// stream: it is bounded by the caller's token alone while it streams, and by
+    /// <see cref="OneDriveResilienceOptions.ResponseWaitTimeout"/> once every byte of it is on the wire. The
+    /// bodiless probe and abort pass false and run under the ordinary attempt timeout. The completing PUT
+    /// does not come through here at all: it goes through
+    /// <see cref="OneDriveClient.SendRawCompletionAsync"/>, under its own longer bound. Fetched under
+    /// <see cref="HttpCompletionOption.ResponseHeadersRead"/> in every case — never
     /// <c>ResponseContentRead</c>, which would buffer a failure body in full before anything here ever reads
     /// it (up to <c>MaxResponseContentBufferSize</c>, 2 GiB by default), defeating
     /// <see cref="OneDriveErrors.ReadBoundedStringAsync"/>'s cap entirely.</para></summary>
-    private Task<HttpResponseMessage> Send(HttpRequestMessage request, CancellationToken ct, bool carriesCallerBody = false) =>
+    private Task<HttpResponseMessage> Send(HttpRequestMessage request, bool carriesCallerBody, CancellationToken ct) =>
         _client.SendRawAsync(request, HttpCompletionOption.ResponseHeadersRead, bounded: !carriesCallerBody, ct);
 
     /// <summary>The byte Graph says it wants next, checked against the one this fragment just filled. A
