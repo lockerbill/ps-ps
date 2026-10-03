@@ -80,6 +80,11 @@ public sealed partial class InMemoryIndex
         Task.FromResult<IReadOnlyList<Upload>>(
             [.. _uploads.Values.Where(u => string.Equals(u.PartitionId, partitionId, StringComparison.Ordinal))]);
 
+    Task<bool> IUploadRepository.AnyOpenUnderAsync(string partitionId, string folderProviderPath, CancellationToken ct) =>
+        Task.FromResult(_uploads.Values.Any(u =>
+            string.Equals(u.PartitionId, partitionId, StringComparison.Ordinal) &&
+            u.TempPath.StartsWith(folderProviderPath + "/", StringComparison.Ordinal)));
+
     Task<IReadOnlyList<Upload>> IUploadRepository.ListExpiredAsync(DateTimeOffset now, CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<Upload>>([.. _uploads.Values.Where(u => u.ExpiresAt < now)]);
 

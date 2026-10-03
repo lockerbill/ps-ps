@@ -270,6 +270,7 @@ public static class PspsServer
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
         builder.Services.AddSingleton<IStorageAdapterFactory, DropboxAdapterFactory>();
         builder.Services.AddSingleton<IPartitionSecretWriter, ScopedPartitionSecretWriter>();
+        builder.Services.AddSingleton<IOpenUploads, ScopedOpenUploads>();
         builder.Services.AddSingleton<IAdapterRegistry, AdapterRegistry>();
         builder.Services.AddSingleton<ReadinessState>();
         builder.Services.AddSingleton<IPspsSettings, MonitorPspsSettings>();

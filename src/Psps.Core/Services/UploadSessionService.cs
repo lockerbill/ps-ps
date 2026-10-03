@@ -57,8 +57,9 @@ public sealed partial class UploadSessionService(
 
     /// <summary>FS §6.2 <c>POST /v1/uploads</c>: validate, place, open the provider session as the prepare
     /// step's pre-flight (so a provider that refuses on capacity still falls back to the next partition), then
-    /// persist the row. The session object itself is thrown away — everything needed to resume it is in
-    /// <c>provider_session_json</c>.</summary>
+    /// persist the row. The session object itself is then thrown away — everything needed to resume it is in
+    /// <c>provider_session_json</c> — but only after the row exists, so the folder it writes into is covered
+    /// throughout (ADR-0032).</summary>
     public async Task<UploadStatus> BeginAsync(BeginUploadRequest request, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -128,8 +129,6 @@ public sealed partial class UploadSessionService(
             throw;
         }
 
-        await session.DisposeAsync().ConfigureAwait(false);
-
         var now = clock.UtcNow;
         var row = new Upload
         {
@@ -157,16 +156,23 @@ public sealed partial class UploadSessionService(
             ExpiresAt = now + upload.SessionTtl,
         };
 
+        // The row goes in BEFORE the session is let go (ADR-0032). The open session holds the folder lease on
+        // the target's parent chain, so no empty-folder delete can run until it is disposed; from the moment
+        // the row exists, that delete's open-upload probe sees it. Disposing first would leave a window in
+        // which neither covers the folder.
         try
         {
             await uploads.AddAsync(row, ct).ConfigureAwait(false);
         }
         catch
         {
+            await session.DisposeAsync().ConfigureAwait(false);
             await TempObjectCleanup.DeleteBestEffortAsync(prepared.Adapter, prepared.TempPath).ConfigureAwait(false);
             await preparer.ReleaseBestEffortAsync(prepared.Reservation).ConfigureAwait(false);
             throw;
         }
+
+        await session.DisposeAsync().ConfigureAwait(false);
 
         log.LogInformation(
             "Began resumable upload {UploadId} on partition {Partition} ({PartSize} byte parts)",

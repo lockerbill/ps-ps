@@ -1,6 +1,6 @@
 # ADR-0024: A folder-scoped lease closes the empty-folder delete race
 
-Date: 2026-09-27 · Status: Accepted (M11; decision 6 added by the M11 final-review fix wave)
+Date: 2026-09-27 · Status: Accepted (M11; decision 6 added by the M11 final-review fix wave) · Amended by ADR-0032 (M12)
 
 ## Context
 

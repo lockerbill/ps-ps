@@ -34,7 +34,9 @@ namespace Psps.Core.Adapters;
 /// own chain). <see cref="DeleteFolderIfEmptyAsync"/> takes the folder exclusively, waiting at most
 /// <see cref="FolderDeleteWait"/>; a wait that runs out answers as "not empty" without calling the adapter.
 /// The lease is per instance and in-process, which is exactly the scope of the race: one process
-/// (ADR-0004), one adapter instance per partition at a time.</para>
+/// (ADR-0004), one adapter instance per partition at a time. A session object only lives for one request,
+/// so the delete also asks <see cref="IOpenUploads"/>, under the lease, whether an upload spanning several
+/// requests is still writing into the folder (ADR-0032).</para>
 ///
 /// <para>An adapter that advertises <see cref="AdapterCapabilities.AtomicEmptyFolderDelete"/> (S3, whose
 /// delete removes one marker and nothing else) takes no folder lease at all: none of the calls above waits
@@ -44,7 +46,9 @@ internal sealed class LeasedAdapter(
     IStorageAdapter inner,
     TimeSpan? folderDeleteWait = null,
     ILogger? log = null,
-    string? partitionName = null) : IStorageAdapter
+    string? partitionName = null,
+    IOpenUploads? openUploads = null,
+    string? partitionId = null) : IStorageAdapter
 {
     /// <summary>How long an empty-folder delete waits for the writers inside the folder to leave.</summary>
     internal static readonly TimeSpan DefaultFolderDeleteWait = TimeSpan.FromSeconds(5);
@@ -52,6 +56,11 @@ internal sealed class LeasedAdapter(
     private readonly FolderLeases _folders = new();
     private readonly ILogger _log = log ?? NullLogger.Instance;
     private readonly string? _partitionName = partitionName;
+
+    /// <summary>Asked under the exclusive lease before an empty-folder delete reaches the adapter (ADR-0032);
+    /// null when the registry has none or the partition id is unknown.</summary>
+    private readonly IOpenUploads? _openUploads = partitionId is null ? null : openUploads;
+    private readonly string? _partitionId = partitionId;
 
     /// <summary>False for an adapter whose empty-folder delete cannot lose content
     /// (<see cref="AdapterCapabilities.AtomicEmptyFolderDelete"/>): then no call takes a folder lease.</summary>
@@ -312,9 +321,17 @@ internal sealed class LeasedAdapter(
     /// returns without calling the adapter — the same answer as a folder that is not empty, which every
     /// caller already treats as best effort (DS §5.2).
     ///
+    /// <para>Holding the lease, it then asks the <see cref="IOpenUploads"/> it was given whether an open
+    /// multi-request upload has its temporary object under the folder (ADR-0032): between two requests of
+    /// such an upload no session holds the folder, and on Drive, OneDrive and Dropbox the temporary object
+    /// does not exist yet, so the provider's listing would call the folder empty. "Yes" returns like "not
+    /// empty", logged at Debug. A failing probe propagates, and the folder is left; every caller is best
+    /// effort.</para>
+    ///
     /// <para>The partition root is never deleted and never a lease key, so it returns at once. An adapter
     /// with <see cref="AdapterCapabilities.AtomicEmptyFolderDelete"/> is called straight away: its delete
-    /// cannot take anything that lands meanwhile, so it neither waits for writers nor holds them back.</para></summary>
+    /// cannot take anything that lands meanwhile, so it neither waits for writers nor holds them back, and is
+    /// never probed.</para></summary>
     public async Task DeleteFolderIfEmptyAsync(ProviderPath folder, CancellationToken ct)
     {
         if (folder.IsRoot)
@@ -339,6 +356,17 @@ internal sealed class LeasedAdapter(
                     folder.Value,
                     _partitionName,
                     (long)FolderDeleteWait.TotalMilliseconds);
+                return;
+            }
+
+            // Under the exclusive lease, so no begin or resume can slip in between this answer and the delete.
+            if (_openUploads is not null &&
+                await _openUploads.AnyUnderAsync(_partitionId!, folder, ct).ConfigureAwait(false))
+            {
+                _log.LogDebug(
+                    "Empty-folder delete of {Path} on partition {Partition} skipped: an open upload is writing into it",
+                    folder.Value,
+                    _partitionName);
                 return;
             }
 

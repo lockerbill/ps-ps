@@ -306,6 +306,82 @@ public sealed class LeasedAdapterFolderLeaseTests
         }
     }
 
+    /// <summary>ADR-0032: between two requests of a multi-request upload no session object holds the folder,
+    /// and on Drive, OneDrive and Dropbox the upload's temporary object does not exist until completion. So the
+    /// folder lists as empty; the <c>uploads</c> table is what says an upload still means to land in it.</summary>
+    [Fact]
+    public async Task A_delete_between_two_requests_of_an_open_upload_leaves_the_folder()
+    {
+        var fake = new RecursiveFolderAdapter();
+        var open = new FakeOpenUploads("a");
+        var leased = new LeasedAdapter(fake, openUploads: open, partitionId: "p_1");
+
+        // Request 1 began the session and let it go; nothing holds the folder now.
+        var session = await leased.BeginUploadAsync(P("a/big.bin"), null, new PutOptions(), Ct);
+        await session.DisposeAsync();
+
+        await leased.DeleteFolderIfEmptyAsync(P("a"), Ct).WaitAsync(HangGuard, Ct);
+
+        open.Asked.Should().Equal(("p_1", "a"));
+        fake.Log.Should().NotContain(entry => entry.StartsWith("delete", StringComparison.Ordinal), "an open upload is still writing into /a");
+        leased.FolderLeaseCount.Should().Be(0, "the exclusive lease is released when the probe says no");
+    }
+
+    [Fact]
+    public async Task A_delete_with_no_open_upload_under_it_proceeds()
+    {
+        var fake = new RecursiveFolderAdapter();
+        var open = new FakeOpenUploads("b");
+        var leased = new LeasedAdapter(fake, openUploads: open, partitionId: "p_1");
+
+        await leased.DeleteFolderIfEmptyAsync(P("a"), Ct).WaitAsync(HangGuard, Ct);
+
+        open.Asked.Should().Equal(("p_1", "a"));
+        fake.Log.Should().Equal("delete-list a", "delete-remove a");
+    }
+
+    [Fact]
+    public async Task An_adapter_with_AtomicEmptyFolderDelete_never_asks()
+    {
+        var fake = new RecursiveFolderAdapter(AdapterCapabilities.AtomicEmptyFolderDelete);
+        var open = new FakeOpenUploads("a");
+        var leased = new LeasedAdapter(fake, openUploads: open, partitionId: "p_1");
+
+        await leased.DeleteFolderIfEmptyAsync(P("a"), Ct).WaitAsync(HangGuard, Ct);
+
+        open.Asked.Should().BeEmpty("a delete that cannot take content with it needs no probe");
+        fake.Log.Should().Equal("delete-list a", "delete-remove a");
+    }
+
+    /// <summary>A real adapter's state is often JSON itself, quotes and escapes included. The envelope carries
+    /// it as a string, so what comes back out must be exactly what went in.</summary>
+    [Fact]
+    public void An_envelope_around_a_JSON_adapter_state_round_trips_verbatim()
+    {
+        const string adapterState = """{"v":1,"uri":"https://x/y?a=\"b\""}""";
+
+        var wrapped = LeasedAdapter.SessionState.Wrap(P("a/big.bin"), adapterState);
+        var (target, unwrapped) = LeasedAdapter.SessionState.Unwrap(wrapped);
+
+        target.Should().Be(P("a/big.bin"));
+        unwrapped.Should().Be(adapterState);
+        System.Text.Encoding.UTF8.GetBytes(unwrapped).Should().Equal(System.Text.Encoding.UTF8.GetBytes(adapterState));
+    }
+
+    /// <summary>An adapter's own state may be a two-property JSON object too. Only exactly the envelope's two
+    /// names are the envelope; anything else is the adapter's and is handed back untouched.</summary>
+    [Theory]
+    [InlineData("""{"uri":"https://x/y","offset":"5"}""")]
+    [InlineData("""{"folderLeaseTarget":"a/big.bin","state":"x"}""")]
+    [InlineData("""{"target":"a/big.bin","adapterState":"x"}""")]
+    public void A_JSON_adapter_state_that_is_not_the_envelope_is_passed_through(string adapterState)
+    {
+        var (target, unwrapped) = LeasedAdapter.SessionState.Unwrap(adapterState);
+
+        target.Should().BeNull();
+        unwrapped.Should().BeSameAs(adapterState);
+    }
+
     [Fact]
     public async Task An_empty_folder_delete_of_the_root_never_reaches_the_adapter()
     {
@@ -342,6 +418,36 @@ public sealed class LeasedAdapterFolderLeaseTests
         "ensure" => leased.EnsureFolderAsync(target, Ct),
         _ => throw new ArgumentOutOfRangeException(nameof(operation)),
     };
+
+    /// <summary>Answers "yes" for <paramref name="openFolders"/> and anything under them, and records each
+    /// question.</summary>
+    private sealed class FakeOpenUploads(params string[] openFolders) : IOpenUploads
+    {
+        private readonly List<(string PartitionId, string Folder)> _asked = [];
+
+        public IReadOnlyList<(string PartitionId, string Folder)> Asked
+        {
+            get
+            {
+                lock (_asked)
+                {
+                    return [.. _asked];
+                }
+            }
+        }
+
+        public Task<bool> AnyUnderAsync(string partitionId, ProviderPath folder, CancellationToken ct)
+        {
+            lock (_asked)
+            {
+                _asked.Add((partitionId, folder.Value));
+            }
+
+            return Task.FromResult(openFolders.Any(open =>
+                string.Equals(open, folder.Value, StringComparison.Ordinal) ||
+                open.StartsWith(folder.Value + "/", StringComparison.Ordinal)));
+        }
+    }
 
     /// <summary>A provider whose folder delete is recursive, like Drive, OneDrive and Dropbox: it lists the
     /// folder, parks on <see cref="HoldDeletes"/>' gate, and then — if the listing was empty — removes

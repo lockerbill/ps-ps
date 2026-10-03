@@ -358,4 +358,47 @@ public sealed class UploadRepositoryTests(SqliteFixture fixture) : IClassFixture
 
         (await repo.CountActiveAsync(now, CancellationToken.None)).Should().Be(before + 1);
     }
+
+    /// <summary>ADR-0032's probe: an exact prefix match on <c>temp_path</c>, the folder plus a slash, so a
+    /// sibling whose name merely starts the same is not "under" it, and the SQL wildcards <c>%</c> and
+    /// <c>_</c> in a name are just characters. Another partition's uploads never count.</summary>
+    [Fact]
+    public async Task AnyOpenUnderAsync_matches_only_temp_paths_under_the_folder()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IUploadRepository>();
+        var partition = await SeedPartitionAsync(scope.ServiceProvider);
+        var other = await SeedPartitionAsync(scope.ServiceProvider);
+
+        async Task AddAsync(string partitionId, string tempPath)
+        {
+            var upload = NewUpload(partitionId);
+            upload.TempPath = tempPath;
+            await repo.AddAsync(upload, CancellationToken.None);
+        }
+
+        await AddAsync(partition.Id, "vol/a/x2/.psps-upload-1-f.bin");
+        await AddAsync(partition.Id, "vol/p%q/.psps-upload-2-f.bin");
+        await AddAsync(partition.Id, "vol/u_v/deep/.psps-upload-3-f.bin");
+        await AddAsync(other.Id, "vol/elsewhere/.psps-upload-4-f.bin");
+
+        async Task<bool> UnderAsync(string folder) =>
+            await repo.AnyOpenUnderAsync(partition.Id, folder, CancellationToken.None);
+
+        (await UnderAsync("vol/a/x2")).Should().BeTrue();
+        (await UnderAsync("vol/a")).Should().BeTrue("a temp object at any depth below the folder counts");
+        (await UnderAsync("vol")).Should().BeTrue();
+        (await UnderAsync("vol/a/x")).Should().BeFalse("vol/a/x2 is a sibling of vol/a/x, not inside it");
+        (await UnderAsync("vol/a/x2/.psps-upload-1-f.bin")).Should().BeFalse("the temp object itself is not a folder it lives under");
+
+        (await UnderAsync("vol/p%q")).Should().BeTrue();
+        (await UnderAsync("vol/p%")).Should().BeFalse("% is a literal character, not a wildcard");
+        (await UnderAsync("vol/pXq")).Should().BeFalse();
+        (await UnderAsync("vol/u_v/deep")).Should().BeTrue();
+        (await UnderAsync("vol/u_v/dee_")).Should().BeFalse("_ is a literal character, not a wildcard");
+        (await UnderAsync("VOL/A/X2")).Should().BeFalse("provider paths compare exactly, as the lease keys do");
+
+        (await UnderAsync("vol/elsewhere")).Should().BeFalse("that upload belongs to another partition");
+        (await repo.AnyOpenUnderAsync(other.Id, "vol/elsewhere", CancellationToken.None)).Should().BeTrue();
+    }
 }

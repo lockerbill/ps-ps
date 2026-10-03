@@ -41,24 +41,29 @@ public sealed class AdapterRegistry : IAdapterRegistry
     private readonly ILogger<AdapterRegistry> _log;
     private readonly IPartitionSecretWriter? _secrets;
     private readonly IPspsMetrics? _metrics;
+    private readonly IOpenUploads? _openUploads;
     private readonly ConcurrentDictionary<string, Lazy<Task<LeasedAdapter>>> _cache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _currentKeyByPartitionId = new(StringComparer.Ordinal);
 
     /// <param name="secrets">Where a rotated secret is written back; null (tests, tools) means an adapter's
     /// <see cref="PartitionConfig.PersistSecret"/> is null and a rotation lives in memory only.</param>
     /// <param name="metrics">Where provider requests are counted; null means they are not.</param>
+    /// <param name="openUploads">What every built adapter's empty-folder delete asks before it removes a
+    /// folder (ADR-0032); null (tests, tools) means it goes by the provider's listing alone.</param>
     public AdapterRegistry(
         IEnumerable<IStorageAdapterFactory> factories,
         ISecretProtector protector,
         ILogger<AdapterRegistry> log,
         IPartitionSecretWriter? secrets = null,
-        IPspsMetrics? metrics = null)
+        IPspsMetrics? metrics = null,
+        IOpenUploads? openUploads = null)
     {
         ArgumentNullException.ThrowIfNull(factories);
         _protector = protector ?? throw new ArgumentNullException(nameof(protector));
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _secrets = secrets;
         _metrics = metrics;
+        _openUploads = openUploads;
         Factories = factories.ToDictionary(f => f.ProviderKind, StringComparer.Ordinal);
     }
 
@@ -132,7 +137,9 @@ public sealed class AdapterRegistry : IAdapterRegistry
         built = new LeasedAdapter(
             _metrics is null ? adapter : new MeteredAdapter(adapter, _metrics, partition.Provider, partition.Name),
             log: _log,
-            partitionName: partition.Name);
+            partitionName: partition.Name,
+            openUploads: _openUploads,
+            partitionId: partition.Id);
         return built;
     }
 

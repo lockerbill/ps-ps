@@ -214,6 +214,41 @@ public sealed class FolderLeasesTests
         leases.Count.Should().Be(0);
     }
 
+    /// <summary>A request whose caller has already gone must not be granted a lease nobody will release: on a
+    /// free folder the grant would otherwise happen without ever looking at the token.</summary>
+    [Fact]
+    public async Task A_shared_request_with_a_cancelled_token_acquires_nothing()
+    {
+        var leases = new FolderLeases();
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        await cts.CancelAsync();
+
+        var act = () => leases.AcquireSharedAsync(P("/a/b"), cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        leases.Count.Should().Be(0);
+        var exclusive = leases.TryAcquireExclusiveAsync(P("/a"), TimeSpan.Zero, Ct);
+        exclusive.IsCompletedSuccessfully.Should().BeTrue("nothing holds /a, so an exclusive is granted at once");
+        using var granted = await exclusive;
+        granted.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task An_exclusive_request_with_a_cancelled_token_acquires_nothing()
+    {
+        var leases = new FolderLeases();
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        await cts.CancelAsync();
+
+        var act = () => leases.TryAcquireExclusiveAsync(P("/a"), Patient, cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        leases.Count.Should().Be(0);
+        var shared = leases.AcquireSharedAsync(P("/a/b"), Ct);
+        shared.IsCompletedSuccessfully.Should().BeTrue("no exclusive holds /a, so a writer is granted at once");
+        (await shared).Dispose();
+    }
+
     [Theory]
     [InlineData(new[] { 0, 1, 2 })]
     [InlineData(new[] { 2, 1, 0 })]

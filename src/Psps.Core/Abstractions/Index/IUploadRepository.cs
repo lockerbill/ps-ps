@@ -28,6 +28,13 @@ public interface IUploadRepository
     /// first.</summary>
     Task<IReadOnlyList<Upload>> ListByPartitionAsync(string partitionId, CancellationToken ct);
 
+    /// <summary>Whether any session on <paramref name="partitionId"/> has its temp object under
+    /// <paramref name="folderProviderPath"/>, at any depth: <c>temp_path</c> starts with the folder plus
+    /// <c>/</c>, compared exactly (no <c>LIKE</c>, so <c>%</c> and <c>_</c> are plain characters and case
+    /// matters). An expired row still counts until the cleanup job removes it. What the empty-folder delete
+    /// asks before it removes a provider folder (ADR-0032).</summary>
+    Task<bool> AnyOpenUnderAsync(string partitionId, string folderProviderPath, CancellationToken ct);
+
     /// <summary><c>expires_at &lt; now</c>.</summary>
     Task<IReadOnlyList<Upload>> ListExpiredAsync(DateTimeOffset now, CancellationToken ct);
 

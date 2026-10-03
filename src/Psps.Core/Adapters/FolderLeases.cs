@@ -43,9 +43,11 @@ internal sealed class FolderLeases
     /// <summary>A shared lease on <paramref name="folder"/> and every ancestor of it, for an operation that
     /// may create something inside <paramref name="folder"/>. Waits (for as long as it takes, or until
     /// <paramref name="ct"/> fires) while an exclusive lease is held or queued on any folder of the chain.
-    /// Disposing the result releases it; a second dispose does nothing.</summary>
+    /// Disposing the result releases it; a second dispose does nothing. A token already cancelled throws
+    /// before anything is granted, even on a free chain or the root.</summary>
     public async Task<IDisposable> AcquireSharedAsync(ProviderPath folder, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var keys = ChainOf(folder);
         if (keys.Length == 0)
         {
@@ -77,9 +79,11 @@ internal sealed class FolderLeases
     /// <summary>An exclusive lease on <paramref name="folder"/> alone. Waits for the shared holders on it (and
     /// any earlier exclusive) to leave, for at most <paramref name="timeout"/>; returns <c>null</c> when the
     /// wait runs out, having acquired nothing and no longer blocking anyone. Cancelling <paramref name="ct"/>
-    /// throws, likewise leaving nothing behind.</summary>
+    /// throws, likewise leaving nothing behind; a token already cancelled throws before anything is granted,
+    /// even on a free folder.</summary>
     public async Task<IDisposable?> TryAcquireExclusiveAsync(ProviderPath folder, TimeSpan timeout, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var key = folder.Value;
         var started = Stopwatch.GetTimestamp();
         var queued = false;

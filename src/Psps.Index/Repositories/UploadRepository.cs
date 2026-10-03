@@ -42,6 +42,23 @@ internal sealed class UploadRepository(PspsDbContext db) : IUploadRepository
     public async Task<IReadOnlyList<Upload>> ListByPartitionAsync(string partitionId, CancellationToken ct) =>
         await db.Uploads.AsNoTracking().Where(u => u.PartitionId == partitionId).ToListAsync(ct).ConfigureAwait(false);
 
+    /// <summary>An exact <c>substr</c> prefix match rather than <c>LIKE</c>/<c>StartsWith</c> (case-insensitive
+    /// for ASCII in SQLite, and <c>%</c>/<c>_</c> would be wildcards), as <c>NodeRepository</c>'s subtree query
+    /// does. <c>partition_id</c> is indexed, so this reads one partition's handful of sessions.</summary>
+    public async Task<bool> AnyOpenUnderAsync(string partitionId, string folderProviderPath, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(folderProviderPath);
+
+        var prefix = folderProviderPath + "/";
+        var prefixLength = prefix.Length;
+
+        return await db.Uploads
+            .FromSqlInterpolated($"SELECT * FROM uploads WHERE partition_id = {partitionId} AND substr(temp_path, 1, {prefixLength}) = {prefix}")
+            .AsNoTracking()
+            .AnyAsync(ct)
+            .ConfigureAwait(false);
+    }
+
     public async Task<IReadOnlyList<Upload>> ListExpiredAsync(DateTimeOffset now, CancellationToken ct) =>
         await db.Uploads.AsNoTracking().Where(u => u.ExpiresAt < now).ToListAsync(ct).ConfigureAwait(false);
 
