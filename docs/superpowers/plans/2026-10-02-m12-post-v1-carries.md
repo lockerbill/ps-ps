@@ -324,16 +324,16 @@ public Task<long> CurrentBytesAsync(CancellationToken ct);   // persisted + in-f
 
 | Criterion | Evidence |
 |---|---|
-| Write-back CAS, PATCH roll-back closed, factory wiring tested (carries 1–7) | |
-| Case guard follow-ups (carries 8–16) | |
-| Folder lease gap closed, lease facts (carries 17–19) | |
-| OneDrive/Dropbox HTTP (carries 20–26) | |
-| Metrics (carries 27–33) | |
-| `UploadPartCopy` (carries 34–37); Conformance 6/6 | |
-| Deploy and hardening (carries 38–46) | |
-| Release and OpenAPI (carries 47–57); `actionlint` clean; no workflow run claimed | |
-| Out of scope restated (Box, folder shares, `compose-smoke` IPv6 on GitHub, live-only questions) | |
-| Gate, Perf, Release, Conformance, vulnerable packages, Semgrep | |
+| Write-back CAS, PATCH roll-back closed, factory wiring tested (carries 1–7) | Met. Task 1 `6463860`, ADR-0030. `RefreshTokenWriteBackTests.A_rotation_after_a_reauth_commit_is_refused_before_the_old_adapter_is_retired`, `PartitionRepositoryTests.UpdateAsync_from_a_stale_read_never_rolls_back_a_written_back_secret`, `OneDriveFactoryWriteBackTests`, `DropboxFactoryWriteBackTests`. |
+| Case guard follow-ups (carries 8–16) | Met. Task 2 `1ce0abb`/`1128c7e`, ADR-0031. Carry 9 closed by ruling (`CaseGuard.cs:19–26`); rescan unguarded by ruling (ADR-0031 point 7). Review Focus 4 met by ruling, not as written: a drain skips the colliding blob, then ends failed naming it (ADR-0031 decision 4). |
+| Folder lease gap closed, lease facts (carries 17–19) | Met. Task 3 `725d43f`/`f47fec3`, ADR-0032. `LeasedAdapterFolderLeaseTests.A_delete_between_two_requests_of_an_open_upload_leaves_the_folder`, `FolderGapTests`; SQLite prefix matches count characters. |
+| OneDrive/Dropbox HTTP (carries 20–26) | Met. Task 4 `295283d`, no ADR. `TimedGateTests` (both copies), fake-time facts, slow-body and 10 MiB bounded-body facts. |
+| Metrics (carries 27–33) | Met. Task 5 `5730ad7`, ADR-0033; collector removal order and `HasAdminScope` in M12.10 `1d0ba1b`. Carry 31 closed by ruling (`MeteredAdapter.cs:17`). |
+| `UploadPartCopy` (carries 34–37); Conformance 6/6 | Met. Task 6 `ee48637`/`ae2d0e0`, ADR-0034. `UploadPartCopyTests.A_source_purged_while_the_part_waits_is_NoSuchKey_and_reads_nothing`. Conformance 6/6 at `e312bf4`. Added tasks: 6b `de7df36`/`e8c15de` (blob lock), 6c `8e2e4e8` (ADR-0035), 6d `f7decb6` (move under the blob lock), 6e `e312bf4` (ADR-0036). |
+| Deploy and hardening (carries 38–46) | Met. Task 7 `a20f189`, no ADR. Allowlist `.dockerignore`, digest-pinned dev images, no HSTS on loopback, FS §18 and `SECURITY.md` notes, empty-log guard. |
+| Release and OpenAPI (carries 47–57); `actionlint` clean; no workflow run claimed | Met. Task 8 `9796d6f`, no ADR. `actionlint` 1.7.12: 0 errors in 4 files. No workflow has run on GitHub (no remote). |
+| Out of scope restated (Box, folder shares, `compose-smoke` IPv6 on GitHub, live-only questions) | Met. Restated with reasons in the M12 record in `docs/IMPLEMENTATION_PLAN.md`. |
+| Gate, Perf, Release, Conformance, vulnerable packages, Semgrep | Met at `e312bf4`: build 0 warnings; gate 3852 total / 3688 passed / 0 failed / 164 skipped; Perf 4/4 (1 GiB transfer peak 158.8 MiB, growth 88.8 MiB, under 300 MiB); Release 2/2; Conformance 6/6; Semgrep 0 findings in 941 files. Vulnerable packages: none in 16 projects (at `f7decb6`; 6e changed no package). The first run, at `f7decb6`, failed Perf twice; Task 6e fixed the cause. |
 
 ## Rulings made while writing this plan (the executor's ledger records execution rulings)
 

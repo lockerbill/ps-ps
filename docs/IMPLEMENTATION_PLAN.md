@@ -480,8 +480,8 @@ runbook drops its Dockerfile row and adds `chmod 600 .env`. The CI Semgrep image
 window. `docs/s3-api.md` notes rclone's `--timeout` for long copied parts, `RELEASE.md` adds an anonymous
 GHCR pull, and `MultipartHandlers` binds its size error once. The items below are what the review left.
 
-**Carries after M11 / post-v1.** The final whole-branch review triaged these minors; what it fixed is in the
-paragraph above.
+**Carries after M11 / post-v1** (closed in M12 except the items listed there as out of scope). The final
+whole-branch review triaged these minors; what it fixed is in the paragraph above.
 
 - **Post-v1 features:** the Box adapter (DS §7.7), and folder shares (FS §10 shares one file; DS §15).
 - **Refresh-token write-back:** the write-back should compare-and-swap on the `updated_at` the adapter was
@@ -545,12 +545,289 @@ paragraph above.
   real Entra and Dropbox registrations; whether a real IPv6 client address reaches ps-ps through Caddy on a
   Linux Docker Engine 27+ host; and the `macos-14` runner's architecture for the osx-arm64 binary.
 
+## M12 — Post-v1 carries
+
+Steps (the 57 numbered carries are in `docs/superpowers/plans/2026-10-02-m12-post-v1-carries.md`):
+1. The refresh-token write-back compares `updated_at`; `PATCH` stops writing `config_json`; one write-back
+   helper (carries 1–7).
+2. Case guard follow-ups: one walk, restore and migration guarded, a provider lock is retryable, Drive
+   exact-spelling stat, NFC facts (carries 8–16).
+3. Folder lease: the empty-folder delete consults open uploads; a cancelled token acquires no lease
+   (carries 17–19).
+4. OneDrive and Dropbox HTTP: a race-free `TimedGate`, fake-time facts, bounded-body facts, stale comments
+   (carries 20–26).
+5. Metrics corrections (carries 27–33).
+6. `UploadPartCopy`: a copy source is re-read before it is opened; a missing source bucket is `NoSuchBucket`
+   (carries 34–37).
+7. Deploy and hardening (carries 38–46).
+8. Release pipeline and the published OpenAPI document (carries 47–57).
+
+Acceptance: every in-scope carry closed with a fact or a recorded ruling; gate, Conformance, Perf and Release
+green.
+
+**Done, with the M11 gaps unchanged** (see **Gap** below). The Acceptance table in the plan above gives the
+evidence, criterion by criterion. The work runs from `6463860` (after the plan commit `513eba8`) to this
+record's commit, all on `main`, and every task review ended clean. Three tasks were added by controller
+ruling while the milestone ran (6b, 6c and 6d below), because they fixed real defects found on the way. The
+final whole-branch review returned "Ready with fixes"; one fix wave (M12.10) closed its findings, and its
+re-review found the race that became Task 6d. A fourth added task, 6e, came from this record's own first
+acceptance run: the Perf run failed, so the record waited for the fix. Evidence, task by task:
+
+1. **Write-back CAS** (Task 1, `6463860`, ADR-0030). `UpdateConfigFieldAsync` writes only when
+   `updated_at` still equals the value the adapter was built from, so the database refuses a superseded
+   adapter's rotation. `PATCH` no longer writes `config_json`, and reauth writes it through its own
+   `ReplaceConfigAsync`. One `PartitionConfig.WriteBackOf` replaces the three copies of the write-back lambda.
+   A refused write is one Warning, "superseded", with no token in any log.
+2. **Case guard** (Task 2, `1ce0abb`/`1128c7e`, ADR-0031). `CaseGuard` is extracted from `NamespaceService`.
+   It skips case-sensitive partitions and walks the target once. Trash restore and blob migration are now
+   guarded. A provider `423 Locked` answers `409` with `retryable: true`. Drive's stat prefers the exact
+   spelling. OneDrive and Dropbox share one `EnsureFolderAsync` shape.
+3. **Folder lease** (Task 3, `725d43f`/`f47fec3`, ADR-0032). `LeasedAdapter.DeleteFolderIfEmptyAsync` asks
+   `IOpenUploads` under the exclusive lease, so a folder with an open upload in it is never deleted between
+   two requests. The `uploads` row is now written before the session is released. The fix round also made
+   every SQLite prefix match count characters, not UTF-16 units (uploads probe, node subtree queries and
+   rewrite, trash filter), so a folder named outside the BMP no longer escapes them.
+4. **OneDrive and Dropbox HTTP** (Task 4, `295283d`, no ADR). Both `TimedGate` copies arm and dispose under
+   one lock, and the response wait starts only after a body is fully sent. Every real-delay fact now runs on
+   `FakeTimeProvider`. New facts cover slow bodies and 10 MiB error bodies end to end.
+5. **Metrics** (Task 5, `5730ad7`, ADR-0033). A cancellation the caller did not ask for counts as
+   `unavailable`. `/metrics` and the scope policies share `ScopeRequirement.IsSatisfiedBy`. The gauge
+   collector uses `IClock`, removes a gone partition's counter series at its next refresh, and reads the
+   part buffer under the same gate that records a part.
+6. **`UploadPartCopy`** (Task 6, `ee48637`/`ae2d0e0`, ADR-0034). `DownloadService.OpenAsync(NodeInfo, …)`
+   re-reads the node, blob and partition before it opens anything, so a source purged while the part waits
+   answers `404 NoSuchKey` naming the source and reads nothing. A missing source bucket is `NoSuchBucket`
+   on both copy operations.
+   - **6b** (`de7df36`/`e8c15de`, no ADR). Task 6's conformance runs failed about half the time on
+     `aws s3 rb --force`. The cause was a `TrashService` race: deleting a dedup holder and its reference at
+     once could leave a deleted file live. `BlobLocks` now serialises trash, reference removal (purge,
+     `permanent: true`), restore and dedup `AddReference` per blob (DS §8.3).
+   - **6c** (`8e2e4e8`, ADR-0035). Two defects 6b found. The index dropped `Cache=Shared`, which turned
+     ordinary concurrency into `database is locked` 500s; a write still busy after 5 s now answers `503`
+     (`IndexBusy` on REST, `SlowDown` on S3) and is safe to retry. S3 upload ids now start with a letter or
+     digit, because about one in 64 started with `-`, which the aws CLI reads as an option.
+   - **6d** (`f7decb6`, no ADR). The fix wave's re-review found that a single-file move wrote the blob row
+     from a stale read outside the blob lock, so it could undo a migration's commit. `MoveFileAsync` now
+     takes the blob lock and writes only its own columns, and a migration whose holder moved during the
+     transfer is superseded. Ten facts run it on path-addressed and id-addressed fakes.
+   - **6e** (`e312bf4`, ADR-0036). The first acceptance run for this record, at `f7decb6`, failed
+     `Category=Perf` twice: the 50-round `S3ConcurrentDeleteLockTests` fact saw a fast `503 SlowDown` on a
+     READ (SQLite error 5 while a pooled connection was being returned), which ADR-0035 and FS §15 say
+     cannot happen. The cause is a race inside Microsoft.Data.Sqlite 10.0.11's pool. `Activate` runs outside
+     the pool lock, and a connection caught halfway through it can be reclaimed as "leaked", so one SQLite
+     handle could be handed to two connections at once. `IndexSqliteConnection` now opens index connections
+     one at a time under a process-wide lock, and every index open goes through it. Turning pooling off
+     was measured and rejected (3 000 sequential reads took 13.2–13.6 s instead of 0.4–1.0 s). The new
+     `ConnectionPoolTests` fact is probabilistic, because the window is inside the library; it failed
+     10/10 alone without the lock. The review decompiled the library and confirmed the cause.
+7. **Deploy and hardening** (Task 7, `a20f189`, no ADR). `Dockerfile.dockerignore` is an allowlist. The dev
+   MinIO images are pinned by digest and named in the runbook. Caddy sends no HSTS on loopback names.
+   FS §18 says seeds are for dev or throwaway credentials.
+8. **Release and OpenAPI** (Task 8, `9796d6f`, no ADR). `release.yml` runs only on SemVer tags, is gated by
+   the reusable `security.yml`, and smoke-runs the image before it pushes. Every action is pinned by SHA.
+   Single-file publishes embed every pdb. Two OpenAPI tags with one name fail loudly, and a regenerate on
+   Windows writes LF. `actionlint` found 0 errors in 4 files. None of these workflows has run on GitHub.
+
+**Final-review fix wave** (M12.10, `1d0ba1b`, no ADR; amendment notes in ADR-0027, ADR-0029, ADR-0033 and
+ADR-0035). The migration commit now runs under the blob lock, so it cannot resurrect a file trashed during
+the transfer. The two S3 concurrency facts retry only `SlowDown`, never a `500`. The 50-server concurrency
+fact moved to `Category=Perf`, with a 10-round version in the gate. The doc drift the review listed was
+fixed (DS §8.3, §9.4, §13; "the write that timed out was not applied; retrying is safe"), `HasAdminScope`
+goes through the shared scope check, and the collector removes stale series right after it reads the
+partitions.
+
+This task's own runs, at `e312bf4`: `dotnet build -warnaserror` with 0 warnings; the gate, 3852 total /
+3688 passed / 0 failed / 164 skipped (the Live- and platform-gated skips; `Psps.Server.Tests` took 7 min
+20 s); `Category=Perf` 4/4 (the 1 GiB transfer, the kill-and-resume, the 5 000-file delete through a
+restart, and the 50-round concurrent-delete fact M12.10 moved there); `LargeTransferTests` alone, whose
+whole test process peaked at 158.8 MiB (69.9 MiB before the server started, so 88.8 MiB of growth), under
+DS §14's 300 MiB; `Category=Release` 2/2; and `Category=Conformance` 6/6 with `PSPS_REQUIRE_DOCKER=1`. The
+Semgrep command from `security.yml` (`semgrep/semgrep:1.160.0`, `p/csharp` + `p/secrets`, `--error`,
+`--metrics=off`) found 0 findings in 941 files, run on a clean `git archive` export so no untracked file
+was scanned. The first run, at `f7decb6`, also gave `dotnet list package --vulnerable --include-transitive`
+clean on all 16 projects and `actionlint` 1.7.12 with 0 errors in 4 files. Task 6e changed no package and
+no workflow, so those two were not re-run. The gate's watch item
+(`PartitionAddS3Tests`' environment-variable fact) did not fail in either gate run.
+
+**Review Focus.** Points 1, 2, 3 and 5 are met as written, by the facts the plan names. Point 4 ("a drain
+survives it … never fail the job") was resolved by ruling, not as written. A drain that meets a case
+sibling on its target skips that blob per blob: nothing is copied for it and the other blobs still move.
+But the drain then ENDS FAILED and names the blob in the job's `error`, because a drain pass that leaves
+blobs behind has always failed and the partition must not be marked drained. The operator renames or
+migrates the blob and requeues (ADR-0031 decision 4; `DrainJobTests.A_blob_whose_target_holds_a_case_sibling_is_skipped_and_copies_nothing`).
+A rebalance counts the same blob in `skipped`.
+
+**Carried in from M11, ticked** (the plan's numbered list; commits as above):
+
+1. Write-back CAS on `updated_at`: **closed**, Task 1 (Review Focus 1,
+   `RefreshTokenWriteBackTests.A_rotation_after_a_reauth_commit_is_refused_before_the_old_adapter_is_retired`;
+   Review Focus 2, `PartitionRepositoryTests.UpdateAsync_from_a_stale_read_never_rolls_back_a_written_back_secret`).
+2. Factory `PersistSecret` wiring: **closed**, Task 1 (`OneDriveFactoryWriteBackTests`,
+   `DropboxFactoryWriteBackTests`).
+3. Duplicated `RotationWriteBack`: **closed**, Task 1 (`PartitionConfig.WriteBackOf`).
+4. Dropbox schema: **closed**, Task 1 (`OAuthClientFields.For`; `DropboxConfigTests`).
+5. Wrong `PartitionRepository` comment: **closed**, Task 1.
+6. Delete-race fact checks rendered messages only: **closed**, Task 1 (now every issued token against
+   `Logs.TextSince`).
+7. Duplicated identifier rule: **closed**, Task 1 (`ConfigFieldName`).
+8. Reference-copy rationale: **closed**, Task 2. The comment at `NamespaceService.cs:294` now gives the real
+   reason (promotion moves the object onto the reference's path), pinned by
+   `CaseGuardTests.A_reference_copy_beside_a_case_sibling_is_refused_because_promotion_would_move_it_there`.
+9. Node name vs provider name: **closed by ruling** (`CaseGuard.cs:19–26`: names are compared and a reference
+   occupies its own path; both err toward a refusal), pinned by `A_dedup_reference_counts_as_occupying_its_own_path`.
+10. Ancestor × partition walk: **closed**, Task 2 (`A_folder_move_over_three_partitions_lists_each_target_level_once`).
+11. Adapter-build failure logged at Debug: **closed**, Task 2 (Warning naming the partition).
+12. Two `EnsureExactSpelling` shapes: **closed**, Task 2 (one loop, one body, NFC on both sides).
+13. Drive stat exact-over-older: **closed**, Task 2 (`GoogleDriveOperationsTests`).
+14. `NfcTests` literal and `Nfc.Of` doc: **closed**, Task 2 (escapes only).
+15. `423` retryable: **closed**, Task 2 (`CaseCollisionTests.A_provider_lock_answers_409_with_retryable_true`).
+16. Restore and migration guarded: **closed**, Task 2. Rescan gets no guard by ruling
+    (`docs/adr/0031-case-guard-covers-restore-and-migration.md:51`: what it imports already coexists on the
+    provider).
+17. Between-request gap: **closed**, Task 3 (Review Focus 3,
+    `LeasedAdapterFolderLeaseTests.A_delete_between_two_requests_of_an_open_upload_leaves_the_folder`;
+    `FolderGapTests`).
+18. `SessionState` envelope with JSON state: **closed**, Task 3.
+19. Lease granted on a cancelled token: **closed**, Task 3.
+20. `TimedGate` races and arming on a failed send: **closed**, Task 4 (`TimedGateTests`, both copies).
+21. Real-delay facts: **closed**, Task 4 (fake time).
+22. Slow-body and bounded-body coverage: **closed**, Task 4.
+23. `CancellationToken` last: **closed**, Task 4.
+24. Stale comments and the DS §7.4 sentence: **closed**, Task 4.
+25. Drive-probe error cap: **closed**, Task 4 (`The_drive_probe_reads_at_most_the_configured_error_cap`).
+26. `Directory.Packages.props` nits: **closed**, Task 4.
+27. Every `OperationCanceledException` uncounted: **closed**, Task 5 (`MeteredAdapterTests`).
+28. Re-implemented scope check: **closed**, Task 5, and `HasAdminScope` in M12.10.
+29. `TimeProvider` in the collector: **closed**, Task 5 (`IClock`).
+30. HEAD bytes and single-flight facts: **closed**, Task 5.
+31. Consumer exception counted `ok`: **closed by ruling** (`MeteredAdapter.cs:17` and ADR-0033: the
+    provider answered every page it was asked for), pinned by `A_listing_abandoned_by_its_consumer_counts_ok_once`.
+32. Series kept after rename or removal: **closed**, Task 5 (removed at the next refresh; order fixed in
+    M12.10).
+33. A part counted twice: **closed**, Task 5 (`PartBufferServiceTests.A_recorded_part_is_never_counted_twice`).
+34. Re-check re-read nothing: **closed**, Task 6 (Review Focus 5,
+    `UploadPartCopyTests.A_source_purged_while_the_part_waits_is_NoSuchKey_and_reads_nothing`).
+35. Core XML doc: **closed**, Task 6.
+36. Zero-byte and mid-copy retry facts: **closed**, Task 6.
+37. Missing source bucket: **closed**, Task 6 (`NoSuchBucket` on `UploadPartCopy` and `CopyObject`).
+38. Dev images by tag: **closed**, Task 7 (`tag@sha256` digests; runbook names them).
+39. FS §18 seeds: **closed**, Task 7.
+40. HSTS on `localhost`: **closed**, Task 7.
+41. Seed credentials unescaped: **closed as documented**, Task 7 (the comment and runbook say the
+    credentials must not contain `"` or `\`).
+42. A user's untracked file named in `Dockerfile.dockerignore`: **closed**, Task 7 (an allowlist that names
+    no file).
+43. `TRUSTEDPROXIES__1` comment: **closed**, Task 7.
+44. Semgrep and primary constructors: **closed**, Task 7 (`docs/SECURITY.md`).
+45. Empty-log guard: **closed**, Task 7.
+46. Stale IPv6 comment: **closed**, Task 7.
+47. `v*` trigger: **closed**, Task 8 (SemVer patterns, plus a SemVer check before any side effect).
+48. Release gate without `security` or image smoke: **closed**, Task 8.
+49. Publish exit code ignored: **closed**, Task 8.
+50. csproj single-file comment: **closed**, Task 8.
+51. Referenced pdbs not embedded: **closed**, Task 8 (`VersionTests.A_single_file_publish_embeds_every_pdb`).
+52. README libicu and latest URL: **closed**, Task 8.
+53. Actions pinned by tag: **closed**, Task 8 (SHA pins with the tag in a comment).
+54. Tarball without a top-level folder: **closed**, Task 8 (`psps-deploy-<version>/`).
+55. `run:` interpolation: **closed**, Task 8 (through `env:`).
+56. OpenAPI tag collapse: **closed**, Task 8 (fails loudly, by the plan's ruling).
+57. CRLF regenerate: **closed**, Task 8 (`The_regenerated_document_uses_LF_only`).
+
+**Out of scope, restated** (nothing in this environment can close them):
+- **Box adapter** (DS §7.7): a post-v1 feature; it needs a live Box account and the user's decision to build it.
+- **Folder shares** (FS §10 shares one file; DS §15): a new feature surface with its own spec work; the
+  user's decision.
+- **`compose-smoke` with `enable_ipv6` on `ubuntu-latest`**: only a GitHub-hosted run can verify it, and
+  there is no remote.
+- **Every live-only open question** (the M11 list above): each needs a real provider account, a Linux VPS
+  or a GitHub run.
+
+**Rulings of note.** ADR-0030 (the write-back compares `updated_at`), ADR-0031 (the case guard covers
+restore and migration; a provider lock is retryable), ADR-0032 (the empty-folder delete consults open
+uploads), ADR-0033 (a provider timeout counts `unavailable`; a gone partition's series are removed),
+ADR-0034 (a copy source is re-read before it is opened), ADR-0035 (no shared cache; a busy write is a
+retryable `503`; upload ids start with a letter or digit) and ADR-0036 (index connections open one at a
+time; it amends ADR-0035). Tasks 4, 6b, 6d, 7 and 8 and the fix wave took none. Execution rulings in the ledger that change behaviour or scope: work lands on `main`; a drain with a
+case conflict ends failed naming the blob, and tries only its first-choice target (no fallback); the
+gap fact uses a Drive-shaped test factory, because plain LocalFs cannot show the gap; Task 3's fix round
+also fixed the same character-count defect in the node queries; an unauthenticated identity on `/metrics` is
+`401` and an authenticated one with a bad scope is `403`, like every other scope-gated route; Tasks 6b, 6c,
+6d and 6e were added; and the final review ran before this task, so this record covers the fixed tree. The DS
+§10.2 copy-range doc fix landed before M12, as `2eaa167` (M11.12).
+
+**Gap.** Unchanged from M11. The environment has no provider account and no VPS, and the repository has no
+remote. So the S3/R2, Drive (with the 2 GiB restart-resume), OneDrive and Dropbox live suites, the manual
+runbook and `rclone mount`/`s3cmd` checks, the `deploy/README.md` VPS walk, and every GitHub Actions
+workflow (`ci.yml`, `security.yml`, `release.yml`, `live.yml`) are still unrun. Workflow edits were checked
+with `actionlint` and local replays only. `psps index restore` is still implemented for `localfs` and `s3`
+only.
+
+**Carries after M12 / post-v1.** The final whole-branch review triaged every deferred minor in the M12
+ledger as a carry; these are the ones no later task closed. The 6d, 6e and fix-wave lines came after that
+review, and their own reviews carried them.
+
+- **Write-back:** the reauth-race fact does not assert the Warning says "superseded". `FormField` and
+  `WithRotatingToken` are duplicated in the OneDrive and Dropbox factory write-back facts, with different
+  token-request predicates. One edited line in `docs/providers/onedrive.md` is over-wide.
+  `UpdateConfigFieldAsync`'s follow-up existence check is a separate read (a delete in between answers
+  NotFound instead of `false`; harmless).
+- **Case guard:** `BlobMigrator` guards only the holder's path, not live references' paths (the adapter
+  refusal backstops). `IsCaseSensitiveAsync` runs twice per partition on a case-only folder rename. The
+  reference-copy fact lacks a precondition that the copy really is a reference. `CaseGuard.ChildPageSize`
+  duplicates `NamespaceService.SubtreePageSize`.
+- **Folder lease:** in `UploadPreparer`, an empty-folder delete can still slip in between
+  `EnsureFolderAsync(parent)` returning and `BeginUploadAsync` taking its lease (pre-existing).
+  `LeasedAdapter` silently skips the probe when it gets `IOpenUploads` without a partition id. No
+  `AdapterRegistry` fact checks that both reach the `LeasedAdapter`. `DeleteFolderIfEmptyBestEffortAsync`
+  also catches `OperationCanceledException` (pre-existing, harmless).
+- **OneDrive/Dropbox HTTP:** no fact runs `TimedGate.Fire()` on a disposed gate. `Fire()` swallows only
+  `ObjectDisposedException`. `ScriptedHandler`'s two `Hang` overloads repeat the rule body. The
+  `ResponseWaitContent` summary line is about 170 characters in both timing files.
+- **Metrics:** the rename fact cannot catch a `MeteredAdapter` still built under the old name.
+  `RecordBufferedAsync` throws on a null `record` before the promised release. `ScopePoliciesTests` boots a
+  host for every theory row (about 0.4 s each). No fact covers a cancelled gate wait releasing its
+  reservation.
+- **`UploadPartCopy`:** a third copy of the "bucket exists" rule lives in `S3CopySource.MissingAsync`. A
+  promotion between the blob re-read and `OpenReadAsync` can still move the object (a live source answers
+  `NoSuchKey`). `FaultyAdapter.FailReadsAt` at or past the length throws instead of ending the stream.
+- **Blob lock (6b, 6d):** no facts for a double delete, a changed blob id while waiting, or
+  `RemoveReferenceAsync`'s node-gone and blob-changed branches. `AddReferenceAsync` sends a missing (not
+  just trashed) holder down the reviving path, where the move then fails; a null old holder gives a
+  misleading `PartitionUnavailableException`. The reviving path does not offer the emptied trash slot folder
+  for deletion, and its transaction is covered by in-memory fakes only. `RestoreLockedAsync` does not
+  re-check that the destination is still free under the lock. A `permanent: true` folder delete now fails
+  on a file trashed concurrently (a requeue recovers). No fact covers the 404 when a moved file's source is
+  moved or trashed while the move waits on the lock. A superseded drain or rebalance deletes its copy by
+  path on path-addressed targets, so if a rename freed that path and a new upload landed there in between,
+  the cleanup deletes the new live object (three-party race; compare object identity before the delete, or
+  hold the destination path lock from the final move to the commit). `MoveLiveFileAsync`'s compensation
+  also wraps the blob-row transaction, so a row-write failure after a good provider move resets the node
+  path while the object sits at the new path (compensate only when the adapter move threw).
+- **Index busy (6c, M12.10):** a busy `SlowDown` is logged at Error on S3 (`S3Router` logs every 5xx at
+  Error) but at Warning on REST, while ADR-0035 says Warning. The upload-id length fact asserts `>= 32`;
+  ids are exactly 33. The 4 s threshold in `S3ConcurrentDeleteLockTests` cannot catch a statement-level
+  `SQLITE_LOCKED` regression (the Index `ConcurrencyTests` remain the guard), and its log assertion can
+  flake if a background job's write waits out 5 s in a round with no timed-out delete.
+- **Index connections (6e):** `IndexSqliteConnection`, ADR-0036 and DS §4 say the pool reclaims leaked
+  connections only in `Open` (and `ClearPool`), but the library also reclaims from its prune timer and on
+  process exit (out of reach in practice; the docs are incomplete). `ConnectionPoolTests` is probabilistic
+  and always spends its 8 s; a deterministic guard that the DI context's connection is an
+  `IndexSqliteConnection` would add a cheap check. Only doc comments stop a future plain `new
+  SqliteConnection(…)` on the index from bypassing the lock.
+- **Deploy:** `HEAD /healthz` answers `403` from the S3 layer while `GET` is `200` (pre-existing). The
+  Caddyfile's `not host … ::1` may not match a bracketed `Host: [::1]`. `MinioFixture` pins its test image
+  by tag only.
+- **Release:** `VersionTests` uses `RuntimeInformation.RuntimeIdentifier`, which a distro-built .NET
+  reports as, say, `ubuntu.24.04-x64` (local Release runs only). The image push step rebuilds from the
+  builder cache rather than pushing the smoked image.
+- **Live-only open questions:** the M11 list, unchanged.
+
 ---
 
 ## Milestone dependency graph
 
 ```
-M0 → M1 → M2 → M3 → M4 → M5 → M6 → M7 → M8 → M9 → M10 → M11
+M0 → M1 → M2 → M3 → M4 → M5 → M6 → M7 → M8 → M9 → M10 → M11 → M12
                  └──────────────┐            ↑
                                 └── (M4 can start in parallel with M3 if two agents work; M5 needs both)
 ```

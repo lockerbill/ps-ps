@@ -126,11 +126,48 @@ One row per release. "Gap" in any column means the check was not run in this env
 
 | Version | Date | Gate | Conformance | Perf (peak working set) | Live: S3/R2 | Live: Drive | Live: OneDrive | Live: Dropbox | Manual rclone/s3cmd | VPS walk | Vulnerable packages | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| untagged (M12 close-out, `main` at M12.6e) | 2026-10-03 | Green: 3852 total / 3688 passed / 0 failed / 164 skipped; `Category=Release` 2/2 | Green: 6/6 (`PSPS_REQUIRE_DOCKER=1`) | 158.8 MiB (1 GiB round trip, whole test process; growth 88.8 MiB); `Category=Perf` 4/4 | Gap: no account | Gap: no account (contract suite and 2 GiB restart-resume) | Gap: no account | Gap: no account | Gap: no VPS; no WinFsp or s3cmd here | Gap: no VPS | None (16 projects); Semgrep 0 findings | Not a release: no tag, no remote. Details in the Release log entry below. |
 | untagged (M11 close-out, `main` at M11.11) | 2026-09-27 | Green: 3703 total / 3539 passed / 0 failed / 164 skipped; `Category=Release` 1/1 | Green: 6/6 (`PSPS_REQUIRE_DOCKER=1`) | 163.4 MiB (1 GiB round trip, whole test process; growth 91.6 MiB); TransferUtility 200 MiB: 194 MiB | Gap: no account | Gap: no account (contract suite and 2 GiB restart-resume) | Gap: no account | Gap: no account | Gap: no VPS; no WinFsp or s3cmd here | Gap: no VPS | None (16 projects); Semgrep 0 findings after one fix | Not a release: no tag, no remote. Details in the Release log entry below. |
 
 ## Release log
 
 One filled copy of the checklist per run, newest first. A row in the table above summarises each entry.
+
+### 2026-10-03: M12 close-out (untagged; `main` at M12.6e)
+
+This is not a release. There is no tag, and the repository has no remote. It is the checklist run as far as
+this environment allows: Windows 11, .NET SDK 10.0.401, Docker 29.8.1, no provider accounts, no VPS. All
+runs below are at `e312bf4` unless the line says otherwise.
+
+**Before tagging**
+
+- [x] **Gate green.** `dotnet build -warnaserror`: 0 warnings. `dotnet test -- --filter-not-trait
+  "Category=Conformance" --filter-not-trait "Category=Perf" --filter-not-trait "Category=Release"`: 3852
+  total, 3688 passed, 0 failed, 164 skipped (the Live- and platform-gated skips). `Psps.Server.Tests` took
+  7 min 20 s. `Category=Release` (the version fact and the embedded-pdb fact): 2/2 passed.
+- [x] **Conformance green.** `PSPS_REQUIRE_DOCKER=1`, `Psps.S3Conformance --filter-trait "Category=Conformance"`:
+  6/6 passed in 2 min 24 s.
+- [x] **Perf smoke green, numbers recorded.** `Psps.Server.Tests --filter-trait "Category=Perf"`: 4/4 passed
+  in 1 min 41 s (the M11 three plus the 50-round concurrent-delete fact). `LargeTransferTests`, re-run alone
+  for its output: the whole test process peaked at **158.8 MiB** (69.9 MiB before the server started, so
+  88.8 MiB of growth), under the 300 MiB target. Upload ran at 7.31 s (140.1 MiB/s) and download at 2.31 s
+  (444.2 MiB/s). The first run of this checklist, at `f7decb6`, failed Perf twice on the 50-round fact (a
+  read answered `503 SlowDown`); M12.6e fixed the cause (ADR-0036) before this run.
+- [ ] **Live suites.** *Gap: no account for any provider exists in this environment.* Not run: S3/R2,
+  Drive (plus the 2 GiB restart-resume), OneDrive, Dropbox. No provider's "Live verification" table was
+  updated.
+- [ ] **Manual `rclone mount` and `s3cmd` checks.** *Gap: no VPS, and neither WinFsp nor `s3cmd` is
+  installed on this host.* The automated rclone and aws-cli passes above are green.
+- [ ] **`deploy/README.md` walked on a fresh VPS.** *Gap: no VPS.* The timing table is still unfilled.
+- [x] **No vulnerable NuGet packages.** `dotnet list package --vulnerable --include-transitive` (at `f7decb6`;
+  M12.6e changed no package): none in any of the 16 projects. The Semgrep command from `security.yml`
+  (`semgrep/semgrep:1.160.0`, `p/csharp` + `p/secrets`, `--error`, `--metrics=off`), run on a clean
+  `git archive` export: 0 findings in 941 files. `actionlint` 1.7.12 (at `f7decb6`; M12.6e changed no
+  workflow): 0 errors in 4 files. `dependency-review-action` needs a pull request and did not run.
+
+**Tag**: not done; this is not a release.
+
+**After the workflow finishes**: not applicable. `release.yml` has never run.
 
 ### 2026-09-27: M11 close-out (untagged; `main` at M11.11)
 
