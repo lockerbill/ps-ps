@@ -6,7 +6,11 @@ using System.Xml.Linq;
 using Amazon.S3;
 using Amazon.S3.Model;
 using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
+using Psps.Adapters.Contract.Fakes;
 using Psps.Core.Domain;
+using Psps.Core.Services;
+using Psps.Server.Tests.Support;
 
 namespace Psps.Server.Tests.S3;
 
@@ -426,7 +430,204 @@ public sealed class UploadPartCopyTests : IAsyncLifetime
         listed.Parts.Should().BeNullOrEmpty();
     }
 
+    /// <summary>A source whose BUCKET is not there is <c>NoSuchBucket</c>, naming the source bucket, as AWS
+    /// answers it (ADR-0034) — not <c>NoSuchKey</c>, which would send a client looking for a key in a bucket
+    /// that does not exist.</summary>
+    [Fact]
+    public async Task A_missing_source_bucket_is_NoSuchBucket()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var created = await _s3.InitiateMultipartUploadAsync(
+            new InitiateMultipartUploadRequest { BucketName = Bucket, Key = "no-bucket.bin" }, ct);
+
+        var (status, body) = await SendCopyAsync(
+            created.UploadId, "no-bucket.bin", 1, [("x-amz-copy-source", "/no-such-source-bucket/some/key.bin")], ct);
+
+        status.Should().Be(HttpStatusCode.NotFound);
+        body.Should().Contain("<Code>NoSuchBucket</Code>");
+        body.Should().Contain("<Resource>/no-such-source-bucket</Resource>");
+    }
+
+    // ---------------------------------------------------------------- the source is re-read before it is opened
+
+    /// <summary>ADR-0034. The copy is stat'ed, its conditions and range checked, and then it waits behind
+    /// another part of the same upload. While it waits its source is deleted and purged from the trash. When
+    /// the copy finally gets the lock it must re-read the source, find it gone, and answer <c>NoSuchKey</c>
+    /// naming the SOURCE key — without one read from the provider, where the stat's provider ref now names
+    /// nothing (or, on another provider, whatever was written there since).</summary>
+    [Fact]
+    public Task A_source_purged_while_the_part_waits_is_NoSuchKey_and_reads_nothing() =>
+        SourceGoneWhileThePartWaitsAsync("copy-purged", purge: true);
+
+    /// <summary>The same with the source only in the trash: a trashed file is no copy source, even though its
+    /// bytes still exist.</summary>
+    [Fact]
+    public Task A_source_trashed_while_the_part_waits_is_NoSuchKey() =>
+        SourceGoneWhileThePartWaitsAsync("copy-trashed", purge: false);
+
+    // ---------------------------------------------------------------- edges of the part itself
+
+    /// <summary>A zero-byte source is a legal last part: its ETag is the MD5 of nothing, and the object it
+    /// completes is empty with exactly the ETag the same empty part uploaded with <c>UploadPart</c> gets.</summary>
+    [Fact]
+    public async Task A_zero_byte_source_as_the_last_part_completes()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await PutAsync(_s3, SourceBucket, "empty.bin", [], ct);
+
+        var copied = await _s3.InitiateMultipartUploadAsync(
+            new InitiateMultipartUploadRequest { BucketName = Bucket, Key = "copied-empty.bin" }, ct);
+        var part = await _s3.CopyPartAsync(
+            new CopyPartRequest
+            {
+                SourceBucket = SourceBucket,
+                SourceKey = "empty.bin",
+                DestinationBucket = Bucket,
+                DestinationKey = "copied-empty.bin",
+                UploadId = copied.UploadId,
+                PartNumber = 1,
+            },
+            ct);
+
+        part.ETag.Should().Be(Quoted(Md5Hex([])));
+        var copiedDone = await CompleteAsync(_s3, copied.UploadId, "copied-empty.bin", part.ETag, null, ct);
+
+        var uploaded = await _s3.InitiateMultipartUploadAsync(
+            new InitiateMultipartUploadRequest { BucketName = Bucket, Key = "uploaded-empty.bin" }, ct);
+        var upOne = await UploadPartAsync(_s3, uploaded.UploadId, "uploaded-empty.bin", 1, [], ct);
+        var uploadedDone = await CompleteAsync(_s3, uploaded.UploadId, "uploaded-empty.bin", upOne.ETag, null, ct);
+
+        copiedDone.ETag.Should().Be(uploadedDone.ETag);
+        (await GetBytesAsync(Bucket, "copied-empty.bin", ct)).Should().BeEmpty();
+    }
+
+    /// <summary>The source connection drops partway through the range. The part is not recorded — the
+    /// upload is exactly as it was — and copying it again completes to the right bytes: the failed attempt
+    /// left nothing in the provider session or the hash state that the retry has to work around.</summary>
+    [Fact]
+    public async Task A_copy_that_fails_mid_read_leaves_the_part_unrecorded_and_a_retry_succeeds()
+    {
+        const string partition = "copy-midread";
+        var ct = TestContext.Current.CancellationToken;
+        await using var rig = await FaultyRig.CreateAsync(partition);
+        var source = RandomNumberGenerator.GetBytes(MiB);
+        await PutAsync(rig.S3, SourceBucket, SourceKey, source, ct);
+
+        const long first = 100;
+        const long last = first + (512 * 1024) - 1;
+        var range = source.AsSpan((int)first, (int)(last - first + 1)).ToArray();
+
+        var created = await rig.S3.InitiateMultipartUploadAsync(
+            new InitiateMultipartUploadRequest { BucketName = Bucket, Key = "retried.bin" }, ct);
+
+        FaultyAdapterControl.For(partition).FailReadsAt = 64 * 1024;
+        var (failed, failure) = await SendCopyAsync(
+            rig.Factory,
+            rig.AccessKeyId,
+            rig.Secret,
+            created.UploadId,
+            "retried.bin",
+            1,
+            [("x-amz-copy-source", $"/{SourceBucket}/{Uri.EscapeDataString(SourceKey)}"),
+             ("x-amz-copy-source-range", $"bytes={first}-{last}")],
+            ct);
+        failed.Should().Be(HttpStatusCode.ServiceUnavailable, failure);
+
+        var listed = await rig.S3.ListPartsAsync(
+            new ListPartsRequest { BucketName = Bucket, Key = "retried.bin", UploadId = created.UploadId }, ct);
+        listed.Parts.Should().BeNullOrEmpty("a part whose source failed mid-read was never received");
+
+        FaultyAdapterControl.For(partition).FailReadsAt = null;
+        var retried = await CopyPartAsync(rig.S3, created.UploadId, "retried.bin", 1, first, last, ct);
+        retried.ETag.Should().Be(Quoted(Md5Hex(range)));
+
+        await CompleteAsync(rig.S3, created.UploadId, "retried.bin", retried.ETag, null, ct);
+
+        var stat = await StatAsync(rig.Factory, $"/{Bucket}/retried.bin", ct);
+        stat.GetProperty("sha256").GetString().Should().Be(Convert.ToHexStringLower(SHA256.HashData(range)));
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    private static async Task SourceGoneWhileThePartWaitsAsync(string partition, bool purge)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var rig = await FaultyRig.CreateAsync(partition);
+        await PutAsync(rig.S3, SourceBucket, SourceKey, RandomNumberGenerator.GetBytes(64 * 1024), ct);
+
+        const string key = "waiting.bin";
+        var created = await rig.S3.InitiateMultipartUploadAsync(
+            new InitiateMultipartUploadRequest { BucketName = Bucket, Key = key }, ct);
+        var uploadId = (await rig.StatusAsync(created.UploadId, ct)).UploadId;
+        var locks = rig.Factory.Services.GetRequiredService<UploadLocks>();
+
+        // Part 1 takes the upload's lock, then stalls on its own body until released.
+        var body = new GatedContent(RandomNumberGenerator.GetBytes(256 * 1024), sendFirst: 16 * 1024);
+        var inFlight = SendPartAsync(rig, created.UploadId, key, 1, body, ct);
+        await WaitForAsync(() => locks.ContendersFor(uploadId) == 1, "part 1 to hold the upload's lock", ct);
+
+        var reads = 0;
+        FaultyAdapterControl.For(partition).FaultInjector = (op, _) =>
+        {
+            if (op == FaultyAdapter.OpRead)
+            {
+                Interlocked.Increment(ref reads);
+            }
+
+            return null;
+        };
+
+        var copy = SendCopyAsync(
+            rig.Factory,
+            rig.AccessKeyId,
+            rig.Secret,
+            created.UploadId,
+            key,
+            2,
+            [("x-amz-copy-source", $"/{SourceBucket}/{Uri.EscapeDataString(SourceKey)}")],
+            ct);
+        await WaitForAsync(() => locks.ContendersFor(uploadId) == 2, "the copy to wait behind part 1", ct);
+
+        // The copy has resolved its source and checked it; now the source goes.
+        await rig.S3.DeleteObjectAsync(SourceBucket, SourceKey, ct);
+        if (purge)
+        {
+            await rig.PurgeFromTrashAsync($"/{SourceBucket}/", ct);
+        }
+
+        body.Release();
+        var (partStatus, partBody) = await inFlight;
+        partStatus.Should().Be(HttpStatusCode.OK, partBody);
+
+        var (status, error) = await copy;
+        status.Should().Be(HttpStatusCode.NotFound, error);
+        error.Should().Contain("<Code>NoSuchKey</Code>");
+        Volatile.Read(ref reads).Should().Be(0, "a source that is gone is never opened");
+        error.Should().Contain($"<Resource>/{SourceBucket}/{SourceKey}</Resource>", "the error names the source, not the part");
+
+        (await rig.StatusAsync(created.UploadId, ct)).NextPart.Should().Be(2, "part 1 advanced it and the copy did not");
+        var listed = await rig.S3.ListPartsAsync(
+            new ListPartsRequest { BucketName = Bucket, Key = key, UploadId = created.UploadId }, ct);
+        listed.Parts.Select(p => p.PartNumber).Should().Equal(1);
+    }
+
+    private static async Task WaitForAsync(Func<bool> condition, string what, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+
+        while (!condition())
+        {
+            try
+            {
+                await Task.Delay(10, timeout.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Timed out waiting for {what}.");
+            }
+        }
+    }
 
     private static Task<CopyPartResponse> CopyPartAsync(
         IAmazonS3 s3, string uploadId, string key, int partNumber, long first, long last, CancellationToken ct) =>
@@ -490,21 +691,27 @@ public sealed class UploadPartCopyTests : IAsyncLifetime
 
     /// <summary>One hand-signed <c>UploadPartCopy</c>, for the shapes the SDK will not put on the wire and
     /// for reading the raw response body.</summary>
-    private async Task<(HttpStatusCode Status, string Body)> SendCopyAsync(
+    private Task<(HttpStatusCode Status, string Body)> SendCopyAsync(
+        string uploadId,
+        string key,
+        int partNumber,
+        (string Name, string Value)[] headers,
+        CancellationToken ct) =>
+        SendCopyAsync(_factory, _accessKeyId, _secret, uploadId, key, partNumber, headers, ct);
+
+    private static async Task<(HttpStatusCode Status, string Body)> SendCopyAsync(
+        PspsFactory factory,
+        string accessKeyId,
+        string secret,
         string uploadId,
         string key,
         int partNumber,
         (string Name, string Value)[] headers,
         CancellationToken ct)
     {
-        using var client = _factory.CreateClient(token: "");
+        using var client = factory.CreateClient(token: "");
         using var request = S3TestClient.Signed(
-            _factory,
-            HttpMethod.Put,
-            $"/{Bucket}/{key}?partNumber={partNumber.ToString(CultureInfo.InvariantCulture)}" +
-            $"&uploadId={Uri.EscapeDataString(uploadId)}",
-            _accessKeyId,
-            _secret);
+            factory, HttpMethod.Put, PartTarget(uploadId, key, partNumber), accessKeyId, secret);
 
         foreach (var (name, value) in headers)
         {
@@ -515,6 +722,29 @@ public sealed class UploadPartCopyTests : IAsyncLifetime
         return (response.StatusCode, await response.Content.ReadAsStringAsync(ct));
     }
 
+    /// <summary>A hand-signed <c>UploadPart</c> whose body is <paramref name="content"/>, sent as it is
+    /// released — so the server can be made to hold the upload's lock for as long as a fact needs.</summary>
+    private static async Task<(HttpStatusCode Status, string Body)> SendPartAsync(
+        FaultyRig rig, string uploadId, string key, int partNumber, GatedContent content, CancellationToken ct)
+    {
+        using var client = rig.Factory.CreateClient(token: "");
+        using var request = S3TestClient.Signed(
+            rig.Factory,
+            HttpMethod.Put,
+            PartTarget(uploadId, key, partNumber),
+            rig.AccessKeyId,
+            rig.Secret,
+            payloadHash: content.Sha256Hex);
+        request.Content = content;
+
+        using var response = await client.SendAsync(request, ct);
+        return (response.StatusCode, await response.Content.ReadAsStringAsync(ct));
+    }
+
+    private static string PartTarget(string uploadId, string key, int partNumber) =>
+        $"/{Bucket}/{key}?partNumber={partNumber.ToString(CultureInfo.InvariantCulture)}" +
+        $"&uploadId={Uri.EscapeDataString(uploadId)}";
+
     private async Task<byte[]> GetBytesAsync(string bucket, string key, CancellationToken ct)
     {
         using var got = await _s3.GetObjectAsync(bucket, key, ct);
@@ -523,9 +753,11 @@ public sealed class UploadPartCopyTests : IAsyncLifetime
         return buffer.ToArray();
     }
 
-    private async Task<JsonElement> StatAsync(string path, CancellationToken ct)
+    private Task<JsonElement> StatAsync(string path, CancellationToken ct) => StatAsync(_factory, path, ct);
+
+    private static async Task<JsonElement> StatAsync(PspsFactory factory, string path, CancellationToken ct)
     {
-        using var client = _factory.CreateClient(_factory.AdminToken);
+        using var client = factory.CreateClient(factory.AdminToken);
         var response = await client.GetAsync(
             new Uri($"/v1/files/stat?path={Uri.EscapeDataString(path)}", UriKind.Relative), ct);
         response.EnsureSuccessStatusCode();
@@ -542,4 +774,115 @@ public sealed class UploadPartCopyTests : IAsyncLifetime
     private static string Md5Hex(byte[] data) => Convert.ToHexStringLower(MD5.HashData(data));
 
     private static string Quoted(string value) => $"\"{value}\"";
+
+    /// <summary>A server of its own whose only partition is a <c>localfs-faulty</c> one (so its reads can be
+    /// counted and broken), with the same two buckets the shared one has. The partition name keys the
+    /// process-wide <see cref="FaultyAdapterControl"/> settings, so each fact passes one of its own.</summary>
+    private sealed class FaultyRig : IAsyncDisposable
+    {
+        private FaultyRig(string partition, PspsFactory factory, AmazonS3Client s3, string accessKeyId, string secret)
+        {
+            Partition = partition;
+            Factory = factory;
+            S3 = s3;
+            AccessKeyId = accessKeyId;
+            Secret = secret;
+        }
+
+        public string Partition { get; }
+
+        public PspsFactory Factory { get; }
+
+        public AmazonS3Client S3 { get; }
+
+        public string AccessKeyId { get; }
+
+        public string Secret { get; }
+
+        public static async Task<FaultyRig> CreateAsync(string partition)
+        {
+            FaultyAdapterControl.Reset(partition);
+
+            var factory = await PspsFactory.CreateAsync(o =>
+            {
+                o.UseKestrel = true;
+                o.CreateDefaultPartition = false;
+                o.RegisterFaultyLocalFs = true;
+                o.ExtraConfig["Upload:PartBufferBytes"] = (64 * MiB).ToString(CultureInfo.InvariantCulture);
+            });
+
+            await factory.AddPartitionAsync(partition, "localfs-faulty");
+            var (accessKeyId, secret) = await factory.CreateS3CredentialAsync(ApiScope.Rw);
+            var s3 = S3TestClient.Create(factory, accessKeyId, secret);
+
+            var ct = TestContext.Current.CancellationToken;
+            await s3.PutBucketAsync(Bucket, ct);
+            await s3.PutBucketAsync(SourceBucket, ct);
+
+            return new FaultyRig(partition, factory, s3, accessKeyId, secret);
+        }
+
+        /// <summary>The session as the index has it: its internal id (what <see cref="UploadLocks"/> is keyed
+        /// by) and its <c>next_part</c>.</summary>
+        public async Task<UploadStatus> StatusAsync(string s3UploadId, CancellationToken ct)
+        {
+            await using var scope = Factory.Services.CreateAsyncScope();
+            return await scope.ServiceProvider.GetRequiredService<UploadSessionService>()
+                .GetByS3UploadIdAsync(s3UploadId, ct);
+        }
+
+        /// <summary>Purges every trash entry under <paramref name="pathPrefix"/> (<c>DELETE /v1/trash/{id}</c>),
+        /// which takes the object off the provider for good.</summary>
+        public async Task PurgeFromTrashAsync(string pathPrefix, CancellationToken ct)
+        {
+            using var rest = Factory.CreateClient();
+            List<JsonElement> items;
+            using (var listed = await rest.GetAsync(
+                new Uri("/v1/trash?limit=100&pathPrefix=" + Uri.EscapeDataString(pathPrefix), UriKind.Relative), ct))
+            {
+                listed.StatusCode.Should().Be(HttpStatusCode.OK);
+                items = [.. (await listed.JsonAsync(ct)).GetProperty("items").EnumerateArray()];
+            }
+
+            items.Should().NotBeEmpty();
+            foreach (var item in items)
+            {
+                using var purged = await rest.DeleteAsync(
+                    new Uri($"/v1/trash/{item.GetProperty("id").GetString()}", UriKind.Relative), ct);
+                purged.IsSuccessStatusCode.Should().BeTrue();
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            FaultyAdapterControl.Reset(Partition);
+            S3.Dispose();
+            await Factory.DisposeAsync();
+        }
+    }
+
+    /// <summary>A request body that sends its first <c>sendFirst</c> bytes at once and the rest only after
+    /// <see cref="Release"/>: the server is left reading a part whose body has not finished arriving.</summary>
+    private sealed class GatedContent(byte[] data, int sendFirst) : HttpContent
+    {
+        private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public string Sha256Hex { get; } = Convert.ToHexStringLower(SHA256.HashData(data));
+
+        public void Release() => _released.TrySetResult();
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            await stream.WriteAsync(data.AsMemory(0, sendFirst));
+            await stream.FlushAsync();
+            await _released.Task;
+            await stream.WriteAsync(data.AsMemory(sendFirst));
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = data.Length;
+            return true;
+        }
+    }
 }

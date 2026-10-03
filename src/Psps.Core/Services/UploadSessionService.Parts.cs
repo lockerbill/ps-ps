@@ -35,8 +35,13 @@ public sealed partial class UploadSessionService
     /// are all unchanged, so a copied part can never be hashed any other way (DS §6.2).
     ///
     /// <para><paramref name="openContent"/> is called only once the lock is held and the session and part
-    /// have been validated: a refused part costs no provider read, and a source stream is never left open
-    /// while this request waits behind another part of the same upload. The stream it returns is disposed
+    /// have been validated: a part refused by that validation (an unknown or expired session, a bad part
+    /// number or size) costs no provider read, and a source stream is never left open while this request
+    /// waits behind another part of the same upload. The forward / buffer / resend decision comes AFTER the
+    /// open, so the source is opened in two cases that do not store it: a resend of a part already received
+    /// (forwarded or buffered) is read in full for the size and MD5 comparison, and a part ahead of
+    /// <c>next_part</c> that the buffer budget cannot take has already been opened, though not read, when it
+    /// is refused with <see cref="PartOutOfOrderException"/>. The stream it returns is disposed
     /// here.</para></summary>
     public async Task<PartOutcome> WritePartAsync(
         string uploadId,

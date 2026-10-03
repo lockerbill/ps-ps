@@ -29,7 +29,7 @@ public sealed class DownloadService(
         }
 
         var info = await ResolveContentAsync(node, blobs, partitions, ct).ConfigureAwait(false);
-        return await OpenAsync(info, range, ct).ConfigureAwait(false);
+        return await OpenResolvedAsync(info, range, ct).ConfigureAwait(false);
     }
 
     /// <summary>The one definition of "what it takes to read this node's bytes": its blob, that blob's
@@ -71,32 +71,59 @@ public sealed class DownloadService(
         }
     }
 
-    /// <summary>The same download from a node that has ALREADY been resolved — what the share route hands
-    /// over (<c>ShareAccess.Info</c>), so a public request does not look the same file up twice.
+    /// <summary>The same download from a node that has ALREADY been resolved: what the share route hands over
+    /// (<c>ShareAccess.Info</c>) and what S3 <c>UploadPartCopy</c> stat'ed before it waited for its upload's
+    /// lock.
     ///
-    /// <para>The caller's <see cref="NodeInfo"/> is a snapshot, so the checks are repeated here rather than
-    /// trusted: a node that has since gone to the trash must not still stream.</para></summary>
+    /// <para>The caller's <see cref="NodeInfo"/> is a snapshot, so it is not trusted (ADR-0034). The node is
+    /// re-read by id, and then its blob: the node must still be live and still reference the snapshot's
+    /// blob, or the answer is <see cref="NotFoundException"/> and nothing is read from any provider. A node
+    /// that has gone to the trash, been purged or been overwritten since the snapshot was taken therefore
+    /// never streams. The bytes are opened with the RE-READ blob's <c>ProviderRef</c> on that blob's
+    /// partition, so a blob migrated in between is read where it now lives. Whatever the caller checked
+    /// against the snapshot — conditions, a range, the size — still holds, because it is the same blob.</para></summary>
     public async Task<DownloadResult> OpenAsync(NodeInfo info, ByteRange? range, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(info);
 
-        var node = info.Node;
-        var path = node.Path;
+        var snapshot = info.Node;
+        var path = snapshot.Path;
 
-        if (node.State != NodeState.Live)
-        {
-            throw new NotFoundException($"'{path}' does not exist.");
-        }
-
-        if (node.Kind != NodeKind.File)
+        if (snapshot.Kind != NodeKind.File)
         {
             throw new ConflictException($"'{path}' is a folder.");
         }
 
-        var blob = info.Blob ?? throw new BlobNotFoundException($"'{path}' has no content.");
-        var partition = info.Partition ?? throw new NotFoundException($"Partition '{blob.PartitionId}' not found.");
+        var snapshotBlob = info.Blob ?? throw new BlobNotFoundException($"'{path}' has no content.");
+
+        var node = await nodes.GetByIdAsync(snapshot.Id, ct).ConfigureAwait(false);
+        if (node is null ||
+            node.State != NodeState.Live ||
+            !string.Equals(node.BlobId, snapshotBlob.Id, StringComparison.Ordinal))
+        {
+            throw new NotFoundException($"'{path}' does not exist.");
+        }
+
+        var blob = await blobs.GetByIdAsync(snapshotBlob.Id, ct).ConfigureAwait(false)
+            ?? throw new BlobNotFoundException($"Blob '{snapshotBlob.Id}' not found.");
+
+        // The snapshot's partition row is reused when the blob has not moved: one read fewer per download.
+        var partition = info.Partition is { } known && string.Equals(known.Id, blob.PartitionId, StringComparison.Ordinal)
+            ? known
+            : await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false)
+                ?? throw new NotFoundException($"Partition '{blob.PartitionId}' not found.");
 
         EnsureReadable(partition);
+        return await OpenResolvedAsync(new NodeInfo(node, blob, partition), range, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Opens a node this request has just resolved itself; the caller has already applied
+    /// <see cref="ResolveContentAsync"/>'s checks.</summary>
+    private async Task<DownloadResult> OpenResolvedAsync(NodeInfo info, ByteRange? range, CancellationToken ct)
+    {
+        var path = info.Node.Path;
+        var blob = info.Blob!;
+        var partition = info.Partition!;
 
         var size = blob.Size;
         long start = 0;

@@ -35,3 +35,4 @@ Decisions from the design interview of 2026-09-03. Add new ADRs with the next nu
 - [ADR-0031: The case guard covers restore and migration; a provider lock is retryable](0031-case-guard-covers-restore-and-migration.md)
 - [ADR-0032: The empty-folder delete consults open uploads](0032-folder-lease-consults-open-uploads.md)
 - [ADR-0033: A provider timeout counts `unavailable`; a gone partition's series are removed](0033-metrics-outcome-and-series-lifetime.md)
+- [ADR-0034: A copy source is re-read before it is opened; a missing source bucket is `NoSuchBucket`](0034-copy-source-is-re-read-before-it-is-opened.md)

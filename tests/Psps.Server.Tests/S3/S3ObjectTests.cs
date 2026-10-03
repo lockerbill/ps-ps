@@ -762,6 +762,29 @@ public sealed class S3ObjectTests : IAsyncLifetime
         error.ErrorCode.Should().Be("NoSuchKey");
     }
 
+    /// <summary>ADR-0034: a source whose BUCKET is not there is <c>NoSuchBucket</c>, naming the source
+    /// bucket, as AWS answers it; the destination bucket exists, so nothing about the request's own target
+    /// is wrong.</summary>
+    [Fact]
+    public async Task CopyObject_from_a_missing_source_bucket_is_NoSuchBucket()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var client = _factory.CreateClient(token: "");
+
+        using var response = await SendSignedAsync(
+            client,
+            HttpMethod.Put,
+            $"/{Bucket}/from-nowhere.bin",
+            ct,
+            ("x-amz-copy-source", "/no-such-source-bucket/some/key.bin"));
+
+        response.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        var body = await response.Content.ReadAsStringAsync(ct);
+        body.Should().Contain("<Code>NoSuchBucket</Code>");
+        body.Should().Contain("<Resource>/no-such-source-bucket</Resource>");
+        await AssertAbsentAsync($"/{Bucket}/from-nowhere.bin", ct);
+    }
+
     // ---------------------------------------------------------------- DeleteObject(s)
 
     [Fact]

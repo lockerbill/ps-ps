@@ -23,6 +23,11 @@ public sealed class FaultyAdapterSettings
     /// many bytes: a provider object shorter than the size the index records (DS §10.3 short read).</summary>
     public long? TruncateReadsAt { get; set; }
 
+    /// <summary>When set, <see cref="FaultyAdapter.OpenReadAsync"/> hands back a stream that throws
+    /// <see cref="StorageUnavailableException"/> once this many bytes have been read: a provider connection
+    /// that drops in the middle of a body.</summary>
+    public long? FailReadsAt { get; set; }
+
     /// <summary>OR'd onto the wrapped adapter's own <see cref="AdapterCapabilities"/> — a test partition that
     /// needs to look like it has a capability the real LocalFs adapter underneath does not (M10.3:
     /// <see cref="AdapterCapabilities.RequiresUploadLength"/>) without standing up a whole fake provider.</summary>
@@ -121,7 +126,13 @@ public sealed class FaultyAdapter(IStorageAdapter inner, FaultyAdapterSettings? 
         await GateAsync(OpRead, null, ct).ConfigureAwait(false);
 
         var stream = await inner.OpenReadAsync(@ref, range, ct).ConfigureAwait(false);
-        return _settings.TruncateReadsAt is { } limit ? new TruncatingStream(stream, limit) : stream;
+
+        if (_settings.FailReadsAt is { } failAt)
+        {
+            return new TruncatingStream(stream, failAt, fail: true);
+        }
+
+        return _settings.TruncateReadsAt is { } limit ? new TruncatingStream(stream, limit, fail: false) : stream;
     }
 
     public async Task<PutResult> PutAsync(ProviderPath path, Stream content, long length, PutOptions options, CancellationToken ct)
@@ -253,8 +264,9 @@ public sealed class FaultyAdapter(IStorageAdapter inner, FaultyAdapterSettings? 
         public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
-    /// <summary>Read-only pass-through that reports end-of-stream after <c>limit</c> bytes.</summary>
-    private sealed class TruncatingStream(Stream inner, long limit) : Stream
+    /// <summary>Read-only pass-through that, after <c>limit</c> bytes, reports end-of-stream — or, with
+    /// <c>fail</c>, throws the way a dropped provider connection does.</summary>
+    private sealed class TruncatingStream(Stream inner, long limit, bool fail) : Stream
     {
         private long _read;
 
@@ -280,7 +292,7 @@ public sealed class FaultyAdapter(IStorageAdapter inner, FaultyAdapterSettings? 
             var allowed = Clamp(buffer.Length);
             if (allowed == 0)
             {
-                return 0;
+                return Ended(buffer.Length);
             }
 
             var n = inner.Read(buffer[..allowed]);
@@ -293,7 +305,7 @@ public sealed class FaultyAdapter(IStorageAdapter inner, FaultyAdapterSettings? 
             var allowed = Clamp(buffer.Length);
             if (allowed == 0)
             {
-                return 0;
+                return Ended(buffer.Length);
             }
 
             var n = await inner.ReadAsync(buffer[..allowed], cancellationToken).ConfigureAwait(false);
@@ -329,5 +341,10 @@ public sealed class FaultyAdapter(IStorageAdapter inner, FaultyAdapterSettings? 
         }
 
         private int Clamp(int wanted) => (int)Math.Min(wanted, Math.Max(0, limit - _read));
+
+        private int Ended(int wanted) =>
+            fail && wanted > 0
+                ? throw new StorageUnavailableException("faulty", $"The connection dropped after {_read} bytes.")
+                : 0;
     }
 }

@@ -1,6 +1,9 @@
 using System.Globalization;
 using Psps.Core.Abstractions.Storage;
+using Psps.Core.Domain;
+using Psps.Core.Errors;
 using Psps.Core.Paths;
+using Psps.Core.Services;
 
 namespace Psps.Server.Api.S3;
 
@@ -94,6 +97,31 @@ public static class S3CopySource
         }
 
         return new ByteRange(first, last);
+    }
+
+    /// <summary>The 404 for a copy source that is not there (ADR-0034): <c>NoSuchBucket</c> naming the
+    /// source bucket when the bucket itself is missing, as AWS answers it, and <c>NoSuchKey</c> naming the
+    /// source key otherwise. Only reached on the failure path, so the extra index read costs a request that
+    /// was going to fail anyway.</summary>
+    public static async Task<S3Exception> MissingAsync(NamespaceService names, VirtualPath source, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(names);
+
+        var bucket = "/" + source.Volume;
+        bool bucketExists;
+        try
+        {
+            var stat = await names.StatAsync(VirtualPath.Parse(bucket), ct).ConfigureAwait(false);
+            bucketExists = stat.Node.Kind == NodeKind.Folder;
+        }
+        catch (NotFoundException)
+        {
+            bucketExists = false;
+        }
+
+        return bucketExists
+            ? new S3Exception(404, "NoSuchKey", "The specified key does not exist.", "/" + source.Value.TrimStart('/'))
+            : new S3Exception(404, "NoSuchBucket", "The specified bucket does not exist.", bucket);
     }
 
     private static void RejectVersion(string query, string resource)

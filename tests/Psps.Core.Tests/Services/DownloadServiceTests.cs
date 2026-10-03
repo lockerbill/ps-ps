@@ -195,4 +195,75 @@ public sealed class DownloadServiceTests
 
         await act.Should().ThrowAsync<NotFoundException>();
     }
+
+    /// <summary>ADR-0034: the caller's snapshot still says "live" — it was taken before the trash — so a
+    /// check of the snapshot alone would open the stale provider ref. The node is re-read by id first, and
+    /// nothing is read from the provider.</summary>
+    [Fact]
+    public async Task Opening_a_stale_snapshot_of_a_trashed_node_is_NotFound()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/file.txt", "0123456789"u8.ToArray());
+        var snapshot = Snapshot(await harness.Namespace.StatAsync(VirtualPath.Parse("/vol/file.txt"), ct));
+
+        await harness.Namespace.DeleteAsync(VirtualPath.Parse("/vol/file.txt"), recursive: false, permanent: false, ct);
+        snapshot.Node.State.Should().Be(NodeState.Live, "the snapshot was taken before the trash");
+
+        var adapter = harness.AdapterFor(partition);
+        adapter.Calls.Clear();
+
+        var act = () => harness.Download.OpenAsync(snapshot, null, ct);
+
+        await act.Should().ThrowAsync<NotFoundException>();
+        adapter.Calls.Should().NotContain(c => c.StartsWith("read ", StringComparison.Ordinal));
+    }
+
+    /// <summary>ADR-0034: the node is still live, but it no longer holds the blob the caller checked its
+    /// conditions and range against, so the snapshot names content that is no longer there.</summary>
+    [Fact]
+    public async Task Opening_a_snapshot_whose_node_now_holds_a_different_blob_is_NotFound()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/a.txt", "aaaaaaaaaa"u8.ToArray());
+        var other = await TestSupport.UploadAsync(harness, "/vol/b.txt", "bbbbbbbbbb"u8.ToArray());
+        var snapshot = Snapshot(await harness.Namespace.StatAsync(VirtualPath.Parse("/vol/a.txt"), ct));
+
+        harness.Index.Nodes[snapshot.Node.Id].BlobId = other.Node.Blob!.Id;
+
+        var adapter = harness.AdapterFor(partition);
+        adapter.Calls.Clear();
+
+        var act = () => harness.Download.OpenAsync(snapshot, null, ct);
+
+        await act.Should().ThrowAsync<NotFoundException>();
+        adapter.Calls.Should().NotContain(c => c.StartsWith("read ", StringComparison.Ordinal));
+    }
+
+    /// <summary>The in-memory index hands out its own <see cref="Node"/> instances, so a real snapshot has to
+    /// be a copy: what a caller holding a <see cref="NodeInfo"/> across an await actually has.</summary>
+    private static NodeInfo Snapshot(NodeInfo info) =>
+        info with
+        {
+            Node = new Node
+            {
+                Id = info.Node.Id,
+                ParentId = info.Node.ParentId,
+                Name = info.Node.Name,
+                Kind = info.Node.Kind,
+                Path = info.Node.Path,
+                State = info.Node.State,
+                Size = info.Node.Size,
+                ContentType = info.Node.ContentType,
+                Mtime = info.Node.Mtime,
+                CreatedAt = info.Node.CreatedAt,
+                UpdatedAt = info.Node.UpdatedAt,
+                BlobId = info.Node.BlobId,
+                IsCanonical = info.Node.IsCanonical,
+                UserMetaJson = info.Node.UserMetaJson,
+            },
+        };
 }

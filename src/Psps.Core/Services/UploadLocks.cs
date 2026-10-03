@@ -25,6 +25,17 @@ public sealed class UploadLocks
         }
     }
 
+    /// <summary>How many callers hold or await <paramref name="uploadId"/>'s lock right now; 0 when none.
+    /// Diagnostics and tests only: it is how a fact knows a request is parked behind another part of the same
+    /// upload, which nothing else a client can see reveals.</summary>
+    public int ContendersFor(string uploadId)
+    {
+        lock (_gate)
+        {
+            return _entries.TryGetValue(uploadId, out var entry) ? entry.Waiters : 0;
+        }
+    }
+
     /// <summary>Waits for exclusive access to <paramref name="uploadId"/>. Dispose the result to release it.</summary>
     public async Task<IDisposable> AcquireAsync(string uploadId, CancellationToken ct)
     {

@@ -155,7 +155,7 @@ public sealed class ObjectHandlers(
         }
         catch (NotFoundException)
         {
-            throw new S3Exception(404, "NoSuchKey", "The specified key does not exist.", "/" + from.Value.TrimStart('/'));
+            throw await S3CopySource.MissingAsync(names, from, ctx.Ct).ConfigureAwait(false);
         }
 
         // The same two-way rule the read path applies (FS §14.1): a folder is only ever the source

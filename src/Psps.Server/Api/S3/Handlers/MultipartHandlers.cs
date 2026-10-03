@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Xml;
+using Psps.Core.Abstractions.Storage;
 using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Paths;
@@ -135,7 +136,11 @@ public sealed class MultipartHandlers(
     ///
     /// <para>The request's own body is ignored, as S3 ignores it. The conditions, the range and the bytes all
     /// refer to the one blob the stat resolved, so an object overwritten in between cannot have its new size
-    /// checked and its old bytes copied, or the other way round.</para></summary>
+    /// checked and its old bytes copied, or the other way round. The part may wait a long time for its
+    /// upload's lock after that stat, so <see cref="DownloadService.OpenAsync(NodeInfo, ByteRange?, CancellationToken)"/>
+    /// re-reads the source before opening it (ADR-0034): a source deleted, purged or overwritten while the
+    /// part waited is <c>NoSuchKey</c> naming the source, and nothing is read. A source whose bucket is not
+    /// there is <c>NoSuchBucket</c> naming that bucket, at either point.</para></summary>
     public async Task UploadPartCopyAsync(S3Context ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
@@ -152,7 +157,7 @@ public sealed class MultipartHandlers(
         }
         catch (NotFoundException)
         {
-            throw NoSuchSourceKey(from);
+            throw await S3CopySource.MissingAsync(names, from, ctx.Ct).ConfigureAwait(false);
         }
 
         // FS §14.1's two-way rule, exactly as CopyObject applies it: a folder is never a copy source under
@@ -176,10 +181,20 @@ public sealed class MultipartHandlers(
                 length,
                 async ct =>
                 {
-                    // Opened by the session only once it holds the upload's lock and has accepted the part.
-                    // The DownloadResult's only resource is its Content stream, which the session disposes.
-                    var download = await downloads.OpenAsync(source, range, ct).ConfigureAwait(false);
-                    return download.Content;
+                    // Opened by the session only once it holds the upload's lock and has accepted the part,
+                    // which may be long after the stat above. OpenAsync re-reads the node and its blob first
+                    // (ADR-0034), so a source deleted, purged or overwritten while this part waited is
+                    // NoSuchKey naming the source, and nothing is read. The DownloadResult's only resource
+                    // is its Content stream, which the session disposes.
+                    try
+                    {
+                        var download = await downloads.OpenAsync(source, range, ct).ConfigureAwait(false);
+                        return download.Content;
+                    }
+                    catch (Exception ex) when (ex is NotFoundException or BlobNotFoundException or StorageNotFoundException)
+                    {
+                        throw await S3CopySource.MissingAsync(names, from, ct).ConfigureAwait(false);
+                    }
                 },
                 ctx.Ct).ConfigureAwait(false);
         }

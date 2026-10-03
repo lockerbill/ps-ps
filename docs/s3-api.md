@@ -181,7 +181,9 @@ source object is the part.
 
 | Situation | Answer |
 |---|---|
-| The source does not exist, or names a folder | `404 NoSuchKey` |
+| The source does not exist, or names a folder | `404 NoSuchKey`, naming the source |
+| The source's bucket does not exist | `404 NoSuchBucket`, naming that bucket |
+| The source is deleted or overwritten while the part waits behind another part of the same upload | `404 NoSuchKey` — the source is looked up again just before it is read, and nothing of it is copied |
 | The range is not written `bytes=first-last` (an open end, a suffix, several ranges, `last` before `first`) | `400 InvalidArgument` |
 | The range goes past the end of the source | `400 InvalidArgument`, as AWS and MinIO answer it — it is never shortened to fit |
 | `x-amz-copy-source-if-match`, `-if-none-match`, `-if-modified-since` or `-if-unmodified-since` does not hold | `412 PreconditionFailed` |
@@ -192,7 +194,8 @@ A copied part is an ordinary part from then on: it follows the same ordering and
 uploaded one (a part sent ahead of a gap is held in the same buffer, or answered `SlowDown`), and the
 `ETag` in the `<CopyPartResult>` is the part's MD5 — the value `CompleteMultipartUpload` expects back. An
 object assembled from copied parts is byte-for-byte, ETag-for-ETag the object you would get by uploading
-the same bytes as parts. `CopyObject` uses the same `x-amz-copy-source` rules, `versionId` included.
+the same bytes as parts. `CopyObject` uses the same `x-amz-copy-source` rules, `versionId` included, and
+answers a missing source bucket the same way: `NoSuchBucket`.
 
 A long `UploadPartCopy` sends nothing back until the whole range has moved from one provider to the other,
 so the client sees a silent connection for that long. rclone copies an object above `--s3-copy-cutoff` in
@@ -312,7 +315,7 @@ that matches the server log line for that request. The ones worth knowing:
 
 | Code | Status | Means |
 |---|---|---|
-| `NoSuchBucket` / `NoSuchKey` | 404 | It is not there. |
+| `NoSuchBucket` / `NoSuchKey` | 404 | It is not there. On a copy (`CopyObject`, `UploadPartCopy`) a missing source answers these too, naming the source bucket or key. |
 | `InvalidBucketName` | 400 | The name breaks the bucket-name rules, or is reserved. |
 | `BucketAlreadyExists` | 409 | Creating a bucket that is already there. |
 | `BucketNotEmpty` | 409 | Deleting a bucket that still has something in it. |
