@@ -166,7 +166,21 @@ public sealed partial class UploadSessionService(
         }
         catch
         {
-            await session.DisposeAsync().ConfigureAwait(false);
+            // Best effort: a dispose that fails must neither skip the cleanup below nor mask the insert's own
+            // failure, which is what the caller needs to see.
+            try
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception disposeEx)
+            {
+                log.LogWarning(
+                    disposeEx,
+                    "Could not dispose the provider session of upload {UploadId} on partition {Partition} after its row failed to insert",
+                    uploadId,
+                    prepared.Partition.Name);
+            }
+
             await TempObjectCleanup.DeleteBestEffortAsync(prepared.Adapter, prepared.TempPath).ConfigureAwait(false);
             await preparer.ReleaseBestEffortAsync(prepared.Reservation).ConfigureAwait(false);
             throw;

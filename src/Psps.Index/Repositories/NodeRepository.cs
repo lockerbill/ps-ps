@@ -173,13 +173,13 @@ internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
     /// value converter makes a plain integer comparison.</summary>
     public async Task<Page<Node>> ListTrashedAsync(string? cursor, int limit, string? pathPrefix, CancellationToken ct)
     {
-        var query = db.Nodes.AsNoTracking().Where(n => n.State == NodeState.Trashed);
-
-        if (!string.IsNullOrEmpty(pathPrefix))
-        {
-            var prefixLength = pathPrefix.Length;
-            query = query.Where(n => n.TrashOriginalPath != null && n.TrashOriginalPath.Substring(0, prefixLength) == pathPrefix);
-        }
+        // The prefix filter is raw SQL so its length is SQLite's own length(), in characters: C#'s Length
+        // counts UTF-16 code units, and a name outside the BMP would make the two disagree.
+        var source = string.IsNullOrEmpty(pathPrefix)
+            ? db.Nodes
+            : db.Nodes.FromSqlInterpolated(
+                $"SELECT * FROM nodes WHERE trash_original_path IS NOT NULL AND substr(trash_original_path, 1, length({pathPrefix})) = {pathPrefix}");
+        var query = source.AsNoTracking().Where(n => n.State == NodeState.Trashed);
 
         if (cursor is not null)
         {
@@ -243,7 +243,8 @@ internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
     /// to the <paramref name="newRoot"/> prefix, in one UPDATE. It does NOT touch the moved node's own
     /// `Name`/`ParentId` — the caller updates those separately via <see cref="UpdateAsync"/>. `LIKE` is
     /// case-insensitive in SQLite for ASCII, so descendants are matched with an exact `substr` prefix
-    /// comparison instead.
+    /// comparison instead. Every length is SQLite's `length()`, in characters, never C#'s UTF-16
+    /// <see cref="string.Length"/>: a name outside the BMP is one character to `substr` but two code units.
     ///
     /// <para>LIVE rows only (<c>state = 0</c>): a trashed node has left the tree, and its <c>path</c> is the
     /// snapshot of where it was when it was trashed — moving the folder it used to live in must not rewrite
@@ -257,9 +258,9 @@ internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
         await db.Database.ExecuteSqlInterpolatedAsync(
                 $"""
                  UPDATE nodes
-                 SET path = {newValue} || substr(path, {oldValue.Length + 1})
+                 SET path = {newValue} || substr(path, length({oldValue}) + 1)
                  WHERE state = 0
-                   AND (path = {oldValue} OR substr(path, 1, {oldPrefix.Length}) = {oldPrefix})
+                   AND (path = {oldValue} OR substr(path, 1, length({oldPrefix})) = {oldPrefix})
                  """,
                 ct)
             .ConfigureAwait(false);
@@ -299,14 +300,14 @@ internal sealed class NodeRepository(PspsDbContext db) : INodeRepository
 
     /// <summary>Live nodes whose path starts with <paramref name="root"/> + "/", excluding root itself.
     /// Uses an exact `substr` prefix match rather than `LIKE`/`StartsWith` (case-insensitive for ASCII in
-    /// SQLite) or a client-evaluated prefix, so it composes as ordinary SQL for further filtering/ordering.</summary>
+    /// SQLite) or a client-evaluated prefix, so it composes as ordinary SQL for further filtering/ordering.
+    /// The length is SQLite's <c>length()</c>, in characters, not C#'s UTF-16 count.</summary>
     private IQueryable<Node> LiveSubtreeQuery(VirtualPath root)
     {
         var prefix = root.IsRoot ? "/" : root.Value + "/";
-        var prefixLength = prefix.Length;
 
         return db.Nodes
-            .FromSqlInterpolated($"SELECT * FROM nodes WHERE state = 0 AND substr(path, 1, {prefixLength}) = {prefix}")
+            .FromSqlInterpolated($"SELECT * FROM nodes WHERE state = 0 AND substr(path, 1, length({prefix})) = {prefix}")
             .AsNoTracking();
     }
 }

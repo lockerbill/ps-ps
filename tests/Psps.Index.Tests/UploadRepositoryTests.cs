@@ -381,6 +381,7 @@ public sealed class UploadRepositoryTests(SqliteFixture fixture) : IClassFixture
         await AddAsync(partition.Id, "vol/p%q/.psps-upload-2-f.bin");
         await AddAsync(partition.Id, "vol/u_v/deep/.psps-upload-3-f.bin");
         await AddAsync(other.Id, "vol/elsewhere/.psps-upload-4-f.bin");
+        await AddAsync(partition.Id, "vol/\U0001F4C1/.psps-upload-5-f.bin");
 
         async Task<bool> UnderAsync(string folder) =>
             await repo.AnyOpenUnderAsync(partition.Id, folder, CancellationToken.None);
@@ -397,6 +398,8 @@ public sealed class UploadRepositoryTests(SqliteFixture fixture) : IClassFixture
         (await UnderAsync("vol/u_v/deep")).Should().BeTrue();
         (await UnderAsync("vol/u_v/dee_")).Should().BeFalse("_ is a literal character, not a wildcard");
         (await UnderAsync("VOL/A/X2")).Should().BeFalse("provider paths compare exactly, as the lease keys do");
+
+        (await UnderAsync("vol/\U0001F4C1")).Should().BeTrue("a name outside the BMP is one character to SQLite but two UTF-16 code units");
 
         (await UnderAsync("vol/elsewhere")).Should().BeFalse("that upload belongs to another partition");
         (await repo.AnyOpenUnderAsync(other.Id, "vol/elsewhere", CancellationToken.None)).Should().BeTrue();

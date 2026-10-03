@@ -246,6 +246,44 @@ public sealed class NodeRepositoryTests(SqliteFixture fixture) : IClassFixture<S
         updatedSibling!.Path.Should().Be("/rwsrc-other");
     }
 
+    /// <summary>SQLite's <c>substr</c> counts characters; C#'s <see cref="string.Length"/> counts UTF-16 code
+    /// units, and a name outside the BMP is one of the first but two of the second. Every subtree prefix and
+    /// the prefix rewrite must count the way SQLite does, or a folder with such a name loses its
+    /// descendants.</summary>
+    [Fact]
+    public async Task A_folder_named_outside_the_BMP_keeps_its_subtree_in_queries_and_moves()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<INodeRepository>();
+
+        // Top-level folders are buckets (ADR-0010), so the astral name sits one level down.
+        var volume = NewNode(null, "astral-vol", "/astral-vol");
+        var root = NewNode(volume.Id, "\U0001F4C1", "/astral-vol/\U0001F4C1");
+        var folder = NewNode(root.Id, "sub", "/astral-vol/\U0001F4C1/sub");
+        var file = NewNode(folder.Id, "f.bin", "/astral-vol/\U0001F4C1/sub/f.bin", NodeKind.File);
+        file.Size = 7;
+        await repo.AddAsync(volume, CancellationToken.None);
+        await repo.AddAsync(root, CancellationToken.None);
+        await repo.AddAsync(folder, CancellationToken.None);
+        await repo.AddAsync(file, CancellationToken.None);
+
+        var path = VirtualPath.Parse("/astral-vol/\U0001F4C1");
+        var page = await repo.ListSubtreeAsync(path, cursor: null, limit: 100, CancellationToken.None);
+        page.Items.Select(n => n.Path).Should().Equal("/astral-vol/\U0001F4C1/sub", "/astral-vol/\U0001F4C1/sub/f.bin");
+        (await repo.CountLiveFilesUnderAsync(path, CancellationToken.None)).Should().Be(1);
+        (await repo.SumLiveFileBytesUnderAsync(path, CancellationToken.None)).Should().Be(7);
+
+        await repo.RewriteSubtreePathsAsync(VirtualPath.Parse("/astral-vol/\U0001F4C1/sub"), VirtualPath.Parse("/astral-vol/\U0001F4C1/moved"), CancellationToken.None);
+
+        (await repo.GetByIdAsync(folder.Id, CancellationToken.None))!.Path.Should().Be("/astral-vol/\U0001F4C1/moved");
+        (await repo.GetByIdAsync(file.Id, CancellationToken.None))!.Path.Should().Be("/astral-vol/\U0001F4C1/moved/f.bin");
+
+        await repo.RewriteSubtreePathsAsync(path, VirtualPath.Parse("/astral-vol/plain"), CancellationToken.None);
+
+        (await repo.GetByIdAsync(root.Id, CancellationToken.None))!.Path.Should().Be("/astral-vol/plain");
+        (await repo.GetByIdAsync(file.Id, CancellationToken.None))!.Path.Should().Be("/astral-vol/plain/moved/f.bin");
+    }
+
     [Fact]
     public async Task StreamLiveFilesUnderAsync_streams_files_in_path_order()
     {

@@ -77,6 +77,22 @@ public sealed class NodeRepositoryTrashTests(SqliteFixture fixture) : IClassFixt
         page.Items.Select(n => n.Id).Should().Equal(mine.Id);
     }
 
+    /// <summary>The prefix filter counts characters the way SQLite's <c>substr</c> does: a name outside the BMP
+    /// is one character there and two UTF-16 code units in C#.</summary>
+    [Fact]
+    public async Task ListTrashedAsync_filters_on_an_original_path_named_outside_the_BMP()
+    {
+        using var scope = fixture.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<INodeRepository>();
+
+        var mine = NewTrashed("/trash-\U0001F4C1", "a.txt", 1);
+        await repo.AddAsync(mine, CancellationToken.None);
+
+        var page = await repo.ListTrashedAsync(null, 50, "/trash-\U0001F4C1/", CancellationToken.None);
+
+        page.Items.Select(n => n.Id).Should().Equal(mine.Id);
+    }
+
     [Fact]
     public async Task ListTrashedOlderThanAsync_returns_only_entries_past_the_cutoff_oldest_first()
     {
