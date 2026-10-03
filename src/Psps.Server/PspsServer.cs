@@ -286,6 +286,9 @@ public static class PspsServer
         // are singletons. PartBufferService reads the persisted buffered-bytes sum through a scope of its
         // own: the repository behind it is scoped, and Psps.Core must not reference the DI container.
         builder.Services.AddSingleton<UploadLocks>();
+
+        // DS §8.3: the holder decision of a trash or a reference removal is serialised per blob, process-wide.
+        builder.Services.AddSingleton<BlobLocks>();
         builder.Services.AddSingleton(sp => new PartBufferService(
             dataDir,
             sp.GetRequiredService<IPspsSettings>(),

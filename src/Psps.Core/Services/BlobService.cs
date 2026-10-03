@@ -37,6 +37,7 @@ public sealed class BlobService(
     IUnitOfWork uow,
     IClock clock,
     JobService jobs,
+    BlobLocks blobLocks,
     ILogger<BlobService> log) : IDedupPolicy
 {
     private const string DefaultContentType = "application/octet-stream";
@@ -142,12 +143,39 @@ public sealed class BlobService(
     /// move to the next holder's trash slot, and the same transaction follows.</item>
     /// </list>
     ///
-    /// <para>A failed move is compensated by moving the object back and rethrows.</para></summary>
+    /// <para>A failed move is compensated by moving the object back and rethrows.</para>
+    ///
+    /// <para>The whole decision runs under the blob's <see cref="BlobLocks"/> entry, from fresh reads of the
+    /// node and the blob: a trash of another node on the same blob may have committed since the caller read
+    /// them. A node whose row has gone in the meantime has nothing left to remove.</para></summary>
     public async Task RemoveReferenceAsync(Blob blob, Node node, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(blob);
         ArgumentNullException.ThrowIfNull(node);
 
+        using (await blobLocks.AcquireAsync(blob.Id, ct).ConfigureAwait(false))
+        {
+            var currentNode = await nodes.GetByIdAsync(node.Id, ct).ConfigureAwait(false);
+            if (currentNode is null)
+            {
+                log.LogInformation("Node {NodeId} was removed while waiting for blob {BlobId}; nothing left to remove", node.Id, blob.Id);
+                return;
+            }
+
+            var currentBlob = await blobs.GetByIdAsync(blob.Id, ct).ConfigureAwait(false);
+            if (currentBlob is null || !string.Equals(currentNode.BlobId, blob.Id, StringComparison.Ordinal))
+            {
+                throw new ConflictException($"'{currentNode.Path}' no longer references the content it was asked to drop.");
+            }
+
+            await RemoveLockedReferenceAsync(currentBlob, currentNode, ct).ConfigureAwait(false);
+            blob.RefCount = currentBlob.RefCount;
+        }
+    }
+
+    /// <summary>Holds the blob's lock and the fresh rows <see cref="RemoveReferenceAsync"/> just read.</summary>
+    private async Task RemoveLockedReferenceAsync(Blob blob, Node node, CancellationToken ct)
+    {
         var survivors = (await nodes.ListByBlobAsync(blob.Id, ct).ConfigureAwait(false))
             .Where(n => !string.Equals(n.Id, node.Id, StringComparison.Ordinal))
             .ToList();
@@ -177,6 +205,10 @@ public sealed class BlobService(
 
         await RehomeToTrashSlotAsync(blob, node, newHolder, ct).ConfigureAwait(false);
     }
+
+    /// <summary>The blob's holder-decision lock (<see cref="BlobLocks"/>), for <see cref="TrashService"/>,
+    /// whose trash makes the same decision <see cref="RemoveReferenceAsync"/> does.</summary>
+    internal ValueTask<IDisposable> LockBlobAsync(string blobId, CancellationToken ct) => blobLocks.AcquireAsync(blobId, ct);
 
     /// <summary>DS §8.3's move-then-commit template, and the only place in Core that moves a blob's object
     /// between holders: the object moves on the provider FIRST, outside every transaction, then

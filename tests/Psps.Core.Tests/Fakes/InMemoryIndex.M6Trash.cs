@@ -49,7 +49,7 @@ public sealed partial class InMemoryIndex
     Task<Node?> INodeRepository.GetTrashedByIdAsync(string id, CancellationToken ct)
     {
         var node = _nodes.GetValueOrDefault(id);
-        return Task.FromResult(node is not null && node.State == NodeState.Trashed ? node : null);
+        return Task.FromResult(node is not null && node.State == NodeState.Trashed ? Snapshot(node) : null);
     }
 
     private static string EncodeTrashCursor(Node node) =>

@@ -72,7 +72,14 @@ public sealed class TrashService(
     ///
     /// <para><c>ref_count</c> never changes here: a trashed node is still a reference, and only a purge drops
     /// one (DS §8.4). The partition's <c>used_bytes</c> is likewise untouched — trashed bytes still count
-    /// (FS §7).</para></summary>
+    /// (FS §7).</para>
+    ///
+    /// <para>Which case applies is decided under the blob's <see cref="BlobLocks"/> entry, from the node and
+    /// the blob as they are NOW, not as the caller read them: the canonical holder and a reference to it can
+    /// be deleted at the same moment, and each one's trash changes what the other has to do — the holder's
+    /// promotes the reference, the reference's takes away the holder's successor. Re-reading under the lock
+    /// makes the second of the two see the first one's commit. A node that left the live tree while it waited
+    /// (a concurrent delete of the same file) is already where the caller wanted it, so that is no error.</para></summary>
     public async Task<TrashEntry> TrashFileAsync(Node fileNode, string reason, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(fileNode);
@@ -88,6 +95,35 @@ public sealed class TrashService(
             throw new ConflictException($"'{fileNode.Path}' is not live.");
         }
 
+        // A blob id only ever changes to null (DS §8.4: a force-removed partition), so this loop runs at most
+        // twice; it follows the node rather than trusting the id it was handed.
+        while (fileNode.BlobId is { } blobId)
+        {
+            using (await blobService.LockBlobAsync(blobId, ct).ConfigureAwait(false))
+            {
+                var current = await nodes.GetByIdAsync(fileNode.Id, ct).ConfigureAwait(false);
+                if (current is null || current.State != NodeState.Live)
+                {
+                    log.LogInformation("Node {NodeId} left the live tree while its trash waited for blob {BlobId}; nothing to do", fileNode.Id, blobId);
+                    return await ToEntryAsync(current ?? fileNode, ct).ConfigureAwait(false);
+                }
+
+                if (string.Equals(current.BlobId, blobId, StringComparison.Ordinal))
+                {
+                    return await TrashLiveFileAsync(current, reason, ct).ConfigureAwait(false);
+                }
+
+                fileNode = current;
+            }
+        }
+
+        return await TrashLiveFileAsync(fileNode, reason, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The body of <see cref="TrashFileAsync"/>, on a node read under its blob's lock (or one with no
+    /// blob, which nothing else can promote onto).</summary>
+    private async Task<TrashEntry> TrashLiveFileAsync(Node fileNode, string reason, CancellationToken ct)
+    {
         var blob = fileNode.BlobId is null ? null : await blobs.GetByIdAsync(fileNode.BlobId, ct).ConfigureAwait(false);
         var partition = blob is null ? null : await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false);
         var now = clock.UtcNow;

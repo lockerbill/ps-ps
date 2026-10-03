@@ -1,0 +1,23 @@
+using Psps.Core.Uploads;
+
+namespace Psps.Core.Services;
+
+/// <summary>Per-blob mutual exclusion for the operations that decide who holds a shared blob's object
+/// (DS §8.3): trashing a node (<see cref="TrashService.TrashFileAsync"/>) and dropping a reference for good
+/// (<see cref="BlobService.RemoveReferenceAsync"/>). Each reads the blob's nodes, picks a holder, moves the
+/// object and commits; two of them on the same blob at once — the canonical holder and a reference deleted
+/// together — would each act on what the other was about to change, and the promotion could write a
+/// reference it had read as live back over that reference's own trash. Under this lock each re-reads its node
+/// and the blob first, so the second one decides from what the first one committed.
+///
+/// <para>A singleton: the lock must be process-wide, not per request scope (ps-ps is one
+/// process). Keyed by blob id and reference counted, so a long-running server does not keep one semaphore per
+/// blob it ever touched.</para></summary>
+public sealed class BlobLocks
+{
+    private readonly KeyedAsyncLock _locks = new();
+
+    /// <summary>Waits for exclusive access to <paramref name="blobId"/>'s holder decisions. Dispose the
+    /// result to release it. Not re-entrant: a holder of one blob's lock must never ask for it again.</summary>
+    public ValueTask<IDisposable> AcquireAsync(string blobId, CancellationToken ct) => _locks.AcquireAsync(blobId, ct);
+}

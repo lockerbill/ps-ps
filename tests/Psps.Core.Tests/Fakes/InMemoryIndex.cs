@@ -65,31 +65,70 @@ public sealed partial class InMemoryIndex :
     /// perform.</summary>
     public void RepointBlob(string blobId, string? partitionId = null, string? holderNodeId = null, string? providerRef = null)
     {
-        var stored = _blobs[blobId];
-        _blobs[blobId] = new Blob
-        {
-            Id = stored.Id,
-            Sha256 = stored.Sha256,
-            Md5 = stored.Md5,
-            Size = stored.Size,
-            ETag = stored.ETag,
-            ProviderHashKind = stored.ProviderHashKind,
-            ProviderHash = stored.ProviderHash,
-            PartitionId = partitionId ?? stored.PartitionId,
-            ProviderRef = providerRef ?? stored.ProviderRef,
-            HolderNodeId = holderNodeId ?? stored.HolderNodeId,
-            RefCount = stored.RefCount,
-            CreatedAt = stored.CreatedAt,
-            LastVerifiedAt = stored.LastVerifiedAt,
-            VerifyStatus = stored.VerifyStatus,
-            VerifyDetail = stored.VerifyDetail,
-        };
+        var copy = CopyOf(_blobs[blobId]);
+        copy.PartitionId = partitionId ?? copy.PartitionId;
+        copy.ProviderRef = providerRef ?? copy.ProviderRef;
+        copy.HolderNodeId = holderNodeId ?? copy.HolderNodeId;
+        _blobs[blobId] = copy;
     }
+
+    /// <summary>Off by default: the fake hands out its own stored <see cref="Node"/> and <see cref="Blob"/>
+    /// instances, so one caller's in-memory change is every other caller's too. On, the reads two concurrent
+    /// operations decide from — node by id, by path and by blob, trashed node by id, blob by id — return
+    /// COPIES, the way two requests with their own index contexts each hold their own rows; only a write
+    /// makes a change visible to the other. That is what a race between two such operations needs: with
+    /// shared instances, the second one would see the first one's uncommitted edits.</summary>
+    public bool SnapshotReads { get; set; }
+
+    private Node? Snapshot(Node? node) => node is null || !SnapshotReads ? node : CopyOf(node);
+
+    private Blob? Snapshot(Blob? blob) => blob is null || !SnapshotReads ? blob : CopyOf(blob);
+
+    private static Node CopyOf(Node node) => new()
+    {
+        Id = node.Id,
+        ParentId = node.ParentId,
+        Name = node.Name,
+        Kind = node.Kind,
+        Path = node.Path,
+        State = node.State,
+        Size = node.Size,
+        ContentType = node.ContentType,
+        Mtime = node.Mtime,
+        CreatedAt = node.CreatedAt,
+        UpdatedAt = node.UpdatedAt,
+        BlobId = node.BlobId,
+        IsCanonical = node.IsCanonical,
+        UserMetaJson = node.UserMetaJson,
+        TrashedAt = node.TrashedAt,
+        TrashOriginalPath = node.TrashOriginalPath,
+        TrashReason = node.TrashReason,
+        TrashProviderRef = node.TrashProviderRef,
+    };
+
+    private static Blob CopyOf(Blob stored) => new()
+    {
+        Id = stored.Id,
+        Sha256 = stored.Sha256,
+        Md5 = stored.Md5,
+        Size = stored.Size,
+        ETag = stored.ETag,
+        ProviderHashKind = stored.ProviderHashKind,
+        ProviderHash = stored.ProviderHash,
+        PartitionId = stored.PartitionId,
+        ProviderRef = stored.ProviderRef,
+        HolderNodeId = stored.HolderNodeId,
+        RefCount = stored.RefCount,
+        CreatedAt = stored.CreatedAt,
+        LastVerifiedAt = stored.LastVerifiedAt,
+        VerifyStatus = stored.VerifyStatus,
+        VerifyDetail = stored.VerifyDetail,
+    };
 
     // ---------------------------------------------------------------- INodeRepository
 
     Task<Node?> INodeRepository.GetByIdAsync(string id, CancellationToken ct) =>
-        Task.FromResult(_nodes.GetValueOrDefault(id));
+        Task.FromResult(Snapshot(_nodes.GetValueOrDefault(id)));
 
     Task<IReadOnlyList<Node>> INodeRepository.GetByIdsAsync(IReadOnlyCollection<string> ids, CancellationToken ct)
     {
@@ -100,7 +139,7 @@ public sealed partial class InMemoryIndex :
     }
 
     Task<Node?> INodeRepository.GetLiveByPathAsync(VirtualPath path, CancellationToken ct) =>
-        Task.FromResult(LiveNodeAt(path.Value));
+        Task.FromResult(Snapshot(LiveNodeAt(path.Value)));
 
     Task<IReadOnlyList<Node>> INodeRepository.GetLiveByPathsAsync(IReadOnlyCollection<VirtualPath> paths, CancellationToken ct)
     {
@@ -137,13 +176,15 @@ public sealed partial class InMemoryIndex :
         Task.FromResult<IReadOnlyList<Node>>(
             [.. _nodes.Values
                 .Where(n => n.State == NodeState.Live && string.Equals(n.BlobId, blobId, StringComparison.Ordinal))
-                .OrderBy(n => n.Path, StringComparer.Ordinal)]);
+                .OrderBy(n => n.Path, StringComparer.Ordinal)
+                .Select(n => Snapshot(n)!)]);
 
     Task<IReadOnlyList<Node>> INodeRepository.ListByBlobAsync(string blobId, CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<Node>>(
             [.. _nodes.Values
                 .Where(n => string.Equals(n.BlobId, blobId, StringComparison.Ordinal))
-                .OrderBy(n => n.Path, StringComparer.Ordinal)]);
+                .OrderBy(n => n.Path, StringComparer.Ordinal)
+                .Select(n => Snapshot(n)!)]);
 
     Task INodeRepository.AddAsync(Node node, CancellationToken ct)
     {
@@ -237,7 +278,7 @@ public sealed partial class InMemoryIndex :
     // ---------------------------------------------------------------- IBlobRepository
 
     Task<Blob?> IBlobRepository.GetByIdAsync(string id, CancellationToken ct) =>
-        Task.FromResult(_blobs.GetValueOrDefault(id));
+        Task.FromResult(Snapshot(_blobs.GetValueOrDefault(id)));
 
     Task IBlobRepository.AddAsync(Blob blob, CancellationToken ct)
     {
@@ -631,11 +672,50 @@ public sealed partial class InMemoryIndex :
 
     public Task<T> RunInTransactionAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken ct)
     {
+        if (BeforeTransaction is { } hook)
+        {
+            return RunAfterHookAsync(hook, () => RunInTransactionNowAsync(work, ct), ct);
+        }
+
+        return RunInTransactionNowAsync(work, ct);
+    }
+
+    public Task RunInTransactionAsync(Func<CancellationToken, Task> work, CancellationToken ct)
+    {
+        if (BeforeTransaction is { } hook)
+        {
+            return RunAfterHookAsync(
+                hook,
+                async () =>
+                {
+                    await RunInTransactionNowAsync(work, ct);
+                    return true;
+                },
+                ct);
+        }
+
+        return RunInTransactionNowAsync(work, ct);
+    }
+
+    /// <summary>Awaited at the start of every <c>RunInTransactionAsync</c>, before its work runs: the seam a
+    /// test parks one operation on, between the reads it decided from and the commit that acts on them, so
+    /// that another operation can run in the gap deterministically. A test that runs several operations
+    /// tells them apart with an <see cref="AsyncLocal{T}"/> of its own.</summary>
+    public Func<CancellationToken, Task>? BeforeTransaction { get; set; }
+
+    private static async Task<T> RunAfterHookAsync<T>(Func<CancellationToken, Task> hook, Func<Task<T>> run, CancellationToken ct)
+    {
+        await hook(ct);
+        return await run();
+    }
+
+    private Task<T> RunInTransactionNowAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken ct)
+    {
         var injected = TakeInjectedTransactionFailure();
         return injected is not null ? Task.FromException<T>(injected) : work(ct);
     }
 
-    public Task RunInTransactionAsync(Func<CancellationToken, Task> work, CancellationToken ct)
+    private Task RunInTransactionNowAsync(Func<CancellationToken, Task> work, CancellationToken ct)
     {
         var injected = TakeInjectedTransactionFailure();
         return injected is not null ? Task.FromException(injected) : work(ct);

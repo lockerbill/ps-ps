@@ -100,6 +100,10 @@ internal sealed class ServiceTestHarness : IDisposable
 
     public UploadLocks Locks { get; } = new();
 
+    /// <summary>The per-blob holder-decision lock <see cref="Blobs"/> and <see cref="Trash"/> share; a
+    /// singleton in the server.</summary>
+    public BlobLocks BlobLocks { get; } = new();
+
     public UploadSessionService Sessions { get; }
 
     /// <summary>The M6 job table service every write path consults for path locks.</summary>
@@ -176,7 +180,7 @@ internal sealed class ServiceTestHarness : IDisposable
         OAuthStates = new OAuthStateStore(Clock);
         Registry = new AdapterRegistry(Factories, Protector, NullLogger<AdapterRegistry>.Instance, secrets: null, metrics: Metrics);
         Jobs = new JobService(Index, Clock, Signal, CurrentJob);
-        Blobs = new BlobService(Index, Index, Index, Registry, Index, Clock, Jobs, NullLogger<BlobService>.Instance);
+        Blobs = new BlobService(Index, Index, Index, Registry, Index, Clock, Jobs, BlobLocks, NullLogger<BlobService>.Instance);
         Dispatcher = new JobDispatcher(
             () => new FakeJobScope(this), Index, JobKinds.Singletons, Settings, Clock, NullLogger<JobDispatcher>.Instance);
         Trash = new TrashService(
