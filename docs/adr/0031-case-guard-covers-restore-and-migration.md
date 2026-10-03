@@ -35,9 +35,13 @@ review left five gaps around it:
    and before the reservation, so nothing is reserved or copied. A trashed holder is not guarded: its trash
    slot (`.psps-trash/<nodeId>/…`) is a name unique to that node.
 4. **A migration conflict is a per-blob skip.** `ConflictException` joins `DrainJob`'s and `RebalanceJob`'s
-   skippable lists: no target choice of the job makes it go away, and the rest of the partition or plan is
-   fine. The drain names the blob in its failed pass's message; the rebalance counts it in `skipped` and logs
-   it at Warning.
+   skippable lists: that one blob cannot go to that target, and the rest of the partition or plan is fine.
+   The drain tries only its first-choice target (the placement algorithm's first candidate), so a case
+   conflict there fails the pass even when another partition, a case-sensitive one or one without the
+   sibling, could hold the blob; a requeue makes the same choice again. No next-candidate fallback is added.
+   The drain names the blob in the job's `error` when its pass fails; the operator resolves it (a rename, or
+   a placement rule or `psps migrate --to` that sends it to another partition) and requeues. The rebalance
+   counts it in `skipped` and logs the blob id at Warning.
 5. **The reference-copy rationale, corrected.** A reference copy writes nothing on the provider now, but when
    the canonical holder goes, `BlobService.PromoteAsync` moves the object onto the reference's path on the
    blob's partition. So the reference's path must be placeable there, and the copy is still guarded.
@@ -60,9 +64,12 @@ from `ProviderPath.Prefix(n)`; behaviour is unchanged.
 - A restore or migration that would collide is a clean `409` (or a named skip) instead of a provider-side
   merge or a `502` from the adapters' backstop.
 - A drain can now leave case-colliding blobs behind on a draining partition. The job fails its last pass,
-  naming the blob, and the partition is not marked drained; the operator renames or removes one of the two
-  names and requeues the job. That is the cost if this is wrong: a manual step where a merge on the provider
-  would have been silent.
+  naming the blob in its `error`, and the partition is not marked drained; the operator renames or removes
+  one of the two names, or sends the blob elsewhere (a placement rule, `psps migrate --to`), and requeues
+  the job. Because the drain only tries its first-choice target, this can happen even when another
+  partition could have taken the blob without any conflict. That is the cost if this is wrong: a manual step
+  where a merge on the provider would have been silent, sometimes where a different target would have
+  needed none.
 - The guard is still index-only (ADR-0025 point 4). What the index does not know is left to the adapters'
   own refusal.
 - Counting a reference as occupying its path can refuse a write that would never have collided, if the

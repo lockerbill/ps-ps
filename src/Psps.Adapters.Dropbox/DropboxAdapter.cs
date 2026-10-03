@@ -334,7 +334,7 @@ internal sealed partial class DropboxAdapter : IStorageAdapter
     private async Task EnsureExactSpellingAsync(ProviderPath folder, CancellationToken ct)
     {
         var existing = await StatEntryAsync(folder, "create folder", ct).ConfigureAwait(false);
-        if (existing is not null && !string.Equals(Nfc.Of(existing.Name), folder.Name, StringComparison.Ordinal))
+        if (existing is not null && !string.Equals(Nfc.Of(existing.Name), Nfc.Of(folder.Name), StringComparison.Ordinal))
         {
             throw new StorageConflictException(
                 Provider,

@@ -207,8 +207,11 @@ public sealed class DrainJob(
     /// (<see cref="NotFoundException"/>), and a holder whose recorded path will not parse, which the trash
     /// slot's own name is derived from (<see cref="InvalidPathException"/>). A holder whose path differs only
     /// by letter case from a sibling already on a case-insensitive target is one more
-    /// (<see cref="ConflictException"/>, ADR-0031): no target choice of the drain's makes it go away, it is the
-    /// operator's to resolve, and the failed pass names it. None of those is a reason to
+    /// (<see cref="ConflictException"/>, ADR-0031). The drain tries only its first-choice target
+    /// (<see cref="ChooseTargetAsync"/>), so a case conflict there fails the pass even when another partition
+    /// could hold the blob, and a requeue makes the same choice again. The failed pass names the blob in the
+    /// job's error; the operator resolves it (a rename, or a placement rule or <c>psps migrate --to</c> that
+    /// sends it to another partition) and requeues. None of those is a reason to
     /// abandon the thousands of blobs that are fine. Everything else — a validation error in the target this
     /// job chose, above all — is a bug in the drain and must fail the job rather than be counted and
     /// forgotten.</summary>
