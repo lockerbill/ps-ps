@@ -19,7 +19,8 @@ namespace Psps.Server.OpenApi;
 /// <c>ISet&lt;OpenApiTag&gt;</c>, which a <c>SortedSet&lt;OpenApiTag&gt;</c> satisfies just as well, and its
 /// enumeration order (an in-order tree walk under <see cref="TagNameComparer"/>) is a documented contract of
 /// the type, not an incidental detail of how one particular <c>HashSet&lt;T&gt;</c> implementation happens to
-/// lay out its entries array.</para></summary>
+/// lay out its entries array. Two distinct tags with one name throw <see cref="InvalidOperationException"/>
+/// rather than being merged by that comparer (M12.8).</para></summary>
 public sealed class PspsOpenApiDocumentTransformer : IOpenApiDocumentTransformer
 {
     public const string BearerSchemeId = "bearer";
@@ -55,6 +56,17 @@ public sealed class PspsOpenApiDocumentTransformer : IOpenApiDocumentTransformer
 
         if (document.Tags is { Count: > 1 })
         {
+            // M12.8: the sorted set calls two tags with one name equal and silently keeps only the first, so
+            // two distinct tags sharing a name (one described, one not) would lose one without a trace.
+            var duplicate = document.Tags
+                .GroupBy(static t => t.Name, StringComparer.Ordinal)
+                .FirstOrDefault(static g => g.Count() > 1);
+            if (duplicate is not null)
+            {
+                throw new InvalidOperationException(
+                    $"The OpenAPI document has {duplicate.Count()} distinct tags named '{duplicate.Key}'; give them one definition.");
+            }
+
             document.Tags = new SortedSet<OpenApiTag>(document.Tags, TagNameComparer.Instance);
         }
 

@@ -102,6 +102,22 @@ public sealed class OpenApiDocumentTests
         servedNormalized.Should().Be(committedNormalized, DriftMessage);
     }
 
+    /// <summary>M12.8: <see cref="Utf8JsonWriter"/>'s indented output uses <see cref="Environment.NewLine"/>
+    /// unless told otherwise, so a regeneration on Windows wrote CRLF into a file <c>.gitattributes</c> keeps
+    /// as LF. The committed document is re-normalised here exactly as <c>PSPS_UPDATE_OPENAPI=1</c> writes it.</summary>
+    [Fact]
+    public async Task The_regenerated_document_uses_LF_only()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var committedPath = Path.Combine(RepoRoot(), "docs", "openapi", "v1.json");
+
+        using var committed = JsonDocument.Parse(await File.ReadAllTextAsync(committedPath, ct));
+        var regenerated = Normalize(committed.RootElement, indented: true);
+
+        regenerated.Should().Contain("\n", "the indented form spans many lines");
+        regenerated.Should().NotContain("\r", "the regenerated document must use LF line endings only, on every OS");
+    }
+
     private static bool HasBearerRequirement(JsonElement operation)
     {
         if (!operation.TryGetProperty("security", out var security) || security.ValueKind != JsonValueKind.Array)
@@ -121,12 +137,12 @@ public sealed class OpenApiDocumentTests
     }
 
     /// <summary>Sorts every JSON object's properties by name (recursively) and writes the result with no
-    /// insignificant whitespace. Array element order is left exactly as given — see the type doc comment for
-    /// why that is correct here.</summary>
+    /// insignificant whitespace (or, indented, with LF line breaks on every OS — M12.8). Array element order is
+    /// left exactly as given — see the type doc comment for why that is correct here.</summary>
     private static string Normalize(JsonElement element, bool indented = false)
     {
         using var stream = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = indented }))
+        using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = indented, NewLine = "\n" }))
         {
             WriteSorted(writer, element);
         }

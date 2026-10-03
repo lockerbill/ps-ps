@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net.Http.Json;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using FluentAssertions;
 
@@ -9,8 +10,8 @@ namespace Psps.Server.Tests;
 /// <summary>M11.8 (task-8-brief.md, its pinned review-focus item "Release version"): the release workflow
 /// builds a tagged commit with <c>-p:Version=&lt;tag&gt;</c>, and both the CLI's own <c>--version</c> and the
 /// server's <c>GET /v1/status</c> must report that tag's version — never the <c>0.1.0</c> default
-/// <c>Directory.Build.props</c> carries for every other build, and never with a stray suffix either. The two
-/// facts below pin both ends:
+/// <c>Directory.Build.props</c> carries for every other build, and never with a stray suffix either. Two
+/// of the facts below pin both ends (the third, <see cref="A_single_file_publish_embeds_every_pdb"/>, is M12.8's):
 ///
 /// <para><see cref="The_informational_version_is_overridable_at_build_time"/> is the slow one: it shells out
 /// to a real <c>dotnet publish</c> of <c>src/Psps.Cli</c> with an overridden <c>Version</c> and
@@ -53,7 +54,7 @@ public sealed class VersionTests
             // own +<sha> suffix for this release-shaped publish, so the assertion below can be an exact
             // match — no stripping needed, unlike Status_reports_the_assemblys_informational_version below,
             // which exercises an ordinary (non-release) build and still needs it.
-            await RunAsync(
+            var publish = await RunAsync(
                 "dotnet",
                 [
                     "publish", "src/Psps.Cli/Psps.Cli.csproj",
@@ -65,6 +66,9 @@ public sealed class VersionTests
                 repoRoot,
                 ct);
 
+            // M12.8: a failed publish used to surface only as "psps.dll not found" two steps later.
+            publish.ExitCode.Should().Be(0, $"'dotnet publish' must succeed; stdout:\n{publish.Stdout}\nstderr:\n{publish.Stderr}");
+
             var (exitCode, stdout, stderr) = await RunAsync(
                 "dotnet",
                 [Path.Combine(outDir, "psps.dll"), "--version"],
@@ -73,6 +77,55 @@ public sealed class VersionTests
 
             exitCode.Should().Be(0, $"'dotnet psps.dll --version' must succeed; stderr:\n{stderr}");
             stdout.Trim().Should().Be(OverrideVersion, "a release-shaped publish must report the exact tag version, with no +<sha> suffix");
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(outDir, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Teardown tidiness only.
+            }
+        }
+    }
+
+    /// <summary>M12.8: a single-file publish (the release CLI binaries, ADR-0029) leaves exactly one
+    /// executable — no <c>.pdb</c> beside it. <c>DebugType=embedded</c> lives in <c>Directory.Build.props</c>
+    /// under the <c>PublishSingleFile</c> condition, so it applies to every project the CLI references: a
+    /// <c>-p:</c> global property reaches them all, where the same line in <c>Psps.Cli.csproj</c> alone
+    /// embedded only that project's own pdb and left every referenced project's beside the binary.</summary>
+    [Trait("Category", "Release")]
+    [Fact]
+    public async Task A_single_file_publish_embeds_every_pdb()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var repoRoot = RepoRoot();
+        var outDir = Path.Combine(Path.GetTempPath(), "psps-tests", "singlefile-publish-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(outDir);
+
+        try
+        {
+            var publish = await RunAsync(
+                "dotnet",
+                [
+                    "publish", "src/Psps.Cli/Psps.Cli.csproj",
+                    "-c", "Release",
+                    "-r", RuntimeInformation.RuntimeIdentifier,
+                    "-p:PublishSingleFile=true",
+                    "-o", outDir,
+                ],
+                repoRoot,
+                ct);
+
+            publish.ExitCode.Should().Be(0, $"'dotnet publish' must succeed; stdout:\n{publish.Stdout}\nstderr:\n{publish.Stderr}");
+
+            var executable = OperatingSystem.IsWindows() ? "psps.exe" : "psps";
+            File.Exists(Path.Combine(outDir, executable)).Should().BeTrue($"a single-file publish must produce {executable}");
+            Directory.GetFiles(outDir, "*.pdb", SearchOption.AllDirectories)
+                .Select(Path.GetFileName)
+                .Should().BeEmpty("every pdb must be embedded, not shipped beside the single-file binary");
         }
         finally
         {

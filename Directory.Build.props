@@ -29,6 +29,14 @@
     <AccelerateBuildsInVisualStudio>true</AccelerateBuildsInVisualStudio>
   </PropertyGroup>
 
+  <!-- M12.8: a single-file publish (the release CLI binaries, ADR-0029) embeds EVERY project's pdb, not only
+       Psps.Cli's. `-p:PublishSingleFile=true` is a global property, so it reaches each referenced project's
+       build too; the condition lives here, where every project sees it, rather than in Psps.Cli.csproj, where
+       it left each referenced project's pdb beside the binary. VersionTests.A_single_file_publish_embeds_every_pdb. -->
+  <PropertyGroup Condition="'$(PublishSingleFile)'=='true'">
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+
   <PropertyGroup Condition="$(MSBuildProjectName.EndsWith('.Tests')) Or $(MSBuildProjectName.EndsWith('.Contract')) Or $(MSBuildProjectName.EndsWith('.Live')) Or $(MSBuildProjectName.EndsWith('.S3Conformance'))">
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>

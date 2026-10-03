@@ -66,25 +66,39 @@ From there, add a partition (`docs/providers/README.md`) and start uploading —
 ## Installing the CLI
 
 Each tagged release (`.github/workflows/release.yml`, ADR-0029) publishes a self-contained single-file `psps`
-binary for Windows, macOS (Apple Silicon) and Linux — no .NET runtime needed. From the
-[releases page](../../releases/latest):
+binary for Windows, macOS (Apple Silicon) and Linux — no .NET runtime needed. Each archive's name carries the
+version, so the commands below first read the latest version off the
+[releases page](../../releases/latest)'s redirect:
 
 ```
+# Linux (x64) and macOS (Apple Silicon): the latest version, e.g. 1.2.3
+VERSION=$(curl -sI https://github.com/lockerbill/ps-ps/releases/latest | sed -n 's#^location: .*/tag/v\([^[:space:]]*\).*#\1#Ip')
+
 # Linux (x64)
-curl -LO https://github.com/lockerbill/ps-ps/releases/latest/download/psps-<version>-linux-x64.tar.gz
-tar xzf psps-<version>-linux-x64.tar.gz
+curl -LO "https://github.com/lockerbill/ps-ps/releases/download/v$VERSION/psps-$VERSION-linux-x64.tar.gz"
+tar xzf "psps-$VERSION-linux-x64.tar.gz"
 ./psps --version
 
 # macOS (Apple Silicon)
-curl -LO https://github.com/lockerbill/ps-ps/releases/latest/download/psps-<version>-osx-arm64.tar.gz
-tar xzf psps-<version>-osx-arm64.tar.gz
+curl -LO "https://github.com/lockerbill/ps-ps/releases/download/v$VERSION/psps-$VERSION-osx-arm64.tar.gz"
+tar xzf "psps-$VERSION-osx-arm64.tar.gz"
 ./psps --version
+```
 
-# Windows (x64), PowerShell
-Invoke-WebRequest https://github.com/lockerbill/ps-ps/releases/latest/download/psps-<version>-win-x64.zip -OutFile psps.zip
+```
+# Windows (x64), PowerShell 7 (in Windows PowerShell 5.1, leave out -SkipHttpErrorCheck)
+$r = Invoke-WebRequest https://github.com/lockerbill/ps-ps/releases/latest -Method Head -MaximumRedirection 0 -SkipHttpErrorCheck -ErrorAction SilentlyContinue
+$VERSION = "$($r.Headers.Location)" -replace '^.*/tag/v', ''
+Invoke-WebRequest "https://github.com/lockerbill/ps-ps/releases/download/v$VERSION/psps-$VERSION-win-x64.zip" -OutFile psps.zip
 Expand-Archive psps.zip
 .\psps\psps.exe --version
 ```
+
+On Linux the binary needs ICU (`libicu`) and does not start without it: ps-ps keeps .NET's invariant
+globalization mode off, because NFC path normalisation is a no-op in that mode (ADR-0015). Most desktop
+distributions already have it; a minimal or container image may not. On Debian or Ubuntu, `apt install
+libicu-dev` pulls in the right version; elsewhere install the distribution's `libicu7x` package (`libicu72`,
+`libicu74`, …).
 
 On macOS the binary is unsigned: if the archive came through a browser, run `xattr -d com.apple.quarantine
 psps` before the first run, or Gatekeeper refuses to open it.

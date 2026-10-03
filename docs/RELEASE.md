@@ -1,12 +1,12 @@
 # Release checklist
 
 Tagging `vX.Y.Z` (`git push origin vX.Y.Z`) triggers `.github/workflows/release.yml` on its own: the full
-gate, the CLI binaries for all three platforms, the multi-arch server image, and the GitHub release with
-checksums. That workflow is the automated half. This checklist is the manual half — the checks release.yml
-does not (and, for the live provider suites and the VPS walk, cannot) run for you — done **before** the tag
-is pushed, plus what to verify once the workflow finishes. Record every result in the log at the bottom,
-including a stated gap where a check could not be run in this environment; a blank row is not acceptable, a
-row that says *"gap: no OneDrive account available"* is.
+gate, the security checks, the CLI binaries for all three platforms, the multi-arch server image (smoke-run
+before it is pushed), and the GitHub release with checksums. That workflow is the automated half. This
+checklist is the manual half — the checks release.yml does not (and, for the live provider suites and the
+VPS walk, cannot) run for you — done **before** the tag is pushed, plus what to verify once the workflow
+finishes. Record every result in the log at the bottom, including a stated gap where a check could not be
+run in this environment; a blank row is not acceptable, a row that says *"gap: no OneDrive account available"* is.
 
 ## Before tagging
 
@@ -60,8 +60,11 @@ row that says *"gap: no OneDrive account available"* is.
   the numbers actually observed (it ships with placeholder targets only). Run when credentials/VPS exist;
   otherwise record the gap.
 
-- [ ] **No vulnerable NuGet packages.** The same check `ci.yml`'s `security` job runs on every PR; a finding
-  that cannot be fixed by raising a pin goes into `docs/SECURITY.md`'s "Known findings" table, not here:
+- [ ] **No vulnerable NuGet packages.** The same check the reusable `.github/workflows/security.yml` runs on
+  every PR (from `ci.yml`) and before every release (`release.yml`'s `security` job, which `version` needs, so
+  a finding stops the release before anything is built or pushed). Running it here first saves a failed tag.
+  A finding that cannot be fixed by raising a pin goes into `docs/SECURITY.md`'s "Known findings" table, not
+  here:
 
   ```
   dotnet list package --vulnerable --include-transitive
@@ -83,13 +86,22 @@ row that says *"gap: no OneDrive account available"* is.
 - [ ] `git tag vX.Y.Z && git push origin vX.Y.Z` (a pre-release tag, e.g. `v1.2.3-rc.1`, is supported —
   ADR-0029/`release.yml`: it gets its own image tag and CLI binaries but never moves `:latest` and is marked
   a pre-release on GitHub).
+- Only a SemVer tag releases (M12.8). The trigger matches `v[0-9]+.[0-9]+.[0-9]+` and
+  `v[0-9]+.[0-9]+.[0-9]+-*`, so a tag such as `v1.2` or `vnext` starts no run at all. The `version` job then
+  checks the version (the tag without its `v`) against SemVer 2.0's grammar before any side effect: `1.2.3`
+  and `1.2.3-rc.1` pass; `01.2.3`, `1.2.3-01` and anything with build metadata (`1.2.3-rc.1+b`, since an
+  image tag cannot hold a `+`) fail the run before any CLI binary, image or release is made.
 
 ## After the workflow finishes
 
 - [ ] **Release artefacts present**: the GitHub release for the tag carries three CLI archives
   (`psps-X.Y.Z-{win-x64.zip,osx-arm64.tar.gz,linux-x64.tar.gz}`), `openapi-v1.json`,
-  `deploy-X.Y.Z.tar.gz`, and `SHA256SUMS` covering all of them.
-- [ ] **Image runs and reports its version**:
+  `deploy-X.Y.Z.tar.gz` (everything under one folder, `psps-deploy-X.Y.Z/`), and `SHA256SUMS` covering all
+  of them.
+- [ ] **Image runs and reports its version**. The `image` job already smoke-ran a `linux/amd64` build before
+  pushing anything: `docker run … --version` had to print exactly the tag version, and a container started
+  with `PSPS_SERVER__ALLOWINSECURE=true` had to answer `200` on `/healthz` within 60 s. Only then were both
+  platforms built (from that build's cache) and pushed. This check is the pushed image itself:
 
   ```
   docker run --rm ghcr.io/<owner>/psps:X.Y.Z --version
