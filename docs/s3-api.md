@@ -329,7 +329,7 @@ that matches the server log line for that request. The ones worth knowing:
 | `BadDigest` | 400 | The checksum you declared is not the one that arrived. |
 | `MissingContentLength` | 411 | A `PUT` with no declared length. ps-ps cannot store what it cannot size. |
 | `EntityTooLarge` | 400 | A part or a request body past the maximum size. |
-| `SlowDown` | 503 | Back off and retry — see §8. Also answered when many writes at once keep the index busy for more than 5 seconds; nothing was changed, and the retry goes through. |
+| `SlowDown` | 503 | Back off and retry — see §8. Also answered when many writes at once keep the index busy for more than 5 seconds; the write that timed out was not applied, and retrying is safe. |
 | `ServiceUnavailable` | 503 | A provider is down, or there is nowhere to put the object (the message then begins `InsufficientStorage:`). |
 | `NotImplemented` | 501 | See §6. |
 

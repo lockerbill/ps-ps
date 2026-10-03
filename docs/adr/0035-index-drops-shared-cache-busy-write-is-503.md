@@ -43,7 +43,7 @@ Two defects were found during M12 Task 6b. Neither came from M12's changes.
    `SqliteException` with code 5 (`SQLITE_BUSY`) or 6 (`SQLITE_LOCKED`) anywhere in the exception chain,
    because EF Core wraps them in `DbUpdateException`. REST answers `503 IndexBusy` with
    `details.retryable: true` and `Retry-After: 1`, logged at Warning. S3 answers `503 SlowDown`, which every
-   S3 client retries with backoff. Nothing was written, so a retry is safe.
+   S3 client retries with backoff. The write that timed out was not applied, so retrying is safe. (Amended in the M12 final-review fix wave: this said "nothing was written", which overclaims — a request that commits in more than one step, such as a buffered part's record, which is two autocommit writes, may have applied the earlier ones; each is one a retry repeats harmlessly.)
 4. **S3 upload ids start with a letter or digit.** A new id is one random character from `[A-Za-z0-9]`
    followed by the same 24 random bytes in base64url: 33 characters, the same alphabet, about 198 random
    bits. Ids are opaque and only ever looked up whole, so ids already handed out stay valid.
@@ -56,6 +56,9 @@ Two defects were found during M12 Task 6b. Neither came from M12's changes.
   answers all sixteen at once.
 - A client can now get `503 IndexBusy` (REST) or `SlowDown` (S3) under heavy write load, where it used to
   get an occasional `500`. Both say: retry.
+- Jobs do not retry an index-busy error. A job whose index write waits out the 5 s fails like any other
+  error (`failed`, the message in `error`), and `psps jobs requeue` (or the REST requeue) resumes it from
+  its checkpoint.
 - A raw connection must never go back to the pool inside a transaction. Open the transaction with
   `BeginTransaction()` (Microsoft.Data.Sqlite rolls it back on close), not with a raw `BEGIN`. The tests
   that hold the write lock do this.

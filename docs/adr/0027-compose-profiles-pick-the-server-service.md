@@ -35,7 +35,8 @@ two `localfs` volumes pre-registered via `PSPS_SEED_PARTITIONS`". Building it ra
    created through `PartitionService.AddAsync`; an existing name is skipped with one Information line, even if
    its config changed. A seed the create refuses fails startup, naming the seed. FS §18 now says so.
 3. **MinIO from `pgsty/minio` and `pgsty/mc`**, the community build of the same server and client, pinned to
-   release tags and overridable with `PSPS_DEV_MINIO_IMAGE` / `PSPS_DEV_MC_IMAGE`.
+   release tags and overridable with `PSPS_DEV_MINIO_IMAGE` / `PSPS_DEV_MC_IMAGE`. Amended (M12.7): pinned
+   by `tag@sha256:` digest, not by release tag alone, so a re-pushed tag cannot change what the dev profile runs.
 4. **Dynamic addresses confined to the upper half of `psps-net`** (`ip_range 172.30.0.128/25`), Caddy fixed
    at `172.30.0.2` in the lower half; the same for IPv6 (fix round 1): `psps-net` is dual stack with the ULA
    `fd7e:5d1a:9c3b::/64`, dynamic addresses in `fd7e:5d1a:9c3b:0:8000::/65`, Caddy fixed at

@@ -10,7 +10,9 @@ namespace Psps.Core.Services;
 /// object and commits; two of them on the same blob at once — the canonical holder and a reference deleted
 /// together — would each act on what the other was about to change, and the promotion could write a
 /// reference it had read as live back over that reference's own trash. Under this lock each re-reads its node
-/// and the blob first, so the second one decides from what the first one committed.
+/// and the blob first, so the second one decides from what the first one committed. A migration's
+/// compare-and-swap commit (<see cref="BlobMigrator"/>) takes it too — only for its transaction, not for the
+/// transfer — so it never re-reads the row between another operation's provider move and that one's commit.
 ///
 /// <para>A singleton: the lock must be process-wide, not per request scope (ps-ps is one
 /// process). Keyed by blob id and reference counted, so a long-running server does not keep one semaphore per

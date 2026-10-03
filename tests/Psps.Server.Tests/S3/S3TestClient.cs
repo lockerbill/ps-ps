@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 using Amazon.Runtime;
 using Amazon.S3;
 using Psps.Server.Api.S3.Auth;
@@ -48,6 +50,40 @@ public static class S3TestClient
         config.HttpClientFactory = new FactoryHttpClientFactory(factory);
 
         return new AmazonS3Client(new BasicAWSCredentials(accessKeyId, secret), config);
+    }
+
+    /// <summary>How many times <see cref="RetryOnSlowDownAsync{T}"/> sends one request at most.</summary>
+    public const int SlowDownTries = 5;
+
+    /// <summary>Sends <paramref name="request"/> again when, and only when, it answered <c>503 SlowDown</c>
+    /// — S3's "retry this" (ADR-0035: an index write that waited out the busy timeout) — up to
+    /// <see cref="SlowDownTries"/> times with a short backoff. Every other answer, a <c>500</c> above all,
+    /// reaches the caller on the first try, which is why the clients here keep <c>MaxErrorRetry = 0</c>
+    /// rather than letting the SDK retry every 5xx. <paramref name="accept"/>, when given, sees each
+    /// SlowDown and how long that attempt took, and can refuse to retry it (the SlowDown then propagates).</summary>
+    public static async Task<T> RetryOnSlowDownAsync<T>(
+        Func<Task<T>> request,
+        CancellationToken ct,
+        Func<AmazonS3Exception, TimeSpan, bool>? accept = null)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        for (var attempt = 1; ; attempt++)
+        {
+            var started = Stopwatch.GetTimestamp();
+            try
+            {
+                return await request().ConfigureAwait(false);
+            }
+            catch (AmazonS3Exception ex) when (
+                ex.StatusCode == HttpStatusCode.ServiceUnavailable &&
+                string.Equals(ex.ErrorCode, "SlowDown", StringComparison.Ordinal) &&
+                attempt < SlowDownTries &&
+                (accept?.Invoke(ex, Stopwatch.GetElapsedTime(started)) ?? true))
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(200 * attempt), ct).ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>A hand-signed request, for the cases the SDK cannot express: a raw <c>HEAD /{bucket}</c>, a

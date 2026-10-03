@@ -71,12 +71,17 @@ public sealed class StateGaugesCollector(
         var services = scope.ServiceProvider;
 
         var partitions = await services.GetRequiredService<IPartitionRepository>().GetAllAsync(ct).ConfigureAwait(false);
+
+        // Straight after the read the names came from, before the three reads below: a partition created or
+        // renamed while those ran would already be counting under a name this (older) list does not hold, and
+        // removing its fresh series then would lose real traffic. ADR-0033.
+        metrics.RemovePartitionSeriesExcept(partitions.Select(p => p.Name).ToHashSet(StringComparer.Ordinal));
+
         var jobs = await services.GetRequiredService<IJobRepository>().CountByKindAndStatusAsync(ct).ConfigureAwait(false);
         var sessions = await services.GetRequiredService<IUploadRepository>().CountActiveAsync(now, ct).ConfigureAwait(false);
         var buffered = await partBuffer.CurrentBytesAsync(ct).ConfigureAwait(false);
 
         SetPartitionFreeBytes(partitions);
-        metrics.RemovePartitionSeriesExcept(partitions.Select(p => p.Name).ToHashSet(StringComparer.Ordinal));
         SetJobs(jobs);
         metrics.UploadSessionsActive.Set(sessions);
         metrics.PartBufferBytes.Set(buffered);

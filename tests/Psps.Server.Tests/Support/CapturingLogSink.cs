@@ -48,6 +48,13 @@ public sealed class CapturingLogSink : ILogEventSink
             .Where(e => e.Sequence > mark && e.Event.Level >= LogEventLevel.Warning)
             .Select(e => e.Event.RenderMessage(CultureInfo.InvariantCulture))];
 
+    /// <summary>The exception of every event logged after <paramref name="mark"/> that carries one, in
+    /// order.</summary>
+    public IReadOnlyList<Exception> ExceptionsSince(long mark) =>
+        [.. _events
+            .Where(e => e.Sequence > mark && e.Event.Exception is not null)
+            .Select(e => e.Event.Exception!)];
+
     /// <summary>Everything logged after <paramref name="mark"/>, as a sink would be able to write it out:
     /// each event's rendered message, its exception (if any) and every property VALUE. A secret that reached the logger at all
     /// shows up here, whether it went into the message or rode along as a structured property that the JSON

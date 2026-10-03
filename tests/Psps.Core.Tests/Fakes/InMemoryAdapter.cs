@@ -270,7 +270,19 @@ public sealed class InMemoryAdapter : IStorageAdapter
         _objects[to.Value] = data;
         MoveMeta(from.Value, to.Value);
 
-        return Task.FromResult(new TransferResult(MakeRef(to), TransferProviderHash, TransferProviderHashKind));
+        var result = new TransferResult(MakeRef(to), TransferProviderHash, TransferProviderHashKind);
+        return AfterMove is { } hook ? AfterMoveAsync(hook, to, result, ct) : Task.FromResult(result);
+    }
+
+    /// <summary>Awaited after a <see cref="MoveAsync"/> has moved the object and before it returns: the seam a
+    /// test parks an operation on right after its provider move and before whatever it does next.</summary>
+    public Func<ProviderPath, CancellationToken, Task>? AfterMove { get; set; }
+
+    private static async Task<TransferResult> AfterMoveAsync(
+        Func<ProviderPath, CancellationToken, Task> hook, ProviderPath to, TransferResult result, CancellationToken ct)
+    {
+        await hook(to, ct).ConfigureAwait(false);
+        return result;
     }
 
     public Task<TransferResult> CopyAsync(ProviderRef @ref, ProviderPath to, CancellationToken ct)

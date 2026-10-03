@@ -224,7 +224,7 @@ internal sealed class ServiceTestHarness : IDisposable
             return Task.CompletedTask;
         });
         Migrator = new BlobMigrator(
-            Index, Index, Index, Registry, Reservations, Jobs, Governor, Index, Settings, Clock, MigratorLog);
+            Index, Index, Index, Registry, Reservations, Jobs, Governor, Index, BlobLocks, Settings, Clock, MigratorLog);
         Migrations = new MigrationService(Index, Index, Index, Jobs);
         Handlers.Add(new MigrateJob(Index, Index, Migrator, NullLogger<MigrateJob>.Instance));
         Handlers.Add(new DrainJob(Index, Index, Index, Placement, Migrator, Index, NullLogger<DrainJob>.Instance));

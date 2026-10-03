@@ -74,8 +74,10 @@ public sealed class S3DedupDeleteRaceTests : IAsyncLifetime
             keys.Add(copy);
         }
 
-        // Every key at once, holder and copy of each pair side by side.
-        var deletes = keys.Select(key => _s3.DeleteObjectAsync(Bucket, key, ct));
+        // Every key at once, holder and copy of each pair side by side. Under a loaded test run one of the
+        // sixteen can wait out the index's busy timeout and answer 503 SlowDown, which S3 says to retry
+        // (ADR-0035); that delete alone is sent again. Anything else — a 500 above all — still fails here.
+        var deletes = keys.Select(key => S3TestClient.RetryOnSlowDownAsync(() => _s3.DeleteObjectAsync(Bucket, key, ct), ct));
         foreach (var deleted in await Task.WhenAll(deletes))
         {
             deleted.HttpStatusCode.Should().Be(HttpStatusCode.NoContent);

@@ -503,14 +503,13 @@ public sealed record ErrorEnvelopeJson(ErrorBodyJson Error);
 // ---- Shared endpoint plumbing ----
 
 /// <summary>The admin-scope checks endpoints make for themselves, for the flags that need a stronger scope
-/// than the route's own policy (<c>DELETE /v1/files?permanent=true</c>, <c>GET /v1/uploads?all=true</c>).</summary>
+/// than the route's own policy (<c>DELETE /v1/files?permanent=true</c>, <c>GET /v1/uploads?all=true</c>).
+/// They go through the same scope check the authorization policies use
+/// (<see cref="Psps.Server.Hosting.ScopeRequirement.IsSatisfiedBy"/>, DS §13), so there is one.</summary>
 internal static class ScopeGuards
 {
-    public static bool HasAdminScope(System.Security.Claims.ClaimsPrincipal user)
-    {
-        ArgumentNullException.ThrowIfNull(user);
-        return string.Equals(user.FindFirst(Psps.Server.Hosting.PspsClaimTypes.Scope)?.Value, "admin", StringComparison.Ordinal);
-    }
+    public static bool HasAdminScope(System.Security.Claims.ClaimsPrincipal user) =>
+        Psps.Server.Hosting.ScopeRequirement.IsSatisfiedBy(user, ApiScope.Admin);
 
     public static IResult Forbidden(HttpContext http, string requiredScope)
     {

@@ -41,11 +41,16 @@ review found three problems with the metrics as built.
 ## Consequences
 
 - A provider timeout now shows up in `rate(psps_provider_requests_total{outcome="unavailable"}[5m])`.
-  Before, it showed up nowhere.
+  Before, it showed up nowhere. Not every one does: a deadline the CALLER sets is the caller's
+  cancellation, so a health check that runs out its own timeout (`HealthService`, 30 s by default) stays
+  uncounted — the partition still goes `unreachable` through the health check, just not through this
+  counter.
 - A rename resets the partition's counters: the new name starts from 0. Prometheus already treats a series
   that vanishes and a counter that drops as a reset, so `rate()` and `increase()` stay correct. Only a
   query that spans the rename and joins the two names by hand sees the break. That is the cost if this is
   wrong, and it is small.
 - A call still in flight under the old name when the refresh runs can re-create its series for one more
-  refresh. The next refresh removes it again.
+  refresh. The next refresh removes it again. The removal runs straight after the partition read it is
+  computed from, before the refresh's other reads, so a partition created or renamed in that window does
+  not lose its fresh series.
 - Metric names and labels are unchanged (DS §13). No label carries a path, key, token or query.

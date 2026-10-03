@@ -137,7 +137,7 @@ public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IE
             (StatusCodes.Status413PayloadTooLarge, "PayloadTooLarge", e.Message, null),
         BadHttpRequestException e => (e.StatusCode, "Validation", e.Message, null),
         // DS §4 / ADR-0035: an index write that waited out the busy timeout and still found the write lock
-        // taken. Nothing changed and the same request goes through once the lock is free, so a retryable 503
+        // taken. The write that timed out was not applied and retrying is safe, so a retryable 503
         // (with Retry-After, written above) rather than an opaque 500.
         _ when SqliteBusy.Is(exception) => (StatusCodes.Status503ServiceUnavailable, IndexBusyCode, "the index is busy; retry the request", RetryableDetails),
         _ => (StatusCodes.Status500InternalServerError, "Internal", "internal error", null),

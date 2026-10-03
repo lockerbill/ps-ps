@@ -32,7 +32,9 @@ public sealed record MigrateOutcome(string BlobId, long Bytes, string FromPartit
 /// are still the ones the copy started from. If they are not, somebody else re-homed, moved or migrated this
 /// blob meanwhile: the transaction rolls back, the copy on the target is cleaned up and the caller gets
 /// <see cref="MigrationSupersededException"/>. That is what lets a drain and a folder job run over the same
-/// blob without a lock spanning the transfer.</para>
+/// blob without a lock spanning the transfer. The re-read and the commit themselves run under the blob's
+/// <see cref="BlobLocks"/> entry, so they can never fall between another holder decision's provider move and
+/// its commit.</para>
 ///
 /// <para><b>Node rows never change.</b> It is the blob that migrates, so every reference to it follows for
 /// free, and reads keep working throughout: until the commit the index still points at the source object,
@@ -52,6 +54,7 @@ public sealed class BlobMigrator(
     JobService jobs,
     TransferGovernor governor,
     IUnitOfWork uow,
+    BlobLocks blobLocks,
     IPspsSettings settings,
     IClock clock,
     ILogger<BlobMigrator> log)
@@ -202,9 +205,17 @@ public sealed class BlobMigrator(
                     .ConfigureAwait(false);
             }
 
-            await uow.RunInTransactionAsync(
-                innerCt => CommitAsync(blob, holderAtStart, source, target, originalRef, committed, reservation, innerCt),
-                ct).ConfigureAwait(false);
+            // The compare-and-swap runs under the blob's lock (DS §8.3 Concurrency): a trash, restore or
+            // reference change of this blob moves the object and THEN commits the row it read under that lock,
+            // so a re-read outside it could still see the old row in that gap, commit the target copy, and be
+            // overwritten a moment later — leaving an orphan at the live mirrored path on the target that a
+            // rescan would adopt. Held for the transaction only; nothing else is held while it waits.
+            using (await blobLocks.AcquireAsync(blob.Id, ct).ConfigureAwait(false))
+            {
+                await uow.RunInTransactionAsync(
+                    innerCt => CommitAsync(blob, holderAtStart, source, target, originalRef, committed, reservation, innerCt),
+                    ct).ConfigureAwait(false);
+            }
         }
         catch
         {

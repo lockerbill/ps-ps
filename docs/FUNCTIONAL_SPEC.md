@@ -436,7 +436,7 @@ A move, copy, folder move, trash restore, upload, or provider-side folder creati
 
 A `RateLimited` response also carries `Retry-After`, in seconds: the time left in the rate-limit window, or the time left on a share's password lockout (§10).
 
-`IndexBusy` is `503` with `details.retryable: true` and `Retry-After: 1`: under heavy concurrent writing, the index could not take a write within its busy timeout of 5 seconds (DESIGN §4, ADR-0035). Nothing was changed, and the same request succeeds when retried. Reads never get it. On S3 the same condition is `503 SlowDown` (§14.3).
+`IndexBusy` is `503` with `details.retryable: true` and `Retry-After: 1`: under heavy concurrent writing, the index could not take a write within its busy timeout of 5 seconds (DESIGN §4, ADR-0035). The write that timed out was not applied, and retrying the same request is safe. Reads never get it. On S3 the same condition is `503 SlowDown` (§14.3).
 
 Every response carries `X-Request-Id`; every log line for that request carries the same id.
 

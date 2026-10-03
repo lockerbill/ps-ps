@@ -2,6 +2,8 @@
 
 Date: 2026-09-27 · Status: Accepted (M11)
 
+Amended (M12.8): `DebugType=embedded` now lives in `Directory.Build.props`, under the same `PublishSingleFile` condition, rather than in `Psps.Cli.csproj` — so every project the CLI references embeds its pdb in its own DLL too, and a single-file publish ships no companion pdb at all (`VersionTests.A_single_file_publish_embeds_every_pdb`).
+
 ## Context
 
 FS §19 asks for the CLI as "native executables for Windows, macOS and Linux" — one file, no installed .NET
