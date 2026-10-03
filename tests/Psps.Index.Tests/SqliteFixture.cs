@@ -32,16 +32,17 @@ public sealed class SqliteFixture : IAsyncLifetime
             await _services.DisposeAsync().ConfigureAwait(false);
         }
 
-        // "Cache=Shared;Pooling=true" keeps SQLite connections pooled after the DbContext is disposed;
+        // "Pooling=true" keeps SQLite connections pooled after the DbContext is disposed;
         // release them or the temp directory below is still locked on Windows.
         //
         // ClearPool, never ClearAllPools: xunit runs the test classes of this assembly in parallel, so a
         // dozen other fixtures are opening and closing connections to their own databases while this one
         // tears down. ClearAllPools takes the process-wide connection-factory write lock and, still holding
         // it, closes every pooled sqlite3 handle in the process — other fixtures' included. The threads
-        // constructing a SqliteConnection queue behind that lock while the closes and opens serialise on
-        // SQLite's shared-cache mutex, and the run stops dead. ClearPool touches only the pool group for
-        // THIS connection string, which is all this fixture owns and all the delete below needs.
+        // constructing a SqliteConnection queue behind that lock while the closes and opens serialise (on
+        // SQLite's shared-cache mutex, back when the index used Cache=Shared), and the run stops dead.
+        // ClearPool touches only the pool group for THIS connection string, which is all this fixture owns
+        // and all the delete below needs.
         using (var connection = new SqliteConnection(IndexServiceCollectionExtensions.BuildConnectionString(DataDir)))
         {
             SqliteConnection.ClearPool(connection);

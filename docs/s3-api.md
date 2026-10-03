@@ -306,6 +306,11 @@ SDK). Setting the budget to `0` enforces strictly ordered parts, which means con
 
 Parts are 1–10000, at least 5 MiB each except the last, as on S3.
 
+The `UploadId` that `CreateMultipartUpload` returns is an opaque token of letters, digits, `-` and `_`. It
+always starts with a letter or a digit, so `aws s3api upload-part --upload-id <id>` works as written. (Ids
+handed out before M12 could start with `-`; they still work, but the aws CLI needs `--upload-id=<id>` for
+those.)
+
 ---
 
 ## 9. Errors
@@ -324,7 +329,7 @@ that matches the server log line for that request. The ones worth knowing:
 | `BadDigest` | 400 | The checksum you declared is not the one that arrived. |
 | `MissingContentLength` | 411 | A `PUT` with no declared length. ps-ps cannot store what it cannot size. |
 | `EntityTooLarge` | 400 | A part or a request body past the maximum size. |
-| `SlowDown` | 503 | Back off and retry — see §8. |
+| `SlowDown` | 503 | Back off and retry — see §8. Also answered when many writes at once keep the index busy for more than 5 seconds; nothing was changed, and the retry goes through. |
 | `ServiceUnavailable` | 503 | A provider is down, or there is nowhere to put the object (the message then begins `InsufficientStorage:`). |
 | `NotImplemented` | 501 | See §6. |
 

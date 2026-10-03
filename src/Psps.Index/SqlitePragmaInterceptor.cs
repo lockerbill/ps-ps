@@ -5,19 +5,22 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 namespace Psps.Index;
 
 /// <summary>Applies the SQLite pragmas DS §4 requires on every new connection: WAL journal mode,
-/// NORMAL synchronous, foreign keys on, a 5s busy timeout, and a 256MiB mmap window.</summary>
+/// NORMAL synchronous, foreign keys on, a busy timeout of
+/// <see cref="IndexServiceCollectionExtensions.BusyTimeoutSeconds"/>, and a 256MiB mmap window.</summary>
 public sealed class SqlitePragmaInterceptor : DbConnectionInterceptor
 {
     /// <summary>The one pragma that WRITES to the database file: switching journal mode rewrites the header.
     /// Every other pragma here is a property of the connection.</summary>
     private const string JournalMode = "PRAGMA journal_mode=WAL";
 
+    /// <summary>The busy timeout goes first, so it already covers the journal-mode pragma after it, which
+    /// reads the database header and can therefore meet a lock held by another connection.</summary>
     private static readonly string[] Pragmas =
     [
+        $"PRAGMA busy_timeout={IndexServiceCollectionExtensions.BusyTimeoutSeconds * 1000}",
         JournalMode,
         "PRAGMA synchronous=NORMAL",
         "PRAGMA foreign_keys=ON",
-        "PRAGMA busy_timeout=5000",
         "PRAGMA mmap_size=268435456",
     ];
 

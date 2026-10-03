@@ -47,12 +47,29 @@ public static class IndexServiceCollectionExtensions
         return services;
     }
 
+    /// <summary>How long a write waits for the index's write lock before it fails with SQLITE_BUSY (DS §4,
+    /// ADR-0035): both SQLite's own <c>busy_timeout</c> (<see cref="SqlitePragmaInterceptor"/>) and
+    /// Microsoft.Data.Sqlite's <c>Default Timeout</c>, which bounds its own retry of a busy statement — left at
+    /// its 30 s default, that retry would stretch the wait to half a minute. Index transactions are short by
+    /// rule (never across a provider call, DS §4) and take milliseconds, so five seconds absorbs a queue of
+    /// dozens of concurrent writers, while a write that still cannot get the lock fails soon enough for the
+    /// client's own retry (a retryable <c>503</c>, FS §15) to take over.</summary>
+    public const int BusyTimeoutSeconds = 5;
+
     /// <summary>The one connection string every reader of <c>&lt;dataDir&gt;/psps.db</c> must use — EF's
     /// pooled context and the raw connections opened by <see cref="IndexInitializer.OpenConnectionAsync"/> and
-    /// the server's settings configuration provider alike, so they share the same pool and cache mode.</summary>
+    /// the server's settings configuration provider alike, so they share the same pool.
+    ///
+    /// <para>No <c>Cache=Shared</c> (ADR-0035). Shared-cache connections share one page cache and lock it table
+    /// by table, which takes away WAL's concurrency — a reader waits for any writer of its table — and answers
+    /// contention with SQLITE_LOCKED, which <c>busy_timeout</c> never covers. They also share transaction
+    /// state, so a pooled connection being opened (its pragmas) or closed (EF's functions unregistered) while
+    /// another is mid-transaction fails outright, outside any retry: that was the <c>500</c>. Each connection
+    /// now has its own cache and WAL snapshot: readers never wait, and writers queue on the file lock under
+    /// the busy timeout.</para></summary>
     public static string BuildConnectionString(string dataDir)
     {
         var normalized = dataDir.TrimEnd('/', '\\');
-        return $"Data Source={normalized}/psps.db;Cache=Shared;Pooling=true";
+        return $"Data Source={normalized}/psps.db;Pooling=true;Default Timeout={BusyTimeoutSeconds}";
     }
 }

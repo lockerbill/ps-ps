@@ -133,11 +133,9 @@ public sealed class AwsCliTests(ConformanceFixture fixture, ITestOutputHelper ou
             uploadId = json.RootElement.GetProperty("UploadId").GetString()!;
         }
 
-        // `--upload-id=<id>`, never `--upload-id <id>`: the id is base64url, so one in 64 starts with '-' and
-        // the CLI would then read it as an option ("argument --upload-id: expected one argument").
         var refused = await RunAsync(
             runner,
-            "s3api", "upload-part-copy", "--bucket", Bucket, "--key", "assembled.bin", $"--upload-id={uploadId}",
+            "s3api", "upload-part-copy", "--bucket", Bucket, "--key", "assembled.bin", "--upload-id", uploadId,
             "--part-number", "1", "--copy-source", $"{Bucket}/src.bin",
             "--copy-source-if-match", "0123456789abcdef0123456789abcdef");
         refused.ExitCode.Should().NotBe(0, "a copy-source condition that does not hold refuses the part");
@@ -155,7 +153,7 @@ public sealed class AwsCliTests(ConformanceFixture fixture, ITestOutputHelper ou
         (await RunAsync(
                 runner,
                 "s3api", "complete-multipart-upload", "--bucket", Bucket, "--key", "assembled.bin",
-                $"--upload-id={uploadId}", "--multipart-upload", parts))
+                "--upload-id", uploadId, "--multipart-upload", parts))
             .ShouldSucceed("aws s3api complete-multipart-upload assembles the copied parts");
 
         var head = await RunAsync(runner, "s3api", "head-object", "--bucket", Bucket, "--key", "assembled.bin");
@@ -193,7 +191,7 @@ public sealed class AwsCliTests(ConformanceFixture fixture, ITestOutputHelper ou
     {
         var result = await RunAsync(
             runner,
-            "s3api", "upload-part-copy", "--bucket", bucket, "--key", "assembled.bin", $"--upload-id={uploadId}",
+            "s3api", "upload-part-copy", "--bucket", bucket, "--key", "assembled.bin", "--upload-id", uploadId,
             "--part-number", partNumber.ToString(System.Globalization.CultureInfo.InvariantCulture),
             "--copy-source", $"{bucket}/src.bin", "--copy-source-range", range);
         result.ShouldSucceed($"aws s3api upload-part-copy copies part {partNumber}");

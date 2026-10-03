@@ -1,5 +1,6 @@
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Errors;
+using Psps.Index;
 using Psps.Server.Api.S3.Auth;
 
 namespace Psps.Server.Api.S3;
@@ -18,6 +19,7 @@ namespace Psps.Server.Api.S3;
 public static class S3ErrorMapper
 {
     private const string InternalMessage = "We encountered an internal error. Please try again.";
+    private const string IndexBusyMessage = "The index is busy. Please reduce your request rate.";
 
     public static S3Exception Map(Exception ex, string? resource)
     {
@@ -97,6 +99,11 @@ public static class S3ErrorMapper
             BadHttpRequestException e when e.StatusCode == StatusCodes.Status413PayloadTooLarge =>
                 new S3Exception(400, "EntityTooLarge", e.Message, resource),
             BadHttpRequestException e => new S3Exception(400, "InvalidRequest", e.Message, resource),
+
+            // DS §4 / ADR-0035: an index write that waited out the busy timeout and still found the write lock
+            // taken. The same request goes through once the lock is free, so SlowDown — which every S3 client
+            // retries with backoff — rather than a 500.
+            _ when SqliteBusy.Is(ex) => new S3Exception(503, "SlowDown", IndexBusyMessage, resource),
 
             _ => new S3Exception(500, "InternalError", InternalMessage, resource),
         };

@@ -36,3 +36,4 @@ Decisions from the design interview of 2026-09-03. Add new ADRs with the next nu
 - [ADR-0032: The empty-folder delete consults open uploads](0032-folder-lease-consults-open-uploads.md)
 - [ADR-0033: A provider timeout counts `unavailable`; a gone partition's series are removed](0033-metrics-outcome-and-series-lifetime.md)
 - [ADR-0034: A copy source is re-read before it is opened; a missing source bucket is `NoSuchBucket`](0034-copy-source-is-re-read-before-it-is-opened.md)
+- [ADR-0035: The index drops shared-cache mode; a write still busy after the timeout is a retryable `503`; S3 upload ids start with a letter or digit](0035-index-drops-shared-cache-busy-write-is-503.md)

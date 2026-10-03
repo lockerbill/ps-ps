@@ -1,4 +1,5 @@
 using FluentAssertions;
+using Microsoft.Data.Sqlite;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Errors;
 using Psps.Server.Api.S3;
@@ -42,6 +43,12 @@ public sealed class S3ErrorMapperTests
         { new S3ProtocolException("IncompleteBody", "short"), 400, "IncompleteBody" },
         { new StorageException("s3", "provider blew up"), 502, "InternalError" },
         { new InvalidOperationException("boom"), 500, "InternalError" },
+
+        // DS §4 / ADR-0035: an index write still busy after the busy timeout — bare, or wrapped the way EF
+        // Core's SaveChanges wraps it — is SlowDown; any other SQLite failure is still a 500.
+        { new SqliteException("database is locked", 5), 503, "SlowDown" },
+        { new InvalidOperationException("save failed", new SqliteException("database table is locked", 6)), 503, "SlowDown" },
+        { new SqliteException("constraint failed", 19), 500, "InternalError" },
     };
 
     [Theory]

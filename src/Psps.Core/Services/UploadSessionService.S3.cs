@@ -27,10 +27,17 @@ public sealed partial class UploadSessionService
     /// part may legitimately be the last one arriving early.</summary>
     public const long S3MinPartSize = 5L * 1024 * 1024;
 
-    /// <summary>24 random bytes, base64url: opaque, unguessable and safe in a URL query string, which is
-    /// where an S3 client carries <c>uploadId</c>.</summary>
-    private static string NewS3UploadId() =>
-        Convert.ToBase64String(RandomNumberGenerator.GetBytes(24))
+    /// <summary>The characters a new upload id may start with: base64url minus <c>-</c> and <c>_</c>.</summary>
+    private const string S3UploadIdLeads = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+    /// <summary>One random letter or digit, then 24 random bytes as base64url: opaque, unguessable and safe in
+    /// a URL query string, which is where an S3 client carries <c>uploadId</c>. The lead character is there so
+    /// an id never starts with <c>-</c> (the aws CLI reads <c>--upload-id -Ab…</c> as a missing argument) or
+    /// <c>_</c>; it adds to the 192 random bits rather than taking from them. Ids are opaque to clients and
+    /// only ever looked up whole, so ids handed out before this lead was added stay valid.</summary>
+    internal static string NewS3UploadId() =>
+        S3UploadIdLeads[RandomNumberGenerator.GetInt32(S3UploadIdLeads.Length)]
+        + Convert.ToBase64String(RandomNumberGenerator.GetBytes(24))
             .Replace('+', '-')
             .Replace('/', '_')
             .TrimEnd('=');

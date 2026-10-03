@@ -90,6 +90,37 @@ public sealed class UploadSessionServiceS3Tests
         await missing.Should().ThrowAsync<NotFoundException>();
     }
 
+    /// <summary>M12 Task 6c: a base64url id starts with '-' one time in 64, and the aws CLI then reads
+    /// <c>--upload-id -Ab…</c> as a missing argument. A new id starts with a letter or digit, keeps the
+    /// base64url alphabet, never shrinks below the 24 random bytes (32 characters) it always had, and is
+    /// carried unchanged by a URL query string.</summary>
+    [Fact]
+    public void A_new_s3_upload_id_never_starts_with_a_dash_or_an_underscore()
+    {
+        var ids = Enumerable.Range(0, 10_000).Select(_ => UploadSessionService.NewS3UploadId()).ToList();
+
+        ids.Should().OnlyContain(id => char.IsAsciiLetterOrDigit(id[0]), "an id is a plain token, never an option");
+        ids.Should().OnlyContain(id => id.Length >= 32 && id.All(c => char.IsAsciiLetterOrDigit(c) || c == '-' || c == '_'));
+        ids.Should().OnlyContain(id => Uri.EscapeDataString(id) == id, "the id travels in a URL query string as is");
+        ids.Should().OnlyHaveUniqueItems();
+    }
+
+    [Fact]
+    public async Task An_s3_upload_id_round_trips_through_begin_and_lookup_whatever_its_first_character()
+    {
+        using var harness = NewHarness(out _);
+        var ct = TestContext.Current.CancellationToken;
+
+        // Enough sessions that a generator still handing out '-' or '_' first would show it (1 - (62/64)^200
+        // ≈ 99.8%), each found again by the id it was given.
+        for (var i = 0; i < 200; i++)
+        {
+            var begun = await harness.Sessions.BeginAsync(S3Request(path: $"/vol/ids/file-{i}.bin"), ct);
+            char.IsAsciiLetterOrDigit(begun.S3UploadId![0]).Should().BeTrue(begun.S3UploadId);
+            (await harness.Sessions.GetByS3UploadIdAsync(begun.S3UploadId, ct)).UploadId.Should().Be(begun.UploadId);
+        }
+    }
+
     [Fact]
     public async Task A_rest_session_still_has_no_s3_upload_id_and_keeps_the_configured_part_size()
     {

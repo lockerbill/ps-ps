@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Http;
 using Psps.Core.Abstractions.Storage;
 using Psps.Core.Errors;
+using Psps.Index;
 using Psps.Server.Api.Json;
 using Psps.Server.Api.Rest;
 
@@ -14,6 +15,12 @@ namespace Psps.Server.Hosting;
 /// <c>500 Internal</c> without leaking its message.</summary>
 public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IExceptionHandler
 {
+    /// <summary>FS §15: the index was too busy to take a write within its busy timeout (DS §4).</summary>
+    private const string IndexBusyCode = "IndexBusy";
+
+    private static readonly IReadOnlyDictionary<string, object?> RetryableDetails =
+        new Dictionary<string, object?> { ["retryable"] = true };
+
     public async ValueTask<bool> TryHandleAsync(HttpContext httpContext, Exception exception, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(httpContext);
@@ -45,6 +52,12 @@ public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IE
             // case guard did not see the collision coming (something on the provider the index does not know).
             log.LogWarning(exception, "Provider conflict for request {RequestId}", httpContext.TraceIdentifier);
         }
+        else if (code == IndexBusyCode)
+        {
+            // The client is told to retry; the log keeps the fact that a write waited out the busy timeout,
+            // which is worth seeing if it happens more than now and then.
+            log.LogWarning(exception, "Index busy for request {RequestId}", httpContext.TraceIdentifier);
+        }
 
         httpContext.Response.StatusCode = status;
         httpContext.Response.ContentType = "application/json; charset=utf-8";
@@ -54,6 +67,10 @@ public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IE
         {
             httpContext.Response.Headers.RetryAfter =
                 ((int)Math.Ceiling(rateLimited.RetryAfter.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
+        }
+        else if (code == IndexBusyCode)
+        {
+            httpContext.Response.Headers.RetryAfter = "1";
         }
 
         if (status == StatusCodes.Status416RangeNotSatisfiable &&
@@ -119,6 +136,10 @@ public sealed class PspsExceptionHandler(ILogger<PspsExceptionHandler> log) : IE
         BadHttpRequestException e when e.StatusCode == StatusCodes.Status413PayloadTooLarge =>
             (StatusCodes.Status413PayloadTooLarge, "PayloadTooLarge", e.Message, null),
         BadHttpRequestException e => (e.StatusCode, "Validation", e.Message, null),
+        // DS §4 / ADR-0035: an index write that waited out the busy timeout and still found the write lock
+        // taken. Nothing changed and the same request goes through once the lock is free, so a retryable 503
+        // (with Retry-After, written above) rather than an opaque 500.
+        _ when SqliteBusy.Is(exception) => (StatusCodes.Status503ServiceUnavailable, IndexBusyCode, "the index is busy; retry the request", RetryableDetails),
         _ => (StatusCodes.Status500InternalServerError, "Internal", "internal error", null),
     };
 
