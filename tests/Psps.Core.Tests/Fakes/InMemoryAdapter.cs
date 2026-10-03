@@ -216,7 +216,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
         _contentType[path.Value] = options.ContentType;
         _md5[path.Value] = md5;
 
-        return new PutResult(MakeRef(path), data.Length, md5, null, ProviderHash, $"\"{md5}\"", ProviderHashKindOnPut);
+        return new PutResult(NewRef(path), data.Length, md5, null, ProviderHash, $"\"{md5}\"", ProviderHashKindOnPut);
     }
 
     /// <summary>Opens a serialisable fake resumable session (DS §6.2). The object is created empty at
@@ -229,6 +229,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
         CheckThrow("begin-upload", path);
 
         _objects[path.Value] = [];
+        NewRef(path);
         _modified[path.Value] = options?.Mtime ?? DateTimeOffset.UtcNow;
         _contentType[path.Value] = options?.ContentType;
         _md5[path.Value] = null;
@@ -269,6 +270,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
 
         _objects[to.Value] = data;
         MoveMeta(from.Value, to.Value);
+        MoveId(from.Value, to.Value);
 
         var result = new TransferResult(MakeRef(to), TransferProviderHash, TransferProviderHashKind);
         return AfterMove is { } hook ? AfterMoveAsync(hook, to, result, ct) : Task.FromResult(result);
@@ -297,11 +299,12 @@ public sealed class InMemoryAdapter : IStorageAdapter
         }
 
         _objects[to.Value] = (byte[])data.Clone();
+        var copyRef = NewRef(to);
         _modified[to.Value] = _modified.GetValueOrDefault(from.Value);
         _md5[to.Value] = _md5.GetValueOrDefault(from.Value);
         _contentType[to.Value] = _contentType.GetValueOrDefault(from.Value);
 
-        return Task.FromResult(new TransferResult(MakeRef(to), TransferProviderHash, TransferProviderHashKind));
+        return Task.FromResult(new TransferResult(copyRef, TransferProviderHash, TransferProviderHashKind));
     }
 
     public Task DeleteAsync(ProviderRef @ref, CancellationToken ct)
@@ -314,6 +317,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
         _modified.Remove(path.Value);
         _md5.Remove(path.Value);
         _contentType.Remove(path.Value);
+        ForgetId(path.Value);
 
         return Task.CompletedTask;
     }
@@ -430,9 +434,67 @@ public sealed class InMemoryAdapter : IStorageAdapter
     /// recorded byte count no longer matches the object and <see cref="ResumeUploadAsync"/> refuses it.</summary>
     public void OverwriteObjectBytes(ProviderPath path, byte[] data) => _objects[path.Value] = data;
 
-    private static ProviderRef MakeRef(ProviderPath path) => new(path.Value);
+    /// <summary>When true, refs name an object the way Drive, OneDrive and Dropbox do — by an id that a move
+    /// keeps — instead of by its path (LocalFs, S3). A rename then leaves <c>provider_ref</c> unchanged, so
+    /// nothing comparing refs can tell the object moved. Set it before the first object is written.</summary>
+    public bool IdAddressed { get; set; }
 
-    private static ProviderPath PathFromRef(ProviderRef @ref) => ProviderPath.Parse(@ref.Json);
+    private const string IdPrefix = "#id-";
+    private readonly Dictionary<string, string> _pathById = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _idByPath = new(StringComparer.Ordinal);
+    private int _nextId;
+
+    /// <summary>Where the object <paramref name="ref"/> names sits now (a path nothing is stored at when an
+    /// id-addressed object is gone).</summary>
+    public ProviderPath PathOf(ProviderRef @ref) => PathFromRef(@ref);
+
+    /// <summary>The ref of a NEW object written at <paramref name="path"/> (a put, a copy, an upload).</summary>
+    private ProviderRef NewRef(ProviderPath path)
+    {
+        if (!IdAddressed)
+        {
+            return new(path.Value);
+        }
+
+        ForgetId(path.Value);
+        var id = (++_nextId).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        _pathById[id] = path.Value;
+        _idByPath[path.Value] = id;
+        return new(IdPrefix + id);
+    }
+
+    /// <summary>The ref of the object already at <paramref name="path"/>.</summary>
+    private ProviderRef MakeRef(ProviderPath path) =>
+        IdAddressed && _idByPath.TryGetValue(path.Value, out var id) ? new(IdPrefix + id) : IdAddressed ? NewRef(path) : new(path.Value);
+
+    private ProviderPath PathFromRef(ProviderRef @ref)
+    {
+        if (!IdAddressed || !@ref.Json.StartsWith(IdPrefix, StringComparison.Ordinal))
+        {
+            return ProviderPath.Parse(@ref.Json);
+        }
+
+        var id = @ref.Json[IdPrefix.Length..];
+        return _pathById.TryGetValue(id, out var path) ? ProviderPath.Parse(path) : ProviderPath.Parse($"gone/{id}");
+    }
+
+    private void MoveId(string from, string to)
+    {
+        ForgetId(to);
+        if (_idByPath.Remove(from, out var id))
+        {
+            _pathById[id] = to;
+            _idByPath[to] = id;
+        }
+    }
+
+    private void ForgetId(string path)
+    {
+        if (_idByPath.Remove(path, out var id))
+        {
+            _pathById.Remove(id);
+        }
+    }
 
     private sealed record FakeSessionState(string Path, long Bytes, int NextPart, string Md5);
 
@@ -526,7 +588,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
             adapter._md5[path.Value] = md5Hex;
 
             return Task.FromResult(new PutResult(
-                MakeRef(path),
+                adapter.MakeRef(path),
                 adapter.CompletedSizeOverride ?? BytesAccepted,
                 md5Hex,
                 null,
@@ -545,6 +607,7 @@ public sealed class InMemoryAdapter : IStorageAdapter
             adapter._md5.Remove(path.Value);
             adapter._modified.Remove(path.Value);
             adapter._contentType.Remove(path.Value);
+            adapter.ForgetId(path.Value);
             return Task.CompletedTask;
         }
 

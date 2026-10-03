@@ -513,8 +513,45 @@ public sealed partial class NamespaceService(
     ///
     /// <para>An overwritten destination is already gone by the time this runs — <see cref="MoveAsync"/>
     /// trashed it (FS §7), which is also what freed the provider location — so there is no destination
-    /// object to delete afterwards and none to restore if the move fails.</para></summary>
+    /// object to delete afterwards and none to restore if the move fails.</para>
+    ///
+    /// <para>Runs under the blob's <see cref="BlobLocks"/> entry (DS §8.3 Concurrency), from the node and the
+    /// blob as they are once it holds it: a migration's commit, a trash of the holder or a promotion can
+    /// change where the object is and who holds it, and a move acting on what it read before would move the
+    /// object on a partition it has left, or write a row back over that change. A node that is no longer
+    /// live at the path the caller found it at was moved or deleted meanwhile: <see cref="NotFoundException"/>.
+    /// The caller holds no blob lock (an overwritten destination's trash has released its own).</para></summary>
     private async Task<NodeInfo> MoveFileAsync(Node source, VirtualPath to, CancellationToken ct)
+    {
+        // Lock the blob the node references NOW, following it if it changes while we wait (a force-removed
+        // partition clears it, DS §8.4) — the same loop as TrashService.TrashFileAsync.
+        while (source.BlobId is { } blobId)
+        {
+            using (await blobService.LockBlobAsync(blobId, ct).ConfigureAwait(false))
+            {
+                var current = await nodes.GetByIdAsync(source.Id, ct).ConfigureAwait(false);
+                if (current is null ||
+                    current.State != NodeState.Live ||
+                    !string.Equals(current.Path, source.Path, StringComparison.Ordinal))
+                {
+                    throw new NotFoundException($"'{source.Path}' does not exist.");
+                }
+
+                if (string.Equals(current.BlobId, blobId, StringComparison.Ordinal))
+                {
+                    return await MoveLiveFileAsync(current, to, ct).ConfigureAwait(false);
+                }
+
+                source = current;
+            }
+        }
+
+        return await MoveLiveFileAsync(source, to, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The body of <see cref="MoveFileAsync"/>, on a node read under its blob's lock (or one with no
+    /// blob, which nothing else can move an object onto).</summary>
+    private async Task<NodeInfo> MoveLiveFileAsync(Node source, VirtualPath to, CancellationToken ct)
     {
         var oldParentId = source.ParentId;
         var oldName = source.Name;
@@ -558,9 +595,21 @@ public sealed partial class NamespaceService(
         {
             var adapter = await adapters.GetAsync(sourcePartition!, ct).ConfigureAwait(false);
             var renamed = await adapter.MoveAsync(new ProviderRef(sourceBlob!.ProviderRef), to.ToProviderPath(), ct).ConfigureAwait(false);
-            sourceBlob.ProviderRef = renamed.Ref.Json;
-            renamed.ApplyTo(sourceBlob);
-            await blobs.UpdateAsync(sourceBlob, ct).ConfigureAwait(false);
+
+            // Only the columns the move owns — where the object is and what the transfer did to its hash —
+            // onto the row as it is now. The blob lock keeps holder decisions out, but a scrub's verdict is not
+            // one of them, and a whole-row write of the copy read before the provider call would undo it.
+            sourceBlob = await uow.RunInTransactionAsync(
+                async innerCt =>
+                {
+                    var row = await blobs.GetByIdAsync(sourceBlob.Id, innerCt).ConfigureAwait(false)
+                        ?? throw new BlobNotFoundException($"Blob '{sourceBlob.Id}' not found.");
+                    row.ProviderRef = renamed.Ref.Json;
+                    renamed.ApplyTo(row);
+                    await blobs.UpdateAsync(row, innerCt).ConfigureAwait(false);
+                    return row;
+                },
+                ct).ConfigureAwait(false);
         }
         catch
         {

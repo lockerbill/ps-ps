@@ -13,6 +13,9 @@ namespace Psps.Core.Services;
 /// and the blob first, so the second one decides from what the first one committed. A migration's
 /// compare-and-swap commit (<see cref="BlobMigrator"/>) takes it too — only for its transaction, not for the
 /// transfer — so it never re-reads the row between another operation's provider move and that one's commit.
+/// So does a single-file move or rename (<see cref="NamespaceService"/>), which decides no holder but moves the
+/// object and rewrites the row's <c>provider_ref</c>: under the lock it acts on where the object is now and
+/// cannot write back over a migration's commit.
 ///
 /// <para>A singleton: the lock must be process-wide, not per request scope (ps-ps is one
 /// process). Keyed by blob id and reference counted, so a long-running server does not keep one semaphore per

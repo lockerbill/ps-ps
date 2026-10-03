@@ -29,8 +29,9 @@ public sealed record MigrateOutcome(string BlobId, long Bytes, string FromPartit
 ///
 /// <para><b>The commit is a compare-and-swap.</b> Nothing holds the blob row for the minutes a transfer takes,
 /// so the committing transaction re-reads it and requires that its partition, holder and <c>provider_ref</c>
-/// are still the ones the copy started from. If they are not, somebody else re-homed, moved or migrated this
-/// blob meanwhile: the transaction rolls back, the copy on the target is cleaned up and the caller gets
+/// are still the ones the copy started from, and that the holder node's state, path and trash slot are too
+/// (the copy was written to the location those named). If they are not, somebody else re-homed, moved,
+/// renamed or migrated this blob meanwhile: the transaction rolls back, the copy on the target is cleaned up and the caller gets
 /// <see cref="MigrationSupersededException"/>. That is what lets a drain and a folder job run over the same
 /// blob without a lock spanning the transfer. The re-read and the commit themselves run under the blob's
 /// <see cref="BlobLocks"/> entry, so they can never fall between another holder decision's provider move and
@@ -70,8 +71,8 @@ public sealed class BlobMigrator(
     /// <see cref="JobConflictException"/> (another job holds the live holder's path),
     /// <see cref="ConflictException"/> (the live holder's path differs only by letter case from a sibling on a
     /// case-insensitive target, ADR-0031),
-    /// <see cref="MigrationSupersededException"/> (the blob row changed under us — the caller skips and moves
-    /// on) and <see cref="IntegrityException"/> (the bytes did not hash to <c>blobs.sha256</c>; the blob is
+    /// <see cref="MigrationSupersededException"/> (the blob row, or where its holder is, changed under us —
+    /// the caller skips and moves on) and <see cref="IntegrityException"/> (the bytes did not hash to <c>blobs.sha256</c>; the blob is
     /// marked <c>hash-mismatch</c> and the source is untouched).</para>
     ///
     /// <para><paramref name="bytes"/> is reported in INCREMENTS as the copy streams.</para></summary>
@@ -141,7 +142,7 @@ public sealed class BlobMigrator(
         // What the commit's compare-and-swap will hold the holder row to. Captured here, before any byte
         // moves, for the same reason the blob's own values are: minutes pass, and the row may not be the one
         // this migration started from by the time it is written.
-        var holderAtStart = new HolderSnapshot(holder.Id, holder.State == NodeState.Trashed, holder.TrashProviderRef);
+        var holderAtStart = new HolderSnapshot(holder.Id, holder.State, holder.Path, holder.TrashProviderRef);
         var destination = BlobService.LocationOf(holder);
         var temp = destination.Parent.Combine(Uploads.UploadNames.NewTempName(destination.Name));
 
@@ -359,21 +360,21 @@ public sealed class BlobMigrator(
             throw new MigrationSupersededException(blob.Id);
         }
 
-        // The holder row gets the SAME compare-and-swap as the blob, and is written from the RE-READ instance:
-        // a node write marks every column modified, so writing back the copy loaded before the transfer would
-        // stamp minutes-old values over a restore, a purge or a re-home that landed meanwhile. Both checks
-        // run before EITHER write, so a superseded holder leaves nothing half-written even where the caller's
-        // transaction cannot roll back for us.
-        Node? holder = null;
-        if (holderAtStart.Trashed)
+        // The holder row gets the SAME compare-and-swap as the blob: its state, its path and its trash slot
+        // decide where the copy had to land (BlobService.LocationOf), so a holder that was renamed, moved,
+        // trashed or restored during the transfer means the copy sits at a stale location. The blob row alone
+        // cannot tell: an id-addressed provider (Drive, OneDrive, Dropbox) keeps provider_ref across a rename.
+        // A trashed holder is written from the RE-READ instance: a node write marks every column modified, so
+        // writing back the copy loaded before the transfer would stamp minutes-old values over a restore, a
+        // purge or a re-home that landed meanwhile. Every check runs before ANY write, so a superseded holder
+        // leaves nothing half-written even where the caller's transaction cannot roll back for us.
+        var holder = await nodes.GetByIdAsync(holderAtStart.Id, ct).ConfigureAwait(false);
+        if (holder is null ||
+            holder.State != holderAtStart.State ||
+            !string.Equals(holder.Path, holderAtStart.Path, StringComparison.Ordinal) ||
+            !string.Equals(holder.TrashProviderRef, holderAtStart.TrashProviderRef, StringComparison.Ordinal))
         {
-            holder = await nodes.GetByIdAsync(holderAtStart.Id, ct).ConfigureAwait(false);
-            if (holder is null ||
-                holder.State != NodeState.Trashed ||
-                !string.Equals(holder.TrashProviderRef, holderAtStart.TrashProviderRef, StringComparison.Ordinal))
-            {
-                throw new MigrationSupersededException(blob.Id);
-            }
+            throw new MigrationSupersededException(blob.Id);
         }
 
         current.PartitionId = target.Id;
@@ -382,7 +383,7 @@ public sealed class BlobMigrator(
         current.ProviderHashKind = committed.ProviderHashKind;
         await blobs.UpdateAsync(current, ct).ConfigureAwait(false);
 
-        if (holder is not null)
+        if (holderAtStart.Trashed)
         {
             holder.TrashProviderRef = committed.Ref;
             await nodes.UpdateAsync(holder, ct).ConfigureAwait(false);
@@ -397,7 +398,10 @@ public sealed class BlobMigrator(
     private sealed record CommittedObject(string Ref, string? ProviderHash, string? ProviderHashKind);
 
     /// <summary>The holder facts the commit holds the node row to, as they were before the transfer.</summary>
-    private sealed record HolderSnapshot(string Id, bool Trashed, string? TrashProviderRef);
+    private sealed record HolderSnapshot(string Id, NodeState State, string Path, string? TrashProviderRef)
+    {
+        public bool Trashed => State == NodeState.Trashed;
+    }
 
     /// <summary>FS §7's "deleting the source after a successful migration", plus the slot's sidecar when the
     /// holder was trashed. Best effort and AFTER the commit: the index already describes the target copy, so
