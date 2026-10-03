@@ -538,6 +538,12 @@ across restarts is safe. An entry that cannot be parsed, or that the create refu
 error naming the entry (its index and property, or its `name`; never a config value), and the server never
 becomes ready. Entries earlier in the list that were created stay created.
 
+Seeds are for development or throwaway credentials. The variable lives in the container's environment, so
+`docker inspect` (and anyone who can run it) reads every secret in it, and a Compose file that interpolates
+credentials into the JSON splices them in as plain text: they must not contain `"` or `\`. A production
+deployment adds its partitions through the API (`POST /v1/partitions`, `psps partition add`) and leaves
+`PSPS_SEED_PARTITIONS` unset.
+
 ---
 
 ## 19. Non-functional requirements

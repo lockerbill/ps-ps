@@ -59,7 +59,8 @@ Only the latest release is supported.
   object; rescan and scrub never delete anything.
 - **Input.** Every path is validated before any index or provider call. JSON bodies are capped at 1 MiB.
 - **Supply chain.** CI runs `dotnet list package --vulnerable --include-transitive`, Semgrep (`p/csharp`,
-  `p/secrets`) and, on pull requests, GitHub's dependency review. Any finding fails the build.
+  `p/secrets`) and, on pull requests, GitHub's dependency review. Any finding fails the build. Semgrep parses C# primary constructors only partly, so a rule can miss a
+  parameter that is captured that way; code review covers those.
 
 ## What is not protected
 

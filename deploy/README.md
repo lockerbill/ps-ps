@@ -271,8 +271,21 @@ This builds the image from your checkout and starts:
 - three partitions created by `PSPS_SEED_PARTITIONS` (FS §18): `local-a` and `local-b` (LocalFs under
   `/data`, 5 GiB each) and `minio` (S3 on MinIO). A restart finds them by name and changes nothing.
 
-MinIO's credentials are the dev defaults `minioadmin`/`minioadmin`. Never use this profile on a reachable
-host.
+MinIO's credentials are the dev defaults `minioadmin`/`minioadmin`: throwaway values, visible to anyone who
+can run `docker inspect`. Never use this profile on a reachable host. If you override them with
+`PSPS_DEV_MINIO_USER` / `PSPS_DEV_MINIO_PASSWORD`, keep `"` and `\` out of them: the seed JSON is built by
+splicing them in as plain text.
+
+MinIO comes from `pgsty/minio` and `pgsty/mc`, the community builds, because `minio/minio` and `minio/mc` are
+no longer published on Docker Hub. Both are pinned by tag and digest:
+
+- `pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372`
+- `pgsty/mc:RELEASE.2026-09-16T00-00-00Z@sha256:cfc83108c3abb371f8fb84d99c1fdc88f8c237e022409b0081fb7c0a3be634dd`
+
+Override them with `PSPS_DEV_MINIO_IMAGE` and `PSPS_DEV_MC_IMAGE` (a full image reference each).
+
+Caddy does not send HSTS on `localhost`, `127.0.0.1` or `::1`, so the dev profile never makes a browser pin
+https for them.
 
 The dev profile has no admin key until you give it one. Either export `PSPS_BOOTSTRAP_ADMIN_KEY` before the
 first `up`, or mint one against the running server's data directory:

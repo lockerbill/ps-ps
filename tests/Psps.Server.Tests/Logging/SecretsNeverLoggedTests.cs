@@ -91,7 +91,7 @@ public sealed partial class SecretsNeverLoggedTests : IAsyncLifetime
             refused.StatusCode.Should().Be(HttpStatusCode.BadRequest);
         }
 
-        AssertNotLogged(mark, SecretCanary, KeyIdCanary);
+        AssertNotLogged(_factory, mark, SecretCanary, KeyIdCanary);
     }
 
     [Fact]
@@ -111,7 +111,7 @@ public sealed partial class SecretsNeverLoggedTests : IAsyncLifetime
             forbidden.StatusCode.Should().Be(HttpStatusCode.Forbidden, "a read-only key cannot mint keys");
         }
 
-        AssertNotLogged(mark, token);
+        AssertNotLogged(_factory, mark, token);
     }
 
     [Fact]
@@ -127,7 +127,7 @@ public sealed partial class SecretsNeverLoggedTests : IAsyncLifetime
             response.StatusCode.Should().Be(HttpStatusCode.OK, "a correctly signed ListBuckets succeeds");
         }
 
-        AssertNotLogged(mark, secret);
+        AssertNotLogged(_factory, mark, secret);
     }
 
     /// <summary>The other half of the rule: redaction masks secrets, not the identifiers an operator needs.
@@ -162,7 +162,7 @@ public sealed partial class SecretsNeverLoggedTests : IAsyncLifetime
         var warning = _factory.Logs.WarningsSince(mark)
             .Should().ContainSingle(w => w.Contains("could not be decrypted", StringComparison.Ordinal)).Subject;
         warning.Should().Contain(credentialId).And.Contain(accessKeyId);
-        AssertNotLogged(mark, secret, Garbage);
+        AssertNotLogged(_factory, mark, secret, Garbage);
     }
 
     [Theory]
@@ -180,7 +180,7 @@ public sealed partial class SecretsNeverLoggedTests : IAsyncLifetime
             response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
         }
 
-        AssertNotLogged(mark, canary);
+        AssertNotLogged(_factory, mark, canary);
     }
 
     [Fact]
@@ -207,7 +207,7 @@ public sealed partial class SecretsNeverLoggedTests : IAsyncLifetime
             response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
         }
 
-        AssertNotLogged(mark, HeaderCanary, QueryCanary, secret);
+        AssertNotLogged(_factory, mark, HeaderCanary, QueryCanary, secret);
     }
 
     [Fact]
@@ -240,7 +240,7 @@ public sealed partial class SecretsNeverLoggedTests : IAsyncLifetime
             Ct);
         completed.StatusCode.Should().Be(HttpStatusCode.BadRequest);
 
-        AssertNotLogged(mark, ClientSecretCanary, CodeCanary);
+        AssertNotLogged(_factory, mark, ClientSecretCanary, CodeCanary);
     }
 
     /// <summary>The add refused by the provider's pre-flight health check — after the server decrypted
@@ -268,12 +268,12 @@ public sealed partial class SecretsNeverLoggedTests : IAsyncLifetime
             Ct);
 
         refused.IsSuccessStatusCode.Should().BeFalse();
-        factory.Logs.TextSince(mark).Should().NotContain(SecretCanary).And.NotContain(KeyIdCanary);
+        AssertNotLogged(factory, mark, SecretCanary, KeyIdCanary);
     }
 
-    private void AssertNotLogged(long mark, params string[] canaries)
+    private static void AssertNotLogged(PspsFactory factory, long mark, params string[] canaries)
     {
-        var logged = _factory.Logs.TextSince(mark);
+        var logged = factory.Logs.TextSince(mark);
         logged.Should().NotBeEmpty("the requests above were logged at all — otherwise this proves nothing");
 
         foreach (var canary in canaries)

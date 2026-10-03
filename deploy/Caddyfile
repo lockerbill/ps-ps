@@ -13,7 +13,9 @@
 		max_size 0
 	}
 
-	header Strict-Transport-Security "max-age=31536000"
+	# No HSTS on loopback names: a browser would pin https for localhost and break other local servers on it.
+	@hsts not host localhost 127.0.0.1 ::1
+	header @hsts Strict-Transport-Security "max-age=31536000"
 
 	# /metrics is answered 404 here, before it reaches ps-ps, unless PSPS_EXPOSE_METRICS is set in the
 	# environment (docker-compose.yml passes it through). Leave it unset unless a scraper needs it; ps-ps
@@ -45,7 +47,8 @@
 # 	request_body {
 # 		max_size 0
 # 	}
-# 	header Strict-Transport-Security "max-age=31536000"
+# 	@hsts not host localhost 127.0.0.1 ::1
+# 	header @hsts Strict-Transport-Security "max-age=31536000"
 # 	@metrics {
 # 		path /metrics /metrics/*
 # 		expression `{env.PSPS_EXPOSE_METRICS} == ""`

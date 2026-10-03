@@ -37,10 +37,11 @@ x-psps-env: &psps-env
   PSPS_SERVER__PUBLICURL: https://${PSPS_PUBLIC_HOST:-localhost}
   # Caddy's fixed addresses on psps-net: X-Forwarded-For/-Proto are honoured from them and nothing else,
   # which keeps the per-IP share rate limit per client instead of one budget for everyone (FS §18, DS §9.4).
-  # The server listens on 0.0.0.0, so Caddy's hop arrives from its IPv4 address; the IPv6 one covers a hop
-  # made over IPv6. A [::] listener would see the IPv4 hop as ::ffff:172.30.0.2; the server folds that
-  # IPv4-mapped form to 172.30.0.2 before comparing, so it would still match. The second line is IPv6-only
-  # (deploy/README.md).
+  # The server listens on 0.0.0.0 (IPv4 only), so Caddy's hop always arrives from its IPv4 address and
+  # TRUSTEDPROXIES__0 does all the work. TRUSTEDPROXIES__1, the IPv6 address, is inert while the listener is
+  # 0.0.0.0; it is kept for a `[::]` listener (PSPS_SERVER__LISTEN), where a hop made over IPv6 would arrive
+  # from it. An IPv4 hop on such a listener shows up as ::ffff:172.30.0.2, which the server folds to
+  # 172.30.0.2 before comparing, so line 0 still matches it (deploy/README.md).
   PSPS_SERVER__TRUSTEDPROXIES__0: ${PSPS_PROXY_IP:-172.30.0.2}
   PSPS_SERVER__TRUSTEDPROXIES__1: ${PSPS_PROXY_IP6:-fd7e:5d1a:9c3b::2}   # IPv6
   # Creates the first admin key on first start, and only then (FS §12.3). Shape: psps_<8>_<43>.
@@ -93,8 +94,9 @@ services:
   minio:
     profiles: ["dev"]
     # minio/minio and minio/mc are no longer published on Docker Hub; pgsty/* is the community build of the
-    # same server and client. Override with PSPS_DEV_MINIO_IMAGE / PSPS_DEV_MC_IMAGE.
-    image: ${PSPS_DEV_MINIO_IMAGE:-pgsty/minio:RELEASE.2026-08-04T00-00-00Z}
+    # same server and client. Pinned by digest as well as tag (a tag can be re-pointed). Override with
+    # PSPS_DEV_MINIO_IMAGE / PSPS_DEV_MC_IMAGE.
+    image: ${PSPS_DEV_MINIO_IMAGE:-pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372}
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       # Development defaults only. Never reuse them anywhere reachable.
@@ -113,7 +115,7 @@ services:
 
   minio-init:
     profiles: ["dev"]
-    image: ${PSPS_DEV_MC_IMAGE:-pgsty/mc:RELEASE.2026-09-16T00-00-00Z}
+    image: ${PSPS_DEV_MC_IMAGE:-pgsty/mc:RELEASE.2026-09-16T00-00-00Z@sha256:cfc83108c3abb371f8fb84d99c1fdc88f8c237e022409b0081fb7c0a3be634dd}
     depends_on:
       minio:
         condition: service_healthy
@@ -141,6 +143,8 @@ services:
       # gateway, which FS §12.4 otherwise refuses. Production has no such port and no such setting.
       PSPS_SERVER__ALLOWINSECURE: "true"
       # FS §18: created on the first start; every later start finds them by name and changes nothing.
+      # The MinIO credentials below are spliced into this JSON as plain text, so they must not contain `"` or
+      # `\`. They are throwaway dev values, and `docker inspect` shows them (FS §18).
       PSPS_SEED_PARTITIONS: >-
         [
           {"name": "local-a", "provider": "localfs", "tags": ["local"],
