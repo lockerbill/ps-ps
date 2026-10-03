@@ -1,6 +1,6 @@
 # ADR-0034: A copy source is re-read before it is opened; a missing source bucket is `NoSuchBucket`
 
-Date: 2026-10-03 · Status: Accepted (M12) · Amends FS §14.3 and DS §10.2 (M11.10 `UploadPartCopy`)
+Date: 2026-10-03 · Status: Accepted (M12) · Amends FS §14.3, DS §10.2 (M11.10 `UploadPartCopy`) and DS §8.5 step 6
 
 ## Context
 
@@ -29,7 +29,9 @@ The v1 final review found three problems.
 1. **`OpenAsync(NodeInfo, …)` re-reads before it opens.** It re-reads the node by id, then the blob. The
    node must still be live and still reference the snapshot's blob, or the answer is `NotFoundException`
    and no provider call is made. The bytes are opened with the RE-READ blob's `provider_ref`, on that
-   blob's partition (the snapshot's partition row is reused when the blob has not moved). The same blob
+   blob's partition, whose row is re-read too and must be in a state that can serve (FS §4.2). The
+   snapshot's partition row is never used: its state may be as old as the snapshot, and the adapter cache
+   is keyed by the row's `updated_at`, so a stale row would build an adapter from a replaced config. The same blob
    means the same size and content, so a range or condition the caller checked against the snapshot still
    holds. This applies to every caller of the overload: the S3 copy and the share route. The path
    overload resolved its node in the same call and does not re-read.
@@ -46,9 +48,12 @@ The v1 final review found three problems.
 
 ## Consequences
 
-- A copied part, and a share download, costs two more index reads (the node and the blob) before the
-  provider is called. If this decision is wrong, that is the cost: two small primary-key reads per copied
-  part and per share download, against a transfer that moves the whole range or file.
+- A copied part, and a share download, costs three more index reads (the node, the blob and the
+  partition) before the provider is called. If this decision is wrong, that is the cost: three small
+  primary-key reads per copied part and per share download, against a transfer that moves the whole range
+  or file.
+- A partition disabled or found unreachable while a copied part waits answers `503`, as it would have for
+  a fresh request.
 - A source deleted, purged or overwritten while its part waits reads nothing and stores nothing; the
   upload's `next_part` and part list are exactly as they were.
 - A share whose file was overwritten between resolving the token and opening the bytes answers `404`

@@ -4,6 +4,7 @@ using Psps.Core.Domain;
 using Psps.Core.Errors;
 using Psps.Core.Paths;
 using Psps.Core.Services;
+using Psps.Core.Tests.Fakes;
 
 namespace Psps.Core.Tests.Services;
 
@@ -241,6 +242,79 @@ public sealed class DownloadServiceTests
 
         await act.Should().ThrowAsync<NotFoundException>();
         adapter.Calls.Should().NotContain(c => c.StartsWith("read ", StringComparison.Ordinal));
+    }
+
+    /// <summary>ADR-0034: the snapshot's partition row is as old as the snapshot, and an <c>UploadPartCopy</c>
+    /// can hold one for as long as it waits for its upload's lock. A partition disabled in that time serves
+    /// nothing (FS §4.2), so the state checked is the index's, not the snapshot's.</summary>
+    [Fact]
+    public async Task Opening_a_snapshot_whose_partition_was_disabled_since_is_PartitionUnavailable()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var harness = new ServiceTestHarness();
+        var partition = harness.AddPartition("p1");
+        await TestSupport.UploadAsync(harness, "/vol/file.txt", "0123456789"u8.ToArray());
+        var stat = await harness.Namespace.StatAsync(VirtualPath.Parse("/vol/file.txt"), ct);
+        var snapshot = Snapshot(stat) with
+        {
+            Partition = new Partition
+            {
+                Id = partition.Id,
+                Name = partition.Name,
+                Provider = partition.Provider,
+                State = partition.State,
+                ConfigJson = partition.ConfigJson,
+                CreatedAt = partition.CreatedAt,
+                UpdatedAt = partition.UpdatedAt,
+            },
+        };
+
+        partition.State = PartitionState.Disabled;
+        snapshot.Partition!.State.Should().Be(PartitionState.Active, "the snapshot was taken before the disable");
+
+        var adapter = harness.AdapterFor(partition);
+        adapter.Calls.Clear();
+
+        var act = () => harness.Download.OpenAsync(snapshot, null, ct);
+
+        await act.Should().ThrowAsync<PartitionUnavailableException>();
+        adapter.Calls.Should().NotContain(c => c.StartsWith("read ", StringComparison.Ordinal));
+    }
+
+    /// <summary>ADR-0034: a blob migrated to another partition after the snapshot was taken keeps its id, so
+    /// the snapshot still names it — and its bytes are read where the index now says they live.</summary>
+    [Fact]
+    public async Task Opening_a_snapshot_of_a_blob_migrated_since_reads_from_its_new_partition()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var oldAdapter = new InMemoryAdapter();
+        var newAdapter = new InMemoryAdapter();
+        var harness = new ServiceTestHarness(
+            new FakeAdapterFactory("fake-old", oldAdapter),
+            new FakeAdapterFactory("fake-new", newAdapter));
+        harness.AddPartition("old", provider: "fake-old");
+        var content = "0123456789"u8.ToArray();
+        await TestSupport.UploadAsync(harness, "/vol/file.txt", content);
+        var snapshot = Snapshot(await harness.Namespace.StatAsync(VirtualPath.Parse("/vol/file.txt"), ct));
+
+        // The migration, as the index sees it: same blob id, new partition, new provider ref.
+        var target = harness.AddPartition("new", provider: "fake-new");
+        var moved = await newAdapter.PutAsync(
+            ProviderPath.Parse("/ps-ps/vol/file.txt"), new MemoryStream(content), content.Length, new PutOptions(), ct);
+        var blob = harness.Index.Blobs[snapshot.Blob!.Id];
+        blob.PartitionId = target.Id;
+        blob.ProviderRef = moved.Ref.Json;
+        oldAdapter.Calls.Clear();
+        newAdapter.Calls.Clear();
+
+        await using var result = await harness.Download.OpenAsync(snapshot, null, ct);
+        using var sink = new MemoryStream();
+        await result.Content.CopyToAsync(sink, ct);
+
+        sink.ToArray().Should().Equal(content);
+        newAdapter.Calls.Should().Contain(c => c.StartsWith("read ", StringComparison.Ordinal));
+        oldAdapter.Calls.Should().NotContain(c => c.StartsWith("read ", StringComparison.Ordinal));
+        result.Node.Partition!.Id.Should().Be(target.Id);
     }
 
     /// <summary>The in-memory index hands out its own <see cref="Node"/> instances, so a real snapshot has to

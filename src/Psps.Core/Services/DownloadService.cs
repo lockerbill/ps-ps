@@ -80,7 +80,8 @@ public sealed class DownloadService(
     /// blob, or the answer is <see cref="NotFoundException"/> and nothing is read from any provider. A node
     /// that has gone to the trash, been purged or been overwritten since the snapshot was taken therefore
     /// never streams. The bytes are opened with the RE-READ blob's <c>ProviderRef</c> on that blob's
-    /// partition, so a blob migrated in between is read where it now lives. Whatever the caller checked
+    /// partition, itself re-read and checked for a state that can serve, so a blob migrated in between is
+    /// read where it now lives and a partition disabled in between serves nothing. Whatever the caller checked
     /// against the snapshot — conditions, a range, the size — still holds, because it is the same blob.</para></summary>
     public async Task<DownloadResult> OpenAsync(NodeInfo info, ByteRange? range, CancellationToken ct)
     {
@@ -107,11 +108,11 @@ public sealed class DownloadService(
         var blob = await blobs.GetByIdAsync(snapshotBlob.Id, ct).ConfigureAwait(false)
             ?? throw new BlobNotFoundException($"Blob '{snapshotBlob.Id}' not found.");
 
-        // The snapshot's partition row is reused when the blob has not moved: one read fewer per download.
-        var partition = info.Partition is { } known && string.Equals(known.Id, blob.PartitionId, StringComparison.Ordinal)
-            ? known
-            : await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false)
-                ?? throw new NotFoundException($"Partition '{blob.PartitionId}' not found.");
+        // Never the snapshot's partition row: its state may be as old as the snapshot (a partition disabled or
+        // unreachable since serves nothing, FS §4.2), and the adapter cache is keyed by the row's updated_at,
+        // so a stale row would build an adapter from a config a PATCH or reauth has since replaced.
+        var partition = await partitions.GetByIdAsync(blob.PartitionId, ct).ConfigureAwait(false)
+            ?? throw new NotFoundException($"Partition '{blob.PartitionId}' not found.");
 
         EnsureReadable(partition);
         return await OpenResolvedAsync(new NodeInfo(node, blob, partition), range, ct).ConfigureAwait(false);
