@@ -93,7 +93,7 @@ public sealed class PartitionRemovalWithUploadsTests : IAsyncLifetime
     /// afterwards. WAL mode (see <c>SqlitePragmaInterceptor</c>) makes a second reader safe.</summary>
     private async Task<long> ReservationCountAsync()
     {
-        var connection = new SqliteConnection(IndexServiceCollectionExtensions.BuildConnectionString(_factory.DataDir));
+        var connection = IndexServiceCollectionExtensions.CreateConnection(_factory.DataDir);
         await using (connection.ConfigureAwait(false))
         {
             await connection.OpenAsync(TestContext.Current.CancellationToken).ConfigureAwait(false);

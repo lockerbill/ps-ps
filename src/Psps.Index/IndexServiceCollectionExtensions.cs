@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Psps.Core.Abstractions.Index;
@@ -18,9 +19,11 @@ public static class IndexServiceCollectionExtensions
         Directory.CreateDirectory(dataDir);
         var connectionString = BuildConnectionString(dataDir);
 
+        // A connection instance rather than the string, so that EF opens an IndexSqliteConnection (ADR-0036). The
+        // options are scoped, so each scope's context gets its own connection, and the context disposes it.
         services.AddDbContext<PspsDbContext>(options =>
         {
-            options.UseSqlite(connectionString);
+            options.UseSqlite(new IndexSqliteConnection(connectionString), contextOwnsConnection: true);
             options.AddInterceptors(new SqlitePragmaInterceptor());
         });
 
@@ -58,7 +61,9 @@ public static class IndexServiceCollectionExtensions
 
     /// <summary>The one connection string every reader of <c>&lt;dataDir&gt;/psps.db</c> must use — EF's
     /// pooled context and the raw connections opened by <see cref="IndexInitializer.OpenConnectionAsync"/> and
-    /// the server's settings configuration provider alike, so they share the same pool.
+    /// the server's settings configuration provider alike, so they share the same pool. Open it only through
+    /// <see cref="CreateConnection"/> (ADR-0036); a plain <see cref="SqliteConnection"/> on this string is fine
+    /// for <see cref="SqliteConnection.ClearPool"/>, never for opening.
     ///
     /// <para>No <c>Cache=Shared</c> (ADR-0035). Shared-cache connections share one page cache and lock it table
     /// by table, which takes away WAL's concurrency — a reader waits for any writer of its table — and answers
@@ -72,4 +77,10 @@ public static class IndexServiceCollectionExtensions
         var normalized = dataDir.TrimEnd('/', '\\');
         return $"Data Source={normalized}/psps.db;Pooling=true;Default Timeout={BusyTimeoutSeconds}";
     }
+
+    /// <summary>A new, closed connection to <c>&lt;dataDir&gt;/psps.db</c>: an <see cref="IndexSqliteConnection"/>
+    /// on <see cref="BuildConnectionString"/>, so its <c>Open</c> takes the process-wide open gate that keeps
+    /// the pool from handing one SQLite handle to two connections (DS §4, ADR-0036). The caller applies the
+    /// pragmas (<see cref="IndexInitializer.OpenConnectionAsync"/> does) and owns disposal.</summary>
+    public static SqliteConnection CreateConnection(string dataDir) => new IndexSqliteConnection(BuildConnectionString(dataDir));
 }

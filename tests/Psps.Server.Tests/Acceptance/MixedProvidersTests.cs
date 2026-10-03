@@ -264,7 +264,7 @@ public sealed class MixedProvidersTests(MinioFixture fixture) : IAsyncLifetime
         string path,
         CancellationToken ct)
     {
-        var connection = new SqliteConnection(IndexServiceCollectionExtensions.BuildConnectionString(_factory.DataDir));
+        var connection = IndexServiceCollectionExtensions.CreateConnection(_factory.DataDir);
         await using (connection.ConfigureAwait(false))
         {
             await connection.OpenAsync(ct).ConfigureAwait(false);

@@ -133,7 +133,7 @@ public sealed class SettingsConfigurationProvider : ConfigurationProvider, ISett
             return null;
         }
 
-        using var connection = new SqliteConnection(IndexServiceCollectionExtensions.BuildConnectionString(dataDir));
+        using var connection = IndexServiceCollectionExtensions.CreateConnection(dataDir);
         connection.Open();
 
         using var command = connection.CreateCommand();

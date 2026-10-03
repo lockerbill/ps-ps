@@ -1,6 +1,6 @@
 # ADR-0035: The index drops shared-cache mode; a write still busy after the timeout is a retryable `503`; S3 upload ids start with a letter or digit
 
-Date: 2026-10-03 · Status: Accepted (M12) · Amends DS §4 (connection string, pragmas), FS §15 (a new `IndexBusy` code) and docs/s3-api.md §8/§9
+Date: 2026-10-03 · Status: Accepted (M12) · Amends DS §4 (connection string, pragmas), FS §15 (a new `IndexBusy` code) and docs/s3-api.md §8/§9 · Amended by ADR-0036 (M12)
 
 ## Context
 

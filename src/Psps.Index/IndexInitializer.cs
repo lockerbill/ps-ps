@@ -35,8 +35,7 @@ public static class IndexInitializer
         ArgumentException.ThrowIfNullOrEmpty(dataDir);
 
         Directory.CreateDirectory(dataDir);
-        var connectionString = IndexServiceCollectionExtensions.BuildConnectionString(dataDir);
-        var connection = new SqliteConnection(connectionString);
+        var connection = IndexServiceCollectionExtensions.CreateConnection(dataDir);
         await connection.OpenAsync(ct).ConfigureAwait(false);
         await SqlitePragmaInterceptor.ApplyPragmasAsync(connection, ct).ConfigureAwait(false);
         return connection;
