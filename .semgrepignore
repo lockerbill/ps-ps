@@ -1,0 +1,10 @@
+# Semgrep ignore list for the CI `security` job (M11.7, DS §9.4).
+#
+# Having this file at all replaces Semgrep's built-in defaults, which skip every `tests/` directory; the
+# tests are scanned like everything else. What is listed here is a specific file that holds a FAKE
+# credential on purpose, each by its full path. Never add a directory or a glob: a finding in code is fixed,
+# or suppressed on its own line with `// nosemgrep: <rule-id> -- <reason>`.
+
+# Canary OAuth values shaped like real Google tokens (`ya29.` access token, `1//` refresh token), planted
+# so the Drive adapter tests can assert they never reach a message, a log line or an exception.
+tests/Psps.Adapters.Contract/GoogleDrive/GoogleDriveTestClient.cs

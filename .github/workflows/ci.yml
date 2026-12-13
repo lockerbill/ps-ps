@@ -1,0 +1,105 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          global-json-file: global.json
+      - name: Restore
+        run: dotnet restore
+      - name: Build (warnings are errors)
+        run: dotnet build --no-restore -warnaserror
+      - name: Test
+        run: dotnet test --no-build -- --filter-not-trait "Category=Perf" --filter-not-trait "Category=Conformance" --filter-not-trait "Category=Release" --report-trx
+      # Scoped to the one project that has Perf tests: an assembly where the filter matches nothing reports
+      # "zero tests ran", which the test platform exits non-zero on, and there is no way to opt out
+      # (--minimum-expected-tests refuses 0).
+      - name: Perf smoke
+        run: dotnet test tests/Psps.Server.Tests --no-build -- --filter-trait "Category=Perf"
+      # The S3 conformance suite drives rclone and the AWS CLI against a real server. It needs Docker (or
+      # those binaries on PATH); PSPS_REQUIRE_DOCKER=1 turns "Docker is not reachable" from a skip into a
+      # failure, because on a runner it always is.
+      - name: Conformance
+        env:
+          PSPS_REQUIRE_DOCKER: "1"
+        run: dotnet test tests/Psps.S3Conformance --no-build -- --filter-trait "Category=Conformance"
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-results
+          path: "**/TestResults/*.trx"
+  # Supply-chain and static checks (DS §9.4, docs/SECURITY.md): Semgrep and the vulnerable-package scan live in
+  # the reusable security.yml (M12.8), which release.yml calls too. Dependency review only means anything on a
+  # pull request, so it stays here as its own job.
+  security:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/security.yml
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4.9.0
+  docker:
+    runs-on: ubuntu-latest
+    needs: build-test
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build image
+        run: docker build -f deploy/Dockerfile -t psps:ci .
+      - name: Smoke
+        run: docker run --rm psps:ci --version
+  # The reference deployment itself (deploy/docker-compose.yml, dev profile): the image built from this
+  # commit behind Caddy, MinIO beside it, and the three partitions PSPS_SEED_PARTITIONS creates. The stack is
+  # thrown away at the end, so its bootstrap key is a fixed, test-shaped value rather than a secret.
+  compose-smoke:
+    runs-on: ubuntu-latest
+    needs: docker
+    env:
+      PSPS_BOOTSTRAP_ADMIN_KEY: psps_cismoke1_compose-smoke-throwaway-key-not-a-secret000
+      COMPOSE: docker compose -f deploy/docker-compose.yml --profile dev
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Up (build, then wait for every healthcheck)
+        run: $COMPOSE up -d --build --wait --wait-timeout 300
+      - name: Health through Caddy
+        run: curl -skf --retry 10 --retry-all-errors --retry-delay 2 https://localhost/healthz
+      - name: The seeded partitions are listed
+        run: |
+          curl -skf -H "Authorization: Bearer $PSPS_BOOTSTRAP_ADMIN_KEY" https://localhost/v1/partitions > partitions.json
+          jq -e '[.[].name] | sort == ["local-a", "local-b", "minio"]' partitions.json
+          jq -e 'all(.[]; .state == "active")' partitions.json
+      - name: A PUT/GET round trip through the MinIO partition
+        run: |
+          head -c 3000000 /dev/urandom > smoke.bin
+          curl -skf -X PUT -H "Authorization: Bearer $PSPS_BOOTSTRAP_ADMIN_KEY" -H "X-Psps-Partition: minio" \
+            -H "Content-Type: application/octet-stream" --data-binary @smoke.bin \
+            "https://localhost/v1/files/content?path=%2Fsmoke%2Fhello.bin" > put.json
+          jq -e '.partition.name == "minio"' put.json
+          curl -skf -H "Authorization: Bearer $PSPS_BOOTSTRAP_ADMIN_KEY" \
+            "https://localhost/v1/files/content?path=%2Fsmoke%2Fhello.bin" -o smoke.out
+          cmp smoke.bin smoke.out
+      - name: /metrics is closed at the proxy
+        run: test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/metrics)" = "404"
+      - name: A restart replays the seed and changes nothing
+        run: |
+          $COMPOSE restart psps-dev
+          $COMPOSE up -d --wait --wait-timeout 120
+          curl -skf -H "Authorization: Bearer $PSPS_BOOTSTRAP_ADMIN_KEY" https://localhost/v1/partitions > again.json
+          jq -e --slurpfile before partitions.json '[.[] | {id, name}] == [$before[0][] | {id, name}]' again.json
+      - name: Logs
+        if: always()
+        run: $COMPOSE logs --no-color
+      - name: Down
+        if: always()
+        run: $COMPOSE down -v

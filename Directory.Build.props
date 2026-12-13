@@ -1,0 +1,54 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>14</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <WarningsAsErrors>nullable</WarningsAsErrors>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <AnalysisLevel>latest</AnalysisLevel>
+    <!-- ICU is required: NFC normalisation is a no-op in invariant mode on Linux (ADR-0015). -->
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <Version>0.1.0</Version>
+    <!-- Defaults to Version, not a second literal: a release build passes only -p:Version=<tag> (the
+         Dockerfile's VERSION build-arg, the release workflow's CLI publish), and that alone must flow to
+         both (M11.8, ADR-0029). The .NET SDK still appends its own +<sourcerevisionid> to whatever this
+         resolves to for a build taken inside a git checkout UNLESS IncludeSourceRevisionInInformationalVersion
+         is set to false — every release-shaped publish (the CLI matrix, deploy/Dockerfile, VersionTests.cs's
+         Release fact) passes that explicitly (fix round 1, fold-in a), so it is not set here: an ordinary
+         local dev build (`dotnet run`, `dotnet test`) keeps the suffix, which is diagnostically useful there
+         and is what StatusEndpoints.GetVersion() still strips for that path (see its own doc comment). -->
+    <InformationalVersion Condition="'$(InformationalVersion)' == ''">$(Version)</InformationalVersion>
+    <Authors>ps-ps</Authors>
+    <Product>ps-ps</Product>
+    <RootNamespace>$(MSBuildProjectName)</RootNamespace>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <AccelerateBuildsInVisualStudio>true</AccelerateBuildsInVisualStudio>
+  </PropertyGroup>
+
+  <!-- M12.8: a single-file publish (the release CLI binaries, ADR-0029) embeds EVERY project's pdb, not only
+       Psps.Cli's. `-p:PublishSingleFile=true` is a global property, so it reaches each referenced project's
+       build too; the condition lives here, where every project sees it, rather than in Psps.Cli.csproj, where
+       it left each referenced project's pdb beside the binary. VersionTests.A_single_file_publish_embeds_every_pdb. -->
+  <PropertyGroup Condition="'$(PublishSingleFile)'=='true'">
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="$(MSBuildProjectName.EndsWith('.Tests')) Or $(MSBuildProjectName.EndsWith('.Contract')) Or $(MSBuildProjectName.EndsWith('.Live')) Or $(MSBuildProjectName.EndsWith('.S3Conformance'))">
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <OutputType>Exe</OutputType>
+    <!-- Run tests through the dotnet host: apphost exes are blocked by policy on some Windows dev machines. -->
+    <UseAppHost>false</UseAppHost>
+    <UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>
+    <TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>
+    <TestingPlatformCommandLineArguments>$(TestingPlatformCommandLineArguments)</TestingPlatformCommandLineArguments>
+    <NoWarn>$(NoWarn);CA1707;CA2007;CA1861</NoWarn>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(IsTestProject)' == 'true'">
+    <Using Include="Xunit" />
+  </ItemGroup>
+</Project>

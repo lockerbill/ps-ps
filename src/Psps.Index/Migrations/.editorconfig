@@ -1,0 +1,3 @@
+# EF Core generates these files with block-scoped namespaces; never hand-edit generated migrations.
+[*.cs]
+dotnet_diagnostic.IDE0161.severity = silent
