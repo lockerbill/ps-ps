@@ -1,0 +1,14 @@
+# BuildKit reads this file for deploy/Dockerfile (it takes precedence over a root .dockerignore). It is an
+# allowlist: everything is excluded, then only what the build copies is let back in. Anything the build does
+# not copy from never enters the context, untracked files included, without this file having to name them.
+# A new COPY in deploy/Dockerfile needs a matching `!path` line here, and the build fails loudly until it has one.
+*
+!global.json
+!Directory.Build.props
+!Directory.Build.targets
+!Directory.Packages.props
+!psps.sln
+!src/
+# Local build output is platform-specific and must not shadow the container's own build.
+**/bin/
+**/obj/

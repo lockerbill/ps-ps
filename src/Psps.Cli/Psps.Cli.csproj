@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>psps</AssemblyName>
+    <RootNamespace>Psps.Cli</RootNamespace>
+  </PropertyGroup>
+  <!-- M11.8 (ADR-0029): a single-file publish (the release CLI binaries only) is self-contained and
+       self-extracting. The Docker image is NOT one: deploy/Dockerfile runs a framework-dependent publish on the
+       aspnet runtime image and never sets PublishSingleFile. Every pdb is embedded for a single-file publish by
+       Directory.Build.props (M12.8), not here, so the referenced projects' pdbs are covered too. No trimming:
+       the CLI hosts `serve`, which pulls in ASP.NET Core, EF Core, AWSSDK and Google.Apis — reflection-heavy
+       code that trimming would need per-library annotation to keep working, for a binary already sized by
+       those dependencies rather than by IL. -->
+  <PropertyGroup Condition="'$(PublishSingleFile)'=='true'">
+    <SelfContained>true</SelfContained>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Psps.Core/Psps.Core.csproj" />
+    <ProjectReference Include="../Psps.Client/Psps.Client.csproj" />
+    <ProjectReference Include="../Psps.Server/Psps.Server.csproj" />
+    <ProjectReference Include="../Psps.Adapters.LocalFs/Psps.Adapters.LocalFs.csproj" />
+    <ProjectReference Include="../Psps.Adapters.S3/Psps.Adapters.S3.csproj" />
+    <ProjectReference Include="../Psps.Adapters.GoogleDrive/Psps.Adapters.GoogleDrive.csproj" />
+    <ProjectReference Include="../Psps.Adapters.OneDrive/Psps.Adapters.OneDrive.csproj" />
+    <ProjectReference Include="../Psps.Adapters.Dropbox/Psps.Adapters.Dropbox.csproj" />
+    <PackageReference Include="System.CommandLine" />
+    <PackageReference Include="YamlDotNet" />
+  </ItemGroup>
+</Project>

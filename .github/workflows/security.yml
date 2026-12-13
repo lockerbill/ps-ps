@@ -1,0 +1,47 @@
+name: security
+
+# Supply-chain and static checks (DS §9.4, docs/SECURITY.md), as a reusable workflow (M12.8) so the same job
+# gates both a pull request (ci.yml) and a release (release.yml's `version` job needs it). Semgrep runs
+# first, on the bare checkout, so nothing a restore writes is scanned; `.semgrepignore` lists the few test
+# files that hold a fake credential on purpose, each by path. `dependency-review-action` stays in ci.yml as
+# its own job: it only means anything on a pull request, and a release tag is never one.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # The container runs as root over a checkout the runner user owns, so git would refuse the repository
+      # as "dubious ownership" — and Semgrep asks git which files to scan. The GIT_CONFIG_* variables mark it
+      # safe at command-line scope, one of the scopes git reads safe.directory from. The image is pinned so a
+      # new Semgrep release cannot change the verdict on an unchanged commit, and --metrics=off keeps the scan
+      # from reporting usage to semgrep.dev.
+      - name: Semgrep (p/csharp, p/secrets)
+        run: >-
+          docker run --rm -v "$PWD:/src" -w /src
+          -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src
+          semgrep/semgrep:1.160.0
+          semgrep scan --config p/csharp --config p/secrets --error --metrics=off
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          global-json-file: global.json
+      - name: Restore
+        run: dotnet restore
+      # `dotnet list package --vulnerable` exits 0 whatever it finds, so the verdict is read off its output:
+      # every project with a finding prints "has the following vulnerable packages". pipefail (shell: bash)
+      # makes a failure of the command itself fail the step too, rather than pass as "nothing found".
+      - name: Vulnerable NuGet packages (direct and transitive)
+        shell: bash
+        run: |
+          dotnet list package --vulnerable --include-transitive 2>&1 | tee vulnerable.txt
+          if grep -q "has the following vulnerable packages" vulnerable.txt; then
+            echo "::error::a NuGet package with a known vulnerability is referenced (see the list above)"
+            exit 1
+          fi

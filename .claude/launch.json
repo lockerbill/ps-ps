@@ -1,0 +1,19 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "psps-server",
+      "runtimeExecutable": "dotnet",
+      "runtimeArgs": [
+        "run",
+        "--project", "src/Psps.Cli",
+        "-p:UseAppHost=false",
+        "--",
+        "serve",
+        "--data-dir", "./.data",
+        "--listen", "http://localhost:8080"
+      ],
+      "port": 8080
+    }
+  ]
+}

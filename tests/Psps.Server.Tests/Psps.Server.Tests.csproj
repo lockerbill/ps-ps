@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit.v3" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <PackageReference Include="FluentAssertions" />
+    <PackageReference Include="NSubstitute" />
+    <PackageReference Include="AWSSDK.S3" />
+    <ProjectReference Include="../../src/Psps.Server/Psps.Server.csproj" />
+    <ProjectReference Include="../../src/Psps.Client/Psps.Client.csproj" />
+    <ProjectReference Include="../../src/Psps.Cli/Psps.Cli.csproj" />
+    <ProjectReference Include="../Psps.Adapters.Contract/Psps.Adapters.Contract.csproj" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
+  </ItemGroup>
+</Project>
